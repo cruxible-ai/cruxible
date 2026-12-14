@@ -1787,14 +1787,21 @@ def _claim_card(
     status = own.status if own is not None else "retired"
     with instance.bind_accepted_projection(coordinate) as projection:
         accepted_predicates = _live_predicates(projection)
-        dependents_exist = has_live_dependents(
-            projection.typed.connection,
-            claim.identity.name,
-            claim_digest=None if row is None else row.artifact_digest,
-            predecessor_digest=None if row is None else row.predecessor_digest,
-            revision=int(row.revision) if row is not None else 1,
-            prior_digests=history_prior_digests_lookup(instance, coordinate),
-        )
+        dependents_override = getattr(projection, "_direct_ledger_dependents_hint", None)
+        if (
+            isinstance(dependents_override, Mapping)
+            and claim.identity.qualified in dependents_override
+        ):
+            dependents_exist = bool(dependents_override[claim.identity.qualified])
+        else:
+            dependents_exist = has_live_dependents(
+                projection.typed.connection,
+                claim.identity.name,
+                claim_digest=None if row is None else row.artifact_digest,
+                predecessor_digest=None if row is None else row.predecessor_digest,
+                revision=int(row.revision) if row is not None else 1,
+                prior_digests=history_prior_digests_lookup(instance, coordinate),
+            )
         contenders = tuple(
             cast(ClaimArtifact, projection.typed.source(f"Claim:{item.claim_id}"))
             for item in slot
@@ -3231,10 +3238,15 @@ def _claim_evidence(
     from cruxible_core.indexes.sql_batch import select_in
     from cruxible_core.service.claims.claims import service_explain_playbill_claim
     from cruxible_core.service.discovery.operational import _from_microseconds
-    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+    from cruxible_core.service.evidence.attachments import (
+        active_attachment_verdict_captures,
+        claim_with_active_attachments,
+        merge_verdict_captures,
+    )
     from cruxible_core.service.evidence.body_access import (
         NO_RESTRICTED_ACCESS,
         capture_access_resolver,
+        fallback_capture_source_label,
     )
 
     reader = access or NO_RESTRICTED_ACCESS
@@ -3246,9 +3258,8 @@ def _claim_evidence(
             raw_claim,
             connection=projection.typed.connection,
         )
-        cited_digests = tuple(
-            dict.fromkeys(ref.capture_digest for ref in claim_citation_references(claim))
-        )
+        citations = claim_citation_references(claim)
+        cited_digests = tuple(dict.fromkeys(ref.capture_digest for ref in citations))
         # C14 access-order: resolve withholding from maintained metadata strictly
         # before opening any Capture envelope.
         withheld, _notice = capture_access_resolver(
@@ -3260,7 +3271,8 @@ def _claim_evidence(
             if item.contract_digest is None or item.kind is None
         }
         indexed: dict[str, tuple[object, ...]] = {}
-        indexed_withheld = sorted(set(withheld) - unindexed_withheld)
+        indexed_withheld_set = set(withheld) - unindexed_withheld
+        indexed_withheld = sorted(indexed_withheld_set)
         if indexed_withheld:
             # C14: a withheld Capture is described from the accepted citation index.
             indexed = {
@@ -3274,60 +3286,33 @@ def _claim_evidence(
                     indexed_withheld,
                 )
             }
-    if not unindexed_withheld:
-        explanation = service_explain_playbill_claim(
-            instance,
-            identity=resolved.identity,
-            at=AcceptedCoordinate.from_internal(coordinate),
-            evaluation_time=evaluation_time,
-            access=reader,
-        )
-        admission_accounts = explanation.admission_accounts
-        attestation_accounts = explanation.attestation_accounts
-    else:
-        # C14 fail-closed: an unindexed withheld Capture has no maintained kind
-        # metadata, so never read its CAS envelope or bytes for an unprivileged caller.
-        from cruxible_client.contracts.claim_types import claim_type_path, parse_claim_type
-        from cruxible_core.service.claims.claims import (
-            _claim_admission_accounts,
-            _claim_admission_tree,
-            _claim_law_evidence,
-            claim_attestation_accounts,
-        )
-        from cruxible_core.service.evidence.evidence import (
-            ClaimVerdictReadContext,
-            accepted_claim_attestations,
-        )
+    # Always run canonical explanation so Claim-wide freshness and attachment-law
+    # integrity checks stay active; unindexed withheld digests are suppressed per-digest
+    # via scoped_body_access without opening their CAS envelopes.
+    explanation = service_explain_playbill_claim(
+        instance,
+        identity=resolved.identity,
+        at=AcceptedCoordinate.from_internal(coordinate),
+        evaluation_time=evaluation_time,
+        access=reader,
+    )
+    admission_accounts = explanation.admission_accounts
+    attestation_accounts = explanation.attestation_accounts
+    accounts_by_cid = {account.citation_id: account for account in admission_accounts}
+    verdict_captures_by_digest: dict[str, Any] | None = None
 
-        law = _claim_law_evidence(
-            instance,
-            path=claim_path(raw_claim.identity.name),
-            at=coordinate,
-        )
-        admission_accounts = _claim_admission_accounts(
-            instance,
-            claim=claim,
-            tree=_claim_admission_tree(instance, claim=claim, coordinate=coordinate),
-            law=law,
-            coordinate=coordinate,
-            envelopes={digest: None for digest in unindexed_withheld},
-        )
-        claim_tree = ClaimVerdictReadContext(instance, coordinate).tree
-        exact_attestations = accepted_claim_attestations(
-            instance,
-            coordinate=coordinate,
-            tree=claim_tree,
-            claim=raw_claim,
-        )
-        type_path = claim_type_path(raw_claim.statement.predicate)
-        attestation_accounts = claim_attestation_accounts(
-            instance,
-            claim=raw_claim,
-            claim_type=parse_claim_type(claim_tree[type_path], path=type_path),
-            exact_attestations=exact_attestations,
-            admission_accounts=admission_accounts,
-            evaluation_time=evaluation_time,
-        )
+    def _verdict_capture_for(digest: str) -> Any:
+        nonlocal verdict_captures_by_digest
+        if verdict_captures_by_digest is None:
+            merged = merge_verdict_captures(
+                explanation.law_evidence.verdict_captures,
+                active_attachment_verdict_captures(
+                    instance, coordinate, raw_claim.identity.qualified
+                ),
+            )
+            verdict_captures_by_digest = {item.capture_digest: item for item in merged}
+        return verdict_captures_by_digest.get(digest)
+
     names = CaptureContractNames(instance, coordinate)
     bodies = instance.body_store()
     # The cited passage, read and cut as proposal review shows it: the spans the
@@ -3343,17 +3328,79 @@ def _claim_evidence(
     )
     cited = CitedText(instance, reader, withheld=False)
     captures: list[GetCaptureEvidence] = []
-    for account in admission_accounts:
-        version = names.version_of(account.capture_contract_digest)
+    for citation in citations:
+        account = accounts_by_cid.get(citation.citation_id)
+        digest = citation.capture_digest
         erasure = None
         byte_length: int | None = None
+        if account is None:
+            # Preserve withheld Capture metadata rows on both retained MVCC and evicted
+            # direct-ledger even when the underlying CAS envelope is missing or damaged.
+            if digest not in indexed_withheld_set:
+                continue
+            access_item = withheld[digest]
+            contract_digest = access_item.contract_digest
+            contract_identity = access_item.kind_identity
+            if contract_digest is None or contract_identity is None:
+                continue
+            version = names.version_of(contract_digest)
+            row = indexed.get(digest)
+            vc = _verdict_capture_for(digest)
+            if row is not None:
+                kind, identity, producer, observed_us = row
+                source: object | None = (
+                    identity if kind == "external" else (producer if version else None)
+                )
+                observed_at = _from_microseconds(int(str(observed_us)))
+            elif vc is not None:
+                observed_at = vc.observed_at
+                contract_obj = None if version is None else version.contract
+                source = fallback_capture_source_label(
+                    contract_obj,
+                    producer_qualified=vc.producer.qualified if version else None,
+                )
+            else:
+                continue
+            fallback_status: Literal["admitted", "not_admitted", "not_evidence"] = (
+                "admitted"
+                if vc is not None and vc.admission != "origin_only"
+                else ("not_evidence" if citation.role == "copy" else "not_admitted")
+            )
+            captures.append(
+                GetCaptureEvidence(
+                    capture=capture_handle(digest),
+                    citation_id=citation.citation_id if include_citation_id else None,
+                    contract=contract_identity,
+                    version=names.version_number(contract_identity, contract_digest),
+                    source=str(source or "unknown"),
+                    observed_at=observed_at,
+                    role=citation.role,
+                    origin=citation.origin,
+                    status=fallback_status,
+                    byte_length=None,
+                    erased=None,
+                    passage=None,
+                    passage_truncated=False,
+                )
+            )
+            continue
+        version = names.version_of(account.capture_contract_digest)
         if account.capture_digest in withheld:
             row = indexed.get(account.capture_digest)
-            if row is None:
-                continue
-            kind, identity, producer, observed_us = row
-            source = identity if kind == "external" else (producer if version else None)
-            observed_at = _from_microseconds(int(str(observed_us)))
+            if row is not None:
+                kind, identity, producer, observed_us = row
+                source = identity if kind == "external" else (producer if version else None)
+                observed_at = _from_microseconds(int(str(observed_us)))
+            else:
+                vc = _verdict_capture_for(account.capture_digest)
+                if vc is None:
+                    continue
+                observed_at = vc.observed_at
+                contract_obj = None if version is None else version.contract
+                source = fallback_capture_source_label(
+                    contract_obj,
+                    producer_qualified=vc.producer.qualified if version else None,
+                )
         else:
             envelope = capture_envelope(bodies, account.capture_digest, access=_SERVICE_ACCESS)
             # One stat when nothing was ever erased; a lookup only for an absent body.
@@ -4819,6 +4866,12 @@ def service_playbill_get_with_path(
         run_with_direct_ledger_fallback,
         scope_for_get,
     )
+    from cruxible_core.service.evidence.body_access import (
+        NO_RESTRICTED_ACCESS,
+        scoped_body_access,
+    )
+
+    effective_access = access or NO_RESTRICTED_ACCESS
 
     def _execute_get() -> tuple[GetResult, str | None]:
         return _execute_playbill_get_at_coordinate(
@@ -4827,19 +4880,20 @@ def service_playbill_get_with_path(
             request=request,
             evaluation_time=evaluation_time,
             continuation=continuation,
-            access=access,
+            access=effective_access,
             viewer=viewer,
             subject_suggestions=subject_suggestions,
             extended=extended,
         )
 
-    (result, consumed_path), notices = run_with_direct_ledger_fallback(
-        instance,
-        coordinate,
-        scope_factory=lambda: scope_for_get(request),
-        operation=_execute_get,
-        access=access,
-    )
+    with scoped_body_access(effective_access):
+        (result, consumed_path), notices = run_with_direct_ledger_fallback(
+            instance,
+            coordinate,
+            scope_factory=lambda: scope_for_get(request),
+            operation=_execute_get,
+            access=effective_access,
+        )
     if notices:
         merged_notices = tuple(dict.fromkeys((*result.notices, *notices)))
         result = result.model_copy(update={"notices": merged_notices})

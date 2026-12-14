@@ -52,6 +52,7 @@ _TRIGGER_PRIORITY: dict[BlastRadiusTrigger, int] = {
 
 #: Raw index-row cap for the O(1) Claim-card ``has_live_dependents`` hint.
 _HAS_DEPENDENTS_SCAN_LIMIT = 64
+HAS_DEPENDENTS_SCAN_LIMIT = _HAS_DEPENDENTS_SCAN_LIMIT
 
 #: Cap on historical revision digests probed per Claim for legacy digest-only inputs.
 _MAX_PRIOR_DIGESTS = 32
@@ -519,6 +520,33 @@ def _iter_direct_neighbors(
                     qualifier=None if qualifier is None else str(qualifier),
                     role=str(role),
                 )
+
+
+def claim_has_live_dependency_on(
+    candidate: Any,
+    *,
+    target_identity: str,
+    candidate_digests: Iterable[str],
+) -> bool:
+    """Whether ``candidate`` (a parsed ``ClaimArtifact``) is a live direct dependent of target.
+
+    Matches the exact edge predicates checked by SQL ``has_live_dependents``
+    (``BASED_ON_CLAIM_PIN_ROLE`` pin targeting ``target_identity`` or a
+    ``backing.input_claim_digests`` digest matching ``candidate_digests``).
+    """
+    if candidate.lifecycle.state != "live":
+        return False
+    for pin in candidate.pins:
+        if pin.role == BASED_ON_CLAIM_PIN_ROLE and pin.target.qualified == target_identity:
+            return True
+    digest_set = (
+        candidate_digests
+        if isinstance(candidate_digests, (set, frozenset))
+        else set(candidate_digests)
+    )
+    if digest_set and any(d in digest_set for d in candidate.backing.input_claim_digests):
+        return True
+    return False
 
 
 def has_live_dependents(
@@ -1344,8 +1372,10 @@ def proposal_blast_radius_with_slot_snapshot(
 
 __all__ = [
     "BlastRadiusSeed",
+    "HAS_DEPENDENTS_SCAN_LIMIT",
     "PriorDigestsResult",
     "claim_candidate_digests",
+    "claim_has_live_dependency_on",
     "claim_statement_and_pins_unchanged",
     "compute_blast_radius",
     "compute_subject_blast_radius",

@@ -1362,6 +1362,53 @@ class HistoryReader:
                 found.add(str(source_path))
         return tuple(sorted(found))
 
+    def linked_paths_bounded(
+        self,
+        *,
+        target_keys: Iterable[str],
+        link_kinds: Sequence[str],
+        limit: int,
+        max_rows: int | None = None,
+    ) -> tuple[tuple[str, ...], bool]:
+        """Return up to ``limit`` distinct linked source paths at ``sequence <= self.sequence``.
+
+        Walks the existing covering ``links_by_target`` index in ``sequence DESC`` order
+        under strict bounds on BOTH distinct paths (``limit``) and raw index rows scanned
+        (``max_rows``, defaulting to ``limit * 2``) so high fan-out AND deeply revised
+        edges stay O(1) in SQLite VM steps. Returns ``(paths, truncated)`` where
+        ``truncated`` is True if more matching rows or distinct paths exist beyond the cap.
+        """
+        keys = tuple(dict.fromkeys(str(k) for k in target_keys if k))
+        kinds = tuple(dict.fromkeys(str(k) for k in link_kinds if k))
+        if not keys or not kinds:
+            return (), False
+        distinct_cap = max(1, int(limit))
+        row_cap = max(distinct_cap, distinct_cap * 2 if max_rows is None else int(max_rows))
+        found: list[str] = []
+        seen: set[str] = set()
+        scanned = 0
+        for key in keys:
+            for kind in kinds:
+                remaining = row_cap - scanned + 1
+                rows = self._connection.execute(
+                    "SELECT source_path FROM artifact_links "
+                    "INDEXED BY links_by_target "
+                    "WHERE target_key=? AND link_kind=? AND sequence<=? "
+                    "ORDER BY sequence DESC LIMIT ?",
+                    (key, kind, self.sequence, remaining),
+                ).fetchall()
+                for (source_path,) in rows:
+                    scanned += 1
+                    if scanned > row_cap:
+                        return tuple(found), True
+                    path_str = str(source_path)
+                    if path_str not in seen:
+                        if len(found) >= distinct_cap:
+                            return tuple(found), True
+                        seen.add(path_str)
+                        found.append(path_str)
+        return tuple(found), False
+
     def linked_pairs(
         self,
         *,

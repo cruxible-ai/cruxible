@@ -56,7 +56,7 @@ from cruxible_client.contracts.get_reads import (
     GetSubjectEvidence,
 )
 from cruxible_client.contracts.workspace_advertisement import NOT_ATTACHED_ADVERTISEMENT
-from cruxible_client.contracts.write import SectionEvidence, SetChange, WriteRequest
+from cruxible_client.contracts.write import RetireChange, SectionEvidence, SetChange, WriteRequest
 from cruxible_core.runtime.historical_projections import (
     EPHEMERAL_DIR_PREFIX,
     HistoricalProjectionBudget,
@@ -765,7 +765,11 @@ def test_f2_evidence_parity_retained_vs_evicted_across_access_damage_and_notices
     ret_cap_dmg_subj_unpriv = _get_subj_ev(unprivileged)
     ret_cap_dmg_subj_priv = _get_subj_ev(keyholder)
     assert isinstance(ret_cap_dmg_unpriv.evidence, GetEvidence)
-    assert ret_cap_dmg_unpriv.evidence.captures == ()
+    assert ret_cap_dmg_unpriv.evidence.captures == ret_intact_unpriv.evidence.captures, (
+        "Withheld Capture metadata row must be preserved even when its CAS envelope is damaged"
+    )
+    assert isinstance(ret_cap_dmg_priv.evidence, GetEvidence)
+    assert ret_cap_dmg_priv.evidence.captures == ()
     assert isinstance(ret_cap_dmg_subj_unpriv.evidence, GetSubjectEvidence)
     assert any(
         c.digest == cap_digest and c.withheld is True
@@ -1144,3 +1148,1643 @@ def test_f1_and_f2_two_size_o1_bounded_work_across_10x_scale(
         assert lg["vm_steps"] <= int(s["vm_steps"] * 1.25) + 512, (
             f"{label} SQL VM steps grew across 10x scale: small={s} large={lg}"
         )
+
+
+def test_f1_bounded_retired_dependents_4_40_400_and_repeated_edge_4_vs_4000(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 1: F1 reverse-link work stays bounded across 4/40/400 retired dependents
+    and 4 vs 4,000 repeated revisions of one historical edge, and non-summary detail
+    modes skip dependent discovery completely.
+    """
+    from cruxible_core.indexes.history.history_index import HistoryReader
+    from cruxible_core.ledger.git import GitLedger
+
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+
+    # Part A: 4 vs 40 vs 400 retired cross-Subject digest-only dependents under 6 MiB budget.
+    part_a: dict[int, dict[str, Any]] = {}
+    for dep_count in (4, 40, 400):
+        work_dir = tmp_path / f"ret-{dep_count}"
+        work_dir.mkdir(parents=True)
+        inst, _owner = seed_write_surface(work_dir)
+        inst.retention = RetentionSettings(generations=2)
+        _allow_derivation_on_field(inst, "title")
+
+        _write(
+            inst,
+            SetChange(subject=WI1, field="title", value="root-v1"),
+            *(
+                SetChange(subject=f"{KIND}/dep-{i:03d}", field="title", value=f"dep-{i:03d}")
+                for i in range(dep_count)
+            ),
+            because=f"Seed root + {dep_count} dependent subjects.",
+        )
+        root_id = _claim_id_for(inst, WI1, "title")
+        tree_v1 = dict(inst.tree_at(inst.accepted_coordinate().git_oid))
+        root_v1_digest = claim_artifact_digest(
+            parse_claim(tree_v1[claim_path(root_id)], path=claim_path(root_id))
+        ).tagged
+
+        # Attach all `dep_count` digest-only links in one tree update, then retire all in one.
+        dep_paths = [
+            p
+            for p in sorted(tree_v1)
+            if p.startswith("claims/")
+            and p != claim_path(root_id)
+            and parse_claim(tree_v1[p], path=p).statement.subject.artifact_path.startswith(
+                f"subjects/{KIND}/dep-"
+            )
+            and parse_claim(tree_v1[p], path=p).statement.predicate == f"{KIND}.title"
+        ]
+        assert len(dep_paths) == dep_count
+        live_tree = dict(tree_v1)
+        for dp in dep_paths:
+            dep = parse_claim(live_tree[dp], path=dp)
+            non_claim_pins = tuple(pin for pin in dep.pins if pin.role != "input-claim")
+            live_tree[dp] = render_claim(
+                dep.model_copy(
+                    update={
+                        "pins": non_claim_pins,
+                        "statement": dep.statement.model_copy(update={"role": "derivation"}),
+                        "backing": dep.backing.model_copy(
+                            update={
+                                "input_claim_digests": (root_v1_digest,),
+                                "reducer_digest": "sha256:" + "8" * 64,
+                            }
+                        ),
+                        "lifecycle": dep.lifecycle.model_copy(
+                            update={"predecessor_digest": claim_artifact_digest(dep).tagged}
+                        ),
+                    }
+                )
+            )
+        _accept_historical_derivation_tree(inst, live_tree)
+
+        ret_tree = dict(inst.tree_at(inst.accepted_coordinate().git_oid))
+        for dp in dep_paths:
+            dep = parse_claim(ret_tree[dp], path=dp)
+            ret_tree[dp] = render_claim(
+                dep.model_copy(
+                    update={
+                        "lifecycle": dep.lifecycle.model_copy(
+                            update={
+                                "state": "retired",
+                                "predecessor_digest": claim_artifact_digest(dep).tagged,
+                            }
+                        ),
+                        "retirement": ClaimRetirementAttribution(reason="was-rescinded"),
+                    }
+                )
+            )
+        _accept_historical_derivation_tree(inst, ret_tree)
+
+        # Revise root to rev 2 so dependents consume predecessor_digest.
+        _write(inst, SetChange(subject=WI1, field="title", value="root-v2"))
+        target_coord = inst.accepted_coordinate()
+        assert inst.has_retained_projection(target_coord)
+        ret_summary = service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=root_id,
+                detail="summary",
+                at=target_coord.git_oid,
+                evaluation_time=FIXED_EVAL_TIME,
+                full_coordinate=True,
+                full_ids=True,
+            ),
+            access=access,
+        )
+        assert isinstance(ret_summary.card, GetClaimCard)
+        ret_hint = _has_dependents_hint(ret_summary.card)
+        assert ret_hint is (dep_count > 64)
+
+        for step in range(4):
+            _write(inst, SetChange(subject=f"{KIND}/adv", field="title", value=f"adv-{step}"))
+        inst.evict_projection_pieces()
+        assert not inst.has_retained_projection(target_coord)
+
+        # Enforce tight 6 MiB memory cap: 4, 40, AND 400 must all succeed without 503!
+        tight_mgr = HistoricalProjectionCoordinator(
+            budget=HistoricalProjectionBudget(
+                max_build_memory_bytes=6 * 1024 * 1024,
+                cache_max_bytes=0,
+            )
+        )
+        inst.set_historical_projection_coordinator(tight_mgr)
+        with inst.accepted_history_reader():
+            pass
+
+        blob_oids_read = 0
+        dep_probes = 0
+        orig_read_blobs = GitLedger.read_blobs
+        orig_bounded = HistoryReader.linked_paths_bounded
+
+        def _count_blobs(self: GitLedger, oids: Any) -> dict[str, bytes]:
+            nonlocal blob_oids_read
+            res = orig_read_blobs(self, oids)
+            blob_oids_read += len(res)
+            return res
+
+        def _count_bounded(self: HistoryReader, *args: Any, **kwargs: Any) -> Any:
+            nonlocal dep_probes
+            dep_probes += 1
+            return orig_bounded(self, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(GitLedger, "read_blobs", _count_blobs)
+            patch.setattr(HistoryReader, "linked_paths_bounded", _count_bounded)
+            _clear_read_memos(inst)
+            ev_summary = service_playbill_get(
+                inst,
+                request=GetRequest(
+                    ref=root_id,
+                    detail="summary",
+                    at=target_coord.git_oid,
+                    evaluation_time=FIXED_EVAL_TIME,
+                    full_coordinate=True,
+                    full_ids=True,
+                ),
+                access=access,
+            )
+            summary_blobs = blob_oids_read
+            assert tight_mgr.stats().builds_started == 0
+            assert ev_summary.model_dump(mode="json") == ret_summary.model_dump(mode="json")
+
+            # Non-summary details must skip dependent reverse-link probes completely!
+            for non_sum_detail in ("evidence", "proof", "history"):
+                blob_oids_read = 0
+                dep_probes = 0
+                _clear_read_memos(inst)
+                service_playbill_get(
+                    inst,
+                    request=GetRequest(
+                        ref=root_id,
+                        detail=non_sum_detail,
+                        at=target_coord.git_oid,
+                        evaluation_time=FIXED_EVAL_TIME,
+                        full_coordinate=True,
+                        full_ids=True,
+                    ),
+                    access=access,
+                )
+                assert dep_probes == 0, (
+                    f"detail={non_sum_detail} must not run dependent reverse-link probes"
+                )
+                assert blob_oids_read <= 12, (
+                    f"detail={non_sum_detail} read {blob_oids_read} blobs with {dep_count} deps"
+                )
+
+        part_a[dep_count] = {"blobs": summary_blobs, "hint": _has_dependents_hint(ev_summary.card)}
+        inst._accepted_history_index.close()
+
+    assert part_a[4]["hint"] is False
+    assert part_a[40]["hint"] is False
+    assert part_a[400]["hint"] is True
+    # At 400 retired dependents, bounded truncation short-circuits with 0 dependent blob reads!
+    assert part_a[400]["blobs"] <= part_a[4]["blobs"], (
+        f"400 retired dependents must short-circuit before materializing blobs: {part_a}"
+    )
+
+    # Part B: 4 vs 4,000 repeated historical rows of one live edge stay O(1) in SQL VM steps.
+    edge_metrics: dict[int, dict[str, int]] = {}
+    for repeat_count in (4, 4000):
+        work_dir = tmp_path / f"repeat-{repeat_count}"
+        work_dir.mkdir(parents=True)
+        inst, _owner = seed_write_surface(work_dir)
+        inst.retention = RetentionSettings(generations=2)
+        _allow_derivation_on_field(inst, "title")
+        _write(
+            inst,
+            SetChange(subject=WI1, field="title", value="edge-root-v1"),
+            SetChange(subject=WI2, field="title", value="edge-dep-init"),
+        )
+        root_id = _claim_id_for(inst, WI1, "title")
+        dep_id = _claim_id_for(inst, WI2, "title")
+        tree_v1 = inst.tree_at(inst.accepted_coordinate().git_oid)
+        root_v1_digest = claim_artifact_digest(
+            parse_claim(tree_v1[claim_path(root_id)], path=claim_path(root_id))
+        ).tagged
+        _attach_digest_only_input(inst, dependent_claim_id=dep_id, consumed_digest=root_v1_digest)
+        _write(inst, SetChange(subject=WI1, field="title", value="edge-root-v2"))
+        target_coord = inst.accepted_coordinate()
+        ret_card = service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=root_id,
+                detail="summary",
+                at=target_coord.git_oid,
+                evaluation_time=FIXED_EVAL_TIME,
+                full_coordinate=True,
+                full_ids=True,
+            ),
+            access=access,
+        )
+        for step in range(4):
+            _write(inst, SetChange(subject=WI3, field="title", value=f"evict-rep-{step}"))
+        inst.evict_projection_pieces()
+        assert not inst.has_retained_projection(target_coord)
+        with inst.accepted_history_reader() as hr:
+            target_seq = hr.sequence
+
+        # Seed negative-sequence historical link rows (all <= target_seq) directly into
+        # artifact_links on the already-ready history index to simulate 4 vs 4,000 revisions
+        # of the exact same edge without paying 4,000 Git commits in test setup.
+        writer = inst._accepted_history_index._writer
+        assert writer is not None
+        writer.execute("PRAGMA foreign_keys=OFF")
+        dep_path = claim_path(dep_id)
+        writer.executemany(
+            "INSERT OR IGNORE INTO artifact_links(sequence,target_key,source_path,link_kind) "
+            "VALUES (?,?,?,?)",
+            [(-i, root_v1_digest, dep_path, "claim_input_digest") for i in range(1, repeat_count)],
+        )
+        writer.commit()
+        inst._accepted_history_index._stamp = inst._accepted_history_index._file_stamp()
+        inst._accepted_history_index.invalidate()
+
+        vm_steps = 0
+        blob_oids = 0
+        orig_read_blobs = GitLedger.read_blobs
+
+        def _tick() -> int:
+            nonlocal vm_steps
+            vm_steps += 1
+            return 0
+
+        def _count_rep_blobs(self: GitLedger, oids: Any) -> dict[str, bytes]:
+            nonlocal blob_oids
+            res = orig_read_blobs(self, oids)
+            blob_oids += len(res)
+            return res
+
+        with inst.accepted_history_reader() as hr:
+            hist_conn = hr._connection
+            assert target_seq >= 0
+        with monkeypatch.context() as patch:
+            patch.setattr(GitLedger, "read_blobs", _count_rep_blobs)
+            hist_conn.set_progress_handler(_tick, 1)
+            try:
+                _clear_read_memos(inst)
+                ev_card = service_playbill_get(
+                    inst,
+                    request=GetRequest(
+                        ref=root_id,
+                        detail="summary",
+                        at=target_coord.git_oid,
+                        evaluation_time=FIXED_EVAL_TIME,
+                        full_coordinate=True,
+                        full_ids=True,
+                    ),
+                    access=access,
+                )
+            finally:
+                hist_conn.set_progress_handler(None, 0)
+        assert ev_card.model_dump(mode="json") == ret_card.model_dump(mode="json")
+        edge_metrics[repeat_count] = {"vm_steps": vm_steps, "blobs": blob_oids}
+        inst._accepted_history_index.close()
+
+    # 4,000 repeated edge rows must stay strictly O(1) bounded (never ~16,500 VM steps)!
+    assert edge_metrics[4000]["vm_steps"] <= edge_metrics[4]["vm_steps"] + 2500, (
+        f"Repeated historical edge SQLite work grew linearly: {edge_metrics}"
+    )
+    assert edge_metrics[4000]["blobs"] <= edge_metrics[4]["blobs"] + 1, (
+        f"Repeated historical edge blob reads grew: {edge_metrics}"
+    )
+
+
+def test_f2_lazy_vocabulary_o1_across_unrelated_claim_types_and_capture_contracts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 2: exact Claim reads stay flat in blob paths, bytes, and SQL VM steps across
+    4 vs 40 unrelated ClaimTypes and 4 vs 40 unrelated CaptureContracts under a 2 MiB budget.
+    """
+    from cruxible_core.ledger.git import GitLedger
+    from cruxible_core.runtime import direct_ledger as dl_mod
+    from tests.core_support._write_support import _claim_type as write_claim_type
+
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+
+    def _run_vocab_scale(subdir: str, *, extra_vocab: int) -> dict[str, dict[str, int]]:
+        work_dir = tmp_path / subdir
+        work_dir.mkdir(parents=True)
+        inst, _owner = seed_write_surface(work_dir)
+        inst.retention = RetentionSettings(generations=2)
+
+        open_contract = foreign_source_capture_contract(SOURCE).model_copy(
+            update={"body_access": "open"}
+        )
+        vocab_tree: dict[str, bytes] = {
+            capture_contract_path(open_contract.identity.name): render_capture_contract(
+                open_contract
+            )
+        }
+        for i in range(extra_vocab):
+            ct_name = f"extra_field_{i:03d}"
+            ct = write_claim_type(ct_name, value_type={"type": "string"})
+            vocab_tree[claim_type_path(f"{KIND}.{ct_name}")] = render_claim_type(ct)
+            cc = foreign_source_capture_contract(f"repo.unrelated-{i:03d}").model_copy(
+                update={"body_access": "open"}
+            )
+            vocab_tree[capture_contract_path(cc.identity.name)] = render_capture_contract(cc)
+        accept_tree(inst, vocab_tree, name=f"vocab-{extra_vocab}")
+
+        _write(
+            inst,
+            SetChange(
+                subject=WI1,
+                field="status",
+                value="ready",
+                evidence=SectionEvidence(
+                    file=SOURCE,
+                    section=("Reason",),
+                    observation=observed(b"# Reason\nLazyVocabPassage\n", ("Reason",)),
+                ),
+            ),
+            because="Seed target Claim for lazy vocabulary test.",
+        )
+        claim_id = _claim_id_for(inst, WI1, "status")
+        target_coord = inst.accepted_coordinate()
+
+        # Capture retained MVCC baselines.
+        retained: dict[str, Any] = {}
+        for detail in ("evidence", "summary", "proof"):
+            retained[detail] = service_playbill_get(
+                inst,
+                request=GetRequest(
+                    ref=claim_id,
+                    detail=detail,
+                    at=target_coord.git_oid,
+                    evaluation_time=FIXED_EVAL_TIME,
+                    full_coordinate=True,
+                    full_ids=True,
+                ),
+                access=access,
+            )
+
+        for step in range(4):
+            _write(inst, SetChange(subject=WI1, field="title", value=f"evict-vocab-{step}"))
+        inst.evict_projection_pieces()
+        assert not inst.has_retained_projection(target_coord)
+
+        # Tight 2 MiB budget — must succeed cleanly even with 40 unrelated ClaimTypes + Contracts!
+        tight_mgr = HistoricalProjectionCoordinator(
+            budget=HistoricalProjectionBudget(
+                max_build_memory_bytes=2 * 1024 * 1024,
+                cache_max_bytes=0,
+            )
+        )
+        inst.set_historical_projection_coordinator(tight_mgr)
+        with inst.accepted_history_reader():
+            pass
+
+        counters = {"vm_steps": 0, "git_blob_oids": 0, "git_blob_bytes": 0, "handle_blobs": 0}
+        orig_connect = sqlite3.connect
+        orig_read_blobs = GitLedger.read_blobs
+        orig_build = dl_mod._build_scoped_in_memory_handle
+
+        def _tick() -> int:
+            counters["vm_steps"] += 1
+            return 0
+
+        def _trace_conn(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+            c = orig_connect(*args, **kwargs)
+            c.set_progress_handler(_tick, 1)
+            return c
+
+        def _count_blobs(self: GitLedger, oids: Any) -> dict[str, bytes]:
+            res = orig_read_blobs(self, oids)
+            counters["git_blob_oids"] += len(res)
+            counters["git_blob_bytes"] += sum(len(v) for v in res.values())
+            return res
+
+        def _count_build(*args: Any, **kwargs: Any) -> Any:
+            h, n = orig_build(*args, **kwargs)
+            counters["handle_blobs"] += len(getattr(h, "_direct_ledger_sources", ()))
+            return h, n
+
+        with inst.accepted_history_reader() as hr:
+            hist_conn = hr._connection
+
+        out: dict[str, dict[str, int]] = {}
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(sqlite3, "connect", _trace_conn)
+                patch.setattr(GitLedger, "read_blobs", _count_blobs)
+                patch.setattr(dl_mod, "_build_scoped_in_memory_handle", _count_build)
+                hist_conn.set_progress_handler(_tick, 1)
+                try:
+                    for detail in ("evidence", "summary", "proof"):
+                        _clear_read_memos(inst)
+                        cm_mod._ENVELOPES.clear()
+                        for k in counters:
+                            counters[k] = 0
+                        ev = service_playbill_get(
+                            inst,
+                            request=GetRequest(
+                                ref=claim_id,
+                                detail=detail,
+                                at=target_coord.git_oid,
+                                evaluation_time=FIXED_EVAL_TIME,
+                                full_coordinate=True,
+                                full_ids=True,
+                            ),
+                            access=access,
+                        )
+                        assert tight_mgr.stats().builds_started == 0
+                        assert ev.model_dump(mode="json") == retained[detail].model_dump(
+                            mode="json"
+                        )
+                        out[detail] = dict(counters)
+                finally:
+                    hist_conn.set_progress_handler(None, 0)
+        finally:
+            inst._accepted_history_index.close()
+        return out
+
+    small = _run_vocab_scale("vocab-small", extra_vocab=4)
+    large = _run_vocab_scale("vocab-large", extra_vocab=40)
+    for detail in ("evidence", "summary", "proof"):
+        s, lg = small[detail], large[detail]
+        assert lg["handle_blobs"] == s["handle_blobs"], (
+            f"{detail} handle_blobs grew with unrelated vocabulary: small={s} large={lg}"
+        )
+        assert lg["git_blob_oids"] == s["git_blob_oids"], (
+            f"{detail} git_blob_oids grew with unrelated vocabulary: small={s} large={lg}"
+        )
+        assert lg["git_blob_bytes"] <= s["git_blob_bytes"] + 512, (
+            f"{detail} git_blob_bytes grew with unrelated vocabulary: small={s} large={lg}"
+        )
+        assert lg["vm_steps"] <= int(s["vm_steps"] * 1.25) + 512, (
+            f"{detail} SQL VM steps grew with unrelated vocabulary: small={s} large={lg}"
+        )
+
+
+def test_f3_unindexed_withheld_zero_cas_reads_across_evidence_summary_and_proof(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 3: with cold _ENVELOPES, unindexed withheld Captures trigger ZERO CAS envelope
+    or byte reads across ALL THREE detail modes (evidence, summary, proof), for BOTH
+    unprivileged BodyAccessContext and access=None, on BOTH retained MVCC and evicted reads.
+    """
+    from cruxible_core.service.discovery.get import service_playbill_get_with_path
+    from cruxible_core.service.evidence import evidence as evidence_mod
+    from cruxible_core.storage.capture_envelope_index import CaptureEnvelopeIndex
+
+    inst, _owner = seed_write_surface(tmp_path)
+    inst.retention = RetentionSettings(generations=2)
+
+    sealed = foreign_source_capture_contract(SOURCE).model_copy(
+        update={"body_access": "restricted"}
+    )
+    accept_tree(
+        inst,
+        {capture_contract_path(sealed.identity.name): render_capture_contract(sealed)},
+        name="sealed-f3",
+    )
+    _write(
+        inst,
+        SetChange(
+            subject=WI1,
+            field="status",
+            value="ready",
+            evidence=SectionEvidence(
+                file=SOURCE,
+                section=("Reason",),
+                observation=observed(b"# Reason\nUnindexedF3Secret\n", ("Reason",)),
+            ),
+        ),
+        because="Seed restricted Claim for Finding 3.",
+    )
+    claim_id = _claim_id_for(inst, WI1, "status")
+    target_coord = inst.accepted_coordinate()
+
+    unprivileged = BodyAccessContext(
+        principal_id="reader", can_read_body=True, can_read_restricted=False
+    )
+
+    def _assert_zero_cas_for_all_modes(phase: str) -> None:
+        env_reads: list[str] = []
+        cas_reads: list[str] = []
+        orig_cm = cm_mod.capture_envelope
+        orig_ev = evidence_mod.capture_envelope
+        orig_cas = ContentAddressedBodyStore._verified_bytes
+
+        def _spy_cm(store: Any, digest: str, *args: Any, **kwargs: Any) -> Any:
+            env_reads.append(f"cm:{digest}")
+            return orig_cm(store, digest, *args, **kwargs)
+
+        def _spy_ev(store: Any, digest: str, *args: Any, **kwargs: Any) -> Any:
+            env_reads.append(f"ev:{digest}")
+            return orig_ev(store, digest, *args, **kwargs)
+
+        def _spy_cas(
+            self: ContentAddressedBodyStore, digest: str, *args: Any, **kwargs: Any
+        ) -> bytes:
+            cas_reads.append(digest)
+            return orig_cas(self, digest, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(CaptureEnvelopeIndex, "contracts_of", lambda _self, _digests: {})
+            patch.setattr(cm_mod, "capture_envelope", _spy_cm)
+            patch.setattr(evidence_mod, "capture_envelope", _spy_ev)
+            patch.setattr(ContentAddressedBodyStore, "_verified_bytes", _spy_cas)
+            for detail in ("evidence", "summary", "proof"):
+                for acc_label, acc in (("unprivileged", unprivileged), ("none", None)):
+                    env_reads.clear()
+                    cas_reads.clear()
+                    _clear_read_memos(inst)
+                    cm_mod._ENVELOPES.clear()
+                    before = inst.historical_projections.stats()
+                    res, _ = service_playbill_get_with_path(
+                        inst,
+                        request=GetRequest(
+                            ref=claim_id,
+                            detail=detail,
+                            at=target_coord.git_oid,
+                            evaluation_time=FIXED_EVAL_TIME,
+                            full_coordinate=True,
+                            full_ids=True,
+                        ),
+                        access=acc,  # type: ignore[arg-type]
+                    )
+                    after = inst.historical_projections.stats()
+                    assert after.builds_started - before.builds_started == 0
+                    assert not env_reads, (
+                        f"[{phase}] detail={detail} access={acc_label} opened envelope: {env_reads}"
+                    )
+                    assert not cas_reads, (
+                        f"[{phase}] detail={detail} access={acc_label} read CAS bytes: {cas_reads}"
+                    )
+                    if detail == "evidence":
+                        assert isinstance(res.evidence, GetEvidence)
+                        assert res.evidence.captures == ()
+
+    # Retained MVCC check
+    assert inst.has_retained_projection(target_coord)
+    _assert_zero_cas_for_all_modes("retained_mvcc")
+
+    # Evicted direct-ledger check
+    for step in range(4):
+        _write(inst, SetChange(subject=WI1, field="title", value=f"evict-f3-{step}"))
+    inst.evict_projection_pieces()
+    assert not inst.has_retained_projection(target_coord)
+    _assert_zero_cas_for_all_modes("evicted_direct_ledger")
+
+
+def test_f4_freshness_horizon_missing_restricted_envelope_and_mixed_capture_proof_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 4:
+    (a) Claim with 1-hour freshness horizon + missing restricted Capture envelope preserves
+        exact parity on detail="evidence" and detail="why" without raising
+        cruxible.claim.evidence_freshness_invalid, keeping the withheld Capture metadata row.
+    (b) Mixed-Capture proof (1 readable open Capture + 1 unavailable withheld restricted
+        Capture) preserves the 1 readable span and redacts the restricted span identically
+        on both retained MVCC and evicted direct-ledger.
+    """
+    import hashlib
+    from datetime import UTC, datetime, timedelta
+
+    from cruxible_client.contracts.authoring.models import (
+        SnapshotSelectionObservation,
+        SnapshotSelectionSelector,
+    )
+    from cruxible_client.contracts.captures import snapshot_source_capture_contract
+    from cruxible_client.contracts.claim_types import (
+        ClaimEvidenceFreshness,
+        ClaimFreshnessDuration,
+    )
+    from cruxible_client.contracts.policies import (
+        ClaimEvidenceAdmissionPolicy,
+        ClaimEvidenceAdmissionRule,
+    )
+    from cruxible_client.contracts.sources import SnapshotSourceSpec
+    from tests.core_support._write_support import _claim_type as write_claim_type
+
+    inst, _owner = seed_write_surface(tmp_path)
+    inst.retention = RetentionSettings(generations=2)
+
+    open_snap_cc = snapshot_source_capture_contract("snap.f4-open").model_copy(
+        update={"body_access": "open"}
+    )
+    sealed_snap_cc = snapshot_source_capture_contract("snap.f4-secret").model_copy(
+        update={"body_access": "restricted"}
+    )
+    sealed_snap_cc_b = snapshot_source_capture_contract("snap.f4-secret-b").model_copy(
+        update={"body_access": "restricted"}
+    )
+    fresh_pred = f"{KIND}.fresh_mix"
+    fresh_ct = write_claim_type("fresh_mix", value_type={"type": "string"}).model_copy(
+        update={
+            "evidence_admission_policy": ClaimEvidenceAdmissionPolicy(
+                rules=(
+                    ClaimEvidenceAdmissionRule(
+                        rule_id="f4-direct",
+                        claim_roles=("observation",),
+                        capture_contracts=(
+                            open_snap_cc.identity.name,
+                            sealed_snap_cc.identity.name,
+                            sealed_snap_cc_b.identity.name,
+                        ),
+                        admission="direct",
+                        subject_binding="exact_claim_subject",
+                    ),
+                )
+            ),
+            "evidence_freshness": ClaimEvidenceFreshness(
+                stale_after=ClaimFreshnessDuration(microseconds=3_600_000_000)
+            ),
+        }
+    )
+    accept_tree(
+        inst,
+        {
+            claim_type_path(fresh_pred): render_claim_type(fresh_ct),
+            capture_contract_path(open_snap_cc.identity.name): render_capture_contract(
+                open_snap_cc
+            ),
+            capture_contract_path(sealed_snap_cc.identity.name): render_capture_contract(
+                sealed_snap_cc
+            ),
+            capture_contract_path(sealed_snap_cc_b.identity.name): render_capture_contract(
+                sealed_snap_cc_b
+            ),
+        },
+        name="f4-fresh-and-mixed-contracts",
+    )
+
+    def _stage_snap(source_id: str, payload: bytes) -> tuple[dict[str, Any], dict[str, Any], str]:
+        digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+        inst.body_store().store(payload)
+        src = {
+            "source_id": source_id,
+            "spec": SnapshotSourceSpec(body_digest=digest, byte_length=len(payload)).model_dump(
+                mode="json"
+            ),
+        }
+        obs = SnapshotSelectionObservation(
+            source_id=source_id,
+            source_content_digest=digest,
+            source_byte_length=len(payload),
+            selector=SnapshotSelectionSelector(mode="whole"),
+            selected_bytes_digest=digest,
+        )
+        ev = {
+            "kind": "snapshot",
+            "source_id": source_id,
+            "whole": True,
+            "observation": obs.model_dump(mode="json"),
+        }
+        return src, ev, digest
+
+    # (a) Single restricted Capture with 1-hour freshness horizon on WI1#fresh_mix
+    src_sec_a, ev_sec_a, _ = _stage_snap("snap.f4-secret", b"FreshRestrictedPayloadA\n")
+    w_a = service_playbill_write(
+        inst,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed freshness-bound restricted Claim.",
+                "sources": [src_sec_a],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "fresh_mix",
+                        "value": "fresh-ok",
+                        "evidence": ev_sec_a,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w_a.status == "accepted", w_a
+    claim_fresh_id = w_a.changes[0].claim
+    assert claim_fresh_id is not None
+
+    # (b) Mixed-Capture Claim on WI2#fresh_mix: open + restricted Captures inline on one Claim
+    #     so proof source_mappings carries BOTH spans before redaction.
+    src_open_b, ev_open_b, commit_open_b = _stage_snap("snap.f4-open", b"OpenReadableSpanB\n")
+    src_sec_b, ev_sec_b, commit_sec_b = _stage_snap("snap.f4-secret-b", b"SecretWithheldSpanB\n")
+    w_b = service_playbill_write(
+        inst,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed mixed open+restricted Claim for mixed proof.",
+                "sources": [src_open_b, src_sec_b],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI2,
+                        "field": "fresh_mix",
+                        "value": "mixed-ok",
+                        "evidence": [ev_open_b, ev_sec_b],
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w_b.status == "accepted", w_b
+    claim_mixed_id = w_b.changes[0].claim
+    assert claim_mixed_id is not None
+    target_coord = inst.accepted_coordinate()
+    assert inst.has_retained_projection(target_coord)
+
+    # Locate restricted Capture digests for (a) and (b) by commitment digest (never sort order).
+    from cruxible_client.contracts.claims import claim_citation_references
+
+    with inst.bind_accepted_projection(target_coord) as proj:
+        c_fresh = proj.typed.source(f"Claim:{claim_fresh_id}")
+        c_mixed_raw = proj.typed.source(f"Claim:{claim_mixed_id}")
+    fresh_cap_digest = c_fresh.backing.capture_digests[0]
+    mixed_digests = [ref.capture_digest for ref in claim_citation_references(c_mixed_raw)]
+    assert len(mixed_digests) == 2
+    owner_access = BodyAccessContext(
+        principal_id="owner", can_read_body=True, can_read_restricted=True
+    )
+    mixed_by_commit = {
+        cm_mod.capture_envelope(inst.body_store(), d, access=owner_access).commitment.digest: d
+        for d in mixed_digests
+    }
+    mixed_open_digest = mixed_by_commit[commit_open_b]
+    mixed_sec_digest = mixed_by_commit[commit_sec_b]
+    assert mixed_open_digest != mixed_sec_digest
+
+    unprivileged = BodyAccessContext(
+        principal_id="reader", can_read_body=True, can_read_restricted=False
+    )
+    eval_iso = (datetime.now(UTC) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    store = inst.body_store()
+    fresh_cap_path = store._path(fresh_cap_digest)
+    mixed_sec_path = store._path(mixed_sec_digest)
+    orig_fresh_cap = fresh_cap_path.read_bytes()
+    orig_mixed_sec = mixed_sec_path.read_bytes()
+
+    def _collect_span_digests(node: Any) -> list[str]:
+        found: list[str] = []
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k == "spans" and isinstance(v, list):
+                    for s in v:
+                        if isinstance(s, dict) and isinstance(s.get("content_digest"), str):
+                            found.append(s["content_digest"])
+                else:
+                    found.extend(_collect_span_digests(v))
+        elif isinstance(node, list):
+            for item in node:
+                found.extend(_collect_span_digests(item))
+        return found
+
+    # Verify BEFORE deletion that privileged owner proof truly carries BOTH spans.
+    owner_mixed_proof = service_playbill_get(
+        inst,
+        request=GetRequest(
+            ref=claim_mixed_id,
+            detail="proof",
+            at=target_coord.git_oid,
+            evaluation_time=eval_iso,
+            full_coordinate=True,
+            full_ids=True,
+        ),
+        access=owner_access,
+    )
+    assert owner_mixed_proof.proof is not None
+    assert set(_collect_span_digests(owner_mixed_proof.proof)) == {commit_open_b, commit_sec_b}
+
+    # Retire claim_fresh at the next generation (while target_coord is still retained under
+    # generations=2) so HEAD's MVCC projection no longer holds fresh_cap_digest in `captures`.
+    _write(inst, RetireChange(target=claim_fresh_id), because="Retire fresh Claim at HEAD.")
+    assert inst.has_retained_projection(target_coord)
+
+    # Delete BOTH restricted Capture envelopes and record missing availability.
+    fresh_cap_path.unlink()
+    mixed_sec_path.unlink()
+    assert store.availability(fresh_cap_digest) == "missing"
+    assert store.availability(mixed_sec_digest) == "missing"
+    cm_mod._ENVELOPES.clear()
+
+    try:
+        # Capture retained MVCC baselines while restricted envelopes are missing.
+        ret_fresh_ev = service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=claim_fresh_id,
+                detail="evidence",
+                at=target_coord.git_oid,
+                evaluation_time=eval_iso,
+                full_coordinate=True,
+                full_ids=True,
+            ),
+            access=unprivileged,
+        )
+        ret_fresh_why = service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=claim_fresh_id,
+                detail="why",
+                at=target_coord.git_oid,
+                evaluation_time=eval_iso,
+                full_coordinate=True,
+                full_ids=True,
+            ),
+            access=unprivileged,
+        )
+        ret_mixed_proof = service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=claim_mixed_id,
+                detail="proof",
+                at=target_coord.git_oid,
+                evaluation_time=eval_iso,
+                full_coordinate=True,
+                full_ids=True,
+            ),
+            access=unprivileged,
+        )
+        assert isinstance(ret_fresh_ev.evidence, GetEvidence)
+        assert len(ret_fresh_ev.evidence.captures) == 1
+        assert ret_fresh_ev.evidence.captures[0].status == "admitted"
+        assert ret_fresh_ev.evidence.captures[0].passage is None
+        assert ret_fresh_why.why is not None
+        assert len(ret_fresh_why.why["freshness"]) == 1
+        assert ret_mixed_proof.proof is not None
+        ret_span_digests = _collect_span_digests(ret_mixed_proof.proof)
+        assert set(ret_span_digests) == {commit_open_b}, (
+            f"Retained mixed proof must preserve readable open span only: {ret_span_digests}"
+        )
+        assert commit_sec_b not in ret_span_digests
+
+        # Advance unrelated generations and evict target_coord.
+        for step in range(3):
+            _write(inst, SetChange(subject=WI3, field="title", value=f"evict-f4-{step}"))
+        inst.evict_projection_pieces()
+        assert not inst.has_retained_projection(target_coord)
+
+        # Verify evicted direct-ledger parity with 0 builds while envelopes stay missing!
+        before = inst.historical_projections.stats()
+        _clear_read_memos(inst)
+        cm_mod._ENVELOPES.clear()
+        ev_fresh_ev = service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=claim_fresh_id,
+                detail="evidence",
+                at=target_coord.git_oid,
+                evaluation_time=eval_iso,
+                full_coordinate=True,
+                full_ids=True,
+            ),
+            access=unprivileged,
+        )
+        _clear_read_memos(inst)
+        cm_mod._ENVELOPES.clear()
+        ev_fresh_why = service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=claim_fresh_id,
+                detail="why",
+                at=target_coord.git_oid,
+                evaluation_time=eval_iso,
+                full_coordinate=True,
+                full_ids=True,
+            ),
+            access=unprivileged,
+        )
+        _clear_read_memos(inst)
+        cm_mod._ENVELOPES.clear()
+        ev_mixed_proof = service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=claim_mixed_id,
+                detail="proof",
+                at=target_coord.git_oid,
+                evaluation_time=eval_iso,
+                full_coordinate=True,
+                full_ids=True,
+            ),
+            access=unprivileged,
+        )
+        # Also verify parity for freshness_ev + freshness_why even when HEAD MVCC does NOT
+        # carry the historical Capture row (pure metadata fallback, zero CAS reads).
+        from cruxible_core.runtime import direct_ledger as dl_mod
+
+        with monkeypatch.context() as patch:
+            patch.setattr(dl_mod, "_read_retained_mvcc_captures", lambda *_a, **_kw: ([], [], {}))
+            _clear_read_memos(inst)
+            cm_mod._ENVELOPES.clear()
+            ev_fresh_ev_no_hyd = service_playbill_get(
+                inst,
+                request=GetRequest(
+                    ref=claim_fresh_id,
+                    detail="evidence",
+                    at=target_coord.git_oid,
+                    evaluation_time=eval_iso,
+                    full_coordinate=True,
+                    full_ids=True,
+                ),
+                access=unprivileged,
+            )
+            _clear_read_memos(inst)
+            cm_mod._ENVELOPES.clear()
+            ev_fresh_why_no_hyd = service_playbill_get(
+                inst,
+                request=GetRequest(
+                    ref=claim_fresh_id,
+                    detail="why",
+                    at=target_coord.git_oid,
+                    evaluation_time=eval_iso,
+                    full_coordinate=True,
+                    full_ids=True,
+                ),
+                access=unprivileged,
+            )
+        after = inst.historical_projections.stats()
+    finally:
+        fresh_cap_path.write_bytes(orig_fresh_cap)
+        mixed_sec_path.write_bytes(orig_mixed_sec)
+        assert store.availability(fresh_cap_digest) == "present"
+        assert store.availability(mixed_sec_digest) == "present"
+
+    assert after.builds_started - before.builds_started == 0
+    assert ev_fresh_ev.model_dump(mode="json") == ret_fresh_ev.model_dump(mode="json")
+    assert ev_fresh_why.model_dump(mode="json") == ret_fresh_why.model_dump(mode="json")
+    assert ev_fresh_ev_no_hyd.model_dump(mode="json") == ret_fresh_ev.model_dump(mode="json")
+    assert ev_fresh_why_no_hyd.model_dump(mode="json") == ret_fresh_why.model_dump(mode="json")
+    assert ev_mixed_proof.model_dump(mode="json") == ret_mixed_proof.model_dump(mode="json")
+
+
+def test_f5_unindexed_withheld_attachment_never_bypasses_claim_wide_integrity_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 5: one unindexed withheld attachment Capture must NEVER bypass Claim-wide
+    attachment-law validation or verdict freshness verification.
+    """
+    import hashlib
+    from datetime import UTC, datetime, timedelta
+
+    from cruxible_client.contracts.authoring.models import (
+        SnapshotSelectionObservation,
+        SnapshotSelectionSelector,
+    )
+    from cruxible_client.contracts.captures import snapshot_source_capture_contract
+    from cruxible_client.contracts.claim_types import (
+        ClaimEvidenceFreshness,
+        ClaimFreshnessDuration,
+    )
+    from cruxible_client.contracts.claim_verdicts import EvidenceFreshnessExpiration
+    from cruxible_client.contracts.claims import claim_citation_references
+    from cruxible_client.contracts.errors import ProposalIntegrityError
+    from cruxible_client.contracts.policies import (
+        ClaimEvidenceAdmissionPolicy,
+        ClaimEvidenceAdmissionRule,
+    )
+    from cruxible_client.contracts.sources import SnapshotSourceSpec
+    from cruxible_core.service.evidence import attachments as att_mod
+    from cruxible_core.service.evidence import evidence as evidence_mod
+    from cruxible_core.storage.capture_envelope_index import CaptureEnvelopeIndex
+    from tests.core_support._write_support import _claim_type as write_claim_type
+
+    inst, _owner = seed_write_surface(tmp_path)
+    inst.retention = RetentionSettings(generations=2)
+
+    open_cc = snapshot_source_capture_contract("snap.f5-open").model_copy(
+        update={"body_access": "open"}
+    )
+    sealed_cc = snapshot_source_capture_contract("snap.f5-sealed").model_copy(
+        update={"body_access": "restricted"}
+    )
+    fresh_pred = f"{KIND}.f5_guarded"
+    fresh_ct = write_claim_type("f5_guarded", value_type={"type": "string"}).model_copy(
+        update={
+            "evidence_admission_policy": ClaimEvidenceAdmissionPolicy(
+                rules=(
+                    ClaimEvidenceAdmissionRule(
+                        rule_id="f5-direct",
+                        claim_roles=("observation",),
+                        capture_contracts=(
+                            open_cc.identity.name,
+                            sealed_cc.identity.name,
+                        ),
+                        admission="direct",
+                        subject_binding="exact_claim_subject",
+                    ),
+                )
+            ),
+            "evidence_freshness": ClaimEvidenceFreshness(
+                stale_after=ClaimFreshnessDuration(microseconds=3_600_000_000)
+            ),
+        }
+    )
+    accept_tree(
+        inst,
+        {
+            claim_type_path(fresh_pred): render_claim_type(fresh_ct),
+            capture_contract_path(open_cc.identity.name): render_capture_contract(open_cc),
+            capture_contract_path(sealed_cc.identity.name): render_capture_contract(sealed_cc),
+        },
+        name="f5-contracts",
+    )
+
+    def _stage(source_id: str, payload: bytes) -> tuple[dict[str, Any], dict[str, Any]]:
+        digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+        inst.body_store().store(payload)
+        src = {
+            "source_id": source_id,
+            "spec": SnapshotSourceSpec(body_digest=digest, byte_length=len(payload)).model_dump(
+                mode="json"
+            ),
+        }
+        obs = SnapshotSelectionObservation(
+            source_id=source_id,
+            source_content_digest=digest,
+            source_byte_length=len(payload),
+            selector=SnapshotSelectionSelector(mode="whole"),
+            selected_bytes_digest=digest,
+        )
+        return src, {
+            "kind": "snapshot",
+            "source_id": source_id,
+            "whole": True,
+            "observation": obs.model_dump(mode="json"),
+        }
+
+    src_open, ev_open = _stage("snap.f5-open", b"F5OpenInline\n")
+    src_sec, ev_sec = _stage("snap.f5-sealed", b"F5SealedAttachment\n")
+    w1 = service_playbill_write(
+        inst,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed open inline Claim.",
+                "sources": [src_open],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "f5_guarded",
+                        "value": "intact",
+                        "evidence": ev_open,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w1.status == "accepted", w1
+    claim_id = w1.changes[0].claim
+    assert claim_id is not None
+    w2 = service_playbill_write(
+        inst,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Attach restricted Capture.",
+                "sources": [src_sec],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "f5_guarded",
+                        "value": "intact",
+                        "evidence": ev_sec,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w2.status == "accepted", w2
+    evicted = inst.accepted_coordinate()
+
+    with inst.bind_accepted_projection(evicted) as proj:
+        raw_c = proj.typed.source(f"Claim:{claim_id}")
+        eff_c = att_mod.claim_with_active_attachments(
+            inst, evicted, raw_c, connection=proj.typed.connection
+        )
+    open_digest = raw_c.backing.capture_digests[0]
+    att_digest = next(
+        ref.capture_digest
+        for ref in claim_citation_references(eff_c)
+        if ref.capture_digest != open_digest
+    )
+
+    for step in range(4):
+        _write(inst, SetChange(subject=WI2, field="title", value=f"evict-f5-{step}"))
+    inst.evict_projection_pieces()
+    assert not inst.has_retained_projection(evicted)
+
+    unprivileged = BodyAccessContext(
+        principal_id="reader", can_read_body=True, can_read_restricted=False
+    )
+    eval_iso = (datetime.now(UTC) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    orig_contracts_of = CaptureEnvelopeIndex.contracts_of
+
+    def _hide_attachment_only(self: CaptureEnvelopeIndex, digests: Any) -> dict[str, str]:
+        full = orig_contracts_of(self, digests)
+        return {k: v for k, v in full.items() if k != att_digest}
+
+    # Positive: with intact law evidence and unindexed attachment Capture, inline open Capture
+    # still renders while the unindexed attachment Capture is suppressed (0 CAS reads on it).
+    att_cas_reads: list[str] = []
+    orig_cas = ContentAddressedBodyStore._verified_bytes
+
+    def _spy_cas(self: ContentAddressedBodyStore, digest: str, *args: Any, **kwargs: Any) -> bytes:
+        if digest == att_digest:
+            att_cas_reads.append(digest)
+        return orig_cas(self, digest, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CaptureEnvelopeIndex, "contracts_of", _hide_attachment_only)
+        patch.setattr(ContentAddressedBodyStore, "_verified_bytes", _spy_cas)
+        _clear_read_memos(inst)
+        cm_mod._ENVELOPES.clear()
+        ok_res = service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=claim_id,
+                detail="evidence",
+                at=evicted.git_oid,
+                evaluation_time=eval_iso,
+                full_ids=True,
+            ),
+            access=unprivileged,
+        )
+    assert isinstance(ok_res.evidence, GetEvidence)
+    open_rows = [c for c in ok_res.evidence.captures if c.passage is not None]
+    assert len(open_rows) == 1
+    assert "F5OpenInline" in (open_rows[0].passage or "")
+    assert not att_cas_reads
+
+    # Negative control A: live attachment missing law evidence MUST STILL raise
+    # ProposalIntegrityError even when that attachment Capture is unindexed-withheld!
+    from cruxible_core.indexes.history.history_index import RetainedRecordReader
+
+    orig_reader_law = RetainedRecordReader.law_evidence
+
+    def _missing_att_law(
+        self: RetainedRecordReader, generation: Any, path: str, *args: Any, **kwargs: Any
+    ) -> Any:
+        if path.startswith("claim-evidence/"):
+            return ()
+        return orig_reader_law(self, generation, path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CaptureEnvelopeIndex, "contracts_of", _hide_attachment_only)
+        patch.setattr(RetainedRecordReader, "law_evidence", _missing_att_law)
+        _clear_read_memos(inst)
+        cm_mod._ENVELOPES.clear()
+        with pytest.raises(ProposalIntegrityError):
+            service_playbill_get(
+                inst,
+                request=GetRequest(
+                    ref=claim_id,
+                    detail="evidence",
+                    at=evicted.git_oid,
+                    evaluation_time=eval_iso,
+                    full_ids=True,
+                ),
+                access=unprivileged,
+            )
+
+    # Negative control B: tampered freshness expiration on the Claim MUST STILL refuse
+    # even when the attachment Capture is unindexed-withheld!
+    orig_law_ev = evidence_mod._claim_read_history_index
+
+    def _tampered_freshness(*args: Any, **kwargs: Any) -> Any:
+        hist = orig_law_ev(*args, **kwargs)
+        c_path = claim_path(claim_id)
+        law = hist.law_evidence.get(c_path)
+        if law is not None and law.verdict_result is not None:
+            bogus_exp = EvidenceFreshnessExpiration(
+                capture_digest="sha256:" + "e" * 64,
+                observed_at=datetime.now(UTC),
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+            )
+            tampered_law = law.model_copy(
+                update={
+                    "verdict_result": law.verdict_result.model_copy(
+                        update={"freshness_expirations": (bogus_exp,)}
+                    )
+                }
+            )
+            hist.law_evidence = {**hist.law_evidence, c_path: tampered_law}
+        return hist
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CaptureEnvelopeIndex, "contracts_of", _hide_attachment_only)
+        patch.setattr(evidence_mod, "_claim_read_history_index", _tampered_freshness)
+        _clear_read_memos(inst)
+        cm_mod._ENVELOPES.clear()
+        with pytest.raises(
+            (ProposalIntegrityError, ValueError), match="evidence_freshness_invalid"
+        ):
+            service_playbill_get(
+                inst,
+                request=GetRequest(
+                    ref=claim_id,
+                    detail="evidence",
+                    at=evicted.git_oid,
+                    evaluation_time=eval_iso,
+                    full_ids=True,
+                ),
+                access=unprivileged,
+            )
+
+
+def test_f6_ledger_replay_size_guard_fail_closed_on_git_error_and_empty_listing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 6: ledger replay fails closed BEFORE calling blob_at on transient GitError
+    and empty size listings for existing paths, and treats genuinely missing paths as
+    unavailable without calling blob_at.
+    """
+    from cruxible_client.contracts.errors import GitError
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+    from cruxible_client.contracts.semantic import SemanticAddress
+    from cruxible_client.contracts.source_references import LedgerSourceReference
+    from cruxible_core.ledger.git import GitLedger
+
+    inst, _owner = seed_write_surface(tmp_path)
+    inst.retention = RetentionSettings(generations=2)
+    open_cc = foreign_source_capture_contract(SOURCE).model_copy(update={"body_access": "open"})
+    accept_tree(
+        inst,
+        {capture_contract_path(open_cc.identity.name): render_capture_contract(open_cc)},
+        name="f6-open",
+    )
+    _write(
+        inst,
+        SetChange(
+            subject=WI1,
+            field="status",
+            value="ready",
+            evidence=SectionEvidence(
+                file=SOURCE,
+                section=("Reason",),
+                observation=observed(b"# Reason\nF6ReplayBody\n", ("Reason",)),
+            ),
+        ),
+        because="Seed Claim for Finding 6 ledger replay test.",
+    )
+    claim_id = _claim_id_for(inst, WI1, "status")
+    evicted = inst.accepted_coordinate()
+    for step in range(4):
+        _write(inst, SetChange(subject=WI1, field="title", value=f"evict-f6-{step}"))
+    inst.evict_projection_pieces()
+    assert not inst.has_retained_projection(evicted)
+
+    tight_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_build_memory_bytes=4 * 1024 * 1024,
+            cache_max_bytes=0,
+        )
+    )
+    inst.set_historical_projection_coordinator(tight_mgr)
+
+    fake_source_path = "documents/unverified-5mib-replay.json"
+    fake_source = LedgerSourceReference(
+        address=SemanticAddress.whole_artifact(fake_source_path),
+        coordinate=AcceptedCoordinate.from_internal(evicted),
+    )
+    orig_cap_env = cm_mod.capture_envelope
+    orig_list_tree = GitLedger.list_tree_with_sizes
+    orig_tree_has_path = GitLedger.tree_has_path
+    orig_blob_at = PlaybillInstance.blob_at
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+
+    def _ledger_env(store: Any, digest: str, *args: Any, **kwargs: Any) -> Any:
+        env = orig_cap_env(store, digest, *args, **kwargs)
+        return env.model_copy(update={"source": fake_source})
+
+    # (a) Transient GitError during size preflight -> typed 503 refusal, NEVER calls blob_at!
+    blob_calls: list[str] = []
+
+    def _git_error_list(self: GitLedger, oid: str, *args: Any, **kwargs: Any) -> Any:
+        paths = kwargs.get("paths")
+        if paths and fake_source_path in paths:
+            raise GitError("transient git ls-tree failure")
+        return orig_list_tree(self, oid, *args, **kwargs)
+
+    def _spy_blob(self: PlaybillInstance, oid: str, path: str) -> bytes | None:
+        blob_calls.append(path)
+        return orig_blob_at(self, oid, path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cm_mod, "capture_envelope", _ledger_env)
+        patch.setattr(GitLedger, "list_tree_with_sizes", _git_error_list)
+        patch.setattr(PlaybillInstance, "blob_at", _spy_blob)
+        _clear_read_memos(inst)
+        with pytest.raises(ReadRefusalError) as err_exc:
+            service_playbill_get(
+                inst,
+                request=GetRequest(ref=claim_id, detail="evidence", at=evicted.git_oid),
+                access=access,
+            )
+    assert err_exc.value.http_status == 503
+    assert err_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert fake_source_path not in blob_calls
+
+    # (b) Empty size listing for an existing path -> typed 503 refusal, NEVER calls blob_at!
+    blob_calls.clear()
+
+    def _empty_list(self: GitLedger, oid: str, *args: Any, **kwargs: Any) -> Any:
+        paths = kwargs.get("paths")
+        if paths and fake_source_path in paths:
+            return ()
+        return orig_list_tree(self, oid, *args, **kwargs)
+
+    def _exists_true(self: GitLedger, oid: str, path: str) -> bool:
+        if path == fake_source_path:
+            return True
+        return orig_tree_has_path(self, oid, path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cm_mod, "capture_envelope", _ledger_env)
+        patch.setattr(GitLedger, "list_tree_with_sizes", _empty_list)
+        patch.setattr(GitLedger, "tree_has_path", _exists_true)
+        patch.setattr(PlaybillInstance, "blob_at", _spy_blob)
+        _clear_read_memos(inst)
+        with pytest.raises(ReadRefusalError) as empty_exc:
+            service_playbill_get(
+                inst,
+                request=GetRequest(ref=claim_id, detail="evidence", at=evicted.git_oid),
+                access=access,
+            )
+    assert empty_exc.value.http_status == 503
+    assert empty_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert fake_source_path not in blob_calls
+
+    # (c) Direct _replay_available checks (bypassing preflight) prove the actual replay
+    #     read itself fails closed BEFORE blob_at on GitError, empty listing for existing
+    #     path, AND treats genuinely missing paths as unavailable (False) with 0 blob_at!
+    from cruxible_core.runtime import direct_ledger as dl_mod
+    from cruxible_core.service.evidence import evidence as evidence_mod
+    from cruxible_core.service.evidence.evidence import _replay_available
+
+    with inst.bind_accepted_projection(inst.accepted_coordinate()) as proj:
+        c_obj = proj.typed.source(f"Claim:{claim_id}")
+    cap_d = c_obj.backing.capture_digests[0]
+
+    for mode in ("git_error", "empty_existing", "missing"):
+        blob_calls.clear()
+        guard = dl_mod.DirectLedgerBudgetGuard(
+            inst,
+            evicted,
+            budget=tight_mgr.budget,
+            narrow=True,
+            reason=f"f6_direct_{mode}",
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(cm_mod, "capture_envelope", _ledger_env)
+            patch.setattr(evidence_mod, "capture_envelope", _ledger_env)
+            patch.setattr(PlaybillInstance, "blob_at", _spy_blob)
+            if mode == "git_error":
+                patch.setattr(GitLedger, "list_tree_with_sizes", _git_error_list)
+            elif mode == "empty_existing":
+                patch.setattr(GitLedger, "list_tree_with_sizes", _empty_list)
+                patch.setattr(GitLedger, "tree_has_path", _exists_true)
+            else:
+                patch.setattr(GitLedger, "list_tree_with_sizes", _empty_list)
+            token = dl_mod._ACTIVE_DIRECT_LEDGER_GUARD.set(guard)
+            try:
+                if mode == "missing":
+                    avail = _replay_available(inst, cap_d, readers={})
+                    assert avail is False
+                else:
+                    with pytest.raises(ReadRefusalError) as direct_exc:
+                        _replay_available(inst, cap_d, readers={})
+                    assert direct_exc.value.http_status == 503
+                    assert (
+                        direct_exc.value.error_code
+                        == "cruxible.read.historical_build_memory_budget_exceeded"
+                    )
+            finally:
+                dl_mod._ACTIVE_DIRECT_LEDGER_GUARD.reset(token)
+        assert fake_source_path not in blob_calls
+
+
+def test_f7_sqlite_write_tx_headroom_refuses_120_captures_under_4mib_while_allowing_1mib_passage(
+    tmp_path: Path,
+) -> None:
+    """Finding 7: SQLite write-phase rollback-journal headroom stays reserved through citation
+    population until COMMIT completes — refusing a 120-Capture Claim under a 4 MiB cap with
+    503 while still allowing a valid 1 MiB mapped-passage read under the same 4 MiB cap.
+    """
+    import hashlib
+
+    from cruxible_client.contracts.authoring.models import (
+        SnapshotSelectionObservation,
+        SnapshotSelectionSelector,
+    )
+    from cruxible_client.contracts.captures import snapshot_source_capture_contract
+    from cruxible_client.contracts.sources import SnapshotSourceSpec
+
+    inst, _owner = seed_write_surface(tmp_path)
+    inst.retention = RetentionSettings(generations=2)
+    open_cc = foreign_source_capture_contract(SOURCE).model_copy(update={"body_access": "open"})
+    big_snap_cc = snapshot_source_capture_contract("snap.f7-1mib").model_copy(
+        update={"body_access": "open"}
+    )
+    accept_tree(
+        inst,
+        {
+            capture_contract_path(open_cc.identity.name): render_capture_contract(open_cc),
+            capture_contract_path(big_snap_cc.identity.name): render_capture_contract(big_snap_cc),
+        },
+        name="f7-contracts",
+    )
+
+    # 1. Seed a single Claim with 120 distinct working-selection Captures in one write +
+    #    119 attached evidence writes? Even faster: attach 119 distinct ClaimEvidenceAttachments
+    #    on WI1#status in ONE accepted tree!
+    _write(
+        inst,
+        SetChange(
+            subject=WI1,
+            field="status",
+            value="ready",
+            evidence=SectionEvidence(
+                file=SOURCE,
+                section=("S000",),
+                observation=observed(b"# S000\nCapture-000\n", ("S000",)),
+            ),
+        ),
+        because="Seed base Claim for 120-Capture write-tx test.",
+    )
+    claim_120_id = _claim_id_for(inst, WI1, "status")
+
+    # Seed a separate valid Claim with a 1 MiB mapped passage on WI2#status.
+    one_mib_body = b"ValidOneMiBPassage-" + (b"X" * (1024 * 1024 - 19))
+    one_mib_digest = "sha256:" + hashlib.sha256(one_mib_body).hexdigest()
+    inst.body_store().store(one_mib_body)
+    w_1mib = service_playbill_write(
+        inst,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed valid 1 MiB mapped-passage Claim.",
+                "sources": [
+                    {
+                        "source_id": "snap.f7-1mib",
+                        "spec": SnapshotSourceSpec(
+                            body_digest=one_mib_digest, byte_length=len(one_mib_body)
+                        ).model_dump(mode="json"),
+                    }
+                ],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI2,
+                        "field": "status",
+                        "value": "ready",
+                        "evidence": {
+                            "kind": "snapshot",
+                            "source_id": "snap.f7-1mib",
+                            "whole": True,
+                            "observation": SnapshotSelectionObservation(
+                                source_id="snap.f7-1mib",
+                                source_content_digest=one_mib_digest,
+                                source_byte_length=len(one_mib_body),
+                                selector=SnapshotSelectionSelector(mode="whole"),
+                                selected_bytes_digest=one_mib_digest,
+                            ).model_dump(mode="json"),
+                        },
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w_1mib.status == "accepted", w_1mib
+    claim_1mib_id = w_1mib.changes[0].claim
+    assert claim_1mib_id is not None
+
+    # Write 119 distinct additional working-selection inline Captures on claim_120_id
+    # (120 distinct Captures total) in one accepted tree.
+    from cruxible_client.contracts.captures import capture_digest as compute_capture_digest
+    from cruxible_client.contracts.captures import render_capture_envelope
+    from cruxible_client.contracts.claims import ClaimCitation, claim_citation_id
+
+    tree_cur = dict(inst.tree_at(inst.accepted_coordinate().git_oid))
+    c_path = claim_path(claim_120_id)
+    base_claim = parse_claim(tree_cur[c_path], path=c_path)
+    base_cap_digest = base_claim.backing.capture_digests[0]
+    base_env = cm_mod.capture_envelope(
+        inst.body_store(),
+        base_cap_digest,
+        access=BodyAccessContext(principal_id="owner", can_read_body=True),
+    )
+    extra_digests: list[str] = [base_cap_digest]
+    extra_citations: list[ClaimCitation] = list(base_claim.backing.citations)
+    for idx in range(1, 120):
+        body_i = f"# S{idx:03d}\nCapture-{idx:03d}-" + ("z" * 128) + "\n"
+        body_bytes = body_i.encode("utf-8")
+        body_dig = inst.body_store().store(body_bytes).digest
+        new_source = base_env.source.model_copy(
+            update={
+                "selector": {
+                    **dict(base_env.source.selector),
+                    "section": [f"S{idx:03d}"],
+                },
+            }
+        )
+        new_commitment = base_env.commitment.model_copy(
+            update={"digest": body_dig, "byte_length": len(body_bytes)}
+        )
+        new_env = base_env.model_copy(update={"source": new_source, "commitment": new_commitment})
+        raw_env = render_capture_envelope(new_env)
+        cap_dig = compute_capture_digest(new_env).tagged
+        inst.body_store().store(raw_env)
+        extra_digests.append(cap_dig)
+        extra_citations.append(
+            ClaimCitation(
+                citation_id=claim_citation_id(
+                    base_claim.identity,
+                    capture_digest=cap_dig,
+                    role="copy",
+                    origin="independent",
+                ).tagged,
+                capture_digest=cap_dig,
+                role="copy",
+                origin="independent",
+            )
+        )
+    updated_120 = base_claim.model_copy(
+        update={
+            "backing": base_claim.backing.model_copy(
+                update={
+                    "capture_digests": tuple(sorted(set(extra_digests))),
+                    "citations": tuple(sorted(extra_citations, key=lambda c: c.citation_id)),
+                }
+            ),
+            "lifecycle": base_claim.lifecycle.model_copy(
+                update={"predecessor_digest": claim_artifact_digest(base_claim).tagged}
+            ),
+        }
+    )
+    tree_cur[c_path] = render_claim(updated_120)
+    _accept_historical_derivation_tree(inst, tree_cur)
+    evicted = inst.accepted_coordinate()
+
+    for step in range(4):
+        _write(inst, SetChange(subject=WI3, field="title", value=f"evict-f7-{step}"))
+    inst.evict_projection_pieces()
+    assert not inst.has_retained_projection(evicted)
+
+    cap_4mib = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_build_memory_bytes=4 * 1024 * 1024,
+            cache_max_bytes=0,
+        )
+    )
+    inst.set_historical_projection_coordinator(cap_4mib)
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+
+    # 1. Valid 1 MiB mapped-passage read MUST succeed under 4 MiB with 0 full builds.
+    _clear_read_memos(inst)
+    cm_mod._ENVELOPES.clear()
+    ok_1mib = service_playbill_get(
+        inst,
+        request=GetRequest(
+            ref=claim_1mib_id,
+            detail="evidence",
+            at=evicted.git_oid,
+            evaluation_time=FIXED_EVAL_TIME,
+            full_ids=True,
+        ),
+        access=access,
+    )
+    assert isinstance(ok_1mib.evidence, GetEvidence)
+    assert len(ok_1mib.evidence.captures) == 1
+    assert ok_1mib.evidence.captures[0].passage is not None
+    assert ok_1mib.evidence.captures[0].passage.startswith("ValidOneMiBPassage-")
+    assert cap_4mib.stats().builds_started == 0
+
+    # 2. 120-Capture Claim MUST be refused with typed 503 BEFORE COMMIT under the same 4 MiB cap!
+    _clear_read_memos(inst)
+    cm_mod._ENVELOPES.clear()
+    with pytest.raises(ReadRefusalError) as cap_exc:
+        service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=claim_120_id,
+                detail="evidence",
+                at=evicted.git_oid,
+                evaluation_time=FIXED_EVAL_TIME,
+                full_ids=True,
+            ),
+            access=access,
+        )
+    assert cap_exc.value.http_status == 503
+    assert cap_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert cap_4mib.stats().builds_started == 0

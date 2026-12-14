@@ -591,6 +591,32 @@ class _AcceptedClaimProviders(Mapping[str, ProviderAny]):
                 raise KeyError(identity)
             with self._instance.bind_accepted_projection(self._coordinate) as projection:
                 provider = projection.typed.source(identity)
+                if provider is None and getattr(projection, "_direct_ledger", False):
+                    from cruxible_client.contracts.providers import (
+                        ProviderFormatError,
+                        provider_path,
+                    )
+                    from cruxible_core.runtime.direct_ledger import active_direct_ledger_guard
+
+                    try:
+                        path = provider_path(identity.removeprefix("Provider:"))
+                    except (ProviderFormatError, ValueError) as exc:
+                        raise KeyError(identity) from exc
+                    guard = active_direct_ledger_guard()
+                    if guard is not None:
+                        entries = self._instance._ledger.list_tree_with_sizes(
+                            self._coordinate.git_oid, paths=(path,)
+                        )
+                        if not entries:
+                            raise KeyError(identity)
+                        guard.charge_tree_bytes(
+                            max(0, int(entries[0].size or 0)),
+                            detail=f"lazy provider lookup {path}",
+                        )
+                    raw = self._instance.blob_at(self._coordinate.git_oid, path)
+                    if raw is None:
+                        raise KeyError(identity)
+                    provider = parse_provider(raw, path=path)
                 if provider is None:
                     raise KeyError(identity)
                 self._selected[identity] = provider
@@ -853,15 +879,25 @@ def _replay_available(
         noted.append(envelope.source.content_digest)
         return _verified(store, envelope.source.content_digest)
     if isinstance(envelope.source, LedgerSourceReference):
+        src_oid = envelope.source.coordinate.git_oid
+        src_path = envelope.source.address.artifact_path
+        if isinstance(instance, PlaybillInstance):
+            from cruxible_core.runtime.direct_ledger import active_direct_ledger_guard
+
+            guard = active_direct_ledger_guard()
+            if guard is not None:
+                if not guard.before_ledger_replay(
+                    instance,
+                    src_oid=src_oid,
+                    src_path=src_path,
+                    declared_byte_length=envelope.commitment.byte_length,
+                ):
+                    return False
         try:
             material = (
-                instance.blob_at(
-                    envelope.source.coordinate.git_oid, envelope.source.address.artifact_path
-                )
+                instance.blob_at(src_oid, src_path)
                 if isinstance(instance, PlaybillInstance)
-                else instance.tree_at(envelope.source.coordinate.git_oid).get(
-                    envelope.source.address.artifact_path
-                )
+                else instance.tree_at(src_oid).get(src_path)
             )
         except (KeyError, ValueError):
             return False
@@ -1345,16 +1381,44 @@ def evaluate_claim_verdict_context(
         evidence.verdict_captures,
         attached_verdict_captures,
     )
+    # C14: suppress replay envelope reads for unindexed withheld Captures under
+    # an unprivileged caller while keeping Claim-wide freshness & attachment-law
+    # integrity checks active.
+    from cruxible_core.runtime.direct_ledger import active_direct_ledger_handle
+    from cruxible_core.service.evidence.body_access import (
+        active_body_access,
+        unindexed_withheld_digests,
+    )
+
+    suppressed_unindexed: set[str] = set()
+    active_dl = active_direct_ledger_handle(instance, coordinate)
+    if active_dl is not None:
+        suppressed_unindexed.update(getattr(active_dl, "_direct_ledger_unindexed_withheld", ()))
+    caller_access = active_body_access()
+    if caller_access is not None and not caller_access.can_read_restricted and all_verdict_captures:
+        suppressed_unindexed.update(
+            unindexed_withheld_digests(
+                instance,
+                coordinate,
+                (item.capture_digest for item in all_verdict_captures),
+                access=caller_access,
+                projection=active_dl,
+            )
+        )
     used: dict[str, dict[str, CasFileIdentity | None]] = {}
     captures = tuple(
         item.model_copy(
             update={
-                "current_replay_available": _current_replay_available(
-                    instance,
-                    item.capture_digest,
-                    readers=readers,
-                    store=read_context.body_store() if batched else None,
-                    bodies=used.setdefault(item.capture_digest, {}),
+                "current_replay_available": (
+                    False
+                    if item.capture_digest in suppressed_unindexed
+                    else _current_replay_available(
+                        instance,
+                        item.capture_digest,
+                        readers=readers,
+                        store=read_context.body_store() if batched else None,
+                        bodies=used.setdefault(item.capture_digest, {}),
+                    )
                 )
             }
         )
@@ -1386,11 +1450,16 @@ def evaluate_claim_verdict_context(
         claim=accepted.claim,
         envelopes=(read_context.attestation_envelopes(accepted.claim) if batched else None),
     )
+    reobs_captures = (
+        tuple(item for item in captures if item.capture_digest not in suppressed_unindexed)
+        if suppressed_unindexed
+        else captures
+    )
     reading = reobservations_at(
         instance,
         coordinate=coordinate,
         claim=accepted.claim,
-        captures=captures,
+        captures=reobs_captures,
         at=evaluation_time,
     )
     read_context.note_reobservations(

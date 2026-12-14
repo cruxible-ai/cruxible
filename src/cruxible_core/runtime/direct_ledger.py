@@ -330,6 +330,7 @@ class DirectLedgerBudgetGuard:
         self._retained_citation_bytes = 0
         self._mapped_body_bytes = 0
         self._extra_sqlite_memory_bytes = 0
+        self._sqlite_write_tx_active = False
         self._seen_citation_digests: set[str] = set()
         self._seen_mapped_body_digests: set[str] = set()
         self._peak_estimated_memory_bytes = 0
@@ -360,25 +361,35 @@ class DirectLedgerBudgetGuard:
         extra_sqlite_memory_bytes: int | None = None,
         transient_bytes: int = 0,
     ) -> int:
-        est = estimate_direct_ledger_memory_bytes(
-            scanned_bytes=self._scanned_bytes if scanned_bytes is None else scanned_bytes,
-            claim_count=self._claim_count if claim_count is None else claim_count,
-            history_generations=self._history_generations,
-            retained_citation_bytes=(
-                self._retained_citation_bytes
-                if retained_citation_bytes is None
-                else retained_citation_bytes
-            ),
-            mapped_body_bytes=(
-                self._mapped_body_bytes if mapped_body_bytes is None else mapped_body_bytes
-            ),
-            extra_sqlite_memory_bytes=(
-                self._extra_sqlite_memory_bytes
-                if extra_sqlite_memory_bytes is None
-                else extra_sqlite_memory_bytes
-            ),
-            narrow=self._narrow,
-        ) + max(0, transient_bytes)
+        sqlite_bytes = (
+            self._extra_sqlite_memory_bytes
+            if extra_sqlite_memory_bytes is None
+            else extra_sqlite_memory_bytes
+        )
+        write_tx_journal = (
+            max(0, sqlite_bytes) * (_SQLITE_TEMP_AND_JOURNAL_MULTIPLIER - 1)
+            if self._sqlite_write_tx_active
+            else 0
+        )
+        est = (
+            estimate_direct_ledger_memory_bytes(
+                scanned_bytes=self._scanned_bytes if scanned_bytes is None else scanned_bytes,
+                claim_count=self._claim_count if claim_count is None else claim_count,
+                history_generations=self._history_generations,
+                retained_citation_bytes=(
+                    self._retained_citation_bytes
+                    if retained_citation_bytes is None
+                    else retained_citation_bytes
+                ),
+                mapped_body_bytes=(
+                    self._mapped_body_bytes if mapped_body_bytes is None else mapped_body_bytes
+                ),
+                extra_sqlite_memory_bytes=sqlite_bytes,
+                narrow=self._narrow,
+            )
+            + write_tx_journal
+            + max(0, transient_bytes)
+        )
         self._peak_estimated_memory_bytes = max(self._peak_estimated_memory_bytes, est)
         return est
 
@@ -439,13 +450,29 @@ class DirectLedgerBudgetGuard:
         self._scanned_bytes = projected_bytes
         self._claim_count = projected_claims
 
-    def record_sqlite_memory(
-        self, observed_bytes: int, *, transient_journal_bytes: int = 0
-    ) -> None:
-        observed = max(0, int(observed_bytes))
-        transient = max(0, int(transient_journal_bytes))
-        self._extra_sqlite_memory_bytes = max(self._extra_sqlite_memory_bytes, observed)
+    def check_transient_bytes(self, byte_length: int, *, detail: str = "transient probe") -> None:
+        """Check transient working-set bytes against memory budget without retaining them."""
+        transient = max(0, int(byte_length))
         est = self._estimate(transient_bytes=transient)
+        if est > self._budget.max_build_memory_bytes:
+            self._refuse(
+                observed_bytes=est,
+                limit_bytes=self._budget.max_build_memory_bytes,
+                limit_kind="max_build_memory_bytes",
+                detail=f"{detail} ({transient} transient bytes) exceeds memory budget",
+            )
+
+    def begin_sqlite_write_transaction(self) -> None:
+        """Reserve write-phase SQLite rollback-journal headroom until ``COMMIT`` completes."""
+        self._sqlite_write_tx_active = True
+
+    def end_sqlite_write_transaction(
+        self, post_commit_resident_bytes: int, *, keep_temp_headroom: bool = False
+    ) -> None:
+        """Release write-phase journal headroom only after ``COMMIT`` completes."""
+        self._sqlite_write_tx_active = keep_temp_headroom
+        self._extra_sqlite_memory_bytes = max(0, int(post_commit_resident_bytes))
+        est = self._estimate()
         if est > self._budget.max_build_memory_bytes:
             self._refuse(
                 observed_bytes=est,
@@ -453,10 +480,129 @@ class DirectLedgerBudgetGuard:
                 limit_kind="max_build_memory_bytes",
                 detail=(
                     f"in-memory scoped ledger index "
-                    f"({self._extra_sqlite_memory_bytes + transient} bytes) "
+                    f"({self._extra_sqlite_memory_bytes} bytes) exceeds memory budget"
+                ),
+            )
+
+    def record_sqlite_memory(
+        self, observed_bytes: int, *, transient_journal_bytes: int = 0
+    ) -> None:
+        observed = max(0, int(observed_bytes))
+        transient = 0 if self._sqlite_write_tx_active else max(0, int(transient_journal_bytes))
+        self._extra_sqlite_memory_bytes = max(self._extra_sqlite_memory_bytes, observed)
+        est = self._estimate(transient_bytes=transient)
+        if est > self._budget.max_build_memory_bytes:
+            write_journal = (
+                self._extra_sqlite_memory_bytes * (_SQLITE_TEMP_AND_JOURNAL_MULTIPLIER - 1)
+                if self._sqlite_write_tx_active
+                else transient
+            )
+            self._refuse(
+                observed_bytes=est,
+                limit_bytes=self._budget.max_build_memory_bytes,
+                limit_kind="max_build_memory_bytes",
+                detail=(
+                    f"in-memory scoped ledger index "
+                    f"({self._extra_sqlite_memory_bytes + write_journal} bytes) "
                     "exceeds memory budget"
                 ),
             )
+
+    def before_ledger_replay(
+        self,
+        instance: PlaybillInstance,
+        *,
+        src_oid: str,
+        src_path: str,
+        declared_byte_length: int | None = None,
+    ) -> bool:
+        """Fail-closed size guard BEFORE materializing a ledger-backed replay blob.
+
+        Returns ``True`` only when ``src_path`` exists at ``src_oid`` and its size
+        fits within budget. Returns ``False`` when the source is genuinely absent.
+        Raises typed ``ReadRefusalError`` (503) when the size exceeds budget or
+        cannot be measured (``GitError``, unknown size, or empty size listing for
+        an existing path).
+        """
+        from cruxible_client.contracts.errors import GitError
+
+        if declared_byte_length is not None and declared_byte_length > 0:
+            est = self._estimate(
+                transient_bytes=int(declared_byte_length) * _TREE_MEMORY_AMPLIFICATION
+            )
+            if est > self._budget.max_build_memory_bytes:
+                self._refuse(
+                    observed_bytes=est,
+                    limit_bytes=self._budget.max_build_memory_bytes,
+                    limit_kind="max_build_memory_bytes",
+                    detail=(
+                        f"ledger-backed replay source {src_path} "
+                        f"({declared_byte_length} declared bytes) exceeds memory budget"
+                    ),
+                )
+        try:
+            src_entries = instance._ledger.list_tree_with_sizes(src_oid, paths=(src_path,))
+        except (KeyError, ValueError):
+            return False
+        except GitError as exc:
+            self._refuse(
+                observed_bytes=self._budget.max_build_memory_bytes + 1,
+                limit_bytes=self._budget.max_build_memory_bytes,
+                limit_kind="max_build_memory_bytes",
+                detail=(
+                    f"ledger-backed replay source {src_path} size could not be measured "
+                    f"before read ({exc})"
+                ),
+            )
+        if not src_entries:
+            try:
+                exists = instance._ledger.tree_has_path(src_oid, src_path)
+            except (KeyError, ValueError):
+                return False
+            except GitError as exc:
+                self._refuse(
+                    observed_bytes=self._budget.max_build_memory_bytes + 1,
+                    limit_bytes=self._budget.max_build_memory_bytes,
+                    limit_kind="max_build_memory_bytes",
+                    detail=(
+                        f"ledger-backed replay source {src_path} presence could not be "
+                        f"verified before read ({exc})"
+                    ),
+                )
+            if not exists:
+                return False
+            self._refuse(
+                observed_bytes=self._budget.max_build_memory_bytes + 1,
+                limit_bytes=self._budget.max_build_memory_bytes,
+                limit_kind="max_build_memory_bytes",
+                detail=(
+                    f"ledger-backed replay source {src_path} returned empty size listing "
+                    "for an existing path"
+                ),
+            )
+        matched = next((e for e in src_entries if e.path == src_path), src_entries[0])
+        raw_size = matched.size
+        if raw_size is None:
+            self._refuse(
+                observed_bytes=self._budget.max_build_memory_bytes + 1,
+                limit_bytes=self._budget.max_build_memory_bytes,
+                limit_kind="max_build_memory_bytes",
+                detail=f"ledger-backed replay source {src_path} has unknown blob size",
+            )
+            return False
+        src_size = max(0, int(raw_size))
+        est = self._estimate(transient_bytes=src_size * _TREE_MEMORY_AMPLIFICATION)
+        if est > self._budget.max_build_memory_bytes:
+            self._refuse(
+                observed_bytes=est,
+                limit_bytes=self._budget.max_build_memory_bytes,
+                limit_kind="max_build_memory_bytes",
+                detail=(
+                    f"ledger-backed replay source {src_path} ({src_size} bytes) "
+                    "exceeds memory budget"
+                ),
+            )
+        return True
 
     # -- ProjectionBuildInputGuard protocol ------------------------------------
 
@@ -676,10 +822,21 @@ class DirectLedgerReadScope:
     raw_artifact_path_candidate: str | None = None
     include_citations: bool = True
     include_backlinks: bool = True
-    #: When True, targeted Claim point reads also fetch slot contenders,
-    #: pin/digest dependents, and upstream pinned Claims (needed by summary/why/proof,
-    #: omitted by single-Claim detail="evidence" so reads stay O(claim citations)).
+    #: When True, targeted Claim point reads also fetch slot contenders on the
+    #: same Subject and upstream pinned Claims (omitted by evidence/proof/history).
     include_claim_neighbors: bool = True
+    #: When True, targeted Claim summary reads run a bounded streaming reverse-link
+    #: probe for the ``detail="dependents"`` discovery hint without materializing
+    #: dependent Claims into the scoped SQLite handle.
+    include_dependents_hint: bool = False
+    #: When True, exact Claim reads avoid enumerating ``_BASE_VOCABULARY_PREFIXES``
+    #: and instead fetch only the exact ``ClaimType``, ``SubjectKind``, and
+    #: ``CaptureContract`` artifacts referenced by loaded Claims/Citations (Providers
+    #: resolve lazily on demand). Keeps work strictly O(1) w.r.t. unrelated vocabulary.
+    lazy_vocabulary: bool = False
+    #: Optional ``#field`` suffix from ``Subject#field`` refs when ``lazy_vocabulary``
+    #: is enabled so the exact targeted ClaimType is staged even if no Claim exists yet.
+    slot_field_hint: str | None = None
     #: When True, apply narrow point-read memory accounting (actual measured SQLite
     #: pages + amplified scanned blobs + citations + mapped bodies, without the
     #: 2 MiB general full-scan base penalty).
@@ -877,29 +1034,33 @@ def scope_for_get(request: Any) -> DirectLedgerReadScope:
         match = _CLAIM_PATH_RE.fullmatch(ref)
         if match is None or ref != claim_path(match.group(1)):
             return DirectLedgerReadScope(
-                tree_prefixes=_BASE_VOCABULARY_PREFIXES,
+                tree_prefixes=(),
                 include_citations=False,
                 include_backlinks=False,
+                lazy_vocabulary=True,
+                narrow_memory_budget=True,
                 exact_lookup=True,
                 label=f"get_claim_invalid_path_{detail}",
             )
         cid = match.group(1)
-        is_claim_evidence = detail == "evidence"
+        is_exact_claim = not full_claim_graph
         prefixes = (
             *_BASE_VOCABULARY_PREFIXES,
             _ARTIFACT_KIND_PREFIXES["subject"],
             _ARTIFACT_KIND_PREFIXES["claim"],
             _ARTIFACT_KIND_PREFIXES["attestation"],
             _ARTIFACT_KIND_PREFIXES["claim-evidence"],
-            *(() if is_claim_evidence else (_ARTIFACT_KIND_PREFIXES["procedure"],)),
+            *(() if is_exact_claim else (_ARTIFACT_KIND_PREFIXES["procedure"],)),
         )
         return DirectLedgerReadScope(
             tree_prefixes=prefixes,
             target_claim_ids=frozenset() if full_claim_graph else frozenset({cid}),
             include_backlinks=False,
-            include_claim_neighbors=not is_claim_evidence,
-            narrow_memory_budget=is_claim_evidence,
-            exact_lookup=not full_claim_graph,
+            include_claim_neighbors=detail in {"summary", "why"},
+            include_dependents_hint=detail == "summary",
+            lazy_vocabulary=is_exact_claim,
+            narrow_memory_budget=detail in {"evidence", "summary", "proof", "history"},
+            exact_lookup=is_exact_claim,
             label=f"get_claim_{detail}",
         )
     # Exact Subject ref: canonical artifact path (`subjects/<kind>/<id>.json`),
@@ -937,6 +1098,8 @@ def scope_for_get(request: Any) -> DirectLedgerReadScope:
         # Backlinks/notes check global `changed_since_cited` across all backlinks
         # for a `(source_id, section)`, so keep them on wide/fallback routing.
         is_exact_subject = not full_claim_graph and detail not in {"backlinks", "notes"}
+        lazy_subject_vocab = is_exact_subject and detail in {"evidence", "proof", "history"}
+        slot_field_hint = ref.split("#", 1)[1].strip() if "#" in ref else None
         return DirectLedgerReadScope(
             tree_prefixes=prefixes,
             target_subject_paths=(
@@ -946,27 +1109,31 @@ def scope_for_get(request: Any) -> DirectLedgerReadScope:
             allow_alias_fallback=allow_alias and not full_claim_graph,
             raw_artifact_path_candidate=raw_candidate if not full_claim_graph else None,
             include_backlinks=detail in {"summary", "backlinks", "notes"},
+            lazy_vocabulary=lazy_subject_vocab,
+            slot_field_hint=slot_field_hint if lazy_subject_vocab else None,
             exact_lookup=is_exact_subject,
             label=f"get_subject_{detail}",
         )
     if base_ref.startswith(("CLM-", "Claim:CLM-")):
         cid = base_ref.removeprefix("Claim:")
-        is_claim_evidence = detail == "evidence"
+        is_exact_claim = not full_claim_graph
         prefixes = (
             *_BASE_VOCABULARY_PREFIXES,
             _ARTIFACT_KIND_PREFIXES["subject"],
             _ARTIFACT_KIND_PREFIXES["claim"],
             _ARTIFACT_KIND_PREFIXES["attestation"],
             _ARTIFACT_KIND_PREFIXES["claim-evidence"],
-            *(() if is_claim_evidence else (_ARTIFACT_KIND_PREFIXES["procedure"],)),
+            *(() if is_exact_claim else (_ARTIFACT_KIND_PREFIXES["procedure"],)),
         )
         return DirectLedgerReadScope(
             tree_prefixes=prefixes,
             target_claim_ids=frozenset() if full_claim_graph else frozenset({cid}),
             include_backlinks=False,
-            include_claim_neighbors=not is_claim_evidence,
-            narrow_memory_budget=is_claim_evidence,
-            exact_lookup=not full_claim_graph,
+            include_claim_neighbors=detail in {"summary", "why"},
+            include_dependents_hint=detail == "summary",
+            lazy_vocabulary=is_exact_claim,
+            narrow_memory_budget=detail in {"evidence", "summary", "proof", "history"},
+            exact_lookup=is_exact_claim,
             label=f"get_claim_{detail}",
         )
     return DirectLedgerReadScope(
@@ -989,12 +1156,16 @@ def scope_for_claim_reads(
         _ARTIFACT_KIND_PREFIXES["attestation"],
         _ARTIFACT_KIND_PREFIXES["claim-evidence"],
     ]
+    claim_only = bool(claim_ids) and not bool(subject_paths)
     return DirectLedgerReadScope(
         tree_prefixes=tuple(dict.fromkeys(prefixes)),
         target_subject_paths=frozenset(subject_paths),
         target_claim_ids=frozenset(claim_ids),
         allow_alias_fallback=False,
         include_backlinks=False,
+        include_claim_neighbors=True,
+        include_dependents_hint=False,
+        lazy_vocabulary=claim_only,
         exact_lookup=bool(subject_paths or claim_ids),
         label="claim_reads_direct_ledger",
     )
@@ -1063,12 +1234,102 @@ class _PreloadedCitationBodies:
         if not access.can_read_body:
             raise CasError("body access is denied")
         cached = self._preloaded.get(digest)
-        if cached is not None:
-            return cached
-        return bytes(self._wrapped.read(digest, access=access))
+        if cached is None:
+            raise CasError(f"capture envelope {digest} was not preloaded for scoped citation index")
+        return cached
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._wrapped, name)
+
+
+_SOURCE_REF_COLUMNS = (
+    "source_ref_key, kind, source_identity, producer_binding_digest, coordinate_type, "
+    "source_version_key, selector_type, start_byte, end_byte, start_byte_decimal, "
+    "end_byte_decimal, ledger_git_oid, ledger_semantic_root, ledger_generation_root, "
+    "ledger_compiler_digest, ledger_path, cas_content_digest, replayability, "
+    "external_source_content_digest"
+)
+_CAPTURE_COLUMNS = (
+    "capture_digest, contract_digest, evidence_commitment_digest, "
+    "commitment_byte_length_decimal, logical_source_id, source_ref_key, "
+    "producer_identity, observed_at_us, commitment_digest_kind, observed_content_digest"
+)
+
+
+def _read_retained_mvcc_captures(
+    instance: PlaybillInstance,
+    verified: AcceptedProjectionCoordinate,
+    digests: Iterable[str],
+) -> tuple[
+    list[tuple[Any, ...]],
+    list[tuple[Any, ...]],
+    dict[str, tuple[str | None, str, str, tuple[tuple[str, str], ...]]],
+]:
+    """Read immutable ``source_references`` and ``captures`` rows from retained MVCC.
+
+    Capture digests are SHA-256 content addresses of immutable Capture envelopes, so
+    their citation metadata rows never vary across generations. Performs O(len(digests))
+    PK lookups on the already-retained head projection with ZERO builds, ZERO writes,
+    and ZERO CAS reads.
+    """
+    from cruxible_core.indexes.sql_batch import select_in
+
+    wanted = sorted({str(d) for d in digests if d})
+    if not wanted:
+        return [], [], {}
+    head_coord = instance.accepted_coordinate()
+    if head_coord == verified or not instance.has_retained_projection(head_coord):
+        return [], [], {}
+    hydrated: dict[str, tuple[str | None, str, str, tuple[tuple[str, str], ...]]] = {}
+    with instance.bind_accepted_projection(head_coord) as head_proj:
+        cap_rows = [
+            tuple(row)
+            for row in select_in(
+                head_proj.typed.connection,
+                f"SELECT {_CAPTURE_COLUMNS} FROM captures WHERE capture_digest IN ({{}})",
+                wanted,
+            )
+        ]
+        if not cap_rows:
+            return [], [], {}
+        ref_keys = sorted({str(row[5]) for row in cap_rows})
+        src_rows = [
+            tuple(row)
+            for row in select_in(
+                head_proj.typed.connection,
+                f"SELECT {_SOURCE_REF_COLUMNS} FROM source_references "
+                "WHERE source_ref_key IN ({})",
+                ref_keys,
+            )
+        ]
+    for row in cap_rows:
+        digest = str(row[0])
+        evidence_commitment = str(row[2])
+        logical_source_id = None if row[4] is None else str(row[4])
+        digest_kind = str(row[8])
+        hydrated[digest] = (logical_source_id, evidence_commitment, digest_kind, ())
+    return src_rows, cap_rows, hydrated
+
+
+def _write_hydrated_captures(
+    conn: sqlite3.Connection,
+    src_rows: Sequence[tuple[Any, ...]],
+    cap_rows: Sequence[tuple[Any, ...]],
+) -> None:
+    """Insert pre-read immutable MVCC capture metadata rows inside the active write tx."""
+    if src_rows:
+        src_placeholders = ",".join("?" for _ in range(19))
+        conn.executemany(
+            f"INSERT OR IGNORE INTO source_references({_SOURCE_REF_COLUMNS}) "
+            f"VALUES ({src_placeholders})",
+            src_rows,
+        )
+    if cap_rows:
+        cap_placeholders = ",".join("?" for _ in range(10))
+        conn.executemany(
+            f"INSERT OR IGNORE INTO captures({_CAPTURE_COLUMNS}) VALUES ({cap_placeholders})",
+            cap_rows,
+        )
 
 
 def _populate_direct_ledger_citations(
@@ -1082,27 +1343,24 @@ def _populate_direct_ledger_citations(
     scope: DirectLedgerReadScope,
     guard: DirectLedgerBudgetGuard,
     access: BodyAccessContext | None,
+    on_memory_check: Callable[[int], None] | None = None,
 ) -> frozenset[str]:
     """Populate scoped citation/backlink/evidence-count rows with C14 & CAS tolerance.
 
     1. Resolves C14 withholding via canonical ``CaptureAccessResolver`` strictly
        BEFORE opening any Capture envelope; unindexed withheld Captures are
        never read from CAS.
-    2. Pre-guards and loads each remaining available Capture envelope once via
-       ``capture_envelope`` (honoring ``body_present`` and ledger-backed replay
-       memory bounds), tolerating missing or damaged CAS envelopes without
-       failing the read.
-    3. Reuses canonical ``populate_citations``, ``refresh_backlinks``, and
-       ``rebuild_evidence_counts`` when all cited envelopes are available, and
-       falls back to per-capture insertion (preserving ``citation_uses`` rows
-       for unavailable/withheld captures) when any envelope is missing/damaged
-       or unindexed-withheld.
+    2. Hydrates immutable ``captures`` / ``source_references`` metadata from
+       retained MVCC (O(cited digests), zero CAS reads) for withheld or missing
+       envelopes so mixed-Capture proofs and freshness lines preserve parity.
+    3. Pre-guards and loads remaining available Capture envelopes once via
+       ``capture_envelope`` and resamples SQLite write-phase memory throughout
+       citation insertion.
     """
     from cruxible_client.contracts.accepted_attestations import parse_accepted_attestation
     from cruxible_client.contracts.captures import render_capture_envelope
     from cruxible_client.contracts.claim_attestations import claim_attestation_v2_envelope_digest
     from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
-    from cruxible_client.contracts.errors import GitError
     from cruxible_client.contracts.notes import parse_note
     from cruxible_client.contracts.source_references import LedgerSourceReference
     from cruxible_core.indexes.evidence.backlinks import refresh_backlinks
@@ -1116,6 +1374,10 @@ def _populate_direct_ledger_citations(
     from cruxible_core.service.discovery.get import _SERVICE_ACCESS
     from cruxible_core.storage.capture_metadata import capture_envelope
     from cruxible_core.storage.read_positions import body_present
+
+    def _sample_sqlite_memory() -> None:
+        if on_memory_check is not None:
+            on_memory_check(_sqlite_memory_usage_bytes(conn, include_journal=False))
 
     claims: list[tuple[str, Any]] = []
     attestations: list[tuple[str, Any]] = []
@@ -1173,23 +1435,37 @@ def _populate_direct_ledger_citations(
     )
 
     effective_access = NO_RESTRICTED_ACCESS if access is None else access
+    withheld_digests: set[str] = set()
     unindexed_withheld: set[str] = set()
     if not effective_access.can_read_restricted:
         withheld_map, _ = capture_access_resolver(instance, verified, projection=handle).withheld(
             ordered_digests, effective_access
         )
+        withheld_digests = set(withheld_map)
         unindexed_withheld = {
             digest
             for digest, item in withheld_map.items()
             if item.contract_digest is None or item.kind is None
         }
 
-    # 2. Pre-guard and load each available Capture envelope once via capture_envelope.
+    # 2. Phase 2a (READ-ONLY — no SQLite write transaction open yet):
+    #    Read immutable Capture rows from retained MVCC for withheld Captures
+    #    (zero CAS reads), then pre-guard and load remaining available Capture
+    #    envelopes once via capture_envelope before entering the SQLite write tx.
+    hydrated_src_rows: list[tuple[Any, ...]] = []
+    hydrated_cap_rows: list[tuple[Any, ...]] = []
+    hydrated_summaries: dict[str, tuple[str | None, str, str, tuple[tuple[str, str], ...]]] = {}
+    if withheld_digests:
+        src_r, cap_r, hydrated_summaries = _read_retained_mvcc_captures(
+            instance, verified, withheld_digests
+        )
+        hydrated_src_rows.extend(src_r)
+        hydrated_cap_rows.extend(cap_r)
     disk_bodies = instance._disk_body_store()
     preloaded_bytes: dict[str, bytes] = {}
     unavailable_captures: set[str] = set()
     for digest in ordered_digests:
-        if digest in unindexed_withheld:
+        if digest in unindexed_withheld or digest in hydrated_summaries:
             continue
         if body_present(disk_bodies, digest) is False:
             unavailable_captures.add(digest)
@@ -1204,25 +1480,32 @@ def _populate_direct_ledger_citations(
         size = _stat_cas_size(digest, disk_bodies)
         guard.record_retained_citation_envelope(digest, len(raw_env) if size is None else size)
         if isinstance(env.source, LedgerSourceReference):
-            src_oid = env.source.coordinate.git_oid
-            src_path = env.source.address.artifact_path
-            try:
-                src_entries = instance._ledger.list_tree_with_sizes(src_oid, paths=(src_path,))
-            except (KeyError, ValueError, GitError):
-                src_entries = ()
-            if src_entries:
-                src_size = max(0, int(src_entries[0].size or 0))
-                guard.charge_tree_bytes(
-                    src_size,
-                    detail=f"ledger-backed replay source {src_path}",
-                )
+            guard.before_ledger_replay(
+                instance,
+                src_oid=env.source.coordinate.git_oid,
+                src_path=env.source.address.artifact_path,
+                declared_byte_length=env.commitment.byte_length,
+            )
         preloaded_bytes[digest] = raw_env
+
+    if unavailable_captures:
+        extra_src, extra_cap, extra_hydrated = _read_retained_mvcc_captures(
+            instance, verified, unavailable_captures - set(hydrated_summaries)
+        )
+        hydrated_src_rows.extend(extra_src)
+        hydrated_cap_rows.extend(extra_cap)
+        hydrated_summaries.update(extra_hydrated)
+
+    # 3. Phase 2b (SQLite WRITE TRANSACTION): reserve rollback-journal headroom
+    #    for the entire citation write transaction until COMMIT completes.
+    guard.begin_sqlite_write_transaction()
+    _write_hydrated_captures(conn, hydrated_src_rows, hydrated_cap_rows)
 
     preloaded_bodies = _PreloadedCitationBodies(disk_bodies, preloaded_bytes)
     capture_sections: dict[str, tuple[str, tuple[str, ...], str] | None] = {}
     capture_observed_at: dict[str, int] = {}
 
-    if not unavailable_captures and not unindexed_withheld:
+    if not unavailable_captures and not unindexed_withheld and not hydrated_summaries:
         incoming_claims = {row.identity for row in parsed.envelopes if row.kind == "claim"}
         published = {
             "Claim": {
@@ -1251,26 +1534,34 @@ def _populate_direct_ledger_citations(
             capture_sections=capture_sections,
             capture_observed_at=capture_observed_at,
         )
-        refresh_backlinks(
-            conn,
-            parsed=parsed,
-            sources=sources,
-            replaced=(),
-            bodies=preloaded_bodies,
-            input_guard=None,
-            capture_sections=capture_sections,
-            capture_observed_at=capture_observed_at,
-            attached_live_claims=attached_live_claims,
-        )
+        _sample_sqlite_memory()
+        if scope.include_backlinks:
+            refresh_backlinks(
+                conn,
+                parsed=parsed,
+                sources=sources,
+                replaced=(),
+                bodies=preloaded_bodies,
+                input_guard=None,
+                capture_sections=capture_sections,
+                capture_observed_at=capture_observed_at,
+                attached_live_claims=attached_live_claims,
+            )
         rebuild_evidence_counts(conn)
+        _sample_sqlite_memory()
+        conn.commit()
+        guard.end_sqlite_write_transaction(
+            _sqlite_memory_usage_bytes(conn, include_journal=False),
+            keep_temp_headroom=not scope.query_only,
+        )
         return frozenset()
 
-    # Degraded path: some cited Capture envelopes are missing/damaged or unindexed-withheld.
-    # Index all available envelopes via canonical `_insert_capture`, and still record
-    # `citation_uses` for unavailable/withheld captures so Subject/Claim evidence reads
-    # stay aligned with retained MVCC without failing the request.
-    summaries: dict[str, Any] = {}
-    for digest in sorted(preloaded_bytes):
+    # Degraded or MVCC-hydrated path: index all loaded envelopes via canonical
+    # `_insert_capture`, preserve hydrated immutable Capture rows, and record
+    # `citation_uses` for every cited Capture so Subject/Claim evidence, proof,
+    # and freshness reads stay aligned with retained MVCC without failing.
+    summaries: dict[str, Any] = dict(hydrated_summaries)
+    for idx, digest in enumerate(sorted(preloaded_bytes), start=1):
         summaries[digest] = _insert_capture(
             conn,
             digest,
@@ -1278,6 +1569,9 @@ def _populate_direct_ledger_citations(
             capture_sections=capture_sections,
             capture_observed_at=capture_observed_at,
         )
+        if idx % 16 == 0:
+            _sample_sqlite_memory()
+    _sample_sqlite_memory()
     owned = [identity for identity, _claim in claims]
     active_attached = _active_claim_evidence_citations(conn, owned)
     added_claim_captures: dict[str, tuple[str | None, str, str]] = {}
@@ -1299,10 +1593,11 @@ def _populate_direct_ledger_citations(
                 added_claim_captures.setdefault(
                     ref.capture_digest, (logical_source_id, commitment_digest, digest_kind)
                 )
-                conn.executemany(
-                    "INSERT OR IGNORE INTO citation_group_members VALUES (?,?,?,?)",
-                    [(kind, key, identity, ref.citation_id) for kind, key in groups],
-                )
+                if groups:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO citation_group_members VALUES (?,?,?,?)",
+                        [(kind, key, identity, ref.citation_id) for kind, key in groups],
+                    )
         for citation_id, digest, origin, role in active_attached.get(identity, ()):
             if citation_id in seen_cids:
                 continue
@@ -1317,10 +1612,11 @@ def _populate_direct_ledger_citations(
                 added_claim_captures.setdefault(
                     digest, (logical_source_id, commitment_digest, digest_kind)
                 )
-                conn.executemany(
-                    "INSERT OR IGNORE INTO citation_group_members VALUES (?,?,?,?)",
-                    [(kind, key, identity, citation_id) for kind, key in groups],
-                )
+                if groups:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO citation_group_members VALUES (?,?,?,?)",
+                        [(kind, key, identity, citation_id) for kind, key in groups],
+                    )
     for att_key, att in attestations:
         for digest in att.statement.cited_capture_digests:
             conn.execute(
@@ -1337,20 +1633,118 @@ def _populate_direct_ledger_citations(
                 )
             ],
         )
-    notes_available = all(d in preloaded_bytes for d in live_note_digests)
-    refresh_backlinks(
-        conn,
-        parsed=parsed,
-        sources=sources,
-        replaced=(),
-        bodies=preloaded_bodies if notes_available else None,
-        input_guard=None,
-        capture_sections=capture_sections if notes_available else None,
-        capture_observed_at=capture_observed_at if notes_available else None,
-        attached_live_claims=attached_live_claims,
-    )
+    if scope.include_backlinks:
+        all_preloaded = all(d in preloaded_bytes for d in ordered_digests)
+        refresh_backlinks(
+            conn,
+            parsed=parsed,
+            sources=sources,
+            replaced=(),
+            bodies=preloaded_bodies if all_preloaded else None,
+            input_guard=None,
+            capture_sections=capture_sections if all_preloaded else None,
+            capture_observed_at=capture_observed_at if all_preloaded else None,
+            attached_live_claims=attached_live_claims,
+        )
     rebuild_evidence_counts(conn)
+    _sample_sqlite_memory()
+    conn.commit()
+    guard.end_sqlite_write_transaction(
+        _sqlite_memory_usage_bytes(conn, include_journal=False),
+        keep_temp_headroom=not scope.query_only,
+    )
     return frozenset(unindexed_withheld)
+
+
+def _probe_direct_ledger_live_dependents(
+    instance: PlaybillInstance,
+    verified: AcceptedProjectionCoordinate,
+    *,
+    history: Any,
+    target_path: str,
+    target_claim: Any,
+    loaded_sources: Mapping[str, bytes],
+    guard: DirectLedgerBudgetGuard,
+    label: str,
+) -> bool:
+    """Bounded O(1) probe whether any live Claim directly depends on ``target_claim``.
+
+    Streams candidate Claim blobs in small transient batches without materializing
+    dependent Claims, Subjects, Attestations, or Captures into the scoped SQLite
+    handle. Short-circuits conservatively to ``True`` on prior-digest truncation or
+    bounded reverse-link cap, matching MVCC ``has_live_dependents``.
+    """
+    from cruxible_core.service.discovery import blast_radius as blast_radius_mod
+
+    scan_limit = max(1, int(blast_radius_mod._HAS_DEPENDENTS_SCAN_LIMIT))
+    target_identity = target_claim.identity.qualified
+    current_digest = claim_artifact_digest(target_claim).tagged
+    candidates = blast_radius_mod.claim_candidate_digests(
+        target_identity,
+        artifact_digest=current_digest,
+        predecessor_digest=target_claim.lifecycle.predecessor_digest,
+        revision=history.revision_of(target_path, current_digest),
+        prior_digests=lambda ident: blast_radius_mod.prior_digests_from_history(history, ident),
+    )
+    if candidates.truncated:
+        return True
+    pin_paths, pin_truncated = history.linked_paths_bounded(
+        target_keys=(target_identity,),
+        link_kinds=("claim_pin",),
+        limit=scan_limit,
+    )
+    if pin_truncated:
+        return True
+    dig_paths, dig_truncated = history.linked_paths_bounded(
+        target_keys=candidates.digests,
+        link_kinds=("claim_input_digest",),
+        limit=scan_limit,
+    )
+    if dig_truncated:
+        return True
+    candidate_paths = tuple(
+        p for p in dict.fromkeys((*pin_paths, *dig_paths)) if p and p != target_path
+    )
+    if not candidate_paths:
+        return False
+    if len(candidate_paths) > scan_limit:
+        return True
+    candidate_digest_set = frozenset(candidates.digests)
+    unloaded: list[str] = []
+    for path in candidate_paths:
+        raw = loaded_sources.get(path)
+        if raw is None:
+            unloaded.append(path)
+            continue
+        parsed_dep = parse_claim(raw, path=path)
+        if blast_radius_mod.claim_has_live_dependency_on(
+            parsed_dep,
+            target_identity=target_identity,
+            candidate_digests=candidate_digest_set,
+        ):
+            return True
+    ledger = instance._ledger
+    batch_size = 16
+    for start in range(0, len(unloaded), batch_size):
+        batch = tuple(unloaded[start : start + batch_size])
+        entries = ledger.list_tree_with_sizes(verified.git_oid, paths=batch)
+        if not entries:
+            continue
+        batch_bytes = sum(max(0, int(e.size or 0)) for e in entries)
+        guard.check_transient_bytes(
+            batch_bytes * _TREE_MEMORY_AMPLIFICATION,
+            detail=f"{label} bounded dependent hint probe",
+        )
+        blobs = instance.blobs_at(verified.git_oid, tuple(e.path for e in entries))
+        for path, raw in blobs.items():
+            parsed_dep = parse_claim(raw, path=path)
+            if blast_radius_mod.claim_has_live_dependency_on(
+                parsed_dep,
+                target_identity=target_identity,
+                candidate_digests=candidate_digest_set,
+            ):
+                return True
+    return False
 
 
 def _build_scoped_in_memory_handle(
@@ -1385,6 +1779,7 @@ def _build_scoped_in_memory_handle(
 
     sources: dict[str, bytes] = {}
     checked_missing: set[str] = set()
+    dependents_hint: dict[str, bool] = {}
 
     notice: str | None = None
     notice_emitted = False
@@ -1480,13 +1875,18 @@ def _build_scoped_in_memory_handle(
             )
 
             # Coordinate-bounded indexed lookup: never scan all claims/ or attestations/.
-            vocab_prefixes = tuple(
-                p for p in scope.tree_prefixes if p not in _BULK_INDEXED_PREFIXES
-            )
+            # When ``scope.lazy_vocabulary`` is set, also skip full vocabulary directory
+            # scans and fetch only exact ClaimTypes/SubjectKinds/CaptureContracts by ID.
             initial_entries: dict[str, Any] = {}
-            if vocab_prefixes:
-                for entry in ledger.list_tree_with_sizes(verified.git_oid, paths=vocab_prefixes):
-                    initial_entries[entry.path] = entry
+            if not scope.lazy_vocabulary:
+                vocab_prefixes = tuple(
+                    p for p in scope.tree_prefixes if p not in _BULK_INDEXED_PREFIXES
+                )
+                if vocab_prefixes:
+                    for entry in ledger.list_tree_with_sizes(
+                        verified.git_oid, paths=vocab_prefixes
+                    ):
+                        initial_entries[entry.path] = entry
 
             def _stage_paths(paths: Sequence[str]) -> None:
                 pending = tuple(
@@ -1774,63 +2174,87 @@ def _build_scoped_in_memory_handle(
             _emit_fallback_notice(scanned_bytes=initial_bytes, claim_entries=initial_claims)
             _read_entries(staged_list)
 
-            # Follow-up 1: For targeted Claim reads, fetch slot contenders on the same
-            # Subject(s), direct pin/backing dependents (including bounded prior-revision
-            # digests shared with blast_radius), and upstream pinned Claims.
+            # Follow-up 1: For targeted Claim reads that display slot contenders or
+            # upstream provenance, fetch slot contenders on the same Subject(s) and
+            # upstream pinned Claims. Dependent discovery is NEVER materialized into
+            # the scoped SQLite handle; summary cards run a bounded streaming hint probe.
             if target_claim_entries and scope.include_claim_neighbors:
-                from cruxible_core.service.discovery.blast_radius import (
-                    claim_candidate_digests,
-                    prior_digests_from_history,
-                )
-
                 claim_subjects: set[str] = set()
-                claim_identities: set[str] = set()
-                claim_digests: set[str] = set()
+                target_slots: set[tuple[str, str]] = set()
                 upstream_claim_paths: set[str] = set()
                 for entry in target_claim_entries:
                     raw = sources.get(entry.path)
                     if raw is None:
                         continue
                     parsed_c = parse_claim(raw, path=entry.path)
-                    claim_subjects.add(parsed_c.statement.subject.artifact_path)
-                    claim_identities.add(parsed_c.identity.qualified)
-                    current_digest = claim_artifact_digest(parsed_c).tagged
-                    candidates = claim_candidate_digests(
-                        parsed_c.identity.qualified,
-                        artifact_digest=current_digest,
-                        predecessor_digest=parsed_c.lifecycle.predecessor_digest,
-                        revision=history.revision_of(entry.path, current_digest),
-                        prior_digests=lambda ident: prior_digests_from_history(history, ident),
-                    )
-                    claim_digests.update(candidates.digests)
+                    subj_p = parsed_c.statement.subject.artifact_path
+                    claim_subjects.add(subj_p)
+                    target_slots.add((subj_p, parsed_c.statement.predicate))
                     for pin in parsed_c.pins:
                         if pin.target.kind == "Claim" and _CLAIM_FULL_RE.fullmatch(pin.target.name):
                             upstream_claim_paths.add(claim_path(pin.target.name))
-                extra_claim_paths: set[str] = set(upstream_claim_paths)
+                if upstream_claim_paths:
+                    _fetch_extra_paths(
+                        upstream_claim_paths, detail=f"{scope.label} upstream pinned claims"
+                    )
                 if claim_subjects:
-                    extra_claim_paths.update(
-                        history.linked_paths(
+                    cand_paths = sorted(
+                        p
+                        for p in history.linked_paths(
                             target_keys=claim_subjects,
                             link_kinds=("claim_subject",),
                         )
+                        if p.startswith("claims/") and p not in sources
                     )
-                if claim_identities:
-                    extra_claim_paths.update(
-                        history.linked_paths(
-                            target_keys=claim_identities,
-                            link_kinds=("claim_pin",),
+                    if cand_paths:
+                        cand_entries = [
+                            e
+                            for e in ledger.list_tree_with_sizes(
+                                verified.git_oid, paths=tuple(cand_paths)
+                            )
+                            if e.path not in sources
+                        ]
+                        for start in range(0, len(cand_entries), _DIRECT_LEDGER_BLOB_BATCH):
+                            batch = cand_entries[start : start + _DIRECT_LEDGER_BLOB_BATCH]
+                            batch_bytes = sum(max(0, e.size or 0) for e in batch)
+                            guard.check_transient_bytes(
+                                batch_bytes * _TREE_MEMORY_AMPLIFICATION,
+                                detail=f"{scope.label} slot contender scan",
+                            )
+                            blobs = ledger.read_blobs(tuple(e.oid for e in batch))
+                            for e in batch:
+                                c_raw = blobs.get(e.oid)
+                                if c_raw is None:
+                                    continue
+                                cand = parse_claim(c_raw, path=e.path)
+                                if (
+                                    cand.statement.subject.artifact_path,
+                                    cand.statement.predicate,
+                                ) in target_slots:
+                                    guard.charge_tree_bytes(
+                                        len(c_raw),
+                                        claim_count=1,
+                                        detail=f"{scope.label} slot contender",
+                                    )
+                                    sources[e.path] = c_raw
+            if target_claim_entries and scope.include_dependents_hint:
+                for entry in target_claim_entries:
+                    raw = sources.get(entry.path)
+                    if raw is None:
+                        continue
+                    parsed_c = parse_claim(raw, path=entry.path)
+                    dependents_hint[parsed_c.identity.qualified] = (
+                        _probe_direct_ledger_live_dependents(
+                            instance,
+                            verified,
+                            history=history,
+                            target_path=entry.path,
+                            target_claim=parsed_c,
+                            loaded_sources=sources,
+                            guard=guard,
+                            label=scope.label,
                         )
                     )
-                if claim_digests:
-                    extra_claim_paths.update(
-                        history.linked_paths(
-                            target_keys=claim_digests,
-                            link_kinds=("claim_input_digest",),
-                        )
-                    )
-                _fetch_extra_paths(
-                    extra_claim_paths, detail=f"{scope.label} claim contenders and dependents"
-                )
 
             # Follow-up 2: For exact Subject point reads, discover pair-Subject kinds from
             # loaded vocabulary and pull only pair Subjects linked to this Subject.
@@ -1941,6 +2365,104 @@ def _build_scoped_in_memory_handle(
                         linked_paths,
                         detail=f"{scope.label} claim attestations and evidence attachments",
                     )
+
+            # Follow-up 4b: When ``scope.lazy_vocabulary`` is enabled, fetch ONLY the
+            # exact ClaimTypes (plus short-name collision probes), SubjectKinds, and
+            # CaptureContracts referenced by loaded Claims, Subjects, Attachments, and
+            # cited Captures — zero full-directory enumeration of vocabulary prefixes.
+            if scope.lazy_vocabulary:
+                from cruxible_client.contracts.accepted_attestations import (
+                    parse_accepted_attestation,
+                )
+                from cruxible_client.contracts.captures import capture_contract_path
+                from cruxible_client.contracts.claim_evidence_attachments import (
+                    parse_claim_evidence,
+                )
+                from cruxible_client.contracts.claim_types import ClaimTypeFormatError
+                from cruxible_core.storage.capture_envelope_index import CaptureEnvelopeIndex
+
+                exact_vocab_paths: set[str] = set()
+                cited_for_contracts: list[str] = []
+                for path, raw in list(sources.items()):
+                    if path.startswith("claims/"):
+                        parsed_c = parse_claim(raw, path=path)
+                        pred = parsed_c.statement.predicate
+                        exact_vocab_paths.add(claim_type_path(pred))
+                        subj_path = parsed_c.statement.subject.artifact_path
+                        if subj_path.startswith("subjects/"):
+                            subj_kind = subj_path[len("subjects/") :].split("/", 1)[0]
+                            exact_vocab_paths.add(subject_kind_path(subj_kind))
+                            prefix = f"{subj_kind}."
+                            if pred.startswith(prefix):
+                                short_pred = pred[len(prefix) :]
+                                try:
+                                    exact_vocab_paths.add(claim_type_path(short_pred))
+                                except (ClaimTypeFormatError, ValueError):
+                                    pass
+                        for pin in parsed_c.pins:
+                            if pin.target.kind == "ClaimType":
+                                exact_vocab_paths.add(claim_type_path(pin.target.name))
+                            elif pin.target.kind == "CaptureContract":
+                                exact_vocab_paths.add(capture_contract_path(pin.target.name))
+                            elif pin.target.kind == "SubjectKind":
+                                exact_vocab_paths.add(subject_kind_path(pin.target.name))
+                        for ref in claim_citation_references(parsed_c):
+                            cited_for_contracts.append(ref.capture_digest)
+                    elif path.startswith("subjects/"):
+                        subj_kind = path[len("subjects/") :].split("/", 1)[0]
+                        exact_vocab_paths.add(subject_kind_path(subj_kind))
+                        if scope.slot_field_hint:
+                            for candidate_pred in (
+                                scope.slot_field_hint,
+                                f"{subj_kind}.{scope.slot_field_hint}",
+                            ):
+                                try:
+                                    exact_vocab_paths.add(claim_type_path(candidate_pred))
+                                except (ClaimTypeFormatError, ValueError):
+                                    pass
+                    elif path.startswith("claim-evidence/"):
+                        att_ev = parse_claim_evidence(raw, path=path)
+                        for pin in att_ev.pins:
+                            if pin.target.kind == "CaptureContract":
+                                exact_vocab_paths.add(capture_contract_path(pin.target.name))
+                        if att_ev.lifecycle.state == "live":
+                            for citation in att_ev.backing.citations:
+                                cited_for_contracts.append(citation.capture_digest)
+                    elif path.startswith("attestations/"):
+                        att_rec = parse_accepted_attestation(raw, path=path)
+                        cited_for_contracts.extend(att_rec.statement.cited_capture_digests)
+                if cited_for_contracts:
+                    contract_digests = sorted(
+                        set(
+                            CaptureEnvelopeIndex(instance._disk_body_store())
+                            .contracts_of(cited_for_contracts)
+                            .values()
+                        )
+                    )
+                    for c_digest in contract_digests:
+                        loc = history.artifact(c_digest)
+                        if loc is not None and loc.path.startswith("capture-contracts/"):
+                            exact_vocab_paths.add(loc.path)
+                if exact_vocab_paths:
+                    loaded_vocab = _fetch_extra_paths(
+                        exact_vocab_paths,
+                        detail=f"{scope.label} referenced vocabulary",
+                    )
+                    extra_ct_contracts: set[str] = set()
+                    for v_path, v_raw in loaded_vocab.items():
+                        if v_path.startswith("claim-types/"):
+                            try:
+                                parsed_ct = parse_claim_type(v_raw, path=v_path)
+                            except Exception:
+                                continue
+                            for pin in parsed_ct.pins:
+                                if pin.target.kind == "CaptureContract":
+                                    extra_ct_contracts.add(capture_contract_path(pin.target.name))
+                    if extra_ct_contracts:
+                        _fetch_extra_paths(
+                            extra_ct_contracts,
+                            detail=f"{scope.label} claim-type capture contracts",
+                        )
 
             # Follow-up 5: For Subject summaries displaying Notes, load bounded latest
             # observations for those displayed `(source_id, section)` pairs so
@@ -2098,11 +2620,9 @@ def _build_scoped_in_memory_handle(
                 return history.revision_of(path, artifact_digest)
 
             def _record_sqlite_with_temp(observed_bytes: int) -> None:
-                observed = max(0, int(observed_bytes))
-                guard.record_sqlite_memory(
-                    observed,
-                    transient_journal_bytes=observed * (_SQLITE_TEMP_AND_JOURNAL_MULTIPLIER - 1),
-                )
+                guard.record_sqlite_memory(observed_bytes)
+
+            guard.begin_sqlite_write_transaction()
 
             parsed = parse_static_owners(
                 sources,
@@ -2158,6 +2678,16 @@ def _build_scoped_in_memory_handle(
                 "VALUES (1, ?, ?)",
                 (len(sources), sum(len(raw) for raw in sources.values())),
             )
+            # Sample write-phase SQLite memory (including rollback journal headroom)
+            # strictly BEFORE COMMIT, and release it only AFTER static COMMIT completes.
+            pre_static_commit = _sqlite_memory_usage_bytes(conn, include_journal=False)
+            guard.record_sqlite_memory(pre_static_commit)
+            conn.commit()
+            post_static_commit = _sqlite_memory_usage_bytes(conn, include_journal=False)
+            guard.end_sqlite_write_transaction(
+                post_static_commit,
+                keep_temp_headroom=(not scope.include_citations and not scope.query_only),
+            )
         except BaseException:
             conn.close()
             raise
@@ -2192,6 +2722,8 @@ def _build_scoped_in_memory_handle(
     handle._direct_ledger = True
     setattr(handle, "_partial_subjects", partial_subjects)
     setattr(handle, "_direct_ledger_sources", sources)
+    if dependents_hint:
+        setattr(handle, "_direct_ledger_dependents_hint", dependents_hint)
     # Prevent nested ``with instance.bind_accepted_projection(coordinate):`` blocks
     # from closing the shared in-memory handle while the outer scope is active.
     handle._release = lambda _h: True
@@ -2208,18 +2740,14 @@ def _build_scoped_in_memory_handle(
                 scope=scope,
                 guard=guard,
                 access=access,
+                on_memory_check=_record_sqlite_with_temp,
             )
         setattr(handle, "_direct_ledger_unindexed_withheld", unindexed_withheld)
-        conn.commit()
-        resident_sqlite = _sqlite_memory_usage_bytes(conn, include_journal=False)
-        guard.record_sqlite_memory(
-            resident_sqlite,
-            transient_journal_bytes=(
-                0
-                if scope.query_only
-                else resident_sqlite * (_SQLITE_TEMP_AND_JOURNAL_MULTIPLIER - 1)
-            ),
-        )
+        if not scope.query_only and not guard._sqlite_write_tx_active:
+            guard.end_sqlite_write_transaction(
+                _sqlite_memory_usage_bytes(conn, include_journal=False),
+                keep_temp_headroom=True,
+            )
         if scope.query_only:
             conn.execute("PRAGMA query_only = ON")
     except BaseException:

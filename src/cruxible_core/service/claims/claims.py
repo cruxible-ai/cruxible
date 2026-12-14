@@ -668,7 +668,34 @@ def _claim_admission_accounts(
             superseded_contracts[digest] = superseded
         return superseded
 
-    for citation in claim_citation_references(claim):
+    from cruxible_core.runtime.direct_ledger import active_direct_ledger_handle
+    from cruxible_core.service.evidence.body_access import (
+        active_body_access,
+        unindexed_withheld_digests,
+    )
+
+    citations = claim_citation_references(claim)
+    suppressed_unindexed: set[str] = set()
+    if coordinate is not None:
+        active_dl = active_direct_ledger_handle(instance, coordinate)
+        if active_dl is not None:
+            suppressed_unindexed.update(getattr(active_dl, "_direct_ledger_unindexed_withheld", ()))
+        caller_access = active_body_access()
+        if caller_access is not None and not caller_access.can_read_restricted and citations:
+            suppressed_unindexed.update(
+                unindexed_withheld_digests(
+                    instance,
+                    coordinate,
+                    (citation.capture_digest for citation in citations),
+                    access=caller_access,
+                    projection=active_dl,
+                )
+            )
+    for citation in citations:
+        if citation.capture_digest in suppressed_unindexed:
+            if envelopes is not None:
+                envelopes[citation.capture_digest] = None
+            continue
         if envelopes is not None and citation.capture_digest in envelopes:
             cached_envelope = envelopes[citation.capture_digest]
             if cached_envelope is None:
@@ -1038,20 +1065,27 @@ def service_explain_playbill_claim(
         run_with_direct_ledger_fallback,
         scope_for_claim_reads,
     )
+    from cruxible_core.service.evidence.body_access import (
+        NO_RESTRICTED_ACCESS,
+        scoped_body_access,
+    )
 
     bare_hint = identity.removeprefix("Claim:")
-    result, _notices = run_with_direct_ledger_fallback(
-        instance,
-        coordinate,
-        scope_factory=lambda: scope_for_claim_reads(claim_ids=(bare_hint,)),
-        operation=lambda: _execute_explain_playbill_claim(
+    effective_access = access or NO_RESTRICTED_ACCESS
+    with scoped_body_access(effective_access):
+        result, _notices = run_with_direct_ledger_fallback(
             instance,
-            identity=identity,
-            coordinate=coordinate,
-            evaluated_at=evaluated_at,
-            access=access,
-        ),
-    )
+            coordinate,
+            scope_factory=lambda: scope_for_claim_reads(claim_ids=(bare_hint,)),
+            operation=lambda: _execute_explain_playbill_claim(
+                instance,
+                identity=identity,
+                coordinate=coordinate,
+                evaluated_at=evaluated_at,
+                access=effective_access,
+            ),
+            access=effective_access,
+        )
     return result
 
 
@@ -1121,9 +1155,11 @@ def _execute_explain_playbill_claim(
         )
         for digest in effective_claim.backing.capture_digests
     }
-    if withheld:
-        # C14: a withheld Capture's kind and logical source come from the
-        # accepted citation index; its envelope is never read for this reader.
+    indexed: dict[str, tuple[str, object, str]] = {}
+    if effective_claim.backing.capture_digests:
+        # C14 & CAS tolerance: load indexed Capture source metadata once from the
+        # accepted citation index so withheld Captures never open their envelope and
+        # unavailable cited Captures preserve safe freshness context when indexed.
         with instance.bind_accepted_projection(coordinate) as projection:
             indexed = {
                 str(row[0]): (str(row[1]), row[2], str(row[3]))
@@ -1132,18 +1168,43 @@ def _execute_explain_playbill_claim(
                     "SELECT p.capture_digest,s.kind,s.source_identity,p.producer_identity "
                     "FROM captures p JOIN source_references s USING(source_ref_key) "
                     "WHERE p.capture_digest IN ({})",
-                    sorted(withheld),
+                    sorted(effective_claim.backing.capture_digests),
                 )
             }
+    from cruxible_core.service.evidence.body_access import fallback_capture_source_label
+
+    def _fallback_logical_source(digest: str, contract_digest: str | None) -> str | None:
+        contract = (
+            contracts.get(contract_digest)
+            or _superseded_contract(instance, coordinate, contract_digest)
+            if contract_digest is not None
+            else None
+        )
+        vc = next(
+            (c for c in law.verdict_captures if c.capture_digest == digest),
+            None,
+        )
+        return fallback_capture_source_label(
+            None if contract is None else contract.contract,
+            producer_qualified=None if vc is None else vc.producer.qualified,
+        )
+
+    if withheld:
         for digest, item in withheld.items():
-            row = indexed.get(digest)
-            if row is None or item.kind_identity is None:
+            if item.kind_identity is None:
                 continue
-            kind, source_identity, producer = row
+            row = indexed.get(digest)
+            if row is not None:
+                kind, source_identity, producer = row
+                logical_src: str | None = str(source_identity) if kind == "external" else producer
+            else:
+                logical_src = _fallback_logical_source(digest, item.contract_digest)
+            if logical_src is None:
+                continue
             capture_context[digest] = (
                 citations_of[digest],
                 item.kind_identity,
-                str(source_identity) if kind == "external" else producer,
+                logical_src,
             )
     for digest in effective_claim.backing.capture_digests:
         if digest in withheld:
@@ -1155,6 +1216,20 @@ def _execute_explain_playbill_claim(
                 access=BodyAccessContext(principal_id="playbill-service", can_read_body=True),
             )
         except CasError:
+            info = resolver.capture(digest)
+            if info.kind_identity is not None:
+                row = indexed.get(digest)
+                if row is not None:
+                    kind, source_identity, producer = row
+                    logical_src = str(source_identity) if kind == "external" else producer
+                else:
+                    logical_src = _fallback_logical_source(digest, info.contract_digest)
+                if logical_src is not None:
+                    capture_context[digest] = (
+                        citations_of[digest],
+                        info.kind_identity,
+                        logical_src,
+                    )
             continue
         spans = tuple(
             span
@@ -1218,9 +1293,13 @@ def _execute_explain_playbill_claim(
     for expiration in verdict.verdict.freshness_expirations:
         context = capture_context.get(expiration.capture_digest)
         if context is None:
-            raise ProposalIntegrityError(
-                "cruxible.claim.evidence_freshness_invalid: expiration has no Claim citation"
-            )
+            if expiration.capture_digest not in citations_of:
+                raise ProposalIntegrityError(
+                    "cruxible.claim.evidence_freshness_invalid: expiration has no Claim citation"
+                )
+            # Cited Capture whose CAS envelope and indexed source row are both unavailable:
+            # omit the freshness line cleanly rather than misclassifying it as uncited.
+            continue
         citation_ids, contract_identity, logical_source = context
         freshness.append(
             ClaimEvidenceFreshnessLineV1(

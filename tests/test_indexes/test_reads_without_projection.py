@@ -1165,6 +1165,8 @@ def test_default_production_routing_18_cold_t19_lookups_two_sizes_zero_builds_o1
     Mechanical enforcement anchor for ``dev.law/bounded-historical-projection-builds`` and
     ``dev.roadmap_item/reads-without-projection`` on unmodified ``PlaybillInstance`` defaults.
     """
+    from datetime import UTC, datetime
+
     from cruxible_client.contracts.accepted_attestations import (
         attestation_path,
         render_accepted_attestation,
@@ -1175,18 +1177,13 @@ def test_default_production_routing_18_cold_t19_lookups_two_sizes_zero_builds_o1
     from tests.test_claims.test_claim_attestation_service import _request
 
     fixed_eval_time = "2026-12-13T00:00:00Z"
+    fixed_eval_dt = datetime(2026, 12, 13, 0, 0, tzinfo=UTC)
     access = BodyAccessContext(principal_id="reader", can_read_body=True)
 
     def _normalize_payload(obj: Any) -> Any:
-        raw = obj.model_dump(mode="json", exclude={"evaluation_time"})
-        if isinstance(raw, dict):
-            proof = raw.get("proof")
-            if isinstance(proof, dict) and "admission_evaluation_time" in proof:
-                raw["proof"] = {k: v for k, v in proof.items() if k != "admission_evaluation_time"}
-            why = raw.get("why")
-            if isinstance(why, dict) and "evaluation_time" in why:
-                raw["why"] = {k: v for k, v in why.items() if k != "evaluation_time"}
-        return raw
+        # Under pinned fixed_eval_time, compare evaluation_time, proof.admission_evaluation_time,
+        # and why.evaluation_time directly with zero stripping.
+        return obj.model_dump(mode="json")
 
     def _run_world(
         subdir: str, *, subject_count: int, extra_generations: int
@@ -1550,6 +1547,7 @@ def test_default_production_routing_18_cold_t19_lookups_two_sizes_zero_builds_o1
                     request=ClaimReadBatchRequest(
                         at=evicted.git_oid,
                         subject_paths=(f"subjects/{KIND}/wi-1.json",),
+                        evaluation_time=fixed_eval_dt,
                     ),
                     access=access,
                 ),
@@ -1561,6 +1559,7 @@ def test_default_production_routing_18_cold_t19_lookups_two_sizes_zero_builds_o1
                     request=ClaimReadBatchRequest(
                         at=evicted.git_oid,
                         claim_ids=(f"Claim:{claim_id_1}", claim_id_2[:16]),
+                        evaluation_time=fixed_eval_dt,
                     ),
                     access=access,
                 ),
@@ -1572,6 +1571,7 @@ def test_default_production_routing_18_cold_t19_lookups_two_sizes_zero_builds_o1
                     request=ClaimValuesRequest(
                         at=client_at,
                         subject_paths=(f"subjects/{KIND}/wi-1.json",),
+                        evaluation_time=fixed_eval_dt,
                     ),
                 ),
             ),
@@ -1611,6 +1611,7 @@ def test_default_production_routing_18_cold_t19_lookups_two_sizes_zero_builds_o1
         assert ctrl_after.direct_ledger_reads - ctrl_before.direct_ledger_reads == 0
 
         from cruxible_core.ledger.git import GitLedger
+        from cruxible_core.storage import capture_metadata as cm_mod
         from cruxible_core.storage.cas import ContentAddressedBodyStore
 
         counters: dict[str, int] = {
@@ -1682,6 +1683,7 @@ def test_default_production_routing_18_cold_t19_lookups_two_sizes_zero_builds_o1
                 instance.query_vocabulary_memo.clear()
                 instance.parsed_claim_memo.clear()
                 instance.admission_artifact_memo.clear()
+                cm_mod._ENVELOPES.clear()
                 for k in counters:
                     counters[k] = 0
                 direct_outputs[name] = fn()
