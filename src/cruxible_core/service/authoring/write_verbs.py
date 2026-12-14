@@ -337,6 +337,8 @@ class WriteCaller:
     actor: AuthenticatedActor
     may_activate: bool
     may_approve: bool
+    may_activate_provider_code: bool = True
+    operator: Any = None
 
 
 def _refuse(
@@ -1426,6 +1428,8 @@ class _Plan:
     authoring_origins: dict[
         str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]
     ] = field(default_factory=dict)
+    #: True when this write stages executable Provider code (requires ADMIN activation).
+    has_provider_code: bool = False
 
 
 class _Planner:
@@ -3478,6 +3482,10 @@ class _Planner:
                         field_path="$.definitions",
                         repair="Re-read the definition and rebuild against the new head",
                     )
+        from cruxible_client.contracts.authoring.models import ProviderCodeAuthoringPayload
+
+        if any(isinstance(member, ProviderCodeAuthoringPayload) for member in lowered_set.members):
+            self.plan.has_provider_code = True
         self.plan.definition_members.extend(lowered_set.members)
         self._collect_definition_authoring_origins(lowered_set.members)
 
@@ -3562,6 +3570,10 @@ class _Planner:
         from cruxible_client.contracts.authoring.models import (
             ClaimTypeAuthoringPayload,
             ClaimTypeSuccessionMember,
+            LineAuthoringPayload,
+            ProcedureAuthoringPayload,
+            ProcedureMandateAuthoringPayload,
+            ProviderCodeAuthoringPayload,
             SubjectKindAuthoringPayload,
         )
         from cruxible_client.contracts.claim_type_inputs import (
@@ -3572,6 +3584,9 @@ class _Planner:
             validate_subject_kind_authoring_origins,
         )
         from cruxible_client.contracts.claim_types import claim_type_path, parse_claim_type
+        from cruxible_client.contracts.procedure_mandates import procedure_mandate_path
+        from cruxible_client.contracts.procedures.artifacts import procedure_path
+        from cruxible_client.contracts.procedures.line_specs import line_spec_path
         from cruxible_client.contracts.subject_kinds import (
             SubjectKindKeys,
             SubjectKindMinted,
@@ -3581,6 +3596,27 @@ class _Planner:
         submitted = self.request.authoring_origins
         collected: dict[str, dict[str, ValueOrigin]] = {}
         valid_paths: set[str] = set()
+        valid_origin_values: frozenset[str] = frozenset(
+            {"explicit", "defaulted", "inferred", "inherited"}
+        )
+
+        def _accept_generic_origins(target_path: str) -> None:
+            valid_paths.add(target_path)
+            if target_path not in submitted:
+                return
+            raw_map = submitted[target_path]
+            checked: dict[str, ValueOrigin] = {}
+            for field_name, origin in raw_map.items():
+                if origin not in valid_origin_values:
+                    raise _refuse(
+                        "cruxible.authoring.invalid_authoring_origins",
+                        f"Invalid authoring origin {origin!r} for {target_path}:{field_name}",
+                        field_path=f"$.authoring_origins[{target_path!r}][{field_name!r}]",
+                        repair=("Use one of 'explicit', 'defaulted', 'inferred', or 'inherited'."),
+                    )
+                checked[field_name] = origin
+            if checked:
+                collected[target_path] = checked
 
         for member in lowered_members:
             if isinstance(member, (ClaimTypeAuthoringPayload, ClaimTypeSuccessionMember)):
@@ -3663,6 +3699,16 @@ class _Planner:
                         ) from exc
                 else:
                     collected[sk_path] = infer_subject_kind_baseline_attribution(prev_sk, after_sk)
+            elif isinstance(member, ProcedureAuthoringPayload):
+                name_and_field = _procedure_member_name_and_field(member)
+                if name_and_field is not None:
+                    _accept_generic_origins(procedure_path(name_and_field[0]))
+            elif isinstance(member, LineAuthoringPayload):
+                _accept_generic_origins(line_spec_path(member.name))
+            elif isinstance(member, ProcedureMandateAuthoringPayload):
+                _accept_generic_origins(procedure_mandate_path(member.name))
+            elif isinstance(member, ProviderCodeAuthoringPayload):
+                _accept_generic_origins(f"providers/{member.provider_name}/__staged__.json")
 
         for extra_path in submitted:
             if extra_path not in valid_paths:
@@ -3670,12 +3716,11 @@ class _Planner:
                     "cruxible.authoring.invalid_authoring_origins",
                     (
                         f"authoring_origins path {extra_path!r} does not match any "
-                        "ClaimType or SubjectKind definition in this write"
+                        "supported definition in this write"
                     ),
                     field_path="$.authoring_origins",
                     repair=(
-                        "Only supply authoring_origins for ClaimType or SubjectKind "
-                        "definitions included in this write."
+                        "Only supply authoring_origins for definitions included in this write."
                     ),
                 )
         self.plan.authoring_origins.update(collected)
@@ -8597,12 +8642,16 @@ def _approval(
     caller: WriteCaller,
     surface: ReadSurface,
     proposal_id: str,
+    requires_admin: bool = False,
 ) -> ApprovalNeeded:
     # A write kept with accept="never" is kept for review: someone else
     # approves it (which activates it), as an independent approval would.
     reviewed = reason in {"independent_approval_required", "accept_never"}
     approvers = (
         _eligible_approvers(instance, head, creator=caller.actor.actor_id) if reviewed else ()
+    )
+    can_activate = caller.may_activate and (
+        caller.may_activate_provider_code if requires_admin else True
     )
     return ApprovalNeeded(
         reason=reason,
@@ -8623,7 +8672,7 @@ def _approval(
         ),
         activate=_for_caller(
             _render_proposal_call(surface, "activate", proposal_id),
-            permitted=caller.may_activate,
+            permitted=can_activate,
         ),
     )
 
@@ -8655,13 +8704,19 @@ def _for_caller(call: str, *, permitted: bool) -> str:
 
 
 def _approval_reason(
-    *, requires_approval: bool, caller: WriteCaller, accept: str
+    *,
+    requires_approval: bool,
+    caller: WriteCaller,
+    accept: str,
+    requires_admin: bool = False,
 ) -> ApprovalReason | None:
     if requires_approval:
         return "independent_approval_required"
     if accept == "never":
         return "accept_never"
     if not caller.may_activate:
+        return "activation_not_permitted"
+    if requires_admin and not caller.may_activate_provider_code:
         return "activation_not_permitted"
     return None
 
@@ -9173,6 +9228,7 @@ def _service_write(
         requires_approval=status.state == "awaiting_external_approval",
         caller=caller,
         accept=request.accept,
+        requires_admin=plan.has_provider_code,
     )
     if reason is None and status.state == "ready_to_activate":
         from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
@@ -9252,6 +9308,8 @@ def _service_write(
                         proposal_id=proposal_id,
                         activated_by=caller.actor.actor_id,
                         handoff=handoff,
+                        may_activate_provider_code=caller.may_activate_provider_code,
+                        operator=caller.operator,
                         workspace_observation=request.workspace_observation,
                         _same_request_observation_receipt=obs_token,
                         _same_request_id=request_id,
@@ -9262,6 +9320,8 @@ def _service_write(
                         proposal_id=proposal_id,
                         activated_by=caller.actor.actor_id,
                         handoff=handoff,
+                        may_activate_provider_code=caller.may_activate_provider_code,
+                        operator=caller.operator,
                     )
         except (SettlementIntegrityError, ProposalStale) as exc:
             if plan.repin_planners and isinstance(exc, ProposalStale) and exc.reason is not None:
@@ -9352,6 +9412,7 @@ def _service_write(
                     caller=caller,
                     surface=request.surface,
                     proposal_id=receipt.proposal_id,
+                    requires_admin=plan.has_provider_code,
                 )
                 recompiled_written, recompiled_blobs = _proposal_candidate_lookup(
                     instance, receipt.proposal_id, plan
@@ -9451,6 +9512,7 @@ def _service_write(
         caller=caller,
         surface=request.surface,
         proposal_id=proposal_id,
+        requires_admin=plan.has_provider_code,
     )
     candidate = (
         None
@@ -9558,9 +9620,24 @@ def _persist_authoring_origins(
     evidence = instance.proposal_evidence()
     candidate = evidence.read_candidate(candidate_digest)
     member_paths = {member.path for member in candidate.members}
-    filtered = {
-        path: dict(fields) for path, fields in origins.items() if path in member_paths and fields
-    }
+    filtered: dict[str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]] = {}
+    for path, fields in origins.items():
+        if not fields:
+            continue
+        resolved_path = path
+        if (
+            path.startswith("providers/")
+            and path.endswith("/__staged__.json")
+            and path not in member_paths
+        ):
+            prefix = path.removesuffix("__staged__.json")
+            matches = sorted(
+                mp for mp in member_paths if mp.startswith(prefix) and mp.endswith(".json")
+            )
+            if len(matches) == 1:
+                resolved_path = matches[0]
+        if resolved_path in member_paths:
+            filtered[resolved_path] = dict(fields)
 
     if evidence.has_authoring_origins(proposal_id):
         existing = evidence.read_authoring_origins(proposal_id, candidate_digest)
@@ -10423,7 +10500,10 @@ def _dry_run(
     )
     requires_approval = _requires_approval(computed)
     reason = _approval_reason(
-        requires_approval=requires_approval, caller=caller, accept=request.accept
+        requires_approval=requires_approval,
+        caller=caller,
+        accept=request.accept,
+        requires_admin=plan.has_provider_code,
     )
     blast_radius = _write_blast_radius(
         instance,

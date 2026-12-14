@@ -37,11 +37,23 @@ if TYPE_CHECKING:
         FileBundleCheckReport,
         FileBundleProposalResult,
     )
+    from cruxible_client.authoring.pipeline import Pipeline
+    from cruxible_client.authoring.pipeline_staging import (
+        Emit,
+        LineGrantDelta,
+        LineGrantPreview,
+        OverlappingMandateInfo,
+        Read,
+    )
     from cruxible_client.authoring.resolved_output import (
         PolicyAuthorityDelta,
         ResolvedAuthoringDefinition,
         ResolvedAuthoringMap,
         ResolvedClaimType,
+        ResolvedLine,
+        ResolvedProcedure,
+        ResolvedProcedureMandate,
+        ResolvedProvider,
         ResolvedReviewedProposal,
         ResolvedSubjectKind,
     )
@@ -60,6 +72,7 @@ if TYPE_CHECKING:
     from cruxible_client.authoring.selectors import StaleFileSelectionError
     from cruxible_client.authoring.tx import Tx, TxReceipt, TxRefusalError, TxStatus
     from cruxible_client.contracts.gate_outcome import GateOutcome
+    from cruxible_client.contracts.proposal_summary import ReviewedProviderCodeDiff
     from cruxible_client.contracts.write import SnapshotEvidence
     from cruxible_client.transport.http import CruxibleClient
 
@@ -92,6 +105,7 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
     "CoverageSummary": ("cruxible_client.authoring.coverage_sdk", "CoverageSummary"),
     "Cruxible": ("cruxible_client.authoring.sdk", "Cruxible"),
     "CruxibleClient": ("cruxible_client.transport.http", "CruxibleClient"),
+    "Emit": ("cruxible_client.authoring.pipeline_staging", "Emit"),
     "Field": ("cruxible_client.authoring.schema", "Field"),
     "FileBundleAlignment": (
         "cruxible_client.authoring.coverage_sdk",
@@ -106,6 +120,8 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
         "FileBundleProposalResult",
     ),
     "GateOutcome": ("cruxible_client.contracts.gate_outcome", "GateOutcome"),
+    "LineGrantDelta": ("cruxible_client.authoring.pipeline_staging", "LineGrantDelta"),
+    "LineGrantPreview": ("cruxible_client.authoring.pipeline_staging", "LineGrantPreview"),
     "LocalClaimAttestationKeyUnavailable": (
         "cruxible_client.authoring.attestations",
         "LocalClaimAttestationKeyUnavailable",
@@ -116,14 +132,31 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "NextDeltaUnavailableError": ("cruxible_client.authoring.sdk", "NextDeltaUnavailableError"),
     "NextPage": ("cruxible_client.authoring.sdk", "NextPage"),
+    "OverlappingMandateInfo": (
+        "cruxible_client.authoring.pipeline_staging",
+        "OverlappingMandateInfo",
+    ),
+    "Pipeline": ("cruxible_client.authoring.pipeline", "Pipeline"),
     "PolicyAuthorityDelta": ("cruxible_client.authoring.resolved_output", "PolicyAuthorityDelta"),
+    "Read": ("cruxible_client.authoring.pipeline_staging", "Read"),
     "Ref": ("cruxible_client.authoring.schema", "Ref"),
+    "ReviewedProviderCodeDiff": (
+        "cruxible_client.contracts.proposal_summary",
+        "ReviewedProviderCodeDiff",
+    ),
     "ResolvedAuthoringDefinition": (
         "cruxible_client.authoring.resolved_output",
         "ResolvedAuthoringDefinition",
     ),
     "ResolvedAuthoringMap": ("cruxible_client.authoring.resolved_output", "ResolvedAuthoringMap"),
     "ResolvedClaimType": ("cruxible_client.authoring.resolved_output", "ResolvedClaimType"),
+    "ResolvedLine": ("cruxible_client.authoring.resolved_output", "ResolvedLine"),
+    "ResolvedProcedure": ("cruxible_client.authoring.resolved_output", "ResolvedProcedure"),
+    "ResolvedProcedureMandate": (
+        "cruxible_client.authoring.resolved_output",
+        "ResolvedProcedureMandate",
+    ),
+    "ResolvedProvider": ("cruxible_client.authoring.resolved_output", "ResolvedProvider"),
     "ResolvedReviewedProposal": (
         "cruxible_client.authoring.resolved_output",
         "ResolvedReviewedProposal",
@@ -165,23 +198,34 @@ __all__ = [
     "CoverageSummary",
     "Cruxible",
     "CruxibleClient",
+    "Emit",
     "Field",
     "FileBundleAlignment",
     "FileBundleCheckReport",
     "FileBundleProposalResult",
     "GateOutcome",
+    "LineGrantDelta",
+    "LineGrantPreview",
     "LocalClaimAttestationKeyUnavailable",
     "LocalEd25519ClaimAttestationSigner",
     "NextDeltaUnavailableError",
     "NextPage",
+    "OverlappingMandateInfo",
+    "Pipeline",
     "PolicyAuthorityDelta",
+    "Read",
     "Ref",
     "ResolvedAuthoringDefinition",
     "ResolvedAuthoringMap",
     "ResolvedClaimType",
+    "ResolvedLine",
+    "ResolvedProcedure",
+    "ResolvedProcedureMandate",
+    "ResolvedProvider",
     "ResolvedReviewedProposal",
     "ResolvedSubjectKind",
     "ReviewedProposalPage",
+    "ReviewedProviderCodeDiff",
     "RunSourceCapture",
     "SchemaDefinitionError",
     "SnapshotEvidence",

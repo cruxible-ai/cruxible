@@ -21,7 +21,7 @@ from cruxible_client.contracts.primitives import canonical_json
 
 AUTHORING_WIRE_CATALOG_VERSION = 1
 AUTHORING_WIRE_CONTRACT_CATALOG_DIGEST = (
-    "sha256:4681cc06256348f5d01c019bee242eb8382e98a2749202c81fce8b50cda96bca"
+    "sha256:4e07cc521ceef23a37157c213aff62d99e64ae05c8106fb1d665e325b0e462ff"
 )
 
 AUTHORING_WIRE_MODEL_NAMES = (
@@ -89,6 +89,7 @@ AUTHORING_WIRE_MODEL_NAMES = (
     "ProjectionCheckRequest",
     "ProjectionCheckResult",
     "ProjectionDependencyIssue",
+    "ProviderCodeAuthoringPayload",
     "QueryDefinitionAuthoringPayload",
     "RepairAlternative",
     "ResolutionContractAuthoringPayload",

@@ -448,6 +448,8 @@ def service_submit_playbill_approval(
     activate_when_complete: bool = False,
     may_activate: bool = False,
     may_activate_compiler_upgrade: bool = False,
+    may_activate_provider_code: bool = True,
+    operator: Any = None,
     reviewed_candidate_digest: str | None = None,
     workspace_observation: dict[str, Any] | None = None,
 ) -> ApprovalReceipt | ActivationReceipt | ProposalRecompiled:
@@ -488,6 +490,8 @@ def service_submit_playbill_approval(
             activate_when_complete=activate_when_complete,
             may_activate=may_activate,
             may_activate_compiler_upgrade=may_activate_compiler_upgrade,
+            may_activate_provider_code=may_activate_provider_code,
+            operator=operator,
             reviewed_candidate_digest=reviewed_candidate_digest,
             workspace_observation=workspace_observation,
             obs_token=obs_token,
@@ -506,6 +510,8 @@ def _service_submit_playbill_approval_inner(
     activate_when_complete: bool = False,
     may_activate: bool = False,
     may_activate_compiler_upgrade: bool = False,
+    may_activate_provider_code: bool = True,
+    operator: Any = None,
     reviewed_candidate_digest: str | None = None,
     workspace_observation: dict[str, Any] | None = None,
     obs_token: str | None = None,
@@ -564,6 +570,8 @@ def _service_submit_playbill_approval_inner(
                     instance,
                     proposal_id=recompiled.proposal_id,
                     activated_by=authenticated_submitter,
+                    may_activate_provider_code=may_activate_provider_code,
+                    operator=operator,
                     workspace_observation=workspace_observation,
                     _same_request_observation_receipt=obs_token,
                     _same_request_id=request_id,
@@ -672,8 +680,30 @@ def _service_submit_playbill_approval_inner(
     needs_compiler_upgrade = any(
         member.artifact_kind == "compiler-upgrade" for member in candidate.members
     )
-    effective_may_activate = may_activate and (
-        may_activate_compiler_upgrade if needs_compiler_upgrade else True
+    needs_provider_code_admin = False
+    provider_paths = tuple(
+        member.path
+        for member in candidate.members
+        if member.path.startswith("providers/") and member.path.endswith(".json")
+    )
+    if provider_paths and proposal.evaluation.evaluated_tree_oid is not None:
+        from cruxible_core.providers.cas_code import candidate_executable_provider_changes
+
+        cand_blobs = instance.proposal_blobs(
+            proposal.evaluation.evaluated_tree_oid,
+            provider_paths,
+            proposal_id=canonical_proposal_id,
+        )
+        base_blobs = instance.blobs_at(proposal.evaluation.evaluated_base_oid, provider_paths)
+        needs_provider_code_admin = bool(
+            candidate_executable_provider_changes(
+                cand_blobs, base_blobs, member_paths=provider_paths
+            )
+        )
+    effective_may_activate = (
+        may_activate
+        and (may_activate_compiler_upgrade if needs_compiler_upgrade else True)
+        and (may_activate_provider_code if needs_provider_code_admin else True)
     )
     reason: ApprovalNotActivated | None = (
         "approvals_remaining"
@@ -691,6 +721,8 @@ def _service_submit_playbill_approval_inner(
                 instance,
                 proposal_id=canonical_proposal_id,
                 activated_by=authenticated_submitter,
+                may_activate_provider_code=may_activate_provider_code,
+                operator=operator,
                 workspace_observation=workspace_observation,
                 _same_request_observation_receipt=obs_token,
                 _same_request_id=request_id,
@@ -1070,6 +1102,8 @@ def service_activate_playbill_proposal(
     handoff: SettlementHandoff | None = None,
     workspace_observation: dict[str, Any] | None = None,
     trigger_provider_gc: bool = True,
+    may_activate_provider_code: bool = True,
+    operator: Any = None,
     _same_request_observation_receipt: str | None = None,
     _same_request_id: str | None = None,
 ) -> ActivationReceipt | ProposalRecompiled:
@@ -1095,6 +1129,8 @@ def service_activate_playbill_proposal(
                 handoff=handoff,
                 workspace_observation=workspace_observation,
                 trigger_provider_gc=trigger_provider_gc,
+                may_activate_provider_code=may_activate_provider_code,
+                operator=operator,
                 _same_request_observation_receipt=_same_request_observation_receipt,
                 _same_request_id=request_id,
                 _before_activate=before_activate,
@@ -1127,6 +1163,8 @@ def service_activate_playbill_proposal(
             mandate_digest=mandate_digest,
             workspace_observation=workspace_observation,
             trigger_provider_gc=trigger_provider_gc,
+            may_activate_provider_code=may_activate_provider_code,
+            operator=operator,
             _same_request_observation_receipt=obs_token,
             _same_request_id=request_id,
             _before_activate=before_activate,
@@ -1145,6 +1183,8 @@ def _activate_candidate(
     handoff: SettlementHandoff | None = None,
     workspace_observation: dict[str, Any] | None = None,
     trigger_provider_gc: bool = True,
+    may_activate_provider_code: bool = True,
+    operator: Any = None,
     _recompiled: bool = False,
     _same_request_observation_receipt: str | None = None,
     _same_request_id: str | None = None,
@@ -1221,6 +1261,8 @@ def _activate_candidate(
             activated_by=activated_by,
             mandate_digest=mandate_digest,
             workspace_observation=workspace_observation,
+            may_activate_provider_code=may_activate_provider_code,
+            operator=operator,
             _recompiled=True,
             _same_request_observation_receipt=(
                 _same_request_observation_receipt
@@ -1290,53 +1332,98 @@ def _activate_candidate(
     _reconcile_proposal_notes(instance, proposal=proposal, candidate=candidate)
     if _before_activate is not None:
         _before_activate(base, candidate, candidate_tree)
-    from cruxible_core.service.authoring.repin import (
-        inherited_backing_members_for_proposal,
-        validate_repin_settlement_eligibility,
-    )
+    from contextlib import ExitStack
 
-    inherited_members = inherited_backing_members_for_proposal(instance, proposal)
-    commit_guard: Callable[[AcceptedProjectionCoordinate], AbstractContextManager[None]] | None = (
-        None
+    provider_member_paths = tuple(
+        member.path
+        for member in candidate.members
+        if member.path.startswith("providers/") and member.path.endswith(".json")
     )
-    if inherited_members:
+    with ExitStack() as activation_stack:
+        staged_providers: Any = None
+        if provider_member_paths:
+            from cruxible_core.providers.cas_code import (
+                candidate_executable_provider_changes,
+                staged_provider_activation,
+            )
 
-        @contextmanager
-        def _guard_repin_eligibility(coord: AcceptedProjectionCoordinate) -> Iterator[None]:
-            with instance.claim_attestation_evidence_store().serialization_lock():
-                validate_repin_settlement_eligibility(
-                    instance,
-                    proposal=proposal,
-                    base=coord,
-                    candidate_tree=candidate_tree,
-                    inherited_members=inherited_members,
-                    workspace_observation=workspace_observation,
-                    allow_same_request_token=_same_request_observation_receipt,
-                    request_id=_same_request_id,
+            base_provider_blobs = instance.blobs_at(base.git_oid, provider_member_paths)
+            executable_changes = candidate_executable_provider_changes(
+                candidate_tree,
+                base_provider_blobs,
+                member_paths=provider_member_paths,
+            )
+            if executable_changes:
+                from cruxible_core.runtime.permissions import check_permission, get_current_mode
+
+                check_permission(
+                    "cruxible_provider_install",
+                    instance_id=instance.descriptor.instance_id,
                 )
-                yield
+                if not may_activate_provider_code:
+                    raise PermissionDeniedError(
+                        "cruxible_provider_install",
+                        get_current_mode().name,
+                        "ADMIN",
+                    )
+                staged_providers = activation_stack.enter_context(
+                    staged_provider_activation(
+                        instance,
+                        operator=operator,
+                        candidate_tree=candidate_tree,
+                        parent_tree=base_provider_blobs,
+                        member_paths=provider_member_paths,
+                    )
+                )
+        from cruxible_core.service.authoring.repin import (
+            inherited_backing_members_for_proposal,
+            validate_repin_settlement_eligibility,
+        )
 
-        commit_guard = _guard_repin_eligibility
-    activation = instance.settle_and_activate(
-        base=base,
-        candidate_tree=candidate_tree,
-        candidate_tree_oid=evaluation.evaluated_tree_oid,
-        candidate=candidate,
-        approvals=approvals,
-        actor_binding=ChangeActorBinding(
-            actor_id=proposal.admission.actor_id,
-            source_compilation_digest=proposal.admission.source_compilation_digest,
-        ),
-        proposal_actor_id=proposal.admission.actor_id,
-        accepting_admission=AcceptingAdmission.of(proposal.admission),
-        mandate_digest=mandate_digest,
-        admitted=None if submitted is None else submitted.evaluation,
-        commit_guard=commit_guard,
-    )
-    if activation.status not in {"accepted", "lost_cas"}:
-        raise SettlementIntegrityError("activation returned an unsupported terminal status")
-    if activation.status == "accepted" and activation.accepted is None:
-        raise SettlementIntegrityError("accepted activation omitted its coordinate")
+        inherited_members = inherited_backing_members_for_proposal(instance, proposal)
+        commit_guard: (
+            Callable[[AcceptedProjectionCoordinate], AbstractContextManager[None]] | None
+        ) = None
+        if inherited_members:
+
+            @contextmanager
+            def _guard_repin_eligibility(coord: AcceptedProjectionCoordinate) -> Iterator[None]:
+                with instance.claim_attestation_evidence_store().serialization_lock():
+                    validate_repin_settlement_eligibility(
+                        instance,
+                        proposal=proposal,
+                        base=coord,
+                        candidate_tree=candidate_tree,
+                        inherited_members=inherited_members,
+                        workspace_observation=workspace_observation,
+                        allow_same_request_token=_same_request_observation_receipt,
+                        request_id=_same_request_id,
+                    )
+                    yield
+
+            commit_guard = _guard_repin_eligibility
+        activation = instance.settle_and_activate(
+            base=base,
+            candidate_tree=candidate_tree,
+            candidate_tree_oid=evaluation.evaluated_tree_oid,
+            candidate=candidate,
+            approvals=approvals,
+            actor_binding=ChangeActorBinding(
+                actor_id=proposal.admission.actor_id,
+                source_compilation_digest=proposal.admission.source_compilation_digest,
+            ),
+            proposal_actor_id=proposal.admission.actor_id,
+            accepting_admission=AcceptingAdmission.of(proposal.admission),
+            mandate_digest=mandate_digest,
+            admitted=None if submitted is None else submitted.evaluation,
+            commit_guard=commit_guard,
+        )
+        if activation.status not in {"accepted", "lost_cas"}:
+            raise SettlementIntegrityError("activation returned an unsupported terminal status")
+        if activation.status == "accepted" and activation.accepted is None:
+            raise SettlementIntegrityError("accepted activation omitted its coordinate")
+        if activation.status == "accepted" and staged_providers is not None:
+            staged_providers.mark_accepted()
     status = cast(Literal["accepted", "lost_cas"], activation.status)
     # Accepted state moved. Every per-process read memo keyed on a coordinate is
     # keyed on the old one and would simply miss, but a memo that outlives the

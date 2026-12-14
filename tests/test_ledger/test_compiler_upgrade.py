@@ -24,6 +24,7 @@ from cruxible_core.compiler.compiler import (
     COMPILER_REVISION_75,
     COMPILER_REVISION_76,
     COMPILER_REVISION_77,
+    COMPILER_REVISION_78,
     CURRENT_COMPILER,
     require_installed_compiler,
 )
@@ -70,24 +71,32 @@ def test_one_edge_leads_from_revision_73_to_the_current_compiler() -> None:
         COMPILER_REVISION_75.rule_digest,
         COMPILER_REVISION_76.rule_digest,
         COMPILER_REVISION_77.rule_digest,
+        COMPILER_REVISION_78.rule_digest,
         CURRENT_COMPILER.rule_digest,
     }
     assert set(supported_upgrade_targets(COMPILER_REVISION_74)) == {
         COMPILER_REVISION_75.rule_digest,
         COMPILER_REVISION_76.rule_digest,
         COMPILER_REVISION_77.rule_digest,
+        COMPILER_REVISION_78.rule_digest,
         CURRENT_COMPILER.rule_digest,
     }
     assert set(supported_upgrade_targets(COMPILER_REVISION_75)) == {
         COMPILER_REVISION_76.rule_digest,
         COMPILER_REVISION_77.rule_digest,
+        COMPILER_REVISION_78.rule_digest,
         CURRENT_COMPILER.rule_digest,
     }
     assert set(supported_upgrade_targets(COMPILER_REVISION_76)) == {
         COMPILER_REVISION_77.rule_digest,
+        COMPILER_REVISION_78.rule_digest,
         CURRENT_COMPILER.rule_digest,
     }
-    assert supported_upgrade_targets(COMPILER_REVISION_77) == (CURRENT_COMPILER.rule_digest,)
+    assert set(supported_upgrade_targets(COMPILER_REVISION_77)) == {
+        COMPILER_REVISION_78.rule_digest,
+        CURRENT_COMPILER.rule_digest,
+    }
+    assert supported_upgrade_targets(COMPILER_REVISION_78) == (CURRENT_COMPILER.rule_digest,)
     assert supported_upgrade_targets(CURRENT_COMPILER) == ()
     assert upgrade_law(COMPILER_REVISION_73, COMPILER_REVISION_74).artifact_kind == (
         "compiler-upgrade"
@@ -204,7 +213,7 @@ def test_a_revision_73_instance_opens_upgrades_and_replays(tmp_path, monkeypatch
     inspection = _propose(instance)
     assert inspection.compiler_upgrade is not None
     assert inspection.compiler_upgrade.source_revision == "retiring-query-traversal"
-    assert inspection.compiler_upgrade.target_revision == "merkle-node-v2"
+    assert inspection.compiler_upgrade.target_revision == "pipeline-code-staging"
     receipt = _approve_and_activate(instance, inspection, reviewer)
     assert receipt.status == "accepted"
     assert instance.accepted_coordinate().compiler == CURRENT_COMPILER
@@ -229,7 +238,7 @@ def test_a_revision_74_instance_opens_upgrades_and_replays(tmp_path, monkeypatch
     inspection = _propose(instance)
     assert inspection.compiler_upgrade is not None
     assert inspection.compiler_upgrade.source_revision == "based-on-observation-carry"
-    assert inspection.compiler_upgrade.target_revision == "merkle-node-v2"
+    assert inspection.compiler_upgrade.target_revision == "pipeline-code-staging"
     receipt = _approve_and_activate(instance, inspection, reviewer)
     assert receipt.status == "accepted"
     assert instance.accepted_coordinate().compiler == CURRENT_COMPILER
@@ -246,7 +255,7 @@ def test_a_revision_75_instance_opens_upgrades_and_replays(tmp_path, monkeypatch
     inspection = _propose(instance)
     assert inspection.compiler_upgrade is not None
     assert inspection.compiler_upgrade.source_revision == "provider-credentials"
-    assert inspection.compiler_upgrade.target_revision == "merkle-node-v2"
+    assert inspection.compiler_upgrade.target_revision == "pipeline-code-staging"
     receipt = _approve_and_activate(instance, inspection, reviewer)
     assert receipt.status == "accepted"
     assert instance.accepted_coordinate().compiler == CURRENT_COMPILER
@@ -281,7 +290,7 @@ def test_a_revision_73_instance_can_upgrade_via_74_to_75(tmp_path, monkeypatch):
     step4 = _propose(instance)
     assert step4.compiler_upgrade is not None
     assert step4.compiler_upgrade.source_revision == "source-registry"
-    assert step4.compiler_upgrade.target_revision == "merkle-node-v2"
+    assert step4.compiler_upgrade.target_revision == "pipeline-code-staging"
     assert _approve_and_activate(instance, step4, reviewer).status == "accepted"
     assert instance.accepted_coordinate().compiler == CURRENT_COMPILER
 
@@ -293,7 +302,7 @@ def test_a_revision_76_instance_opens_upgrades_and_replays(tmp_path, monkeypatch
     inspection = _propose(instance)
     assert inspection.compiler_upgrade is not None
     assert inspection.compiler_upgrade.source_revision == "source-registry"
-    assert inspection.compiler_upgrade.target_revision == "merkle-node-v2"
+    assert inspection.compiler_upgrade.target_revision == "pipeline-code-staging"
     receipt = _approve_and_activate(instance, inspection, reviewer)
     assert receipt.status == "accepted"
     assert instance.accepted_coordinate().compiler == CURRENT_COMPILER

@@ -61,6 +61,7 @@ from cruxible_client.contracts.authoring.inputs import (
     ProcedureInput,
     ProcedureMandateInput,
     ProcedureRuntimePolicyInput,
+    ProviderCodeInput,
     QueryDefinitionInput,
     RunbookInput,
     SourceInput,
@@ -1684,6 +1685,7 @@ WriteDefinitionInput: TypeAlias = Annotated[
     | CapabilityInput
     | CaptureContractInput
     | QueryDefinitionInput
+    | ProviderCodeInput
     | ProcedureInput
     | LineInput
     | ProcedureMandateInput

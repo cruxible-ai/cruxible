@@ -44,6 +44,7 @@ from cruxible_client.contracts.laws import (
     PROVIDER_V2_ACCEPTANCE_LAW,
     PROVIDER_V3_ACCEPTANCE_LAW,
     PROVIDER_V7_ACCEPTANCE_LAW,
+    PROVIDER_V8_ACCEPTANCE_LAW,
     QUERY_DEFINITION_V4_ACCEPTANCE_LAW,
     RESOLUTION_CONTRACT_ACCEPTANCE_LAW,
     RUNBOOK_ACCEPTANCE_LAW,
@@ -323,6 +324,13 @@ LAW_COORDINATES += (
         1,
         "sha256:f0e121c184adf9ea02368e2d55332138244309ca6be80decf44c182ead44802d",
     ),
+    (
+        PROVIDER_V8_ACCEPTANCE_LAW,
+        "cruxible.provider.v8",
+        "cruxible-provider-v8",
+        1,
+        "sha256:8f5046fbdb2e528e7c62b1da3342e5b70d0759cb32859108942e44b87a933d0b",
+    ),
 )
 
 
@@ -374,8 +382,24 @@ def test_playbill_acceptance_law_coordinates_are_exact() -> None:
 
 
 def test_playbill_compiler_coordinate_is_exact() -> None:
-    expected = "sha256:9bcb37e65741310af018466b79072b69d98279e73daa0d6cef62e8bfdbec0af3"
+    expected = "sha256:e7955078fd63b90738733fbf78795fb08c74ba0ce15187c87c5b5477733eb1c5"
     computed = "sha256:" + canonical_digest(
+        "playbill-compiler-v1",
+        {
+            "implementation": "python-reference",
+            "schema_version": 1,
+            "projection_content": "claims-procedures-runtime-v1",
+            "semantic_revision": 79,
+            "candidate_card_renderer_digest": CARD_RENDERER_DIGEST,
+            "revision_name": "pipeline-code-staging",
+        },
+    )
+    assert computed == expected
+    assert CURRENT_COMPILER.rule_digest == expected
+    assert current_compiler_coordinate() == CURRENT_COMPILER
+
+    expected_78 = "sha256:9bcb37e65741310af018466b79072b69d98279e73daa0d6cef62e8bfdbec0af3"
+    computed_78 = "sha256:" + canonical_digest(
         "playbill-compiler-v1",
         {
             "implementation": "python-reference",
@@ -386,9 +410,10 @@ def test_playbill_compiler_coordinate_is_exact() -> None:
             "revision_name": "merkle-node-v2",
         },
     )
-    assert computed == expected
-    assert CURRENT_COMPILER.rule_digest == expected
-    assert current_compiler_coordinate() == CURRENT_COMPILER
+    assert computed_78 == expected_78
+    assert compiler_module.COMPILER_REVISION_78.rule_digest == expected_78
+    assert compiler_revision_label(compiler_module.COMPILER_REVISION_78) == "merkle-node-v2"
+    require_installed_compiler(compiler_module.COMPILER_REVISION_78)
 
     expected_77 = "sha256:3da9edb39c9f5c1b18ed9230dac27ace21396932ece9b3eade955a59113cd9cc"
     assert compiler_module.COMPILER_REVISION_77.rule_digest == expected_77
@@ -478,8 +503,8 @@ def test_the_release_installs_the_current_compiler_and_its_upgrade_source() -> N
     An earlier build's coordinate is refused, not replayed (no 0.3.2 porting).
     """
 
-    assert CURRENT_COMPILER_REVISION == "merkle-node-v2"
-    assert compiler_revision_label(CURRENT_COMPILER) == "merkle-node-v2"
+    assert CURRENT_COMPILER_REVISION == "pipeline-code-staging"
+    assert compiler_revision_label(CURRENT_COMPILER) == "pipeline-code-staging"
     for earlier_digest in (
         # Revision 72: before a retiring query's traversal skipped the kinds it walks.
         "sha256:f537406e1e88e7a0d5ebd1950156c03723dff0569fe29a1a7fa41585c8823680",
@@ -557,5 +582,6 @@ def test_the_release_installs_the_current_compiler_and_its_upgrade_source() -> N
         "COMPILER_REVISION_75",
         "COMPILER_REVISION_76",
         "COMPILER_REVISION_77",
+        "COMPILER_REVISION_78",
         "CURRENT_COMPILER",
     }

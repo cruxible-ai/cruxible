@@ -21,10 +21,15 @@ from cruxible_client.authoring.resolved_output import (
     ResolvedAuthoringDefinition,
     ResolvedAuthoringMap,
     ResolvedClaimType,
+    ResolvedLine,
+    ResolvedProcedure,
+    ResolvedProcedureMandate,
+    ResolvedProvider,
     ResolvedSubjectKind,
     _infer_claim_type_review_attribution,
     _subject_kind_from_payload,
     compute_claim_type_policy_deltas,
+    hydrate_accepted_pipeline_resolved,
 )
 from cruxible_client.authoring.schema import (
     _UNSET,
@@ -84,7 +89,10 @@ from cruxible_client.contracts.write import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from pathlib import Path
+
     from cruxible_client.authoring.claim_type_migrations import AffectedClaimDisposition
+    from cruxible_client.authoring.pipeline_staging import LineGrantPreview
     from cruxible_client.authoring.schema import ClaimPolicy
     from cruxible_client.authoring.sdk import ClaimView, Cruxible
     from cruxible_client.contracts.authoring.models import MandateScopeAuthoring
@@ -141,6 +149,7 @@ class TxReceipt:
     outcome: WriteOutcome | None = None
     resolved: ResolvedAuthoringMap = field(default_factory=ResolvedAuthoringMap)
     affected_claims: tuple[AffectedClaimDisposition, ...] = ()
+    grants: tuple[LineGrantPreview, ...] = ()
 
     @property
     def accepted_coordinate(self) -> AcceptedCoordinate | None:
@@ -730,6 +739,8 @@ class Tx:
         self._sources: list[WriteSourceRegistration] = []
         self._pipelines: list[str] = []
         self._staged_pipelines: list[tuple[Any, AcceptedCoordinate]] = []
+        self._grant_previews: list[LineGrantPreview] = []
+        self._active_tx_token: Any = None
         self._lines_to_enable: list[str] = []
         self._tx_id = secrets.token_hex(8)
         self._label_counter = 0
@@ -756,6 +767,9 @@ class Tx:
         self.receipt: TxReceipt | None = None
 
     def __enter__(self) -> Tx:
+        from cruxible_client.authoring.pipeline_staging import push_active_tx_definitions
+
+        self._active_tx_token = push_active_tx_definitions(lambda: tuple(self._definitions))
         return self
 
     def __exit__(
@@ -764,11 +778,18 @@ class Tx:
         exc_val: BaseException | None,
         exc_tb: Any,
     ) -> Literal[False]:
-        if exc_type is not None:
-            self._closed = True
+        from cruxible_client.authoring.pipeline_staging import reset_active_tx_definitions
+
+        try:
+            if exc_type is not None:
+                self._closed = True
+                return False
+            self.commit()
             return False
-        self.commit()
-        return False
+        finally:
+            if self._active_tx_token is not None:
+                reset_active_tx_definitions(self._active_tx_token)
+                self._active_tx_token = None
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -2926,14 +2947,26 @@ class Tx:
         trigger_name: str | None = None,
         findings: Any = None,
         enable: bool = False,
+        code: str | Path | None = None,
+        fn_name: str | None = None,
+        provider_name: str | None = None,
+        lock: str | Path | None = None,
+        dependency_wheels: Sequence[str | Path] = (),
+        wheelhouse: str | Path | None = None,
+        offline: bool = False,
+        extras: Sequence[str] = (),
+        wheel_source: str | Path | None = None,
     ) -> Tx:
         """Stage a ``Pipeline`` for registration or single-tx succession inside this tx.
 
-        Pass ``replace_mandate="old_mandate", mandate_name="new_mandate", expires=...`` (or
-        call ``tx.retire_mandate("old_mandate")`` before ``tx.stage(..., mandate_name=...)``)
-        to retire an old Mandate and mint a fresh replacement pinned to the succeeded Line in one
-        governed proposal. Pass ``enable=True`` to call ``enable_line()`` post-commit only when
-        this transaction lands cleanly (never when ``awaiting_approval`` or ``dry_run``).
+        Pass ``code=Path('...py' | '...whl')`` (or omit ``code=`` when ``fn=`` is a clean
+        single-file stdlib reducer) to bundle pipeline code + Provider + Procedure + Line +
+        Mandate in one atomic governed proposal. Pass ``replace_mandate="old_mandate",
+        mandate_name="new_mandate", expires=...`` (or call ``tx.retire_mandate("old_mandate")``
+        before ``tx.stage(..., mandate_name=...)``) to retire an old Mandate and mint a fresh
+        replacement pinned to the succeeded Line in one governed proposal. Pass ``enable=True``
+        to call ``enable_line()`` post-commit only when this transaction lands cleanly (never
+        when ``awaiting_approval`` or ``dry_run``).
         """
         self._ensure_open()
         from cruxible_client.authoring.pipeline import (
@@ -2942,11 +2975,18 @@ class Tx:
             _merge_staged_pipeline_definitions,
             compile_pipeline_definitions,
         )
-        from cruxible_client.contracts.authoring.inputs import LineInput, ProcedureMandateInput
+        from cruxible_client.contracts.authoring.inputs import (
+            ClaimTypeInput,
+            ClaimTypeSuccessionInput,
+            LineInput,
+            ProcedureMandateInput,
+        )
 
         prior_retired_mandates = frozenset(
             d.name for d in self._definitions if isinstance(d, ProcedureMandateInput) and d.retire
         )
+        resolved_pipes: list[Any] = []
+        staged_resolved_out: list[ResolvedAuthoringMap] = []
         name, defs = compile_pipeline_definitions(
             self._cx,
             pipeline,
@@ -2969,14 +3009,29 @@ class Tx:
             trigger_name=trigger_name,
             findings=findings,
             prior_retired_mandates=prior_retired_mandates,
+            code=code,
+            fn_name=fn_name,
+            provider_name=provider_name,
+            lock=lock,
+            dependency_wheels=dependency_wheels,
+            wheelhouse=wheelhouse,
+            offline=offline,
+            extras=extras,
+            wheel_source=wheel_source,
+            pending_definitions=tuple(self._definitions),
+            dry_run=self._dry_run,
+            _grant_preview_out=self._grant_previews,
+            _resolved_pipe_out=resolved_pipes,
+            _resolved_out=staged_resolved_out,
         )
+        effective_pipe = resolved_pipes[-1] if resolved_pipes else pipeline
         if enable:
             staged_line_names = [d.name for d in defs if isinstance(d, LineInput)]
             if not staged_line_names:
                 raise PipelineError(
                     f"tx.stage({name!r}, enable=True) requires staging or carrying a Line "
-                    "(pass provider=/bindings= on initial registration, or carry_lines=True on "
-                    "succession)."
+                    "(pass code=/provider=/bindings=/line_name= on initial registration, or "
+                    "carry_lines=True on succession)."
                 )
             if line_name is not None:
                 selected_line = line_name.removeprefix("Line:")
@@ -3000,13 +3055,54 @@ class Tx:
         merged_defs = _merge_staged_pipeline_definitions(
             self._definitions,
             defs,
-            pipeline=pipeline,
+            pipeline=effective_pipe,
             auto_input_capture_contracts=self._auto_input_capture_contracts,
         )
         self._definitions.extend(merged_defs)
+        # Keep staged ClaimType views in self._resolved aligned if pipeline staging
+        # merged an additive derived CaptureContract evidence rule into a staged ClaimType.
+        if len(self._resolved) > 0:
+            updated_cts: dict[str, ClaimType] = {}
+            for defn in self._definitions:
+                if isinstance(defn, ClaimTypeInput):
+                    updated_cts[defn.claim_type.predicate] = defn.claim_type
+                elif isinstance(defn, ClaimTypeSuccessionInput):
+                    updated_cts[defn.successor.predicate] = defn.successor
+            synced_items: list[ResolvedAuthoringDefinition] = []
+            changed_resolved = False
+            for item in self._resolved._items:  # noqa: SLF001
+                if isinstance(item, ResolvedClaimType) and item.predicate in updated_cts:
+                    new_ct = updated_cts[item.predicate]
+                    if new_ct != item.claim_type:
+                        changed_resolved = True
+                        synced_items.append(
+                            ResolvedClaimType(
+                                claim_type=new_ct,
+                                action=item.action,
+                                attribution=item.attribution,
+                                coordinate=item.coordinate,
+                                base_coordinate=item.base_coordinate,
+                                predecessor=item.predecessor,
+                                policy_deltas=compute_claim_type_policy_deltas(
+                                    item.predecessor, new_ct
+                                ),
+                            )
+                        )
+                        continue
+                synced_items.append(item)
+            if changed_resolved:
+                self._resolved = ResolvedAuthoringMap(
+                    tuple(synced_items),
+                    coordinate=self._resolved.coordinate,
+                    base_coordinate=self._resolved.base_coordinate,
+                )
+        if staged_resolved_out:
+            self._resolved = self._resolved.merge(staged_resolved_out[-1])
         if name not in self._pipelines:
             self._pipelines.append(name)
-        self._staged_pipelines.append((pipeline, _expected_pipeline_coordinate(pipeline)))
+        self._staged_pipelines.append(
+            (effective_pipe, _expected_pipeline_coordinate(effective_pipe))
+        )
         return self
 
     def retire_mandate(self, mandate_name: str) -> Tx:
@@ -3297,8 +3393,32 @@ class Tx:
     def _compiled_authoring_origins(
         self,
     ) -> dict[str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]]:
+        from cruxible_client.contracts.authoring.inputs import (
+            LineInput,
+            ProcedureInput,
+            ProcedureMandateInput,
+            ProviderCodeInput,
+        )
         from cruxible_client.contracts.claim_types import claim_type_path
+        from cruxible_client.contracts.procedure_mandates import procedure_mandate_path
+        from cruxible_client.contracts.procedures.artifacts import procedure_path
+        from cruxible_client.contracts.procedures.line_specs import line_spec_path
         from cruxible_client.contracts.subject_kinds import subject_kind_path
+
+        staged_procs: set[str] = set()
+        staged_lines: set[str] = set()
+        staged_mandates: set[str] = set()
+        staged_providers: set[str] = set()
+        for defn in self._definitions:
+            if isinstance(defn, ProcedureInput):
+                if defn.spec.procedure:
+                    staged_procs.add(defn.spec.procedure)
+            elif isinstance(defn, LineInput):
+                staged_lines.add(defn.name)
+            elif isinstance(defn, ProcedureMandateInput):
+                staged_mandates.add(defn.name)
+            elif isinstance(defn, ProviderCodeInput):
+                staged_providers.add(defn.provider_name)
 
         origins: dict[
             str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]
@@ -3310,6 +3430,14 @@ class Tx:
                 origins[claim_type_path(item.predicate)] = dict(item.attribution)
             elif isinstance(item, ResolvedSubjectKind):
                 origins[subject_kind_path(item.subject_kind)] = dict(item.attribution)
+            elif isinstance(item, ResolvedProcedure) and item.name in staged_procs:
+                origins[procedure_path(item.name)] = dict(item.attribution)
+            elif isinstance(item, ResolvedLine) and item.name in staged_lines:
+                origins[line_spec_path(item.name)] = dict(item.attribution)
+            elif isinstance(item, ResolvedProcedureMandate) and item.name in staged_mandates:
+                origins[procedure_mandate_path(item.name)] = dict(item.attribution)
+            elif isinstance(item, ResolvedProvider) and item.provider_name in staged_providers:
+                origins[f"providers/{item.provider_name}/__staged__.json"] = dict(item.attribution)
         return origins
 
     def commit(self) -> TxReceipt:
@@ -3454,23 +3582,34 @@ class Tx:
         claims_repinned = sum(
             1 for ch in outcome.changes if ch.op == "repin" and not ch.already_live
         )
+        eff_base_coord = self._schema_base_coordinate or (
+            self._staged_pipelines[0][1] if self._staged_pipelines else None
+        )
         resolved_pinned: ResolvedAuthoringMap
         if len(self._resolved) == 0:
             resolved_pinned = self._resolved
         elif status == "accepted":
-            resolved_pinned = self._resolved.with_coordinate(
-                outcome.accepted_coordinate,
-                base_coordinate=self._schema_base_coordinate,
-            )
+            if outcome.accepted_coordinate is not None:
+                resolved_pinned = hydrate_accepted_pipeline_resolved(
+                    self._cx,
+                    self._resolved,
+                    accepted_coordinate=outcome.accepted_coordinate,
+                    base_coordinate=eff_base_coord,
+                )
+            else:
+                resolved_pinned = self._resolved.with_coordinate(
+                    outcome.accepted_coordinate,
+                    base_coordinate=eff_base_coord,
+                )
         elif status == "unchanged":
             resolved_pinned = self._resolved.with_coordinate(
-                outcome.accepted_coordinate or self._schema_base_coordinate,
-                base_coordinate=self._schema_base_coordinate,
+                outcome.accepted_coordinate or eff_base_coord,
+                base_coordinate=eff_base_coord,
             )
         else:
             resolved_pinned = self._resolved.with_coordinate(
                 None,
-                base_coordinate=self._schema_base_coordinate,
+                base_coordinate=eff_base_coord,
             )
         self.receipt = TxReceipt(
             status=status,
@@ -3488,6 +3627,7 @@ class Tx:
             outcome=outcome,
             resolved=resolved_pinned,
             affected_claims=tuple(self._affected_claims),
+            grants=tuple(self._grant_previews),
         )
         if self._lines_to_enable and status == "accepted":
             landed_at = (

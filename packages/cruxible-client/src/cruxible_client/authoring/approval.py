@@ -103,6 +103,24 @@ class ReviewedProposal:
 
         return api.ProposalReviewSummary.model_validate_json(self._summary)
 
+    @property
+    def requires_admin(self) -> bool:
+        """True when activating this proposal requires ADMIN (e.g. executable Provider code)."""
+
+        return self.summary.requires_admin or self.details.requires_admin
+
+    @property
+    def code_diffs(self) -> tuple[api.ReviewedProviderCodeDiff, ...]:
+        """Staged source / unified diffs for executable Provider code in this proposal."""
+
+        return self.summary.code_diffs or self.details.code_diffs
+
+    @property
+    def code_diff(self) -> str | None:
+        """Combined staged source / unified diff text across executable Provider code changes."""
+
+        return self.summary.code_diff or self.details.code_diff
+
     def __str__(self) -> str:
         """The review as ``cruxible proposal review`` prints it; no request is made.
 

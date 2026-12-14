@@ -155,7 +155,7 @@ def test_deterministic_source_ids(tmp_path: Path) -> None:
 
 
 def test_compiler_rev_76_and_upgrade_edges() -> None:
-    assert CURRENT_COMPILER_REVISION == "merkle-node-v2"
+    assert CURRENT_COMPILER_REVISION == "pipeline-code-staging"
     assert not admits_revision_74(COMPILER_REVISION_73)
     assert admits_revision_75(COMPILER_REVISION_75)
     assert admits_revision_75(COMPILER_REVISION_76)

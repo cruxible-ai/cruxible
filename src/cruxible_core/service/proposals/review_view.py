@@ -784,7 +784,8 @@ def _provider_detail(provider: ProviderAny) -> ReviewProviderDefinition:
     else:
         captures = [pin.target.qualified for pin in provider.pins if pin.role == "capture-contract"]
     package = version = None
-    materialization: Literal["registry", "local"] | None = None
+    materialization: Literal["registry", "local", "cas_python", "cas_wheel"] | None = None
+    source_digest = getattr(provider, "source_digest", None)
     operations: list[ReviewProviderOperation] = []
     if is_runtime_provider(provider):
         runtime = provider.runtime_artifact
@@ -818,6 +819,7 @@ def _provider_detail(provider: ProviderAny) -> ReviewProviderDefinition:
         package=package,
         version=version,
         materialization=materialization,
+        source_digest=source_digest,
         capture_contracts=tuple(
             public_name(name).removeprefix("CaptureContract:") for name in captures
         ),

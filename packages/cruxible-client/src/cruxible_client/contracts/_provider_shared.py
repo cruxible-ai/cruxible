@@ -23,6 +23,7 @@ from cruxible_client.contracts.artifacts import (
 )
 from cruxible_client.contracts.canonical import (
     ArtifactDigest,
+    Sha256Value,
     canonical_bytes,
     typed_digest,
 )
@@ -310,6 +311,177 @@ class ProviderLocalDistributionPin(_StrictProviderModel):
         return ProviderDistributionPin._filename(value)
 
 
+class PipelineCasBindingMeta(_StrictProviderModel):
+    """Deterministic pipeline-to-reducer binding metadata pinned by a CAS Python Provider."""
+
+    function_name: str = Field(min_length=1, max_length=256)
+    operation_name: str = Field(min_length=1, max_length=256)
+    serves: tuple[str, ...] = Field(min_length=1)
+    input_contract: str = Field(min_length=1, max_length=256)
+    output_contract: str = Field(min_length=1, max_length=256)
+    out_capture_field: str | None = "reduced"
+    record_sets: tuple[str, ...] = ()
+    capture_inputs: tuple[str, ...] = ()
+    optional_files: tuple[str, ...] = ()
+    observed_at_field: str | None = None
+    item_holds: bool = False
+    refusals: dict[str, str] = Field(default_factory=dict)
+    description: str = ""
+    steps: tuple[tuple[str, str], ...] = Field(default=(), exclude_if=lambda value: not value)
+
+
+class ProviderCasSourcePin(_StrictProviderModel):
+    """Single-file pure-Python stdlib source stored in instance CAS, executed in shared runtime."""
+
+    materialization_source: Literal["cas_python"] = "cas_python"
+    name: str
+    version: str
+    filename: str
+    sha256: str
+    binding: PipelineCasBindingMeta
+
+    _distribution_digest = field_validator("sha256")(_sha256)
+
+    @field_validator("filename")
+    @classmethod
+    def _filename(cls, value: str) -> str:
+        cleaned = ProviderDistributionPin._filename(value)
+        if not cleaned.endswith(".py"):
+            raise ValueError("CAS Python provider filename must end with '.py'")
+        return cleaned
+
+
+class ProviderCasWheelDependencyPin(_StrictProviderModel):
+    """One dependency wheel stored in instance CAS alongside a staged provider wheel."""
+
+    name: str
+    version: str
+    filename: str
+    sha256: str
+
+    _distribution_digest = field_validator("sha256")(_sha256)
+
+    @field_validator("filename")
+    @classmethod
+    def _filename(cls, value: str) -> str:
+        cleaned = ProviderDistributionPin._filename(value)
+        if not cleaned.endswith(".whl"):
+            raise ValueError("CAS dependency wheel filename must end with '.whl'")
+        return cleaned
+
+
+CAS_PYTHON_ENVIRONMENT_PIN_KEY = "cas-python-v1"
+CAS_WHEEL_ENVIRONMENT_PIN_KEY = "cas-wheel-v1"
+
+
+def cas_wheel_effective_extras(
+    dist: ProviderCasWheelPin,
+    *,
+    required_extras: tuple[str, ...] = (),
+) -> tuple[str, ...]:
+    """Canonical sorted union of authored wheel extras and implementation-required extras."""
+
+    return tuple(
+        sorted(
+            set(dist.extras) | set(required_extras),
+            key=lambda item: item.encode("utf-8"),
+        )
+    )
+
+
+def cas_wheel_environment_pin_key(
+    extras: tuple[str, ...] = (),
+    *,
+    sha256: str | None = None,
+    dist: ProviderCasWheelPin | None = None,
+) -> str:
+    """Deterministic environment pin key for a CAS-staged wheel build.
+
+    When ``dist`` is supplied, commits to the full accepted wheel dependency closure
+    (wheel SHA-256, lockfile SHA-256, dependency wheels, offline flag, and effective extras)
+    so builds differing in any dependency wheel or extra never share one deployment pin.
+    """
+
+    if dist is not None:
+        cleaned = cas_wheel_effective_extras(dist, required_extras=extras)
+        closure = cas_wheel_materialization_pin_digest(dist, extras=cleaned)
+        base = f"cas-wheel-{closure.removeprefix('sha256:')[:24]}"
+        if not cleaned:
+            return base
+        return f"{base}+" + "+".join(cleaned)
+    base = (
+        f"cas-wheel-{sha256.removeprefix('sha256:')[:16]}"
+        if sha256 is not None
+        else CAS_WHEEL_ENVIRONMENT_PIN_KEY
+    )
+    cleaned = tuple(sorted(set(extras), key=lambda item: item.encode("utf-8")))
+    if not cleaned:
+        return base
+    return f"{base}+" + "+".join(cleaned)
+
+
+def cas_wheel_materialization_pin_digest(
+    dist: ProviderCasWheelPin,
+    *,
+    extras: tuple[str, ...] = (),
+) -> str:
+    """Deterministic commitment digest for a CAS-staged wheel before activation materialization."""
+
+    effective_extras = cas_wheel_effective_extras(dist, required_extras=extras)
+    dep_wheels = sorted(
+        (item.model_dump(mode="json") for item in dist.dependency_wheels),
+        key=lambda item: (
+            str(item["name"]),
+            str(item["version"]),
+            str(item["filename"]),
+            str(item["sha256"]),
+        ),
+    )
+    return typed_digest(
+        Sha256Value,
+        "cruxible-cas-wheel-pin-v1",
+        {
+            "sha256": dist.sha256,
+            "lock_sha256": dist.lock_sha256,
+            "dependency_wheels": dep_wheels,
+            "offline": dist.offline,
+            "extras": list(effective_extras),
+        },
+    ).tagged
+
+
+class ProviderCasWheelPin(_StrictProviderModel):
+    """Inert wheel stored in instance CAS, materialized atomically only at ADMIN activation."""
+
+    materialization_source: Literal["cas_wheel"] = "cas_wheel"
+    name: str
+    version: str
+    filename: str
+    sha256: str
+    lock_sha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    dependency_wheels: tuple[ProviderCasWheelDependencyPin, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+    offline: bool = Field(default=False, exclude_if=lambda value: not value)
+    extras: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    source_sha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    _distribution_digest = field_validator("sha256")(_sha256)
+
+    @field_validator("lock_sha256", "source_sha256")
+    @classmethod
+    def _opt_sha256(cls, value: str | None) -> str | None:
+        return None if value is None else _sha256(value)
+
+    @field_validator("filename")
+    @classmethod
+    def _filename(cls, value: str) -> str:
+        cleaned = ProviderDistributionPin._filename(value)
+        if not cleaned.endswith(".whl"):
+            raise ValueError("CAS wheel provider filename must end with '.whl'")
+        return cleaned
+
+
 class ProviderImageProvenance(_StrictProviderModel):
     provider_artifact_digest: str
     materialization_digest: str
@@ -358,7 +530,12 @@ class _ProviderRuntimeArtifactBase(_StrictProviderModel):
     status: Literal["proposed", "accepted"] = "proposed"
     manifest: ProviderRuntimeManifest
     manifest_digest: str
-    distribution: ProviderDistributionPin | ProviderLocalDistributionPin
+    distribution: (
+        ProviderDistributionPin
+        | ProviderLocalDistributionPin
+        | ProviderCasSourcePin
+        | ProviderCasWheelPin
+    )
     local_env: ProviderLocalEnvBackendPin | None = None
     container: ProviderContainerBackendPin | None = None
 
@@ -535,7 +712,37 @@ def provider_expected_implementation_records(
         )
         references: list[ProviderMaterializationReference] = []
         available_only = isinstance(payload, ProviderRuntimeArtifactPayload)
-        if "local_env" in manifest.backends and (
+        if "local_env" in manifest.backends and isinstance(
+            payload.distribution, ProviderCasSourcePin
+        ):
+            references.append(
+                ProviderLocalMaterializationReference(
+                    environment_pin_key=CAS_PYTHON_ENVIRONMENT_PIN_KEY,
+                    materialization_digest=payload.distribution.sha256,
+                )
+            )
+        elif (
+            "local_env" in manifest.backends
+            and isinstance(payload.distribution, ProviderCasWheelPin)
+            and payload.local_env is None
+        ):
+            eff_extras = cas_wheel_effective_extras(
+                payload.distribution,
+                required_extras=manifest.requires_extras,
+            )
+            references.append(
+                ProviderLocalMaterializationReference(
+                    environment_pin_key=cas_wheel_environment_pin_key(
+                        eff_extras,
+                        dist=payload.distribution,
+                    ),
+                    materialization_digest=cas_wheel_materialization_pin_digest(
+                        payload.distribution,
+                        extras=eff_extras,
+                    ),
+                )
+            )
+        elif "local_env" in manifest.backends and (
             payload.local_env is not None or not available_only
         ):
             if payload.local_env is None:
@@ -629,9 +836,92 @@ def provider_build_key_of(
     )
 
 
-def provider_build_key(runtime: _ProviderRuntimeArtifactBase) -> ArtifactDigest:
-    """The build key of one runtime artifact (``provider_build_key_of``)."""
+def provider_cas_build_key(runtime: _ProviderRuntimeArtifactBase) -> ArtifactDigest:
+    """v8-specific build key for CAS-staged Python or wheel runtime artifacts.
 
+    Unlike historical v1-v7 builds (whose key covers only distribution + lock/image
+    under ``cruxible-provider-build-key-v1``), v8 CAS builds cover runtime-defining
+    Python binding metadata (so distinct functions or bindings in the same source
+    file never collide under ``cruxible.provider.build_immutable``) and wheel
+    dependency/extras/offline selections.
+    """
+
+    dist = runtime.distribution
+    image_digest = None if runtime.container is None else runtime.container.image_digest
+    if isinstance(dist, ProviderCasSourcePin):
+        return typed_digest(
+            ArtifactDigest,
+            "cruxible-provider-v8-build-key-v1",
+            {
+                "provider_id": runtime.provider_id,
+                "materialization_source": "cas_python",
+                "distribution": {
+                    "name": normalized_distribution_name(dist.name),
+                    "version": dist.version,
+                    "filename": dist.filename,
+                    "sha256": dist.sha256,
+                },
+                "binding": dist.binding.model_dump(mode="json"),
+                "manifest_digest": runtime.manifest_digest,
+                "image_digest": image_digest,
+            },
+        )
+    if isinstance(dist, ProviderCasWheelPin):
+        effective_lock = (
+            runtime.local_env.lock_sha256 if runtime.local_env is not None else dist.lock_sha256
+        )
+        dep_wheels = sorted(
+            (
+                {
+                    "name": normalized_distribution_name(dep.name),
+                    "version": dep.version,
+                    "filename": dep.filename,
+                    "sha256": dep.sha256,
+                }
+                for dep in dist.dependency_wheels
+            ),
+            key=lambda item: (
+                item["name"],
+                item["version"],
+                item["filename"],
+                item["sha256"],
+            ),
+        )
+        extras = sorted(set(dist.extras), key=lambda item: item.encode("utf-8"))
+        return typed_digest(
+            ArtifactDigest,
+            "cruxible-provider-v8-build-key-v1",
+            {
+                "provider_id": runtime.provider_id,
+                "materialization_source": "cas_wheel",
+                "distribution": {
+                    "name": normalized_distribution_name(dist.name),
+                    "version": dist.version,
+                    "filename": dist.filename,
+                    "sha256": dist.sha256,
+                },
+                "lock_sha256": effective_lock,
+                "dependency_wheels": dep_wheels,
+                "offline": dist.offline,
+                "extras": extras,
+                "source_sha256": dist.source_sha256,
+                "manifest_digest": runtime.manifest_digest,
+                "image_digest": image_digest,
+            },
+        )
+    raise TypeError(f"provider_cas_build_key requires a CAS distribution pin, got {type(dist)!r}")
+
+
+def provider_build_key(runtime: _ProviderRuntimeArtifactBase) -> ArtifactDigest:
+    """The build key of one runtime artifact.
+
+    Preserves the frozen ``cruxible-provider-build-key-v1`` identity for all
+    historical v1-v7 distributions and uses the v8-specific CAS build key for
+    ``ProviderCasSourcePin`` and ``ProviderCasWheelPin``.
+    """
+
+    if isinstance(runtime.distribution, ProviderCasSourcePin | ProviderCasWheelPin):
+        return provider_cas_build_key(runtime)
     return provider_build_key_of(
         provider_id=runtime.provider_id,
         distribution_name=runtime.distribution.name,
@@ -735,9 +1025,10 @@ class _RuntimeProviderBase(_ProviderBase):
 
     def _validate_runtime_correspondence(self, payload: _ProviderRuntimeArtifactBase) -> None:
         if not self.signing_keys and not isinstance(
-            payload.distribution, ProviderLocalDistributionPin
+            payload.distribution,
+            ProviderLocalDistributionPin | ProviderCasSourcePin | ProviderCasWheelPin,
         ):
-            raise ValueError("keyless Provider v2 is restricted to local materialization")
+            raise ValueError("keyless Provider v2 is restricted to local or CAS materialization")
         if (
             payload.provider_id != self.provider_name
             or payload.manifest.provider_id != self.provider_name
@@ -776,7 +1067,16 @@ class _RuntimeProviderBase(_ProviderBase):
 
 
 __all__ = [
+    "CAS_PYTHON_ENVIRONMENT_PIN_KEY",
+    "CAS_WHEEL_ENVIRONMENT_PIN_KEY",
     "PROVIDER_IMPLEMENTATION_DOMAIN",
+    "PipelineCasBindingMeta",
+    "ProviderCasSourcePin",
+    "ProviderCasWheelDependencyPin",
+    "ProviderCasWheelPin",
+    "cas_wheel_effective_extras",
+    "cas_wheel_environment_pin_key",
+    "cas_wheel_materialization_pin_digest",
     "ProviderContainerBackendPin",
     "ProviderContainerMaterializationReference",
     "ProviderDistributionPin",
@@ -804,6 +1104,7 @@ __all__ = [
     "normalized_distribution_name",
     "provider_build_key",
     "provider_build_key_of",
+    "provider_cas_build_key",
     "provider_expected_implementation_records",
     "provider_implementation_digest",
     "provider_manifest_digest",

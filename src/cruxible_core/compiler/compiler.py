@@ -1,8 +1,8 @@
 """The Cruxible compiler coordinates this release installs, and its registries.
 
 A new instance records the current coordinate at genesis and every accepted
-generation carries one. This release installs the current revision (78,
-``merkle-node-v2``) together with earlier shipped revisions (73–77) as
+generation carries one. This release installs the current revision (79,
+``pipeline-code-staging``) together with earlier shipped revisions (73–78) as
 governed upgrade sources along the forward edges in ``compiler/upgrades.py``.
 An instance whose head sits on an earlier installed revision is served under
 that revision's laws until an upgrade proposal moves it forward. Accepted state
@@ -76,13 +76,20 @@ COMPILER_REVISION_76_NAME = "source-registry"
 COMPILER_REVISION_77 = _coordinate(77, "grouped-claims-terminal")
 COMPILER_REVISION_77_NAME = "grouped-claims-terminal"
 
-#: The coordinate this release writes at genesis. Revision 78 switches semantic
-#: manifest Merkle interior hashing to ``playbill-merkle-node-v2`` (16-way
-#: interior chunking, O(log N) inclusion proofs and updates) while keeping the
-#: frozen ``playbill-merkle-node-v1`` verifier for revisions 73–77.
-CURRENT_COMPILER = _coordinate(78, "merkle-node-v2")
+#: Revision 78, switching semantic manifest Merkle interior hashing to
+#: ``playbill-merkle-node-v2`` (16-way interior chunking, O(log N) inclusion
+#: proofs and updates) while keeping the frozen ``playbill-merkle-node-v1``
+#: verifier for revisions 73–77.
+COMPILER_REVISION_78 = _coordinate(78, "merkle-node-v2")
+COMPILER_REVISION_78_NAME = "merkle-node-v2"
+
+#: The coordinate this release writes at genesis. Revision 79 admits
+#: single-proposal executable pipeline Provider staging
+#: (``cruxible-provider-v8``) pinning CAS ``.py`` or ``.whl`` artifacts by
+#: ``source_digest`` with ADMIN-gated activation.
+CURRENT_COMPILER = _coordinate(79, "pipeline-code-staging")
 #: Display label only; the digest is the authority.
-CURRENT_COMPILER_REVISION = "merkle-node-v2"
+CURRENT_COMPILER_REVISION = "pipeline-code-staging"
 
 #: Every coordinate this release serves, with its display label.
 INSTALLED_COMPILERS = MappingProxyType(
@@ -92,6 +99,7 @@ INSTALLED_COMPILERS = MappingProxyType(
         COMPILER_REVISION_75: COMPILER_REVISION_75_NAME,
         COMPILER_REVISION_76: COMPILER_REVISION_76_NAME,
         COMPILER_REVISION_77: COMPILER_REVISION_77_NAME,
+        COMPILER_REVISION_78: COMPILER_REVISION_78_NAME,
         CURRENT_COMPILER: CURRENT_COMPILER_REVISION,
     }
 )
@@ -162,6 +170,19 @@ def admits_revision_78(compiler: CompilerCoordinate) -> bool:
     }
 
 
+def admits_revision_79(compiler: CompilerCoordinate) -> bool:
+    """Whether laws new in revision 79 (CAS provider staging) judge under ``compiler``."""
+
+    return compiler not in {
+        COMPILER_REVISION_73,
+        COMPILER_REVISION_74,
+        COMPILER_REVISION_75,
+        COMPILER_REVISION_76,
+        COMPILER_REVISION_77,
+        COMPILER_REVISION_78,
+    }
+
+
 def merkle_domains_for_compiler(
     compiler: CompilerCoordinate,
 ) -> MerkleDomainFamily[SemanticMerkleRoot]:
@@ -207,6 +228,8 @@ __all__ = [
     "COMPILER_REVISION_76_NAME",
     "COMPILER_REVISION_77",
     "COMPILER_REVISION_77_NAME",
+    "COMPILER_REVISION_78",
+    "COMPILER_REVISION_78_NAME",
     "CURRENT_COMPILER",
     "CURRENT_COMPILER_REVISION",
     "INSTALLED_COMPILERS",
@@ -216,6 +239,7 @@ __all__ = [
     "admits_revision_76",
     "admits_revision_77",
     "admits_revision_78",
+    "admits_revision_79",
     "compiler_revision_label",
     "current_compiler_coordinate",
     "merkle_domains_for_compiler",

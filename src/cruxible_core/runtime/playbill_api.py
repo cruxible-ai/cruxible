@@ -1731,6 +1731,8 @@ def playbill_submit_approval(
         may_activate_compiler_upgrade=_permits(
             "cruxible_compiler_upgrade", instance_id=instance_id
         ),
+        may_activate_provider_code=_permits("cruxible_provider_install", instance_id=instance_id),
+        operator=get_playbill_manager().provider_runtime_operator,
         reviewed_candidate_digest=reviewed_candidate_digest,
         workspace_observation=workspace_observation,
     )
@@ -1755,6 +1757,8 @@ def playbill_activate(
         get_playbill_manager().get(instance_id),
         proposal_id=proposal_id,
         activated_by=activated_by,
+        may_activate_provider_code=_permits("cruxible_provider_install", instance_id=instance_id),
+        operator=get_playbill_manager().provider_runtime_operator,
         workspace_observation=workspace_observation,
     )
     return (
@@ -1869,6 +1873,8 @@ def _land_direct(
         actor_id=_attributed_actor_id(instance_id),
         accept=accept,
         may_activate=_permits("cruxible_proposal_activate", instance_id=instance_id),
+        may_activate_provider_code=_permits("cruxible_provider_install", instance_id=instance_id),
+        operator=get_playbill_manager().provider_runtime_operator,
     )
 
 
@@ -1921,6 +1927,10 @@ def _write_outcome(instance_id: str, request: WriteRequest) -> WriteOutcome:
             actor=AuthenticatedActor(actor_id=_attributed_actor_id(instance_id)),
             may_activate=_permits("cruxible_proposal_activate", instance_id=instance_id),
             may_approve=_permits("cruxible_proposal_approve", instance_id=instance_id),
+            may_activate_provider_code=_permits(
+                "cruxible_provider_install", instance_id=instance_id
+            ),
+            operator=get_playbill_manager().provider_runtime_operator,
         )
         return service_playbill_write(
             get_playbill_manager().get(instance_id), request=request, caller=caller

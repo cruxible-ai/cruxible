@@ -30,6 +30,12 @@ from typing import Annotated, Any, Literal, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from cruxible_client.contracts._provider_shared import (
+    ProviderCasSourcePin,
+    ProviderCasWheelPin,
+    cas_wheel_environment_pin_key,
+    cas_wheel_materialization_pin_digest,
+)
 from cruxible_client.contracts.canonical import (
     Sha256Value,
     canonical_bytes,
@@ -719,16 +725,51 @@ def verify_provider_installation(
     """Explicit install/reverify operation. It is never invoked by the run binder."""
     payload = provider.runtime_artifact
     local = payload.local_env
-    if local is None or deployment.environment_pin_key not in local.materialization_digests:
+    dist = payload.distribution
+    is_cas_wheel = isinstance(dist, ProviderCasWheelPin) and local is None
+    if not is_cas_wheel and (
+        local is None or deployment.environment_pin_key not in local.materialization_digests
+    ):
         raise ProviderLocalRuntimeRefused(
             "no_compatible_artifact", "local installation is unpinned"
         )
     LocalProviderExecutionDriver._verify_file(
-        deployment.distribution_path, payload.distribution.sha256, "artifact_hash_mismatch"
+        deployment.distribution_path, dist.sha256, "artifact_hash_mismatch"
     )
-    LocalProviderExecutionDriver._verify_file(
-        deployment.lock_path, local.lock_sha256, "lock_bytes_mismatch"
-    )
+    if is_cas_wheel:
+        assert isinstance(dist, ProviderCasWheelPin)
+        expected_cas_pin_keys = {
+            cas_wheel_environment_pin_key(impl.requires_extras, dist=dist)
+            for impl in payload.manifest.implementations
+            if "local_env" in impl.backends
+        }
+        if deployment.environment_pin_key not in expected_cas_pin_keys:
+            raise ProviderLocalRuntimeRefused(
+                "environment_divergence",
+                "CAS wheel deployment pin key does not match the accepted dependency closure",
+            )
+        if dist.lock_sha256 is not None:
+            LocalProviderExecutionDriver._verify_file(
+                deployment.lock_path, dist.lock_sha256, "lock_bytes_mismatch"
+            )
+            expected_lock_sha256 = dist.lock_sha256
+        else:
+            try:
+                expected_lock_sha256 = _sha256(
+                    _read_regular_single_link_bytes(deployment.lock_path, label="lockfile")
+                )
+            except (OSError, ValueError) as exc:
+                raise ProviderLocalRuntimeRefused("lock_bytes_mismatch", str(exc)) from exc
+        expected_materialization_digest: str | None = None
+    else:
+        assert local is not None
+        LocalProviderExecutionDriver._verify_file(
+            deployment.lock_path, local.lock_sha256, "lock_bytes_mismatch"
+        )
+        expected_lock_sha256 = local.lock_sha256
+        expected_materialization_digest = local.materialization_digests[
+            deployment.environment_pin_key
+        ]
     try:
         root = deployment.environment_path.resolve(strict=True)
         seal_path = deployment.environment_manifest_path.resolve(strict=True)
@@ -748,13 +789,14 @@ def verify_provider_installation(
         else:
             raise ValueError(f"unsupported installation seal tag {seal_tag!r}")
         if (
-            seal.materialization_digest
-            != local.materialization_digests[deployment.environment_pin_key]
-            or seal.lock_sha256 != local.lock_sha256
+            (
+                expected_materialization_digest is not None
+                and seal.materialization_digest != expected_materialization_digest
+            )
+            or seal.lock_sha256 != expected_lock_sha256
             or seal.installed_distributions.get("cruxible-provider-runtime")
             != deployment.provider_runtime_version
-            or seal.installed_distributions.get(payload.distribution.name)
-            != payload.distribution.version
+            or seal.installed_distributions.get(dist.name) != dist.version
         ):
             raise ValueError("installation inventory differs from pinned artifacts")
 
@@ -856,8 +898,8 @@ def verify_provider_installation(
     if isinstance(seal, ProviderMaterializationSealV4):
         return ProviderInstallationVerificationV3(
             deployment_identity_digest=_portable_deployment_identity_v3(deployment),
-            distribution_digest=payload.distribution.sha256,
-            lock_digest=local.lock_sha256,
+            distribution_digest=dist.sha256,
+            lock_digest=expected_lock_sha256,
             materialization_digest=seal.materialization_digest,
             environment_manifest_digest=_sha256(raw),
             provider_runtime_version=deployment.provider_runtime_version,
@@ -865,8 +907,8 @@ def verify_provider_installation(
         )
     return ProviderInstallationVerificationV2(
         deployment_identity_digest=_portable_deployment_identity(deployment),
-        distribution_digest=payload.distribution.sha256,
-        lock_digest=local.lock_sha256,
+        distribution_digest=dist.sha256,
+        lock_digest=expected_lock_sha256,
         materialization_digest=seal.materialization_digest,
         environment_manifest_digest=_sha256(raw),
         provider_runtime_version=deployment.provider_runtime_version,
@@ -878,6 +920,7 @@ def verify_provider_installation(
 class BoundLocalProviderV1:
     binding: VerifiedProviderBinding
     interpreter_path: Path
+    extra_pythonpath: Path | None = None
 
 
 _NO_BUDGET_BEFORE_SPAWN = "No Procedure wall-clock budget remains before Provider spawn."
@@ -3059,6 +3102,8 @@ class ProviderLocalRuntimeInvoker:
         process_leases: ProviderProcessLeaseStore,
         driver: LocalProviderExecutionDriver | None = None,
         allowed_provider_builds: frozenset[AllowedProviderBuildKey] | None = None,
+        bodies: Any = None,
+        state_root: Path | None = None,
     ) -> None:
         self._deployments = dict(deployments_by_digest)
         self._accepted_providers = dict(accepted_providers_by_digest)
@@ -3066,19 +3111,14 @@ class ProviderLocalRuntimeInvoker:
         self._process_leases = process_leases
         self._driver = driver or LocalProviderExecutionDriver()
         self._allowed_provider_builds = allowed_provider_builds
+        self._bodies = bodies
+        self._state_root = state_root
 
     def bind_provider(
         self,
         *,
         occurrence: ProviderExternalOccurrencePlan,
     ) -> BoundLocalProviderV1:
-        try:
-            deployment = self._deployments[occurrence.local_execution.deployment_digest]
-        except KeyError as exc:
-            raise ProviderLocalRuntimeRefused(
-                "no_compatible_artifact",
-                "the admitted local deployment is not installed by this operator",
-            ) from exc
         try:
             accepted_provider = self._accepted_providers[occurrence.provider_artifact_digest]
         except KeyError as exc:
@@ -3093,6 +3133,40 @@ class ProviderLocalRuntimeInvoker:
                 "acceptance_divergence",
                 "the admitted operation's signature does not reproduce its recorded digest",
             )
+        provider = getattr(accepted_provider, "provider", None)
+        if (
+            provider is not None
+            and is_runtime_provider(provider)
+            and isinstance(provider.runtime_artifact.distribution, ProviderCasSourcePin)
+        ):
+            if self._state_root is None:
+                raise ProviderLocalRuntimeRefused(
+                    "provider_unavailable",
+                    "state root is unavailable for CAS Python provider execution",
+                )
+            from cruxible_core.providers.cas_code import bind_cas_python_provider
+
+            bound = bind_cas_python_provider(
+                accepted_provider,
+                occurrence.operation,
+                occurrence.implementation_digest,
+                bodies=self._bodies,
+                state_root=self._state_root,
+                allowed_provider_builds=self._allowed_provider_builds,
+            )
+            if bound.binding != occurrence.local_execution:
+                raise ProviderLocalRuntimeRefused(
+                    "acceptance_divergence",
+                    "spawn-time Provider binding differs from the admitted binding",
+                )
+            return bound
+        try:
+            deployment = self._deployments[occurrence.local_execution.deployment_digest]
+        except KeyError as exc:
+            raise ProviderLocalRuntimeRefused(
+                "no_compatible_artifact",
+                "the admitted local deployment is not installed by this operator",
+            ) from exc
         bound = self._driver.bind(
             accepted_provider,
             occurrence.operation,
@@ -3299,7 +3373,14 @@ class LocalProviderExecutionDriver:
             )
         if is_package_runtime_provider(provider):
             verification = deployment.installation_verification
-            if verification is None or provider.runtime_artifact.local_env is None:
+            dist = provider.runtime_artifact.distribution
+            is_cas_wheel = (
+                isinstance(dist, ProviderCasWheelPin)
+                and provider.runtime_artifact.local_env is None
+            )
+            if verification is None or (
+                provider.runtime_artifact.local_env is None and not is_cas_wheel
+            ):
                 raise ProviderLocalRuntimeRefused(
                     "environment_divergence", "package installation has not been verified"
                 )
@@ -3309,11 +3390,37 @@ class LocalProviderExecutionDriver:
                 identity = _portable_deployment_identity(deployment)
             else:
                 identity = _deployment_identity(deployment)
+            if is_cas_wheel:
+                assert isinstance(dist, ProviderCasWheelPin)
+                expected_pin_key = cas_wheel_environment_pin_key(
+                    manifest.requires_extras,
+                    dist=dist,
+                )
+                expected_pin_digest = cas_wheel_materialization_pin_digest(
+                    dist,
+                    extras=manifest.requires_extras,
+                )
+                lock_ok = (
+                    verification.lock_digest == dist.lock_sha256
+                    if dist.lock_sha256 is not None
+                    else (bool(verification.lock_digest) and deployment.lock_path.is_file())
+                )
+                mat_ok = (
+                    deployment.environment_pin_key == expected_pin_key
+                    and local_ref.materialization_digest == expected_pin_digest
+                    and bool(verification.materialization_digest)
+                )
+            else:
+                assert provider.runtime_artifact.local_env is not None
+                lock_ok = (
+                    verification.lock_digest == provider.runtime_artifact.local_env.lock_sha256
+                )
+                mat_ok = verification.materialization_digest == local_ref.materialization_digest
             if (
                 verification.deployment_identity_digest != identity
-                or verification.distribution_digest != provider.runtime_artifact.distribution.sha256
-                or verification.lock_digest != provider.runtime_artifact.local_env.lock_sha256
-                or verification.materialization_digest != local_ref.materialization_digest
+                or verification.distribution_digest != dist.sha256
+                or not lock_ok
+                or not mat_ok
                 or verification.provider_runtime_version != deployment.provider_runtime_version
                 or manifest.entrypoint not in verification.entrypoints
                 or not deployment.environment_path.is_dir()
@@ -3515,6 +3622,7 @@ class LocalProviderExecutionDriver:
                 invocation_id=invocation_id,
                 process_leases=process_leases,
                 deadline=deadline,
+                extra_pythonpath=binding.extra_pythonpath,
             )
         _assert_no_secret(process.stdout, secrets, where="provider stdout")
         _assert_no_secret(process.stderr, secrets, where="provider stderr")
@@ -3920,6 +4028,7 @@ def _run_child(
     invocation_id: str,
     process_leases: ProviderProcessLeaseStore,
     deadline: ProviderSpawnDeadline | None = None,
+    extra_pythonpath: Path | None = None,
 ) -> _ProcessOutcome:
     """Run one child; ``started``/``deadline``/elapsed duration read VALIDITY WINDOW.
 
@@ -3944,6 +4053,8 @@ def _run_child(
         "PYTHONNOUSERSITE": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
     }
+    if extra_pythonpath is not None:
+        environment["PYTHONPATH"] = str(extra_pythonpath)
     with tempfile.TemporaryDirectory(prefix=".child-", dir=process_leases.root.parent) as scratch:
         os.chmod(scratch, 0o700)
         environment["HOME"] = scratch

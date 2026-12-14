@@ -214,6 +214,8 @@ PLACEHOLDER_EXECUTION_EXCEPTIONS: Mapping[tuple[str, str], str] = {}
 
 _REPAIR_CALLS = {"RepairOperation", "PlaybillNextRepairV1", "NextRepair", "ConsumerRepair"}
 _CHANGE_CALLS = {"change_scope", "state_change_scope", "ChangeMode", "_pin", "ChangeRefusedError"}
+# Calls whose ``operation=`` keyword names a Provider operation rather than a repair operation.
+_NON_REPAIR_CALLEES = frozenset({"compile_pipeline_definitions"})
 
 
 #: Source kept in the tree but served by no surface in this release: its repairs
@@ -260,6 +262,8 @@ def producer_keys() -> Mapping[str, frozenset[str]]:
         kw = {item.arg: item.value for item in call.keywords if item.arg}
         op = kw["operation"]
         literal = isinstance(op, ast.Constant) and isinstance(op.value, str)
+        if callee in _NON_REPAIR_CALLEES:
+            continue
         is_repair = callee in _REPAIR_CALLS
         is_change = callee in _CHANGE_CALLS or "dry_run" in kw
         if not (is_repair or is_change):

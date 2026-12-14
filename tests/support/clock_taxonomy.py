@@ -79,6 +79,8 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     ("FloorConsumerOutcome", "generation"): "SETTLEMENT ORDER",
     # The generation a forward floor render reached.
     ("FloorStep", "generation"): "SETTLEMENT ORDER",
+    # Monotonic accepted generation watermark of the incremental CAS provider digest index.
+    ("_AcceptedProviderCasIndex", "head_generation"): "SETTLEMENT ORDER",
     # The accepted generation whose change-set record holds a retired candidate.
     ("SettledCandidateLocator", "sequence"): "SETTLEMENT ORDER",
     # The accepted generation of one revision in a floor Claim's history.

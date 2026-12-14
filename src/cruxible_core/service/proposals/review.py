@@ -63,6 +63,7 @@ from cruxible_client.contracts.proposal_review_text import (
 from cruxible_client.contracts.proposal_summary import (
     REVIEW_CHANGES_PAGE,
     ProposalReviewSummary,
+    ReviewedProviderCodeDiff,
     ReviewGuidance,
 )
 from cruxible_client.contracts.refusal_receipts import (
@@ -226,6 +227,11 @@ class ProposalReview(_StrictReviewModel):
         str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]
     ] = Field(
         default_factory=dict,
+        exclude_if=lambda value: not value,
+    )
+    requires_admin: bool = Field(default=False, exclude_if=lambda value: not value)
+    code_diffs: tuple[ReviewedProviderCodeDiff, ...] = Field(
+        default=(),
         exclude_if=lambda value: not value,
     )
 
@@ -668,6 +674,21 @@ def service_review_playbill_proposal(
             workspace_observation=workspace_observation,
         )
     )
+    from cruxible_core.providers.cas_code import build_reviewed_provider_code_diffs
+
+    provider_member_paths = tuple(
+        member.path
+        for member in candidate.members
+        if member.path.startswith("providers/") and member.path.endswith(".json")
+    )
+    requires_admin, code_diffs, _diff_by_path = build_reviewed_provider_code_diffs(
+        instance,
+        base=base,
+        member_paths=provider_member_paths,
+        base_blobs=base_tree,
+        candidate_blobs=candidate_tree,
+        can_read_body=access.can_read_body,
+    )
     return ProposalReview(
         proposal_id=proposal_id,
         candidate=candidate,
@@ -744,6 +765,8 @@ def service_review_playbill_proposal(
             admission=proposal.admission,
             members=reviewed_members,
         ),
+        requires_admin=requires_admin,
+        code_diffs=code_diffs,
     )
 
 

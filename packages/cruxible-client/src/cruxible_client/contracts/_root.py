@@ -376,6 +376,9 @@ from cruxible_client.contracts.proposal_summary import (
     ProposalReviewSummary as ProposalReviewSummary,
 )
 from cruxible_client.contracts.proposal_summary import (
+    ReviewedProviderCodeDiff as ReviewedProviderCodeDiff,
+)
+from cruxible_client.contracts.proposal_summary import (
     ReviewGuidance as ReviewGuidance,
 )
 from cruxible_client.contracts.provider_installation import (
@@ -1078,6 +1081,19 @@ class ProposalReview(BaseModel):
     authoring_origins: dict[
         str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]
     ] = Field(default_factory=dict, exclude_if=lambda value: not value)
+    #: True when activating this proposal requires ADMIN (e.g. executable Provider code changes).
+    requires_admin: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: Source listings / unified diffs for staged executable Provider code in this proposal.
+    code_diffs: tuple[ReviewedProviderCodeDiff, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+
+    @property
+    def code_diff(self) -> str | None:
+        """Combined staged source / unified diff across executable Provider code changes."""
+
+        parts = [item.diff for item in self.code_diffs if item.diff]
+        return "\n".join(parts) if parts else None
 
 
 ProposalReviewResponse: TypeAlias = Annotated[

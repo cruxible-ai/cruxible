@@ -178,6 +178,35 @@ def parse_validity_span(value: str) -> timedelta:
     return span
 
 
+def resolve_mandate_validity_window(
+    *,
+    intent_time: datetime,
+    valid_from: datetime | None = None,
+    expires: str | None = None,
+    expires_at: datetime | None = None,
+) -> tuple[datetime, datetime]:
+    """Resolve authored Mandate validity into concrete UTC ``(valid_from, expires_at)``.
+
+    Shared by daemon authoring lowering and SDK grant/resolved-output previews:
+    an omitted ``valid_from`` defaults to ``intent_time``, and ``expires`` counts
+    its :func:`parse_validity_span` duration from ``valid_from``.
+    """
+
+    eff_valid_from = ensure_utc(valid_from if valid_from is not None else intent_time)
+    if expires is not None and expires_at is not None:
+        raise ValueError("give expires_at or expires, not both")
+    if expires is not None:
+        span = parse_validity_span(expires)
+        try:
+            eff_expires_at = eff_valid_from + span
+        except OverflowError:
+            raise ValueError(f"{expires!r} is longer than any instant can reach") from None
+        return eff_valid_from, eff_expires_at
+    if expires_at is not None:
+        return eff_valid_from, ensure_utc(expires_at)
+    raise ValueError("give expires_at (an instant) or expires (a span)")
+
+
 __all__ = [
     "ISO_8601_DURATION_HINT",
     "ISO_8601_FORMAT_HINT",
@@ -190,6 +219,7 @@ __all__ = [
     "parse_datetime",
     "parse_iso_duration_microseconds",
     "parse_validity_span",
+    "resolve_mandate_validity_window",
     "temporal_value_text",
     "utc_now",
 ]

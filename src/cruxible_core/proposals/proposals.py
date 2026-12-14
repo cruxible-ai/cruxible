@@ -1952,6 +1952,14 @@ def _installed(context: _MemberContext, artifact_tag: str) -> InstalledAcceptanc
                         f"{artifact_tag} requires compiler revision 75 (provider-credentials); "
                         "upgrade this instance's compiler first."
                     )
+            if artifact_tag == "cruxible-provider-v8":
+                from cruxible_core.compiler.compiler import admits_revision_79
+
+                if not admits_revision_79(context.current.compiler):
+                    raise FormatError(
+                        f"{artifact_tag} requires compiler revision 79 (pipeline-code-staging); "
+                        "upgrade this instance's compiler first."
+                    )
     if context.historical_law_coordinate is None:
         return context.acceptance_laws.resolve_member(artifact_tag=artifact_tag)
     identifier, digest = context.historical_law_coordinate

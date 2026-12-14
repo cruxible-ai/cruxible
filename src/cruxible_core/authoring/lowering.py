@@ -58,6 +58,7 @@ from cruxible_client.contracts.authoring.models import (
     ProcedureAuthoringPayload,
     ProcedureMandateAuthoringPayload,
     ProcedureRuntimePolicyAuthoringPayload,
+    ProviderCodeAuthoringPayload,
     QueryDefinitionAuthoringPayload,
     RepairAlternative,
     ResolutionContractAuthoringPayload,
@@ -238,9 +239,12 @@ from cruxible_client.contracts.procedures.windows import (
     FixedWindow,
 )
 from cruxible_client.contracts.providers import (
+    AcceptedProvider,
+    NamedProviderBuild,
     parse_provider,
     provider_digest,
     provider_path,
+    render_provider,
 )
 from cruxible_client.contracts.query.definitions import (
     QueryDefinition,
@@ -300,9 +304,8 @@ from cruxible_client.contracts.subjects import (
     subject_path,
 )
 from cruxible_client.contracts.temporal import (
-    ensure_utc,
     format_datetime,
-    parse_validity_span,
+    resolve_mandate_validity_window,
 )
 from cruxible_client.contracts.triggers import (
     ActionTarget,
@@ -346,6 +349,7 @@ from cruxible_core.compiler.compiler import (
     admits_revision_75,
     admits_revision_76,
     admits_revision_77,
+    admits_revision_79,
 )
 from cruxible_core.derived.derived_state import CandidateTree, SnapshotTree, fork_tree
 from cruxible_core.errors import ChangeRefusedError, RequestRefusedError
@@ -4799,13 +4803,15 @@ def _line_provider_resolver(
     tree: Mapping[str, bytes],
     *,
     previous_line: LineSpec | None = None,
+    staged_providers: Sequence[AcceptedProvider] = (),
 ) -> Callable[[Mapping[str, Any], Mapping[str, str], Mapping[str, Any]], dict[str, Any]]:
     """Resolve a Line's slot bindings through the base's capability index.
 
     ``(slots, requested, requested_secrets) -> {slot: LineBinding}``: each requested
     ``provider[/build][#operation]`` names its build and operation; a slot left
     out is fitted (exactly one live operation must serve its capability and fit).
-    Builds come from the base; the capability side from the staged tree.
+    Builds come from the staged set first and then the base; the capability side
+    from the staged tree.
     """
 
     from cruxible_core.providers.operation_index import (
@@ -4831,9 +4837,123 @@ def _line_provider_resolver(
                 builds=projection_build_reader(projection.typed),
                 previous=None if previous_line is None else previous_line.bindings,
                 requested_secrets=requested_secrets,
+                staged_providers=staged_providers,
             )
 
     return resolve
+
+
+def _lower_provider_code_member(
+    instance: PlaybillInstance,
+    *,
+    member: ProviderCodeAuthoringPayload,
+    base: AcceptedProjectionCoordinate,
+    tree: Mapping[str, bytes],
+) -> tuple[str, bytes, str, NamedProviderBuild]:
+    """Statically lower one CAS-staged pipeline Provider into ``cruxible-provider-v8``.
+
+    Runs static AST/size/hash validation (for ``cas_python``) or metadata-only ZIP
+    inspection (for ``cas_wheel``). ZERO code execution, ZERO wheel install, and
+    ZERO subprocess invocation occur during lowering or proposal admission.
+    """
+
+    from cruxible_core.providers.cas_code import build_cas_provider
+    from cruxible_core.storage.cas import dry_run_held_bodies
+
+    if not admits_revision_79(base.compiler):
+        _refuse(
+            "cruxible.authoring.provider_code_requires_compiler_upgrade",
+            "provider_name",
+            "Single-proposal pipeline code staging requires compiler revision 79; this "
+            "instance is on an earlier revision.",
+            repair_kind="upgrade_compiler",
+            repair_description="Back up, then run `cruxible compiler upgrade`.",
+        )
+
+    has_inline = (
+        member.inline_content_base64 is not None
+        or member.inline_lock_base64 is not None
+        or bool(member.inline_dependency_base64)
+    )
+    if has_inline:
+        held = dry_run_held_bodies()
+        if held is None:
+            _refuse(
+                "cruxible.provider.inline_code_dry_run_only",
+                "inline_content_base64",
+                "Inline provider code bytes are accepted only during dry_run=True; live "
+                "proposals must upload code bytes to CAS first.",
+                repair_kind="upload_to_cas",
+                repair_description=(
+                    "Upload the code artifact via store_body and omit inline_*_base64."
+                ),
+            )
+
+        def _decode_inline(encoded: str, expected_digest: str, *, field_name: str) -> bytes:
+            try:
+                raw = base64.b64decode(encoded.encode("ascii"), validate=True)
+            except Exception as exc:
+                _refuse(
+                    "cruxible.provider.inline_code_invalid_base64",
+                    field_name,
+                    f"Inline base64 payload for {field_name} is invalid: {exc}.",
+                    repair_kind="replace_inline_payload",
+                    repair_description="Supply valid standard base64 matching the pinned digest.",
+                )
+            actual = file_digest(raw).tagged
+            if actual != expected_digest:
+                _refuse(
+                    "cruxible.provider.inline_code_digest_mismatch",
+                    field_name,
+                    f"Inline bytes digest {actual} differs from pinned digest {expected_digest}.",
+                    repair_kind="replace_inline_payload",
+                    repair_description="Match the pinned SHA-256 digest to the inline bytes.",
+                )
+            return raw
+
+        if member.inline_content_base64 is not None:
+            held[member.source_digest] = _decode_inline(
+                member.inline_content_base64,
+                member.source_digest,
+                field_name="inline_content_base64",
+            )
+        if member.inline_lock_base64 is not None:
+            if member.lock_digest is None:
+                _refuse(
+                    "cruxible.provider.inline_lock_without_digest",
+                    "inline_lock_base64",
+                    "inline_lock_base64 requires lock_digest.",
+                    repair_kind="replace_inline_payload",
+                    repair_description="Supply lock_digest alongside inline_lock_base64.",
+                )
+            held[member.lock_digest] = _decode_inline(
+                member.inline_lock_base64,
+                member.lock_digest,
+                field_name="inline_lock_base64",
+            )
+        known_deps = {dep.sha256 for dep in member.dependency_wheels}
+        for dep_digest, encoded in member.inline_dependency_base64.items():
+            if dep_digest not in known_deps:
+                _refuse(
+                    "cruxible.provider.inline_dependency_unknown",
+                    "inline_dependency_base64",
+                    f"Inline dependency digest {dep_digest} is not listed in dependency_wheels.",
+                    repair_kind="replace_inline_payload",
+                    repair_description=(
+                        "Key inline_dependency_base64 only by declared dependency digests."
+                    ),
+                )
+            held[dep_digest] = _decode_inline(
+                encoded,
+                dep_digest,
+                field_name=f"inline_dependency_base64[{dep_digest}]",
+            )
+
+    provider = build_cas_provider(member, bodies=instance.body_store(), tree=tree)
+    content = render_provider(provider)
+    digest = provider_digest(provider).tagged
+    prov_path = provider_path(provider.identity.name)
+    return prov_path, content, digest, provider
 
 
 def _carried_line_mandates(
@@ -5575,21 +5695,21 @@ def _mandate_window(
     carries a span.
     """
 
-    valid_from = ensure_utc(payload.valid_from if payload.valid_from is not None else intent_time)
-    if payload.expires is not None:
-        try:
-            expires_at = valid_from + parse_validity_span(payload.expires)
-        except (ValueError, OverflowError) as exc:
-            _refuse(
-                "cruxible.authoring.procedure_mandate_window",
-                "expires",
-                f"expires {payload.expires!r} does not give an instant after valid_from: {exc}",
-                repair_kind="revise_procedure_mandate",
-                repair_description="Give a span such as 90d, 12w, 1y, 36h or P90D.",
-            )
-    else:
-        assert payload.expires_at is not None
-        expires_at = ensure_utc(payload.expires_at)
+    try:
+        valid_from, expires_at = resolve_mandate_validity_window(
+            intent_time=intent_time,
+            valid_from=payload.valid_from,
+            expires=payload.expires,
+            expires_at=payload.expires_at,
+        )
+    except (ValueError, OverflowError) as exc:
+        _refuse(
+            "cruxible.authoring.procedure_mandate_window",
+            "expires" if payload.expires is not None else "expires_at",
+            f"expires {payload.expires!r} does not give an instant after valid_from: {exc}",
+            repair_kind="revise_procedure_mandate",
+            repair_description="Give a span such as 90d, 12w, 1y, 36h or P90D.",
+        )
     if expires_at <= valid_from and payload.valid_from is None:
         # Both instants given and out of order refuse as an invalid Mandate,
         # as they always have; this names the default the author did not see.
@@ -7447,6 +7567,7 @@ MEMBER_STAGING_ORDER = (
     "claim",
     "note",
     "procedure",
+    "provider_code",
     "line",
     "procedure_mandate",
     "runbook",
@@ -7497,6 +7618,8 @@ def _member_stage(member: AuthoringChangeSetMember) -> str:
         return "claim_retirement"
     if isinstance(member, ProcedureAuthoringPayload):
         return "procedure"
+    if isinstance(member, ProviderCodeAuthoringPayload):
+        return "provider_code"
     if isinstance(member, ProcedureMandateAuthoringPayload):
         return "procedure_mandate"
     if isinstance(member, LineAuthoringPayload):
@@ -7789,6 +7912,8 @@ def _member_primary_path(
         return claim_path(member.claim_id)
     if isinstance(member, ProcedureAuthoringPayload):
         return procedure_path(str(member.definition["name"]))
+    if isinstance(member, ProviderCodeAuthoringPayload):
+        return f"providers/{member.provider_name}/__staged__.json"
     if isinstance(member, ProcedureMandateAuthoringPayload):
         return procedure_mandate_path(member.name)
     if isinstance(member, LineAuthoringPayload):
@@ -8023,6 +8148,7 @@ def _lower_change_set(
         instance, coordinate=AcceptedCoordinate.from_internal(base)
     )
     staged_claim_attachments: dict[str, list[tuple[str, Any]]] = {}
+    staged_providers: list[AcceptedProvider] = []
     try:
         for stage in MEMBER_STAGING_ORDER:
             stage_indices = [
@@ -8127,6 +8253,7 @@ def _lower_change_set(
                             key_paths=key_paths,
                             retirement_closures=retirement_closures,
                             staged_claim_attachments=staged_claim_attachments,
+                            staged_providers=staged_providers,
                         )
                     except AuthoringLoweringError as error:
                         raise _rescope_member_error(
@@ -8160,9 +8287,13 @@ def _lower_change_set(
                     member_paths.update(extra_paths)
                     for extra_path in extra_paths:
                         installed_by.setdefault(extra_path, set()).add(index)
+                actual_path = str(member_resolved.get("path", path))
+                if isinstance(member, ProviderCodeAuthoringPayload) and actual_path != path:
+                    owner_by_path.pop(path, None)
+                    owner_by_path[actual_path] = index
                 member_resolved["identity"] = authoring_member_identity(member)
                 member_resolved["member"] = index
-                member_resolved["path"] = path
+                member_resolved["path"] = actual_path
                 resolved.append(member_resolved)
     finally:
         retirement_closures.close()
@@ -8234,6 +8365,7 @@ def _stage_change_set_member(
     key_paths: Mapping[tuple[str, str], str] | None = None,
     retirement_closures: ChangeRetirementClosures,
     staged_claim_attachments: dict[str, list[tuple[str, Any]]] | None = None,
+    staged_providers: list[AcceptedProvider] | None = None,
 ) -> StagedMember:
     """Write one member into the staged tree and report what it resolved to."""
 
@@ -8314,6 +8446,31 @@ def _stage_change_set_member(
         # changes too, exactly as a single-Procedure lowering reports them.
         extra = {member_path for member_path, _content in lowered.changed_members} - {path}
         return fork_tree(lowered.proposed_tree), dict(lowered.resolved_authoring), extra, {}
+    if isinstance(member, ProviderCodeAuthoringPayload):
+        prov_path, content, digest, provider = _lower_provider_code_member(
+            instance,
+            member=member,
+            base=base,
+            tree=staged_tree,
+        )
+        candidate_tree = fork_tree(staged_tree)
+        candidate_tree[prov_path] = content
+        if staged_providers is not None:
+            staged_providers.append(
+                AcceptedProvider(path=prov_path, provider=provider, artifact_digest=digest)
+            )
+        return (
+            candidate_tree,
+            {
+                "artifact_digest": digest,
+                "path": prov_path,
+                "provider_name": provider.provider_name,
+                "build_key": provider.build_key,
+                "source_digest": provider.source_digest,
+            },
+            {prov_path},
+            {},
+        )
     if isinstance(member, ProcedureMandateAuthoringPayload):
         mandate_path, content, digest = _render_procedure_mandate_member(
             member,
@@ -8342,7 +8499,11 @@ def _stage_change_set_member(
             member,
             tree=staged_tree,
             resolve_provider=_line_provider_resolver(
-                instance, base, staged_tree, previous_line=previous_line
+                instance,
+                base,
+                staged_tree,
+                previous_line=previous_line,
+                staged_providers=() if staged_providers is None else tuple(staged_providers),
             ),
             admits_v9=admits_revision_75(base.compiler),
         )
@@ -9825,6 +9986,30 @@ def _lower_authoring(
         )
     if isinstance(intent.payload, ProcedureAuthoringPayload):
         return _lower_procedure(instance, intent=intent, base=base, base_tree=base_tree)
+    if isinstance(intent.payload, ProviderCodeAuthoringPayload):
+        prov_path, content, digest, provider = _lower_provider_code_member(
+            instance,
+            member=intent.payload,
+            base=base,
+            tree=base_tree,
+        )
+        candidate_tree = fork_tree(base_tree)
+        candidate_tree[prov_path] = content
+        changed = () if base_tree.get(prov_path) == content else ((prov_path, content),)
+        return LoweredAuthoring(
+            proposed_tree=candidate_tree,
+            resolved_authoring={
+                "artifact_digest": digest,
+                "path": prov_path,
+                "provider_name": provider.provider_name,
+                "build_key": provider.build_key,
+                "source_digest": provider.source_digest,
+                "changed_members": _encoded_members(changed),
+                "identity": authoring_member_identity(intent.payload),
+            },
+            changed_members=changed,
+            idempotent=not changed and base.git_oid == instance.accepted_coordinate().git_oid,
+        )
     if isinstance(intent.payload, ProcedureMandateAuthoringPayload):
         path, content, digest = _render_procedure_mandate_member(
             intent.payload,
