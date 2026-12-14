@@ -2054,7 +2054,15 @@ Reads live `ClaimView` records for a Subject card at its exact coordinate via `r
 
 ### `Tx.update`
 
-`update(model: type[S], subject_id: str | Ref[S], patch: Mapping[str, Any] | None = None, /, *, cite=None, based_on=None, role=None, **fields: Any) -> Ref[S]` - partially patch selected fields on an existing typed `Subject` (only supplied fields change).
+`update(target: Ref[S] | type[S], ...) -> Ref[S]` - partially patch selected fields on an existing typed `Subject` (accepts either `(typed_ref, patch=None, **fields)` or `(Model, subject_id, patch=None, **fields)`).
+
+### `Tx.add_member`
+
+`add_member(target: Ref[S] | type[S], ..., *, cite=None, based_on=None, role=None, expect_absent=False) -> Ref[S]` - add one member to a multi-valued collection field without restating or rewriting unrelated members (accepts `(typed_ref, field, value)` or `(Model, subject_id, field, value)`).
+
+### `Tx.remove_member`
+
+`remove_member(target: Ref[S] | type[S], ..., *, reason="was-rescinded", because=None, cite=None, expect=None) -> Ref[S]` - retire one member from a multi-valued collection field strictly without a hidden client fetch (accepts `(typed_ref, field, value)` or `(Model, subject_id, field, value)`).
 
 ### `Tx.retire`
 

@@ -2248,6 +2248,132 @@ class Tx:
     if TYPE_CHECKING:
 
         @overload
+        def add_member(
+            self,
+            model_or_ref: Ref[S],
+            field: str,
+            value: Any,
+            /,
+            *,
+            cite: CiteInput | Sequence[CiteInput] | None = None,
+            based_on: Any = None,
+            role: WriteRole | None = None,
+            expect_absent: bool = False,
+        ) -> Ref[S]: ...
+
+        @overload
+        def add_member(
+            self,
+            model_or_ref: type[S],
+            subject_id: str | Ref[S],
+            field: str,
+            value: Any,
+            /,
+            *,
+            cite: CiteInput | Sequence[CiteInput] | None = None,
+            based_on: Any = None,
+            role: WriteRole | None = None,
+            expect_absent: bool = False,
+        ) -> Ref[S]: ...
+
+    def add_member(
+        self,
+        model_or_ref: type[S] | Ref[S],
+        subject_id_or_field: Any,
+        field_or_value: Any,
+        value: Any = ...,
+        /,
+        *,
+        cite: CiteInput | Sequence[CiteInput] | None = None,
+        based_on: Any = None,
+        role: WriteRole | None = None,
+        expect_absent: bool = False,
+    ) -> Ref[S]:
+        """Add one member to a multi-valued Subject collection without touching siblings."""
+        from cruxible_client.authoring.collection_members import (
+            _UNSET_MEMBER_ARG,
+            stage_add_member,
+        )
+
+        resolved_value = _UNSET_MEMBER_ARG if value is ... else value
+        return stage_add_member(
+            self,
+            model_or_ref,
+            subject_id_or_field,
+            field_or_value,
+            resolved_value,
+            cite=cite,
+            based_on=based_on,
+            role=role,
+            expect_absent=expect_absent,
+        )
+
+    if TYPE_CHECKING:
+
+        @overload
+        def remove_member(
+            self,
+            model_or_ref: Ref[S],
+            field: str,
+            value: Any,
+            /,
+            *,
+            reason: WriteRetireReason = "was-rescinded",
+            because: str | None = None,
+            cite: CiteInput | Sequence[CiteInput] | None = None,
+            expect: Any = None,
+        ) -> Ref[S]: ...
+
+        @overload
+        def remove_member(
+            self,
+            model_or_ref: type[S],
+            subject_id: str | Ref[S],
+            field: str,
+            value: Any,
+            /,
+            *,
+            reason: WriteRetireReason = "was-rescinded",
+            because: str | None = None,
+            cite: CiteInput | Sequence[CiteInput] | None = None,
+            expect: Any = None,
+        ) -> Ref[S]: ...
+
+    def remove_member(
+        self,
+        model_or_ref: type[S] | Ref[S],
+        subject_id_or_field: Any,
+        field_or_value: Any,
+        value: Any = ...,
+        /,
+        *,
+        reason: WriteRetireReason = "was-rescinded",
+        because: str | None = None,
+        cite: CiteInput | Sequence[CiteInput] | None = None,
+        expect: Any = None,
+    ) -> Ref[S]:
+        """Retire one member from a multi-valued Subject collection (strict by default)."""
+        from cruxible_client.authoring.collection_members import (
+            _UNSET_MEMBER_ARG,
+            stage_remove_member,
+        )
+
+        resolved_value = _UNSET_MEMBER_ARG if value is ... else value
+        return stage_remove_member(
+            self,
+            model_or_ref,
+            subject_id_or_field,
+            field_or_value,
+            resolved_value,
+            reason=reason,
+            because=because,
+            cite=cite,
+            expect=expect,
+        )
+
+    if TYPE_CHECKING:
+
+        @overload
         def retire(
             self,
             model: str | ClaimRef | ClaimView | Ref[Any],

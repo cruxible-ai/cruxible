@@ -291,6 +291,7 @@ from cruxible_core.service.change_preview import compact_coordinate, preview_gua
 from cruxible_core.service.discovery.contract_names import CaptureContractNames
 from cruxible_core.service.discovery.field_names import resolve_field_in
 from cruxible_core.service.discovery.query_values import (
+    none_of_shown,
     read_live_nones,
     read_live_values,
     subjects_of_kind,
@@ -1081,6 +1082,167 @@ class _Planner:
                 )
             )
         return tuple(found)
+
+    @staticmethod
+    def _decode_slot_claim_rows(
+        rows: Sequence[Sequence[Any]], source: Callable[[str], Any]
+    ) -> tuple[_SlotClaim, ...]:
+        found: list[_SlotClaim] = []
+        for row in rows:
+            (
+                identity,
+                digest,
+                role,
+                object_kind,
+                object_kind_name,
+                object_id,
+                literal_type,
+                literal_text,
+                literal_boolean,
+                literal_integer,
+                none_of,
+            ) = row
+            shown: object = None
+            if object_kind == "none":
+                shown = {"none": none_of_shown(None if none_of is None else str(none_of))}
+            elif object_kind == "subject":
+                shown = None if object_kind_name is None else f"{object_kind_name}/{object_id}"
+            elif literal_type == "string":
+                shown = literal_text
+            elif literal_type == "boolean":
+                shown = bool(literal_boolean)
+            elif literal_type == "integer":
+                shown = int(literal_integer)
+            elif literal_type == "null":
+                shown = None
+            else:
+                claim = source(str(identity))
+                shown = None if claim is None else getattr(claim.statement.object, "value", None)
+            found.append(
+                _SlotClaim(
+                    claim_id=_bare(str(identity)),
+                    digest=str(digest),
+                    value=shown,
+                    role="normative" if object_kind == "none" else str(role),
+                )
+            )
+        return tuple(found)
+
+    def _slot_has_any_live_claim(
+        self, subject_path_value: str, predicate: str, qualifier: str | None = None
+    ) -> bool:
+        """O(1) emptiness check for one slot via ``claims_by_subject_predicate``."""
+        with self.instance.bind_accepted_projection(self.head) as projection:
+            row = projection.typed.connection.execute(
+                "SELECT 1 FROM claims WHERE subject_path=? AND predicate=? "
+                "AND qualifier IS ? AND +lifecycle='live' LIMIT 1",
+                (subject_path_value, predicate, qualifier),
+            ).fetchone()
+        return row is not None
+
+    def _slot_sample_claims(
+        self,
+        subject_path_value: str,
+        predicate: str,
+        qualifier: str | None = None,
+        *,
+        limit: int = _MAX_CANDIDATES,
+    ) -> tuple[_SlotClaim, ...]:
+        """Bounded sample of live Claims in one slot for refusal hints (never scans full slot)."""
+        with self.instance.bind_accepted_projection(self.head) as projection:
+            rows = projection.typed.connection.execute(
+                "SELECT c.identity, c.artifact_digest, c.role, c.object_kind, "
+                "s.subject_kind, s.subject_id, c.literal_type, c.literal_text, "
+                "c.literal_boolean, c.literal_integer_text, c.none_of "
+                "FROM claims c LEFT JOIN subjects s ON s.path = c.object_path "
+                "WHERE c.subject_path=? AND c.predicate=? AND c.qualifier IS ? "
+                "AND +c.lifecycle='live' ORDER BY c.identity LIMIT ?",
+                (subject_path_value, predicate, qualifier, limit),
+            ).fetchall()
+            return self._decode_slot_claim_rows(rows, projection.typed.source)
+
+    def slot_claims_for_value(
+        self,
+        subject_path_value: str,
+        predicate: str,
+        info: PredicateInfo,
+        shown_value: object,
+        *,
+        qualifier: str | None = None,
+    ) -> tuple[_SlotClaim, ...] | None:
+        """O(1) indexed lookup of live Claims in one slot matching ``shown_value``.
+
+        Returns ``None`` only when the value shape has no direct index column so
+        the caller may fall back to ``slot_claims``. Uses the existing literal
+        value indexes (``claims_by_literal_text``, ``claims_by_literal_integer``,
+        ``claims_by_literal_boolean``) or ``claims_by_object_subject`` so
+        targeted member lookups never scan unrelated collection members.
+        """
+        value_kind = claim_value_kind(info.claim_type.value)
+        sql: str
+        params: tuple[Any, ...]
+        if value_kind == "subject":
+            if not isinstance(shown_value, str) or "/" not in shown_value:
+                return None
+            obj_kind, _, obj_id = shown_value.partition("/")
+            if not obj_kind or not obj_id:
+                return None
+            obj_path = subject_path(obj_kind, obj_id)
+            sql = (
+                "SELECT c.identity, c.artifact_digest, c.role, c.object_kind, "
+                "s.subject_kind, s.subject_id, c.literal_type, c.literal_text, "
+                "c.literal_boolean, c.literal_integer_text, c.none_of "
+                "FROM claims c LEFT JOIN subjects s ON s.path = c.object_path "
+                "WHERE c.object_kind='subject' AND c.object_path=? "
+                "AND +c.subject_path=? AND +c.predicate=? "
+                "AND c.qualifier IS ? AND +c.lifecycle='live' "
+                "ORDER BY c.identity"
+            )
+            params = (obj_path, subject_path_value, predicate, qualifier)
+        elif value_kind == "literal":
+            if isinstance(shown_value, bool):
+                sql = (
+                    "SELECT c.identity, c.artifact_digest, c.role, c.object_kind, "
+                    "NULL, NULL, c.literal_type, c.literal_text, "
+                    "c.literal_boolean, c.literal_integer_text, c.none_of "
+                    "FROM claims c "
+                    "WHERE c.predicate=? AND c.literal_type='boolean' AND c.literal_boolean=? "
+                    "AND c.lifecycle='live' AND c.subject_path=? "
+                    "AND c.object_kind='literal' AND c.qualifier IS ? "
+                    "ORDER BY c.identity"
+                )
+                params = (predicate, int(shown_value), subject_path_value, qualifier)
+            elif isinstance(shown_value, int):
+                sql = (
+                    "SELECT c.identity, c.artifact_digest, c.role, c.object_kind, "
+                    "NULL, NULL, c.literal_type, c.literal_text, "
+                    "c.literal_boolean, c.literal_integer_text, c.none_of "
+                    "FROM claims c "
+                    "WHERE c.predicate=? AND c.literal_type='integer' AND c.literal_integer_text=? "
+                    "AND c.lifecycle='live' AND c.subject_path=? "
+                    "AND c.object_kind='literal' AND c.qualifier IS ? "
+                    "ORDER BY c.identity"
+                )
+                params = (predicate, str(shown_value), subject_path_value, qualifier)
+            elif isinstance(shown_value, str):
+                sql = (
+                    "SELECT c.identity, c.artifact_digest, c.role, c.object_kind, "
+                    "NULL, NULL, c.literal_type, c.literal_text, "
+                    "c.literal_boolean, c.literal_integer_text, c.none_of "
+                    "FROM claims c "
+                    "WHERE c.predicate=? AND c.literal_type='string' AND c.literal_text=? "
+                    "AND c.lifecycle='live' AND c.subject_path=? "
+                    "AND c.object_kind='literal' AND c.qualifier IS ? "
+                    "ORDER BY c.identity"
+                )
+                params = (predicate, shown_value, subject_path_value, qualifier)
+            else:
+                return None
+        else:
+            return None
+        with self.instance.bind_accepted_projection(self.head) as projection:
+            rows = projection.typed.connection.execute(sql, params).fetchall()
+            return self._decode_slot_claim_rows(rows, projection.typed.source)
 
     def slot_pin(
         self, subject_path_value: str, predicate: str, qualifier: str | None = None
@@ -4061,11 +4223,27 @@ class _Planner:
             ):
                 unit = "nothing" if change.value.none is None else f"no {_brief(change.value.none)}"
                 self.none_evidence(info, index=index, field_name=name, unit=unit)
-        live = (
-            self.slot_claims(path, info.predicate)
-            if pending is None and self.subject_exists(path)
-            else ()
-        )
+        live: tuple[_SlotClaim, ...] = ()
+        reused_slot_pin: _SlotPin | None = None
+        if isinstance(change, SetChange):
+            live = (
+                self.slot_claims(path, info.predicate)
+                if pending is None and self.subject_exists(path)
+                else ()
+            )
+        elif pending is None and self.subject_exists(path):
+            matched_live: tuple[_SlotClaim, ...] | None
+            if pending_value is not None:
+                matched_live = ()
+            elif isinstance(change.value, NoneValue):
+                matched_live = None
+            else:
+                matched_live = self.slot_claims_for_value(path, info.predicate, info, shown_after)
+            if matched_live is not None:
+                live = matched_live
+                reused_slot_pin = self.slot_pin(path, info.predicate)
+            else:
+                live = self.slot_claims(path, info.predicate)
         revises: str | None = None
         before: object = None
         contenders: tuple[str, ...] = ()
@@ -4301,9 +4479,21 @@ class _Planner:
             capture=capture,
             slot=(path, info.predicate),
             revises=revises,
-            existing=tuple(item.claim_id for item in live if item.claim_id != revises),
+            existing=(
+                tuple(cid for cid in reused_slot_pin.live if cid != revises)
+                if reused_slot_pin is not None
+                else tuple(item.claim_id for item in live if item.claim_id != revises)
+            ),
             # A Subject whose id is not assigned yet has no slot to pin.
-            pin=None if pending is not None else self.slot_pin(path, info.predicate),
+            pin=(
+                None
+                if pending is not None
+                else (
+                    reused_slot_pin
+                    if reused_slot_pin is not None
+                    else self.slot_pin(path, info.predicate)
+                )
+            ),
             unchanged_outcome=unchanged,
             unchanged_digest=unchanged_digest,
             pending_subject=None if pending is None else pending.label,
@@ -5412,7 +5602,85 @@ class _Planner:
             )
             info = self.resolve_field(kind, target.field, index=index, path=f"{prefix}.field")
             name = self.field_name(info, kind)
-            live = self.slot_claims(path, info.predicate) if self.subject_exists(path) else ()
+            exists = self.subject_exists(path)
+            if target.value is not None and change.expect is None:
+                expected_map = self.expected_keys(
+                    info, target.value, index=index, field_name=name, path=f"{prefix}.value"
+                )
+                wanted, wanted_shown = next(iter(expected_map.items()))
+                targeted = (
+                    self.slot_claims_for_value(path, info.predicate, info, wanted_shown)
+                    if exists
+                    else ()
+                )
+                if targeted is not None:
+                    named = tuple(item for item in targeted if _value_key(item.value) == wanted)
+                    if self.read_at.git_oid != self.head.git_oid:
+                        if not named or info.claim_type.cardinality == "one":
+                            stale_live = self.slot_claims(path, info.predicate) if exists else ()
+                            self.check_slot_unchanged(
+                                index=index,
+                                subject=owner,
+                                field_name=name,
+                                subject_path_value=path,
+                                predicate=info.predicate,
+                                live=stale_live,
+                                verb="retire",
+                            )
+                        else:
+                            with self.instance.accepted_history_reader(
+                                at=AcceptedCoordinate.from_internal(self.head)
+                            ) as history:
+                                since = self.read_sequence()
+                                for item in named:
+                                    loc = history.latest_member(claim_path(item.claim_id))
+                                    if loc is not None and loc.sequence > since:
+                                        actor = history.generation(loc.sequence).actor_id
+                                        raise _refuse(
+                                            "cruxible.write.slot_changed",
+                                            f"{item.claim_id} changed after your read: revised in "
+                                            f"generation {loc.sequence} by {actor or 'unknown'}",
+                                            change=index,
+                                            candidates=(item.claim_id,),
+                                            repair=self._slot_changed_repair("retire", owner),
+                                        )
+                    if not named:
+                        if not exists or not self._slot_has_any_live_claim(path, info.predicate):
+                            raise _refuse(
+                                "cruxible.write.slot_empty",
+                                f"{owner} {name} holds no live value to retire",
+                                change=index,
+                                repair=f"Read it first: {_render_get(self.request.surface, owner)}",
+                                field_path=prefix,
+                            )
+                        sample = self._slot_sample_claims(
+                            path, info.predicate, limit=_MAX_CANDIDATES
+                        )
+                        held = [summary_value(item.value) for item in sample]
+                        raise _refuse(
+                            "cruxible.write.value_not_present",
+                            f"{owner} {name} does not hold {_brief_shown(target.value)}; "
+                            f"it holds {_brief_shown(held[0] if len(held) == 1 else held)}",
+                            change=index,
+                            candidates=tuple(item.claim_id for item in sample),
+                            repair=(
+                                "Name one of the values it holds, or retire a listed Claim by ID"
+                            ),
+                            field_path=f"{prefix}.value",
+                        )
+                    if len(named) > 1:
+                        raise _refuse(
+                            "cruxible.write.slot_ambiguous",
+                            f"{owner} {name} holds {len(named)} values; name the one to retire",
+                            change=index,
+                            candidates=tuple(item.claim_id for item in named),
+                            repair=(
+                                "Name the value to retire, or retire one of the listed Claims by ID"
+                            ),
+                            field_path=prefix,
+                        )
+                    return named[0].claim_id, owner, name, info.predicate, named[0].value
+            live = self.slot_claims(path, info.predicate) if exists else ()
             # A slot that moved since the read is named as moved first, before
             # what it holds now makes the retire empty or ambiguous.
             self.check_expected(
@@ -5446,8 +5714,8 @@ class _Planner:
                 (wanted,) = self.expected_keys(
                     info, target.value, index=index, field_name=name, path=f"{prefix}.value"
                 )
-                named = [item for item in live if _value_key(item.value) == wanted]
-                if not named:
+                matched = [item for item in live if _value_key(item.value) == wanted]
+                if not matched:
                     held = [summary_value(item.value) for item in live]
                     raise _refuse(
                         "cruxible.write.value_not_present",
@@ -5458,7 +5726,7 @@ class _Planner:
                         repair="Name one of the values it holds, or retire a listed Claim by ID",
                         field_path=f"{prefix}.value",
                     )
-                live = tuple(named)
+                live = tuple(matched)
             if len(live) > 1:
                 raise _refuse(
                     "cruxible.write.slot_ambiguous",
@@ -5594,10 +5862,18 @@ class _Planner:
                 retires=claim_id, reason=change.reason, dependents=dependents
             ),
             retires=claim_id,
-            pin=self.slot_pin(
-                claim.statement.subject.artifact_path,
-                claim.statement.predicate,
-                claim.statement.qualifier,
+            pin=(
+                None
+                if (
+                    isinstance(change.target, SlotRef)
+                    and change.target.value is not None
+                    and change.expect is None
+                )
+                else self.slot_pin(
+                    claim.statement.subject.artifact_path,
+                    claim.statement.predicate,
+                    claim.statement.qualifier,
+                )
             ),
         )
 
