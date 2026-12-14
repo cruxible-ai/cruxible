@@ -17,6 +17,7 @@ import pytest
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.subjects import SubjectShell, render_subject, subject_path
+from cruxible_core.indexes.history.history_index import detached_history_reads
 from cruxible_core.indexes.mvcc import close_idle_mvcc_connections, mvcc_database_path
 from cruxible_core.indexes.projection import PROJECTION_STORAGE_SCHEMA_VERSION
 from cruxible_core.indexes.proposal_review import (
@@ -370,6 +371,7 @@ def test_legacy_v1_schema_40_directory_auto_upgrades_to_mvcc(tmp_path: Path) -> 
     assert isinstance(serving, ServingManifestV2)
     assert serving.storage_schema_version == current
     assert list(directory.glob("piece-*.sqlite")) == []
+    assert list(directory.glob(".mvcc-pin-*.lock")) != []
     assert detect_projection_orphans(directory) == ()
     with upgraded.bind_accepted_projection(head) as projection:
         assert (
@@ -671,10 +673,16 @@ def test_corrupt_or_untrusted_serving_manifest_still_fails_closed(
         PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
 
 
-def test_preview_fence_writes_nothing_on_obsolete_serving_and_cold_caches(
-    tmp_path: Path,
-) -> None:
-    """Preview mode writes zero bytes even with cold checkpoints, absent pins, and stale serving."""
+@pytest.mark.parametrize(
+    "vector",
+    [
+        "missing_pin",
+        "existing_pin_obsolete_serving",
+        "missing_stamps_clean_serving",
+    ],
+)
+def test_preview_fence_isolated_vectors_write_nothing(tmp_path: Path, vector: str) -> None:
+    """Each preview fence vector is tested independently without short-circuiting."""
     instance, owner = initialize_local(tmp_path)
     tree = instance.tree_at(instance.accepted_coordinate().git_oid)
     subject = SubjectShell(
@@ -686,38 +694,62 @@ def test_preview_fence_writes_nothing_on_obsolete_serving_and_cold_caches(
     _accept_tree(
         instance, owner, tree, timestamp="2026-08-28T15:04:00.000000Z", proposal_name="preview-head"
     )
+    head = instance.accepted_coordinate()
 
     directory = instance.root / "projections"
     checkpoints_dir = instance.root / "checkpoints"
-    # Exercise all 4 preview-fence vectors together: unverified checkpoint,
-    # superseded checkpoint file, missing source-authenticated stamps, missing pin lock,
-    # and obsolete serving.json.
+    checkpoints_dir.mkdir(exist_ok=True)
     for verified_marker in checkpoints_dir.glob("*.verified"):
         verified_marker.unlink()
     (checkpoints_dir / "replay-checkpoint-v2.json").write_bytes(b"{}\n")
-    stamps_path = directory / SOURCE_AUTHENTICATION_STAMPS
-    stamps_path.unlink(missing_ok=True)
     close_idle_mvcc_connections(directory)
-    for pin_file in directory.glob(".mvcc-pin-*.lock"):
-        pin_file.unlink()
-    raw = json.loads((directory / SERVING_MANIFEST_FILE).read_bytes())
-    raw["storage_schema_version"] = 49
-    _write_serving_bytes(directory, canonical_bytes(raw) + b"\n")
+
+    if vector == "missing_pin":
+        for pin_file in directory.glob(".mvcc-pin-*.lock"):
+            pin_file.unlink()
+    elif vector == "existing_pin_obsolete_serving":
+        assert list(directory.glob(".mvcc-pin-*.lock")) != []
+        raw = json.loads((directory / SERVING_MANIFEST_FILE).read_bytes())
+        raw["storage_schema_version"] = 49
+        _write_serving_bytes(directory, canonical_bytes(raw) + b"\n")
+    elif vector == "missing_stamps_clean_serving":
+        assert list(directory.glob(".mvcc-pin-*.lock")) != []
+        (directory / SOURCE_AUTHENTICATION_STAMPS).unlink(missing_ok=True)
+    else:
+        raise AssertionError(f"unhandled vector: {vector}")
+
     reset_trusted_checkpoints()
     reset_projection_verification_memo()
 
-    def _attempt_preview_open() -> None:
-        with previewing():
-            with pytest.raises(PreviewWriteRefused):
-                PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
+    def _run_preview() -> None:
+        with detached_history_reads(), previewing():
+            if vector == "missing_pin":
+                with pytest.raises(PreviewWriteRefused) as exc_info:
+                    PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
+                assert exc_info.value.door == "MVCC reader pin"
+            elif vector == "existing_pin_obsolete_serving":
+                with pytest.raises(PreviewWriteRefused) as exc_info:
+                    PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
+                assert exc_info.value.door == "projection serving manifest"
+            else:
+                reopened = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
+                with reopened.bind_accepted_projection(head) as proj:
+                    assert (
+                        proj.typed.envelope(subject.identity.qualified).identity
+                        == subject.identity.qualified
+                    )
 
-    assert_writes_nothing([instance.root], _attempt_preview_open)
+    assert_writes_nothing([instance.root], _run_preview)
+    if vector == "missing_stamps_clean_serving":
+        assert not (directory / SOURCE_AUTHENTICATION_STAMPS).exists()
+        assert (checkpoints_dir / "replay-checkpoint-v2.json").exists()
+        assert list(checkpoints_dir.glob("*.verified")) == []
 
 
-def test_http_exact_preview_writes_nothing_on_obsolete_serving_manifest(
+def test_http_exact_preview_warm_and_cold_write_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """HTTP exact preview returns 409 recovery_pending and writes zero bytes across the store."""
+    """Cold obsolete serving and warm missing-pin previews both return 409 and write nothing."""
     from fastapi.testclient import TestClient
 
     from cruxible_core.governance.keys import generate_client_principal_key
@@ -746,6 +778,12 @@ def test_http_exact_preview_writes_nothing_on_obsolete_serving_manifest(
             kind="ordinary",
             forbidden_roots=(managed,),
         )
+        newcomer = generate_client_principal_key(
+            tmp_path / "newcomer-custody",
+            principal_id="newcomer",
+            kind="ordinary",
+            forbidden_roots=(managed,),
+        )
         with TestClient(create_app()) as client:
             init_resp = client.post(
                 f"/api/v1/{instance_id}/init",
@@ -755,6 +793,7 @@ def test_http_exact_preview_writes_nothing_on_obsolete_serving_manifest(
                 },
             )
             assert init_resp.status_code == 200, init_resp.text
+            assert client.get(f"/api/v1/{instance_id}/head").status_code == 200
             get_playbill_manager().consumer_runner.close()
 
             directory = managed / "projections"
@@ -763,10 +802,32 @@ def test_http_exact_preview_writes_nothing_on_obsolete_serving_manifest(
             for verified_marker in checkpoints_dir.glob("*.verified"):
                 verified_marker.unlink()
             (checkpoints_dir / "replay-checkpoint-v2.json").write_bytes(b"{}\n")
-            (directory / SOURCE_AUTHENTICATION_STAMPS).unlink(missing_ok=True)
+
+            # 1. Warm cached manager + missing MVCC pin -> 409 recovery_pending (never HTTP 500).
             close_idle_mvcc_connections(directory)
             for pin_file in directory.glob(".mvcc-pin-*.lock"):
                 pin_file.unlink()
+            warm_refused = assert_writes_nothing(
+                [tmp_path],
+                lambda: client.post(
+                    f"/api/v1/{instance_id}/principals/proposals",
+                    json={
+                        "principal": newcomer.principal.model_dump(mode="json"),
+                        "proposal_name": "warm-missing-pin",
+                        "dry_run": True,
+                    },
+                ),
+            )
+            assert warm_refused.status_code == 409, warm_refused.text
+            assert warm_refused.json()["error_code"] == "cruxible.preview.recovery_pending"
+            assert "MVCC reader pin" in warm_refused.json()["message"]
+
+            # Re-establish pin via an ordinary read, then downgrade ONLY serving.json.
+            assert client.get(f"/api/v1/{instance_id}/orient").status_code == 200
+            get_playbill_manager().consumer_runner.close()
+            assert list(directory.glob(".mvcc-pin-*.lock")) != []
+
+            # 2. Cold open + existing pin + obsolete serving.json -> hits _repair_serving fence.
             raw = json.loads((directory / SERVING_MANIFEST_FILE).read_bytes())
             raw["storage_schema_version"] = 49
             _write_serving_bytes(directory, canonical_bytes(raw) + b"\n")
@@ -774,17 +835,71 @@ def test_http_exact_preview_writes_nothing_on_obsolete_serving_manifest(
             reset_trusted_checkpoints()
             reset_projection_verification_memo()
 
-            refused = assert_writes_nothing(
+            cold_refused = assert_writes_nothing(
                 [tmp_path],
                 lambda: client.post(
                     f"/api/v1/{instance_id}/instance/decommission",
                     json={"reason": "cold"},
                 ),
             )
-            assert refused.status_code == 409, refused.text
-            assert refused.json()["error_code"] == "cruxible.preview.recovery_pending"
+            assert cold_refused.status_code == 409, cold_refused.text
+            assert cold_refused.json()["error_code"] == "cruxible.preview.recovery_pending"
+            assert "projection serving manifest" in cold_refused.json()["message"]
     finally:
         get_playbill_manager().clear()
         reset_runtime_credential_store()
         reset_registry()
         reset_permissions()
+
+
+def test_forged_boolean_coordinate_stamp_cannot_bypass_source_authentication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """JSON true in a persisted stamp coordinate must never alias integer 1."""
+    from cruxible_core.indexes import typed_sqlite
+
+    instance, _owner = initialize_local(tmp_path)
+    coordinate = instance.accepted_coordinate()
+    stamps_path = instance.root / "projections" / SOURCE_AUTHENTICATION_STAMPS
+    assert stamps_path.is_file()
+
+    recorded = json.loads(stamps_path.read_bytes())
+    assert recorded
+    for item in recorded:
+        assert item["coordinate"][-1] == 1
+        item["coordinate"][-1] = True
+    stamps_path.chmod(0o600)
+    stamps_path.write_bytes(canonical_bytes(recorded) + b"\n")
+
+    calls: list[int] = []
+    original = typed_sqlite.authenticate_source_rows
+
+    def _counted(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(typed_sqlite, "authenticate_source_rows", _counted)
+    reset_projection_verification_memo()
+
+    with instance.bind_accepted_projection(coordinate):
+        pass
+    assert calls == [1]
+
+
+def test_deeply_nested_json_in_serving_and_stamps_fails_cleanly(tmp_path: Path) -> None:
+    """Deeply nested JSON never escapes as RecursionError from serving or stamp readers."""
+    instance, _owner = initialize_local(tmp_path)
+    head = instance.accepted_coordinate()
+    directory = instance.root / "projections"
+    nested = b"[" * 20_000 + b"]" * 20_000
+
+    stamps_path = directory / SOURCE_AUTHENTICATION_STAMPS
+    stamps_path.chmod(0o600)
+    stamps_path.write_bytes(nested)
+    reset_projection_verification_memo()
+    reopened = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
+    assert reopened.accepted_coordinate() == head
+
+    _write_serving_bytes(directory, nested)
+    with pytest.raises(ProjectionIntegrityError, match="canonical serving manifest"):
+        PlaybillInstance.open(instance.root, trust_root=instance.trust_root)

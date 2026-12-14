@@ -345,7 +345,7 @@ def is_obsolete_serving_manifest(
     try:
         content = path.read_bytes()
         raw = json.loads(content)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return False
     if not isinstance(raw, dict):
         return False
