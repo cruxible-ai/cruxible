@@ -23,9 +23,11 @@ Verifies ``dev.law/shared-evidence-retirement-authority``:
 
 from __future__ import annotations
 
+import json
 import shutil
+import subprocess
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +61,7 @@ from cruxible_client.contracts.claims import (
     NoneClaimObject,
     build_claim_citation,
     claim_artifact_digest,
+    claim_statement_address,
     claim_statement_digest,
     parse_claim,
     render_claim,
@@ -95,8 +98,14 @@ from cruxible_core.procedures.egress import (
     require_procedure_mandate,
 )
 from cruxible_core.procedures.execution import ProcedureRunAdmission
+from cruxible_core.procedures.proposal_delivery import select_settle_mandate
+from cruxible_core.procedures.terminal_services import (
+    ProposalDeliveryRefused,
+    ProposalTerminalAdapter,
+)
 from cruxible_core.proposals.delegated_authority import (
     delegated_authority_issues,
+    mandate_coverage,
     settle_scope_gaps,
 )
 from cruxible_core.proposals.proposals import (
@@ -264,6 +273,7 @@ def _build_attachment(
     claim_member_path: str,
     capture_digest: str,
     provenance_pins: tuple[ArtifactPin, ...],
+    source_mappings: tuple[Any, ...] = (),
 ) -> tuple[str, ClaimEvidenceAttachment]:
     claim = parse_claim(claim_raw, path=claim_member_path)
     art_digest = claim_artifact_digest(claim).tagged
@@ -280,6 +290,10 @@ def _build_attachment(
         claim_statement_digest=stmt_digest,
         citations=(citation,),
     )
+    stmt_addr = claim_statement_address(claim_member_path)
+    bound_mappings = tuple(
+        mapping.model_copy(update={"subject": stmt_addr}) for mapping in source_mappings
+    )
     att = ClaimEvidenceAttachment(
         identity=ArtifactIdentity(kind="ClaimEvidence", name=ev_id),
         claim=claim.identity,
@@ -289,6 +303,7 @@ def _build_attachment(
             referent_context=claim.backing.referent_context,
             capture_digests=(capture_digest,),
             citations=(citation,),
+            source_mappings=bound_mappings,
         ),
         pins=provenance_pins,
     )
@@ -319,6 +334,59 @@ def _assert_shared_capture_intact(world: SharedEvidenceWorld) -> None:
     assert store.read(world.shared_body_digest, access=ACCESS) == world.shared_cas_body_bytes
 
 
+def _durable_state_snapshot(
+    instance: PlaybillInstance,
+) -> tuple[AcceptedProjectionCoordinate, tuple[str, ...], tuple[tuple[str, int], ...]]:
+    """Snapshot accepted coordinate, all refs/proposals/* refs, and exhaust proposal files."""
+
+    refs_raw = subprocess.check_output(
+        [
+            "git",
+            "-C",
+            str(instance.root / "ledger.git"),
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/proposals",
+        ],
+        text=True,
+    )
+    proposal_refs = tuple(sorted(line for line in refs_raw.splitlines() if line))
+    exhaust_root = instance.root / "exhaust"
+    exhaust_files = tuple(
+        sorted(
+            (str(path.relative_to(exhaust_root)), path.stat().st_size)
+            for path in exhaust_root.rglob("*")
+            if path.is_file()
+        )
+    )
+    return instance.accepted_coordinate(), proposal_refs, exhaust_files
+
+
+def _assert_shared_expiration(
+    verdict: Any,
+    *,
+    shared_capture_digest: str,
+    expected_expires_at: datetime | None,
+) -> None:
+    """Assert presence or absence and exact ``expires_at`` of the shared Capture entry."""
+
+    matches = [
+        exp for exp in verdict.freshness_expirations if exp.capture_digest == shared_capture_digest
+    ]
+    if expected_expires_at is None:
+        assert matches == [], (
+            f"Shared capture {shared_capture_digest} unexpectedly remained in "
+            f"freshness_expirations: {matches}"
+        )
+        return
+    assert len(matches) == 1, (
+        f"Expected exactly one freshness_expirations entry for shared capture "
+        f"{shared_capture_digest}; got {verdict.freshness_expirations}"
+    )
+    assert matches[0].observed_at == T_SHARED
+    assert matches[0].expires_at == expected_expires_at
+
+
 def _assert_coordinate_readback(
     instance: PlaybillInstance,
     *,
@@ -332,6 +400,9 @@ def _assert_coordinate_readback(
     expect_1day_settled: bool,
 ) -> None:
     """Verify evidence readback and freshness at BOTH current and historical coordinates."""
+
+    exp_1day = T_SHARED + timedelta(days=1)
+    exp_30day = T_SHARED + timedelta(days=30)
 
     # Historical coordinate: 1-day attachment MUST still be live citing shared Capture.
     hist_atts_1 = active_claim_evidence_attachments(instance, coord_before, claim_1day_id)
@@ -348,6 +419,11 @@ def _assert_coordinate_readback(
         at=AcceptedCoordinate.from_internal(coord_before),
     ).verdict
     assert (hist_v1_day0.verdict, hist_v1_day0.currency) == ("supported", "current")
+    _assert_shared_expiration(
+        hist_v1_day0,
+        shared_capture_digest=shared_capture_digest,
+        expected_expires_at=exp_1day,
+    )
     hist_v1_day2 = service_evaluate_playbill_claim_verdict(
         instance,
         claim_identity=claim_1day_id,
@@ -355,6 +431,12 @@ def _assert_coordinate_readback(
         at=AcceptedCoordinate.from_internal(coord_before),
     ).verdict
     assert (hist_v1_day2.verdict, hist_v1_day2.currency) == ("stale_evidence", "stale")
+    _assert_shared_expiration(
+        hist_v1_day2,
+        shared_capture_digest=shared_capture_digest,
+        expected_expires_at=exp_1day,
+    )
+    assert exp_1day < T_DAY2
     hist_v30_day2 = service_evaluate_playbill_claim_verdict(
         instance,
         claim_identity=claim_30day_id,
@@ -362,6 +444,12 @@ def _assert_coordinate_readback(
         at=AcceptedCoordinate.from_internal(coord_before),
     ).verdict
     assert (hist_v30_day2.verdict, hist_v30_day2.currency) == ("supported", "current")
+    _assert_shared_expiration(
+        hist_v30_day2,
+        shared_capture_digest=shared_capture_digest,
+        expected_expires_at=exp_30day,
+    )
+    assert exp_30day > T_DAY2
 
     # Current coordinate: 30-day attachment is always live & current; 1-day depends on settlement.
     curr_atts_30 = active_claim_evidence_attachments(instance, coord_current, claim_30day_id)
@@ -374,6 +462,11 @@ def _assert_coordinate_readback(
         at=AcceptedCoordinate.from_internal(coord_current),
     ).verdict
     assert (curr_v30_day2.verdict, curr_v30_day2.currency) == ("supported", "current")
+    _assert_shared_expiration(
+        curr_v30_day2,
+        shared_capture_digest=shared_capture_digest,
+        expected_expires_at=exp_30day,
+    )
 
     curr_atts_1 = active_claim_evidence_attachments(instance, coord_current, claim_1day_id)
     curr_v1_day2 = service_evaluate_playbill_claim_verdict(
@@ -385,10 +478,20 @@ def _assert_coordinate_readback(
     if expect_1day_settled:
         assert curr_atts_1 == ()
         assert (curr_v1_day2.verdict, curr_v1_day2.currency) == ("supported", "current")
+        _assert_shared_expiration(
+            curr_v1_day2,
+            shared_capture_digest=shared_capture_digest,
+            expected_expires_at=None,
+        )
     else:
         assert [p for p, _a in curr_atts_1] == [att_1day_path]
         assert curr_atts_1[0][1].backing.capture_digests == (shared_capture_digest,)
         assert (curr_v1_day2.verdict, curr_v1_day2.currency) == ("stale_evidence", "stale")
+        _assert_shared_expiration(
+            curr_v1_day2,
+            shared_capture_digest=shared_capture_digest,
+            expected_expires_at=exp_1day,
+        )
 
 
 def _build_shared_evidence_world(tmp_path: Path) -> SharedEvidenceWorld:
@@ -636,18 +739,21 @@ def _build_shared_evidence_world(tmp_path: Path) -> SharedEvidenceWorld:
         claim_member_path=claim_1day_path,
         capture_digest=shared_capture_digest,
         provenance_pins=provenance_pins,
+        source_mappings=shared_claim.backing.source_mappings,
     )
     att_30day_path, att_30day = _build_attachment(
         tree_attach[claim_30day_path],
         claim_member_path=claim_30day_path,
         capture_digest=shared_capture_digest,
         provenance_pins=provenance_pins,
+        source_mappings=shared_claim.backing.source_mappings,
     )
     att_accum_path, att_accum = _build_attachment(
         tree_attach[claim_accum_path],
         claim_member_path=claim_accum_path,
         capture_digest=shared_capture_digest,
         provenance_pins=provenance_pins,
+        source_mappings=shared_claim.backing.source_mappings,
     )
     tree_attach[att_1day_path] = render_claim_evidence(att_1day)
     tree_attach[att_30day_path] = render_claim_evidence(att_30day)
@@ -979,37 +1085,76 @@ def test_case_b_augmented_retirement_including_held_citation_rebind_refuses_atom
         is None
     )
 
-    # ProposalService.submit under delegated mode refuses atomically with zero accepted changes.
-    submitted = world.instance.proposal_service().submit(
-        actor=OWNER_ACTOR,
-        request=ProposalAdmissionRequest(
-            target_ref="refs/proposals/owner/case-b-augmented",
-            proposed_base_oid=world.coord_before.git_oid,
-        ),
-        candidate_tree=augmented_tree,
-        timestamp=canonical_candidate_timestamp(T_DAY2),
-        settle_submission=ProposalSettleSubmission(
-            mode="delegated", mandate_digest=world.mandate_1day_digest
-        ),
-    )
-    assert submitted.candidate is None
-    assert any(
-        d.code == "cruxible.settle.scope_uncovered" and world.att_30day_path in d.message
-        for d in submitted.evaluation.diagnostics
-    )
+    # Snapshot ALL durable state (accepted coordinate, refs/proposals/*, exhaust files)
+    # BEFORE exercising production terminal selection and delivery on the augmented change.
+    durable_before = _durable_state_snapshot(world.instance)
 
-    # Line egress mandate gate also refuses the unproved 30-day attachment retirement.
-    _assert_require_mandate_refuses_namespace(
-        mandate=world.mandate_1day,
-        mandate_digest=world.mandate_1day_digest,
+    # Control: production select_settle_mandate picks mandate_1day for the un-augmented change.
+    control_selection = select_settle_mandate(
+        world.request_1day.model_copy(
+            update={
+                "target_paths": tuple(sorted((world.claim_1day_path, world.att_1day_path))),
+                "prepared_at": T_DAY2,
+            }
+        ),
         admission=world.admission_1day,
-        base_request=world.request_1day,
-        scope=augmented_scope,
+        accepted_mandates={world.mandate_1day_digest: world.mandate_1day},
+        target_paths=tuple(sorted((world.claim_1day_path, world.att_1day_path))),
         base_tree=base_tree,
-        candidate_tree=augmented_tree,
+        candidate_tree=replacement_tree,
     )
+    assert control_selection.digest == world.mandate_1day_digest
+    assert control_selection.outside_scope == ()
 
-    # Zero durable effects: coordinate, both Claims, both attachments, and shared Capture intact.
+    # Production select_settle_mandate MUST refuse the augmented candidate AND preserve the exact
+    # failed attachment path and compiler proof reason (never discard into a generic refusal).
+    with pytest.raises(ProposalDeliveryRefused) as sel_exc:
+        select_settle_mandate(
+            world.request_1day.model_copy(
+                update={"target_paths": augmented_scope, "prepared_at": T_DAY2}
+            ),
+            admission=world.admission_1day,
+            accepted_mandates={world.mandate_1day_digest: world.mandate_1day},
+            target_paths=augmented_scope,
+            base_tree=base_tree,
+            candidate_tree=augmented_tree,
+        )
+    assert sel_exc.value.code == "settle_mandate_missing"
+    assert world.att_30day_path in str(sel_exc.value)
+    uncovered = sel_exc.value.details.get("uncovered_attachments")
+    assert isinstance(uncovered, list) and len(uncovered) == 1
+    assert uncovered[0]["path"] == world.att_30day_path
+    assert uncovered[0]["owner_claim_path"] == world.claim_30day_path
+    assert world.att_30day_path in str(uncovered[0]["reason"])
+
+    # Production ProposalTerminalAdapter.submit refuses atomically BEFORE ProposalService can write
+    # any proposal ref, admission evidence, or commit bytes.
+    adapter = ProposalTerminalAdapter(
+        service=world.instance.proposal_service(),
+        bind_projection=world.instance.bind_accepted_projection,
+    )
+    with pytest.raises(TerminalAuthorityRefusal) as adapter_exc:
+        adapter.submit(
+            request=world.request_1day.model_copy(
+                update={
+                    "target_paths": augmented_scope,
+                    "procedure_mandate_digest": world.mandate_1day_digest,
+                }
+            ),
+            admission=world.admission_1day,
+            candidate_tree=augmented_tree,
+            accepted_mandates={world.mandate_1day_digest: world.mandate_1day},
+            base_tree=base_tree,
+            changed_paths=augmented_scope,
+            settle_submission=ProposalSettleSubmission(
+                mode="delegated", mandate_digest=world.mandate_1day_digest
+            ),
+        )
+    assert "procedure_mandate_namespace_mismatch" in adapter_exc.value.codes
+
+    # Zero durable effects: accepted coordinate, refs/proposals/*, exhaust admissions/files,
+    # both Claims, both attachments, and shared Capture are bit-for-bit identical.
+    assert _durable_state_snapshot(world.instance) == durable_before
     assert world.instance.accepted_coordinate() == world.coord_before
     head_tree = dict(world.instance.tree_at(world.coord_before.git_oid))
     assert head_tree[world.claim_1day_path] == orig_1day_claim
@@ -1063,6 +1208,12 @@ def test_case_c_standalone_optional_accumulate_and_mismatched_retirements_refuse
     assert world.att_accum_path not in seed_receipt.target_paths
     assert world.instance.accepted_coordinate() == world.coord_before
 
+    durable_before_c = _durable_state_snapshot(world.instance)
+    adapter = ProposalTerminalAdapter(
+        service=world.instance.proposal_service(),
+        bind_projection=world.instance.bind_accepted_projection,
+    )
+
     def _assert_atomic_refusal(
         *,
         candidate_tree: dict[str, bytes],
@@ -1103,15 +1254,39 @@ def test_case_c_standalone_optional_accumulate_and_mismatched_retirements_refuse
             )
             is None
         )
-        _assert_require_mandate_refuses_namespace(
-            mandate=mandate,
-            mandate_digest=mandate_digest,
-            admission=admission,
-            base_request=base_request,
-            scope=scope,
-            base_tree=base_tree,
-            candidate_tree=candidate_tree,
-        )
+        with pytest.raises(ProposalDeliveryRefused) as sel_exc:
+            select_settle_mandate(
+                base_request.model_copy(update={"target_paths": scope, "prepared_at": T_DAY2}),
+                admission=admission,
+                accepted_mandates={mandate_digest: mandate},
+                target_paths=scope,
+                base_tree=base_tree,
+                candidate_tree=candidate_tree,
+            )
+        assert sel_exc.value.code == "settle_mandate_missing"
+        assert expected_path_in_message in str(sel_exc.value)
+        uncovered = sel_exc.value.details.get("uncovered_attachments")
+        assert isinstance(uncovered, list) and any(
+            item["path"] == expected_path_in_message for item in uncovered
+        ), sel_exc.value.details
+        with pytest.raises(TerminalAuthorityRefusal) as adapter_exc:
+            adapter.submit(
+                request=base_request.model_copy(
+                    update={
+                        "target_paths": scope,
+                        "procedure_mandate_digest": mandate_digest,
+                    }
+                ),
+                admission=admission,
+                candidate_tree=candidate_tree,
+                accepted_mandates={mandate_digest: mandate},
+                base_tree=base_tree,
+                changed_paths=scope,
+                settle_submission=ProposalSettleSubmission(
+                    mode="delegated", mandate_digest=mandate_digest
+                ),
+            )
+        assert "procedure_mandate_namespace_mismatch" in adapter_exc.value.codes
         if check_evaluate_tree:
             evaluated = _evaluate_delegated(world, candidate_tree, mandate_digest=mandate_digest)
             assert evaluated.candidate is None
@@ -1120,7 +1295,7 @@ def test_case_c_standalone_optional_accumulate_and_mismatched_retirements_refuse
                 and expected_path_in_message in d.message
                 for d in evaluated.diagnostics
             ), evaluated.diagnostics
-        assert world.instance.accepted_coordinate() == world.coord_before
+        assert _durable_state_snapshot(world.instance) == durable_before_c
 
     # C1: Standalone attachment retirement (even though 1-day Claim holds compatible inline
     # citation so retiring att_1day passes evaluate_claim_evidence_law as a held rebind!).
@@ -1378,3 +1553,118 @@ def test_polarity_flip_under_accumulate_proves_required_attachment_retirement(
     assert mandate_namespace_target_paths(
         scope=scope, current_tree=base_tree, candidate_tree=candidate_tree
     ) == (world.claim_accum_path,)
+
+
+def test_serialized_backing_mutation_refused_in_member_law_and_authority_proof(
+    tmp_path: Path,
+) -> None:
+    """Changing serialized backing bytes (e.g. equivalent UTC vs -05:00 offset on observed_at)
+    must be rejected by BOTH the member law and delegated attachment retirement proof."""
+
+    world = _build_shared_evidence_world(tmp_path)
+    base_tree = dict(world.instance.tree_at(world.coord_before.git_oid))
+    replace_1day_tree, _r1, _s1 = _line_proposed_tree(
+        world,
+        line=world.line_1day_propose,
+        payload={"batch": "day2-offset-mutation", "severity": "critical"},
+        now=T_DAY2,
+    )
+    durable_before = _durable_state_snapshot(world.instance)
+
+    orig_att = parse_claim_evidence(base_tree[world.att_1day_path], path=world.att_1day_path)
+    utc_observed = orig_att.backing.referent_context.observed_at
+    shifted_observed = utc_observed.astimezone(timezone(timedelta(hours=-5)))
+    assert shifted_observed == utc_observed
+    mutated_att = orig_att.model_copy(
+        update={
+            "backing": orig_att.backing.model_copy(
+                update={
+                    "referent_context": orig_att.backing.referent_context.model_copy(
+                        update={"observed_at": shifted_observed}
+                    )
+                }
+            ),
+            "lifecycle": ArtifactLifecycle(
+                state="retired",
+                predecessor_digest=claim_evidence_digest(orig_att).tagged,
+            ),
+        }
+    )
+    # Python equality sees equal datetimes, while canonical JSON bytes genuinely differ.
+    assert mutated_att.backing == orig_att.backing
+    normal_retired_bytes = _retire_attachment(
+        base_tree[world.att_1day_path], att_path=world.att_1day_path
+    )
+    mutated_retired_bytes = render_claim_evidence(mutated_att)
+    assert mutated_retired_bytes != normal_retired_bytes
+    assert json.loads(mutated_retired_bytes)["backing"]["referent_context"]["observed_at"].endswith(
+        "-05:00"
+    )
+
+    mutated_tree = {**replace_1day_tree, world.att_1day_path: mutated_retired_bytes}
+    scope = tuple(sorted((world.claim_1day_path, world.att_1day_path)))
+
+    # 1. Pure compiler proof refuses the serialized backing mutation.
+    proof = prove_required_attachment_retirement(
+        world.att_1day_path,
+        scope=scope,
+        current_tree=base_tree,
+        candidate_tree=mutated_tree,
+    )
+    assert proof.required is False
+    assert "mutates fields" in proof.reason
+
+    # 2. Member acceptance law refuses under ordinary authority too.
+    ordinary_eval = _evaluate_delegated(world, mutated_tree, mandate_digest=None)
+    assert ordinary_eval.candidate is None
+    assert any(
+        d.code == "cruxible.claim_evidence.retirement_mutated" for d in ordinary_eval.diagnostics
+    ), ordinary_eval.diagnostics
+
+    # 3. Delegated authority & mandate_coverage refuse.
+    _cov_targets, cov_issues = mandate_coverage(
+        world.mandate_1day,
+        scope=scope,
+        current_tree=base_tree,
+        candidate_tree=mutated_tree,
+        evaluated_at=T_DAY2,
+    )
+    assert any(
+        code == "cruxible.settle.scope_uncovered" and world.att_1day_path in msg
+        for code, msg in cov_issues
+    ), cov_issues
+
+    # 4. Production select_settle_mandate and ProposalTerminalAdapter refuse with zero effects.
+    with pytest.raises(ProposalDeliveryRefused) as sel_exc:
+        select_settle_mandate(
+            world.request_1day.model_copy(update={"target_paths": scope, "prepared_at": T_DAY2}),
+            admission=world.admission_1day,
+            accepted_mandates={world.mandate_1day_digest: world.mandate_1day},
+            target_paths=scope,
+            base_tree=base_tree,
+            candidate_tree=mutated_tree,
+        )
+    assert world.att_1day_path in str(sel_exc.value)
+    adapter = ProposalTerminalAdapter(
+        service=world.instance.proposal_service(),
+        bind_projection=world.instance.bind_accepted_projection,
+    )
+    with pytest.raises(TerminalAuthorityRefusal) as adapter_exc:
+        adapter.submit(
+            request=world.request_1day.model_copy(
+                update={
+                    "target_paths": scope,
+                    "procedure_mandate_digest": world.mandate_1day_digest,
+                }
+            ),
+            admission=world.admission_1day,
+            candidate_tree=mutated_tree,
+            accepted_mandates={world.mandate_1day_digest: world.mandate_1day},
+            base_tree=base_tree,
+            changed_paths=scope,
+            settle_submission=ProposalSettleSubmission(
+                mode="delegated", mandate_digest=world.mandate_1day_digest
+            ),
+        )
+    assert "procedure_mandate_namespace_mismatch" in adapter_exc.value.codes
+    assert _durable_state_snapshot(world.instance) == durable_before

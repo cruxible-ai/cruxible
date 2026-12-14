@@ -248,6 +248,16 @@ def claim_evidence_digest(attachment: ClaimEvidenceAttachment) -> ArtifactDigest
     return typed_digest(ArtifactDigest, "cruxible-claim-evidence-v1", payload)
 
 
+def _retirement_preserves_accepted_bytes(
+    predecessor: ClaimEvidenceAttachment,
+    candidate: ClaimEvidenceAttachment,
+) -> bool:
+    """True iff ``candidate`` renders identically to ``predecessor`` with only lifecycle updated."""
+
+    expected = predecessor.model_copy(update={"lifecycle": candidate.lifecycle})
+    return render_claim_evidence(candidate) == render_claim_evidence(expected)
+
+
 def render_claim_evidence(attachment: ClaimEvidenceAttachment) -> bytes:
     """Render one ClaimEvidenceAttachment as exact canonical JSON bytes."""
 
@@ -458,14 +468,7 @@ def evaluate_claim_evidence_law(
                 "ClaimEvidenceAttachment retirement must pin its exact predecessor digest.",
                 path=path,
             )
-        if (
-            attachment.identity != predecessor.attachment.identity
-            or attachment.claim != predecessor.attachment.claim
-            or attachment.claim_artifact_digest != predecessor.attachment.claim_artifact_digest
-            or attachment.claim_statement_digest != predecessor.attachment.claim_statement_digest
-            or attachment.backing != predecessor.attachment.backing
-            or attachment.pins != predecessor.attachment.pins
-        ):
+        if not _retirement_preserves_accepted_bytes(predecessor.attachment, attachment):
             return _diagnostic(
                 "cruxible.claim_evidence.retirement_mutated",
                 "Retiring a ClaimEvidenceAttachment may change only its lifecycle state.",
@@ -1085,14 +1088,7 @@ def prove_required_attachment_retirement(
                 "its exact accepted predecessor digest."
             ),
         )
-    if (
-        cand_att.identity != prev_att.identity
-        or cand_att.claim != prev_att.claim
-        or cand_att.claim_artifact_digest != prev_att.claim_artifact_digest
-        or cand_att.claim_statement_digest != prev_att.claim_statement_digest
-        or cand_att.backing != prev_att.backing
-        or cand_att.pins != prev_att.pins
-    ):
+    if not _retirement_preserves_accepted_bytes(prev_att, cand_att):
         return RequiredAttachmentRetirementProof(
             required=False,
             reason=(

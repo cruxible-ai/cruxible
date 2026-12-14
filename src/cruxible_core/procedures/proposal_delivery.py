@@ -69,7 +69,9 @@ from cruxible_client.contracts.captures import (
 )
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
 from cruxible_client.contracts.claim_evidence_attachments import (
+    CLAIM_EVIDENCE_PREFIX,
     mandate_namespace_target_paths,
+    prove_required_attachment_retirement,
 )
 from cruxible_client.contracts.claim_types import ClaimType, claim_type_path, parse_claim_type
 from cruxible_client.contracts.claims import (
@@ -1462,6 +1464,24 @@ def select_settle_mandate(
     if partial:
         _count, digest, gaps = min(partial, key=lambda item: (item[0], item[1]))
         return SettleMandateSelection(digest=digest, outside_scope=gaps)
+    uncovered_attachments: list[dict[str, str | None]] = []
+    for path in target_paths:
+        if not path.startswith(CLAIM_EVIDENCE_PREFIX):
+            continue
+        proof = prove_required_attachment_retirement(
+            path,
+            scope=target_paths,
+            current_tree=base_tree,
+            candidate_tree=candidate_tree,
+        )
+        if not proof.required:
+            uncovered_attachments.append(
+                {
+                    "path": path,
+                    "owner_claim_path": proof.owner_claim_path,
+                    "reason": proof.reason,
+                }
+            )
     claim_types: list[str] = []
     seen_predicates: set[str] = set()
     for path in target_paths:
@@ -1484,12 +1504,21 @@ def select_settle_mandate(
     details: dict[str, object] = {"target_paths": list(target_paths)}
     if claim_types:
         details["claim_types"] = claim_types
-    raise ProposalDeliveryRefused(
-        "settle_mandate_missing",
-        (
+    if uncovered_attachments:
+        details["uncovered_attachments"] = uncovered_attachments
+        summary = "; ".join(f"{item['path']}: {item['reason']}" for item in uncovered_attachments)
+        message = (
+            "No live settle ProcedureMandate covers uncovered ClaimEvidenceAttachment "
+            f"retirement(s): {summary}"
+        )
+    else:
+        message = (
             "No live settle ProcedureMandate for this Procedure covers every changed "
             f"Claim{pred_suffix}."
-        ),
+        )
+    raise ProposalDeliveryRefused(
+        "settle_mandate_missing",
+        message,
         details=details,
     )
 
