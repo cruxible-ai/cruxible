@@ -18,6 +18,14 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from cruxible_client import advanced, contracts, errors
     from cruxible_client.authoring.cite import CitationSpec, cite
+    from cruxible_client.authoring.resolved_output import (
+        PolicyAuthorityDelta,
+        ResolvedAuthoringDefinition,
+        ResolvedAuthoringMap,
+        ResolvedClaimType,
+        ResolvedReviewedProposal,
+        ResolvedSubjectKind,
+    )
     from cruxible_client.authoring.schema import (
         CLEAR,
         ClaimPolicy,
@@ -44,7 +52,19 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
     "CruxibleClient": ("cruxible_client.transport.http", "CruxibleClient"),
     "Field": ("cruxible_client.authoring.schema", "Field"),
     "GateOutcome": ("cruxible_client.contracts.gate_outcome", "GateOutcome"),
+    "PolicyAuthorityDelta": ("cruxible_client.authoring.resolved_output", "PolicyAuthorityDelta"),
     "Ref": ("cruxible_client.authoring.schema", "Ref"),
+    "ResolvedAuthoringDefinition": (
+        "cruxible_client.authoring.resolved_output",
+        "ResolvedAuthoringDefinition",
+    ),
+    "ResolvedAuthoringMap": ("cruxible_client.authoring.resolved_output", "ResolvedAuthoringMap"),
+    "ResolvedClaimType": ("cruxible_client.authoring.resolved_output", "ResolvedClaimType"),
+    "ResolvedReviewedProposal": (
+        "cruxible_client.authoring.resolved_output",
+        "ResolvedReviewedProposal",
+    ),
+    "ResolvedSubjectKind": ("cruxible_client.authoring.resolved_output", "ResolvedSubjectKind"),
     "RunSourceCapture": ("cruxible_client.authoring.sdk_types", "RunSourceCapture"),
     "SchemaDefinitionError": ("cruxible_client.authoring.schema", "SchemaDefinitionError"),
     "SnapshotEvidence": ("cruxible_client.contracts.write", "SnapshotEvidence"),
@@ -68,7 +88,13 @@ __all__ = [
     "CruxibleClient",
     "Field",
     "GateOutcome",
+    "PolicyAuthorityDelta",
     "Ref",
+    "ResolvedAuthoringDefinition",
+    "ResolvedAuthoringMap",
+    "ResolvedClaimType",
+    "ResolvedReviewedProposal",
+    "ResolvedSubjectKind",
     "RunSourceCapture",
     "SchemaDefinitionError",
     "SnapshotEvidence",

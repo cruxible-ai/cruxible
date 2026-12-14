@@ -12,19 +12,23 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 from cruxible_client.authoring.cite import CiteInput, resolve_evidence_arg
+from cruxible_client.authoring.resolved_output import (
+    ResolvedAuthoringMap,
+    resolved_from_schema_compilation,
+)
 from cruxible_client.authoring.schema import (
     Ref,
     SchemaDefinitionError,
     Subject,
     SubjectFieldInfo,
     _coerce_field_value,
+    compile_subject_schema,
     from_wire_claim_value,
     normalize_subject_ref,
-    subject_schema_inputs,
     to_wire_claim_value,
 )
 from cruxible_client.authoring.sdk_types import CaptureRef, ClaimRef, SubjectRef
@@ -71,6 +75,7 @@ from cruxible_client.contracts.write import (
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.sdk import ClaimView, Cruxible
     from cruxible_client.contracts.authoring.models import MandateScopeAuthoring
+    from cruxible_client.contracts.subject_kinds import SubjectKind
 
 S = TypeVar("S", bound=Subject)
 TxStatus = Literal["accepted", "proposed", "would_accept", "would_await_approval", "unchanged"]
@@ -118,6 +123,18 @@ class TxReceipt:
     warnings: tuple[WriteWarning, ...] = ()
     retained_citations_omitted: int = 0
     outcome: WriteOutcome | None = None
+    resolved: ResolvedAuthoringMap = field(default_factory=ResolvedAuthoringMap)
+
+    @property
+    def accepted_coordinate(self) -> AcceptedCoordinate | None:
+        """Full accepted coordinate for an accepted transaction, else ``None``."""
+        if self.status != "accepted":
+            return None
+        if self.outcome is not None and self.outcome.accepted_coordinate is not None:
+            return self.outcome.accepted_coordinate
+        if isinstance(self.coordinate, AcceptedCoordinate):
+            return self.coordinate
+        return None
 
     def summary(self) -> str:
         """Render a concise one-line human-readable receipt summary."""
@@ -672,7 +689,12 @@ class Tx:
         self._minted_ref_objects: list[tuple[str, Ref[Any]]] = []
         self._declared_kinds: dict[str, OrientSubjectKind] = {}
         self._accepted_kinds: dict[str, OrientSubjectKind | None] = {}
+        self._accepted_subject_kinds: dict[str, SubjectKind | None] = {}
+        self._staged_subject_kinds: dict[str, SubjectKind] = {}
         self._accepted_claim_types: dict[str, ClaimType | None] = {}
+        self._staged_claim_types: dict[str, ClaimType] = {}
+        self._schema_base_coordinate: AcceptedCoordinate | None = None
+        self._resolved: ResolvedAuthoringMap = ResolvedAuthoringMap()
         self._existing_claims_cache: dict[str, list[ClaimView]] = {}
         self._closed = False
         self.receipt: TxReceipt | None = None
@@ -788,12 +810,15 @@ class Tx:
                     allow_missing=True,
                 ),
             )
+            if self._schema_base_coordinate is None and batch.coordinate is not None:
+                self._schema_base_coordinate = batch.coordinate
             for got in batch.results:
                 proof = got.proof
                 if isinstance(proof, Mapping) and isinstance(proof.get("envelope"), Mapping):
                     sk = SubjectKind.model_validate(proof["envelope"])
                     name = sk.identity.name
                     if name in chunk_set:
+                        self._accepted_subject_kinds[name] = sk
                         rule = sk.identity_rule
                         self._accepted_kinds[name] = OrientSubjectKind(
                             kind=name,
@@ -802,6 +827,7 @@ class Tx:
                         )
             for kind in chunk:
                 self._accepted_kinds.setdefault(kind, None)
+                self._accepted_subject_kinds.setdefault(kind, None)
         return {
             kind: info for kind in ordered if (info := self._accepted_kinds.get(kind)) is not None
         }
@@ -827,6 +853,8 @@ class Tx:
                     allow_missing=True,
                 ),
             )
+            if self._schema_base_coordinate is None and batch.coordinate is not None:
+                self._schema_base_coordinate = batch.coordinate
             for got in batch.results:
                 proof = got.proof
                 if isinstance(proof, Mapping) and isinstance(proof.get("envelope"), Mapping):
@@ -1003,15 +1031,16 @@ class Tx:
 
         existing_kinds: dict[str, Any] = dict(self._load_accepted_kinds(wanted_kinds))
         existing_kinds.update(self._declared_kinds)
-        existing_cts = self._load_accepted_claim_types(wanted_preds)
+        existing_cts: dict[str, ClaimType] = dict(self._load_accepted_claim_types(wanted_preds))
+        existing_cts.update(self._staged_claim_types)
 
-        members = subject_schema_inputs(
+        compilation = compile_subject_schema(
             models,
             existing_kinds=existing_kinds,
             existing_claim_types=existing_cts,
             localns=namespace,
         )
-        for member in members:
+        for member in compilation.members:
             self._definitions.append(member)
             if member.kind == "subject_kind":
                 self._declared_kinds[member.name] = OrientSubjectKind(
@@ -1019,6 +1048,20 @@ class Tx:
                     rule="minted" if member.minted else "keys",
                     keys=tuple(member.keys),
                 )
+        accepted_sk_map: dict[str, SubjectKind] = {
+            k: v for k, v in self._accepted_subject_kinds.items() if v is not None
+        }
+        accepted_sk_map.update(self._staged_subject_kinds)
+        batch_resolved = resolved_from_schema_compilation(
+            compilation,
+            accepted_subject_kinds=accepted_sk_map,
+            base_coordinate=self._schema_base_coordinate,
+        )
+        for sk_name, res_sk in batch_resolved.subject_kinds.items():
+            self._staged_subject_kinds[sk_name] = res_sk.artifact
+        for pred_name, res_ct in batch_resolved.claim_types.items():
+            self._staged_claim_types[pred_name] = res_ct.claim_type
+        self._resolved = self._resolved.merge(batch_resolved)
         return self
 
     def add_definitions(self, *members: WriteDefinitionInput) -> Tx:
@@ -2500,7 +2543,15 @@ class Tx:
             return self._receipt_or_raise()
         self._closed = True
         if not self._definitions and not self._changes and not self._docs and not self._sources:
-            self.receipt = TxReceipt(status="unchanged")
+            resolved_unchanged = (
+                self._resolved.with_coordinate(
+                    self._schema_base_coordinate,
+                    base_coordinate=self._schema_base_coordinate,
+                )
+                if len(self._resolved) > 0
+                else self._resolved
+            )
+            self.receipt = TxReceipt(status="unchanged", resolved=resolved_unchanged)
             return self.receipt
 
         from cruxible_client.contracts.write import WriteRequest
@@ -2601,6 +2652,24 @@ class Tx:
         claims_repinned = sum(
             1 for ch in outcome.changes if ch.op == "repin" and not ch.already_live
         )
+        resolved_pinned: ResolvedAuthoringMap
+        if len(self._resolved) == 0:
+            resolved_pinned = self._resolved
+        elif status == "accepted":
+            resolved_pinned = self._resolved.with_coordinate(
+                outcome.accepted_coordinate,
+                base_coordinate=self._schema_base_coordinate,
+            )
+        elif status == "unchanged":
+            resolved_pinned = self._resolved.with_coordinate(
+                outcome.accepted_coordinate or self._schema_base_coordinate,
+                base_coordinate=self._schema_base_coordinate,
+            )
+        else:
+            resolved_pinned = self._resolved.with_coordinate(
+                None,
+                base_coordinate=self._schema_base_coordinate,
+            )
         self.receipt = TxReceipt(
             status=status,
             coordinate=outcome.accepted_coordinate or outcome.coordinate,
@@ -2615,6 +2684,7 @@ class Tx:
             warnings=outcome.warnings,
             retained_citations_omitted=outcome.retained_citations_omitted or 0,
             outcome=outcome,
+            resolved=resolved_pinned,
         )
         if self._lines_to_enable and status == "accepted":
             landed_at = (

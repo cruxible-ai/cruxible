@@ -28,6 +28,7 @@ from cruxible_client.authoring.blocks import (
 )
 
 if TYPE_CHECKING:
+    from cruxible_client.authoring.resolved_output import ResolvedReviewedProposal
     from cruxible_client.authoring.schema import Ref, Subject
     from cruxible_client.authoring.tx import Tx
 
@@ -907,15 +908,19 @@ class Proposal:
         self._playbill = cx
         self.proposal_id = proposal_id
 
-    def review(self) -> ReviewedProposal:
+    def review(self) -> ResolvedReviewedProposal:
         """Fetch an immutable full review; read it before approving.
 
         ``print(review)`` shows what ``cruxible proposal review`` prints: the value
         changes with what each cites, and the definitions; ``review.details`` is
-        the full candidate review.
+        the full candidate review; ``review.resolved`` exposes resolved schema and
+        ClaimType definitions with per-value attribution, and ``review.policy_deltas``
+        highlights policy and authority changes before approval.
         Next: ``proposal.approve(signer=cx.signer(), reviewed=review)``.
         """
-        return review_proposal(self._playbill, self.proposal_id)
+        from cruxible_client.authoring.resolved_output import enrich_reviewed_proposal
+
+        return enrich_reviewed_proposal(review_proposal(self._playbill, self.proposal_id))
 
     def approve(
         self, *, signer: ApprovalSigner, reviewed: ReviewedProposal, hold: bool = False
