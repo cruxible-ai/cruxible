@@ -218,23 +218,30 @@ changes:
         _assert_none_landed(WriteOutcome.model_validate(json.loads(result.stdout)), status=status)
 
 
-def test_the_mcp_set_carries_the_none(
+def test_the_mcp_write_carries_the_none(
     world: tuple[CruxibleClient, str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     transport, instance_id, workspace = world
     monkeypatch.setattr(handlers, "_get_client", lambda: transport)
     monkeypatch.setenv("CRUXIBLE_MCP_WORKSPACE_ROOT", str(workspace))
-    refused = handlers.handle_playbill_set(
-        instance_id, subject=WI1, field=NO_INVERSE, value={"none": None}, because="Closed."
+    refused = handlers.handle_playbill_write(
+        instance_id,
+        changes=[{"op": "set", "subject": WI1, "field": NO_INVERSE, "value": {"none": None}}],
+        because="Closed.",
     )
     assert refused.refusal is not None and refused.refusal.code == UNDECLARED
     report_evidence(workspace, "closed")
-    landed = handlers.handle_playbill_set(
+    landed = handlers.handle_playbill_write(
         instance_id,
-        subject=WI1,
-        field=INVERSE,
-        value={"none": None},
+        changes=[
+            {
+                "op": "set",
+                "subject": WI1,
+                "field": INVERSE,
+                "value": {"none": None},
+                "evidence": {"kind": "file", "file": "reports.md#closed"},
+            }
+        ],
         because="The report says it is closed.",
-        evidence={"kind": "file", "file": "reports.md#closed"},
     )
     _assert_none_landed(landed)

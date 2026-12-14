@@ -2723,7 +2723,7 @@ def _late_kit_refusals(
     )
     assert cli_result.exit_code == 1, cli_result.output
 
-    monkeypatch.setenv("CRUXIBLE_MCP_PROFILE", "full")
+    monkeypatch.delenv("CRUXIBLE_MCP_PROFILE", raising=False)
     monkeypatch.setenv("CRUXIBLE_MCP_KEY_DIR", str(late_key.parent))
     monkeypatch.setenv("CRUXIBLE_INSTANCE_ID", consumer.instance_id)
     monkeypatch.setattr(handlers, "_get_client", lambda: transport)
@@ -2799,7 +2799,8 @@ def test_a_late_signer_on_a_kit_change_is_told_the_kits_own_command(
         }, wire
         assert "removes kit acme again at the current head (kit remove)" in wire["message"]
         assert "cruxible kit remove acme" in cli_text
-        assert "cruxible_kit_remove" in mcp_text and "acme" in mcp_text
+        assert "cruxible kit remove acme" in mcp_text and "on the CLI" in mcp_text
+        assert "cruxible_kit_remove" not in mcp_text
         for text in (wire["message"], cli_text, mcp_text):
             assert "kit add" not in text and "cruxible_kit_add" not in text
     else:

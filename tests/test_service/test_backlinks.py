@@ -435,18 +435,19 @@ def test_get_detail_backlinks_serves_the_backlinks_page(tmp_path: Path) -> None:
     assert refused.value.error_code == "cruxible.get.detail_unsupported"
 
 
-def test_default_mcp_profile_reaches_backlinks_through_get(
+def test_mcp_surface_serves_backlinks_directly_and_through_get(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """D-R32: the default profile's ``cruxible_get`` takes ``detail="backlinks"``."""
+    """D-R32: the 16-tool MCP surface serves ``cruxible_backlinks`` and
+    ``cruxible_get(detail="backlinks")``."""
 
     import asyncio
 
     from cruxible_core.mcp.server import create_server
 
-    monkeypatch.setenv("CRUXIBLE_MCP_PROFILE", "default")
+    monkeypatch.delenv("CRUXIBLE_MCP_PROFILE", raising=False)
     tools = {tool.name: tool for tool in asyncio.run(create_server().list_tools())}
-    assert "cruxible_backlinks" not in tools
+    assert "cruxible_backlinks" in tools
     detail = tools["cruxible_get"].inputSchema["properties"]["detail"]
     assert "backlinks" in detail["enum"]
 

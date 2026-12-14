@@ -206,7 +206,7 @@ def test_r1_f11_snapshot_registration_reuses_prepared_evaluation_at_settlement(
 def test_r1_f12_mcp_tools_accept_snapshot_evidence_in_set_write_and_rebind(
     playbill_http: tuple[Any, str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Finding #12: FastMCP schemas accept `kind='snapshot'` in cruxible_set, write, and rebind."""
+    """Finding #12: FastMCP schemas accept `kind='snapshot'` in `cruxible_write` set and rebind."""
 
     cx, _instance, workspace = _context(playbill_http, tmp_path)
     ext = tmp_path / "external_mcp.md"
@@ -226,20 +226,25 @@ def test_r1_f12_mcp_tools_accept_snapshot_evidence_in_set_write_and_rebind(
         blocks = result[0] if isinstance(result, tuple) else result
         return json.loads(blocks[0].text)
 
-    # 1. `cruxible_set` with inline external snapshot anchor
+    # 1. `cruxible_write` `set` with inline external snapshot anchor
     set_res = asyncio.run(
         _call(
-            "cruxible_set",
+            "cruxible_write",
             {
                 "instance_id": cx._instance_id,
-                "subject": WI1,
-                "field": "evidence_note",
-                "value": "100/s",
                 "because": "Cited external spec via MCP",
-                "evidence": {
-                    "kind": "snapshot",
-                    "snapshot": f"{ext}#Rate limit is 100/s.",
-                },
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "evidence_note",
+                        "value": "100/s",
+                        "evidence": {
+                            "kind": "snapshot",
+                            "snapshot": f"{ext}#Rate limit is 100/s.",
+                        },
+                    }
+                ],
             },
         )
     )

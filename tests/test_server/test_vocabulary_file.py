@@ -3,7 +3,7 @@
 One YAML file states every kind and field; export writes it from accepted
 state, plan diffs it against the export it names, and apply submits the
 difference as one ordinary change set. The same request gives the same result
-on the SDK, the CLI and MCP.
+on the SDK and the CLI.
 """
 
 from __future__ import annotations
@@ -40,7 +40,6 @@ from cruxible_client.contracts.vocabulary_file import (
 from cruxible_client.contracts.workspace_layout import VOCABULARY_FILE_PATH
 from cruxible_client.transport.http import CruxibleClient
 from cruxible_core.cli.main import cli
-from cruxible_core.mcp import handlers
 from tests.test_server.test_playbill_kits import worlds  # noqa: F401 - the kit fixture
 
 SLUG = StringType(pattern="^[a-z0-9][a-z0-9-]*$", min_len=1, max_len=80)
@@ -849,7 +848,7 @@ def test_next_and_orient_name_a_file_behind_accepted_state(world) -> None:  # ty
     assert rows() == []
 
 
-def test_plan_is_the_same_on_the_sdk_the_cli_and_mcp(
+def test_plan_is_the_same_on_the_sdk_and_the_cli(
     world,  # type: ignore[no-untyped-def]
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -863,7 +862,6 @@ def test_plan_is_the_same_on_the_sdk_the_cli_and_mcp(
 
     transport = _transport(http)
     monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: transport)
-    monkeypatch.setattr(handlers, "_get_client", lambda: transport)
     monkeypatch.chdir(workspace)
     result = CliRunner().invoke(
         cli,
@@ -879,10 +877,6 @@ def test_plan_is_the_same_on_the_sdk_the_cli_and_mcp(
     )
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout) == sdk
-
-    monkeypatch.setenv("CRUXIBLE_MCP_WORKSPACE_ROOT", str(workspace))
-    mcp = handlers.handle_playbill_vocabulary_plan(instance_id).model_dump(mode="json")
-    assert mcp == sdk
     assert [entry["action"] for entry in sdk["entries"]] == ["replace"]
 
 

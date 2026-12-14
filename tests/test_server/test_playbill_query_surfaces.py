@@ -242,7 +242,7 @@ def test_the_mcp_tool_is_read_only_and_fully_typed(monkeypatch: pytest.MonkeyPat
     from cruxible_core.errors import DataValidationError
     from cruxible_core.mcp import handlers
 
-    monkeypatch.setenv("CRUXIBLE_MCP_PROFILE", "full")
+    monkeypatch.delenv("CRUXIBLE_MCP_PROFILE", raising=False)
     tools = {tool.name: tool for tool in asyncio.run(create_server().list_tools())}
     schema = tools["cruxible_query"].inputSchema
 
@@ -272,36 +272,25 @@ def test_the_mcp_tool_is_read_only_and_fully_typed(monkeypatch: pytest.MonkeyPat
     assert free_form == []
     follow = schema["$defs"]["QueryFollow"]["properties"]["direction"]
     assert follow["enum"] == ["forward", "reverse"] and follow["default"] == "forward"
-    # Spec mode is its own full-profile tool, so the default query tool stays small:
-    # at most a quarter of the default profile's approved model-visible budget
-    # (input schemas plus descriptions), which the curation test guards whole.
+    # Spec mode is retired from MCP (SDK/HTTP only), so `cruxible_query` stays
+    # small: at most a quarter of the MCP surface's model-visible budget.
     assert "spec" not in schema["properties"]
-    assert model_visible_tokens(tools["cruxible_query"]) <= DEFAULT_PROFILE_MODEL_VISIBLE_TOKENS / 4
-
-    spec_schema = tools["cruxible_query_spec"].inputSchema
+    assert "cruxible_query_spec" not in tools
     assert PERMISSION_REQUIREMENTS["cruxible_query_spec"] is PermissionMode.READ_ONLY
-    assert set(spec_schema["required"]) == {"spec"}
-    assert set(spec_schema["properties"]) == {
-        "instance_id",
-        "spec",
-        "limit",
-        "cursor",
-        "at",
-        "evaluation_time",
-    }
+    assert model_visible_tokens(tools["cruxible_query"]) <= DEFAULT_PROFILE_MODEL_VISIBLE_TOKENS / 4
 
     with pytest.raises(DataValidationError, match=r"where\.0"):
         handlers.handle_playbill_query("inst", kind=SUBJECT_KIND, where=[{"field": "status"}])
 
 
-def test_the_spec_tool_answers_with_the_same_evaluation(
+def test_the_spec_query_evaluates_over_sdk_and_is_not_on_mcp(
     served: tuple[CruxibleClient, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from cruxible_client.contracts.query.definitions import (
         QueryDefinitionSpec,
     )
-    from cruxible_core.mcp import handlers
-    from cruxible_core.mcp.curation import PROFILE_DEFAULT, ToolCuration, advertised_tool_names
+    from cruxible_core.mcp.curation import ToolCuration, advertised_tool_names
+    from cruxible_core.runtime.permissions import TOOL_PERMISSIONS
     from tests.core_support._knowledge_loop_support import work_item_query
 
     client, instance_id = served
@@ -312,16 +301,14 @@ def test_the_spec_tool_answers_with_the_same_evaluation(
         instance_id,
         request=QueryRequest(spec=spec, evaluation_time=EVALUATION_TIME),
     )
-    monkeypatch.setattr(handlers, "_get_client", lambda: client)
-    through_tool = handlers.handle_playbill_query_spec(
-        instance_id, spec=spec, evaluation_time=EVALUATION_TIME
-    )
-    assert through_tool.receipt.mode == "spec"
-    assert through_tool.rows == through_sdk.rows
+    assert through_sdk.receipt.mode == "spec"
+    assert through_sdk.rows
 
+    monkeypatch.delenv("CRUXIBLE_MCP_PROFILE", raising=False)
     advertised = advertised_tool_names(
         mode=PermissionMode.ADMIN,
-        registered_tools={"cruxible_query", "cruxible_query_spec"},
-        curation=ToolCuration(profile=PROFILE_DEFAULT),
+        registered_tools=set(TOOL_PERMISSIONS),
+        curation=ToolCuration(),
     )
-    assert advertised == {"cruxible_query"}
+    assert "cruxible_query" in advertised
+    assert "cruxible_query_spec" not in advertised

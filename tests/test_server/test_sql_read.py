@@ -619,7 +619,7 @@ def test_mcp_cruxible_sql_tool_works_under_read_only_and_enforces_cte_safety(
     transport._client._client = client  # type: ignore[attr-defined]  # noqa: SLF001
 
     monkeypatch.setenv("CRUXIBLE_MODE", "read_only")
-    monkeypatch.setenv("CRUXIBLE_MCP_PROFILE", "full")
+    monkeypatch.delenv("CRUXIBLE_MCP_PROFILE", raising=False)
     permissions.reset_permissions()
     monkeypatch.setattr(permissions, "get_current_mode", lambda: PermissionMode.READ_ONLY)
     monkeypatch.setattr(playbill_api, "get_current_mode", lambda: PermissionMode.READ_ONLY)

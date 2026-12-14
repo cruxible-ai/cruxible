@@ -81,7 +81,6 @@ def prepare_context(config: BenchmarkConfig, arm: Arm, repetition: int, root: Pa
     # the config refuses isolation variables, so they cannot be overridden.
     env.update({key: expand_with(value, paths) for key, value in arm.environment.items()})
     if arm.cruxible is not None:
-        env["CRUXIBLE_MCP_PROFILE"] = "full"
         if arm.cruxible.mcp_tools is not None:
             env["CRUXIBLE_MCP_TOOLS"] = ",".join(arm.cruxible.mcp_tools)
         if arm.cruxible.bin_dir is not None:

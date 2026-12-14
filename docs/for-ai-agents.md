@@ -72,9 +72,8 @@ only its client.
   it directly without copying tokens into client JSON.
 
 **Initialization and cosign.** Setup (starting a daemon, `cruxible init`,
-adding principals) is operator work on the CLI. On MCP, `cruxible_init` is the
-only setup tool: it takes `principal_id` and creates the owner only under
-`self_approval_allowed`.
+adding principals) is operator work on the CLI (not part of the 16-tool MCP
+surface).
 
 - **New instance with cosign**: run `cruxible init
   --require-independent-approval`. It creates the reviewer's key and settings
@@ -696,9 +695,8 @@ then refuses `cruxible.approval.reviewed_candidate_changed`, names the new
 proposal, says whether its members are identical, and signs nothing: review
 the new proposal and approve it. Without a digest, approve signs the new
 proposal in the same call when its members are identical.
-A signer outside the MCP process uses the full-profile pair
-`cruxible_proposal_approve_prepare` (the exact statement to sign) and
-`cruxible_proposal_approve_submit` (the public signature).
+A signer outside the MCP process approves through the CLI (`cruxible proposal
+approve`) or the Python SDK.
 
 Review the candidate first: `proposal review` (MCP `cruxible_proposal_review`,
 SDK `str()` of the summary) prints each value change with what it cites and

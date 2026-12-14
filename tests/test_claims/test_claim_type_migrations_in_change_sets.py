@@ -1354,7 +1354,7 @@ def test_every_authoring_surface_carries_the_carry_all_flag(
     from cruxible_core.mcp.server import create_server
     from cruxible_core.server.app import create_app
 
-    monkeypatch.setenv("CRUXIBLE_MCP_PROFILE", "full")
+    monkeypatch.delenv("CRUXIBLE_MCP_PROFILE", raising=False)
     tools = {tool.name: tool for tool in asyncio.run(create_server().list_tools())}
     assert "cruxible_write" in tools
     assert "definitions" in tools["cruxible_write"].inputSchema["properties"]

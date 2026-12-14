@@ -10,11 +10,10 @@ from cruxible_client.contracts.procedures.bindings import (
     MAX_PROCEDURE_PROVIDER_REFERENCE,
     MAX_PROCEDURE_SLOT_NAME,
 )
-from cruxible_core.mcp.tools import McpProcedureBindings
 from cruxible_core.service.procedures.procedure_runs import ProcedureRunRequest
 
 
-@pytest.fixture(params=["run", "line", "payload", "mcp"])
+@pytest.fixture(params=["run", "line", "payload"])
 def validate(request):
     def build(bindings):
         if request.param == "run":
@@ -23,11 +22,7 @@ def validate(request):
             return LineInput(
                 kind="line", name="test", procedure_name="test", bindings=bindings
             ).bindings
-        if request.param == "payload":
-            return LineAuthoringPayload(
-                name="test", procedure_name="test", bindings=bindings
-            ).bindings
-        return McpProcedureBindings.model_validate(bindings).root
+        return LineAuthoringPayload(name="test", procedure_name="test", bindings=bindings).bindings
 
     return build
 

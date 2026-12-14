@@ -413,7 +413,6 @@ KIT is a registry reference (`security`, `security:1.4.0`, or
 `ghcr.io/cruxible-ai/kits/security@sha256:<digest>`), an OCI image layout, or a
 local kit directory (one holding `cruxible-kit.json`, such as a checkout or a
 `kit pull --out` folder).
-`cruxible_kit_add` takes the same registry references and local paths.
 
 The preview lists the plan grouped by kind (what each definition does and
 how many dependents it has), each provider package and what happens to it

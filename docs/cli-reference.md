@@ -1666,12 +1666,8 @@ definition. A missing file, a path outside the workspace, a hidden or reserved
 kit path, or the automation template's own path refuses
 `cruxible.kit.file_refused` with its repair, before the build runs.
 
-MCP: `cruxible_kit_build` (`providers` names packages staged with
-`cruxible_body_store`; `delivery: index` makes one a default provider; `files`
-names plain files in the adapter's workspace, as `--file`), `cruxible_kit_status` (with the same update check,
-`offline`), `cruxible_kit_add` (`reference` is a kit directory or layout the adapter reads,
-or a registry reference it pulls; or inline `bundle`; a commit stages its provider files) and
-`cruxible_kit_remove`. HTTP:
+Kit build, status, add, and remove are CLI, HTTP, and SDK operations (not part
+of the 16-tool MCP surface). HTTP:
 `POST /{instance}/kits/build`, `GET /{instance}/kits`,
 `POST /{instance}/kits` and `POST /{instance}/kits/remove`.
 SDK: `read_kit_directory`, `write_kit_directory`, `stage_kit_providers`,

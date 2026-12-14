@@ -246,8 +246,10 @@ def test_mcp_reads_serve_and_writes_refuse_across_patch_skew(
         assert "/api/v1/inst_x/whoami" in calls
 
         with pytest.raises(IncompatibleDaemonVersion, match="Reads still serve"):
-            handlers.handle_playbill_retire(
-                "inst_x", target="CLM-" + "0" * 32, because="no longer true"
+            handlers.handle_playbill_write(
+                "inst_x",
+                changes=[{"op": "retire", "target": "CLM-" + "0" * 32}],
+                because="no longer true",
             )
         with pytest.raises(IncompatibleDaemonVersion):
             handlers.handle_playbill_activate("inst_x", "sha256:" + "1" * 64)
