@@ -954,6 +954,10 @@ class _Plan:
     automation_definition_paths: list[tuple[str, str]] = field(default_factory=list)
     #: Procedure names that already existed at ``read_at`` (pinned via reference expectations).
     existing_procedure_names: set[str] = field(default_factory=set)
+    #: Candidate-bound per-member authoring origins keyed by canonical artifact path.
+    authoring_origins: dict[
+        str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]
+    ] = field(default_factory=dict)
 
 
 class _Planner:
@@ -2830,6 +2834,7 @@ class _Planner:
                         repair="Re-read the definition and rebuild against the new head",
                     )
         self.plan.definition_members.extend(lowered_set.members)
+        self._collect_definition_authoring_origins()
 
         predicates = dict(self.vocabulary.predicates)
         kinds = set(self.vocabulary.kinds)
@@ -2906,6 +2911,78 @@ class _Planner:
                 kinds=tuple(sorted(kinds)),
                 kind_keys=self.vocabulary.kind_keys,
             )
+
+    def _collect_definition_authoring_origins(self) -> None:
+        """Compute/validate per-member authoring origins for submitted definitions."""
+        from cruxible_client.contracts.authoring.inputs import (
+            ClaimTypeInput,
+            ClaimTypeSuccessionInput,
+            SubjectKindInput,
+        )
+        from cruxible_client.contracts.claim_type_inputs import (
+            ClaimTypeInputRecord,
+            ValueOrigin,
+            claim_type_input_defaults_with_attribution,
+        )
+        from cruxible_client.contracts.claim_types import claim_type_path, parse_claim_type
+        from cruxible_client.contracts.errors import FormatError
+
+        submitted = self.request.authoring_origins
+        collected: dict[str, dict[str, ValueOrigin]] = {}
+        for defn in self.request.definitions:
+            if isinstance(defn, (ClaimTypeInput, ClaimTypeSuccessionInput)):
+                ct_or_rec = defn.claim_type if isinstance(defn, ClaimTypeInput) else defn.successor
+                path = claim_type_path(ct_or_rec.predicate)
+                if path in submitted:
+                    collected[path] = dict(submitted[path])
+                elif isinstance(ct_or_rec, ClaimTypeInputRecord):
+                    prev_raw = self.instance.blob_at(self.read_at.git_oid, path)
+                    prev_ct = None if prev_raw is None else parse_claim_type(prev_raw, path=path)
+                    try:
+                        _, attr = claim_type_input_defaults_with_attribution(ct_or_rec, prev_ct)
+                    except (FormatError, ValueError):
+                        continue
+                    if "contracts" not in attr and "evidence_admission_policy" in attr:
+                        attr["contracts"] = attr["evidence_admission_policy"]
+                    collected[path] = attr
+            elif isinstance(defn, SubjectKindInput):
+                sk_path = subject_kind_path(defn.name)
+                if sk_path in submitted:
+                    collected[sk_path] = dict(submitted[sk_path])
+                else:
+                    prev_raw = self.instance.blob_at(self.read_at.git_oid, sk_path)
+                    if prev_raw is None:
+                        collected[sk_path] = {
+                            "kind": "explicit",
+                            "identity_rule": "explicit",
+                            "keys": "explicit" if defn.keys else "defaulted",
+                            "minted": "explicit" if defn.minted else "defaulted",
+                            "uniqueness": (
+                                "explicit" if defn.uniqueness is not None else "defaulted"
+                            ),
+                            "description": (
+                                "explicit" if defn.description is not None else "defaulted"
+                            ),
+                        }
+                    else:
+                        collected[sk_path] = {
+                            "kind": "inherited",
+                            "identity_rule": (
+                                "explicit" if (defn.keys or defn.minted) else "inherited"
+                            ),
+                            "keys": "explicit" if defn.keys else "inherited",
+                            "minted": "explicit" if defn.minted else "inherited",
+                            "uniqueness": (
+                                "explicit" if defn.uniqueness is not None else "inherited"
+                            ),
+                            "description": (
+                                "explicit" if defn.description is not None else "inherited"
+                            ),
+                        }
+        for extra_path, extra_origins in submitted.items():
+            if extra_path not in collected:
+                collected[extra_path] = dict(extra_origins)
+        self.plan.authoring_origins.update(collected)
 
     def _plan_sources(self) -> None:
         """Lower ``request.sources`` into atomic SourceAuthoringPayload members."""
@@ -8102,6 +8179,13 @@ def _service_write(
         )
     assert status.proposal_id is not None
     proposal_id = status.proposal_id
+    if plan.authoring_origins and status.candidate_digest is not None:
+        _persist_authoring_origins(
+            instance,
+            proposal_id=proposal_id,
+            candidate_digest=status.candidate_digest,
+            origins=plan.authoring_origins,
+        )
     if plan.repin_planners:
         instance.mark_repin_proposal_epoch(proposal_id)
     evaluated_at = _evaluated_head(instance, intent, head)
@@ -8248,6 +8332,13 @@ def _service_write(
             else:
                 # Only a Procedure's proposal recompiles to already-live; a write's names one.
                 assert receipt.proposal_id is not None
+                if plan.authoring_origins and receipt.candidate_digest is not None:
+                    _persist_authoring_origins(
+                        instance,
+                        proposal_id=receipt.proposal_id,
+                        candidate_digest=receipt.candidate_digest,
+                        origins=plan.authoring_origins,
+                    )
                 checked_at = instance.coordinate_for_oid(receipt.accepted_coordinate.git_oid)
                 approval = _approval(
                     instance,
@@ -8426,6 +8517,24 @@ def _service_write(
         kit_warnings=kit_warnings,
         next=approval.approve or approval.activate,
     )
+
+
+def _persist_authoring_origins(
+    instance: PlaybillInstance,
+    *,
+    proposal_id: str,
+    candidate_digest: str,
+    origins: Mapping[str, Mapping[str, Literal["explicit", "defaulted", "inferred", "inherited"]]],
+) -> None:
+    """Persist candidate-bound authoring origins restricted to this candidate's member paths."""
+    if not origins:
+        return
+    evidence = instance.proposal_evidence()
+    candidate = evidence.read_candidate(candidate_digest)
+    member_paths = {member.path for member in candidate.members}
+    filtered = {path: dict(fields) for path, fields in origins.items() if path in member_paths}
+    if filtered:
+        evidence.write_authoring_origins(proposal_id, candidate_digest, filtered)
 
 
 def _already_done(

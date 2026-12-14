@@ -17,14 +17,21 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 from cruxible_client.authoring.cite import CiteInput, resolve_evidence_arg
 from cruxible_client.authoring.resolved_output import (
+    ResolvedAuthoringAction,
+    ResolvedAuthoringDefinition,
     ResolvedAuthoringMap,
-    resolved_from_schema_compilation,
+    ResolvedClaimType,
+    ResolvedSubjectKind,
+    _infer_claim_type_review_attribution,
+    _subject_kind_from_payload,
+    compute_claim_type_policy_deltas,
 )
 from cruxible_client.authoring.schema import (
     Ref,
     SchemaDefinitionError,
     Subject,
     SubjectFieldInfo,
+    _claim_type_content_digest,
     _coerce_field_value,
     compile_subject_schema,
     from_wire_claim_value,
@@ -693,6 +700,7 @@ class Tx:
         self._staged_subject_kinds: dict[str, SubjectKind] = {}
         self._accepted_claim_types: dict[str, ClaimType | None] = {}
         self._staged_claim_types: dict[str, ClaimType] = {}
+        self._schema_owned_def_keys: set[tuple[str, str]] = set()
         self._schema_base_coordinate: AcceptedCoordinate | None = None
         self._resolved: ResolvedAuthoringMap = ResolvedAuthoringMap()
         self._existing_claims_cache: dict[str, list[ClaimView]] = {}
@@ -791,6 +799,30 @@ class Tx:
     def _lookup_accepted_kind(self, kind: str) -> OrientSubjectKind | None:
         return self._load_accepted_kinds((kind,)).get(kind)
 
+    def _schema_read_at(self) -> AcceptedCoordinate | str | None:
+        if self._schema_base_coordinate is not None:
+            return self._schema_base_coordinate
+        if not self._default_at and self._at is not None and self._at != "head":
+            return _resolve_read_at(self._cx, self._at)
+        return None
+
+    def _record_schema_coordinate(self, coordinate: AcceptedCoordinate | None) -> None:
+        if coordinate is None:
+            return
+        if self._schema_base_coordinate is None:
+            self._schema_base_coordinate = coordinate
+            return
+        if coordinate.git_oid != self._schema_base_coordinate.git_oid:
+            raise TxRefusalError(
+                "cruxible.write.slot_changed",
+                (
+                    "Schema batch read resolved at coordinate "
+                    f"{coordinate.git_oid[:12]}, which disagrees with pinned schema "
+                    f"coordinate {self._schema_base_coordinate.git_oid[:12]}."
+                ),
+                repair_line="Refresh and rebuild the transaction at the current head.",
+            )
+
     def _load_accepted_kinds(self, wanted_kinds: Iterable[str]) -> dict[str, OrientSubjectKind]:
         from cruxible_client.contracts.get_reads import GET_BATCH_MAX_REFS, GetBatchRequest
         from cruxible_client.contracts.subject_kinds import SubjectKind
@@ -805,13 +837,13 @@ class Tx:
                 request=GetBatchRequest(
                     refs=tuple(f"SubjectKind:{kind}" for kind in chunk),
                     detail="proof",
+                    at=self._schema_read_at(),
                     surface="sdk",
                     subject_suggestions=False,
                     allow_missing=True,
                 ),
             )
-            if self._schema_base_coordinate is None and batch.coordinate is not None:
-                self._schema_base_coordinate = batch.coordinate
+            self._record_schema_coordinate(batch.coordinate)
             for got in batch.results:
                 proof = got.proof
                 if isinstance(proof, Mapping) and isinstance(proof.get("envelope"), Mapping):
@@ -848,13 +880,13 @@ class Tx:
                 request=GetBatchRequest(
                     refs=tuple(f"ClaimType:{pred}" for pred in chunk),
                     detail="proof",
+                    at=self._schema_read_at(),
                     surface="sdk",
                     subject_suggestions=False,
                     allow_missing=True,
                 ),
             )
-            if self._schema_base_coordinate is None and batch.coordinate is not None:
-                self._schema_base_coordinate = batch.coordinate
+            self._record_schema_coordinate(batch.coordinate)
             for got in batch.results:
                 proof = got.proof
                 if isinstance(proof, Mapping) and isinstance(proof.get("envelope"), Mapping):
@@ -1007,8 +1039,55 @@ class Tx:
             return None
         return None
 
+    @staticmethod
+    def _schema_def_key(member: WriteDefinitionInput) -> tuple[str, str] | None:
+        from cruxible_client.contracts.authoring.inputs import (
+            ClaimTypeInput,
+            ClaimTypeSuccessionInput,
+            SubjectKindInput,
+        )
+
+        if isinstance(member, SubjectKindInput):
+            return ("subject_kind", member.name)
+        if isinstance(member, ClaimTypeInput):
+            return ("claim_type", member.claim_type.predicate)
+        if isinstance(member, ClaimTypeSuccessionInput):
+            return ("claim_type", member.successor.predicate)
+        return None
+
+    def _upsert_schema_definition(
+        self, member: WriteDefinitionInput, *, from_schema: bool = True
+    ) -> None:
+        key = self._schema_def_key(member)
+        if key is None:
+            self._definitions.append(member)
+            return
+        if from_schema or key in self._schema_owned_def_keys:
+            for idx, existing in enumerate(self._definitions):
+                if self._schema_def_key(existing) == key:
+                    self._definitions[idx] = member
+                    if not from_schema:
+                        self._schema_owned_def_keys.discard(key)
+                    return
+        if from_schema:
+            self._schema_owned_def_keys.add(key)
+        self._definitions.append(member)
+
+    def _remove_schema_definition(self, key: tuple[str, str]) -> None:
+        self._schema_owned_def_keys.discard(key)
+        self._definitions = [d for d in self._definitions if self._schema_def_key(d) != key]
+
     def schema(self, *models: type[Subject]) -> Tx:
         """Register or evolve ``SubjectKind`` and ``ClaimType`` definitions in this proposal."""
+        from cruxible_client.contracts.artifacts import ArtifactLifecycle
+        from cruxible_client.contracts.authoring.inputs import (
+            ClaimTypeInput,
+            ClaimTypeSuccessionInput,
+            lower_authoring_input,
+        )
+        from cruxible_client.contracts.authoring.models import SubjectKindAuthoringPayload
+        from cruxible_client.contracts.claim_types import claim_type_digest
+
         self._ensure_open()
         if not models:
             return self
@@ -1029,9 +1108,12 @@ class Tx:
             if not model.minted and not model.key_fields():
                 wanted_preds.append(f"{kind_name}.id")
 
-        existing_kinds: dict[str, Any] = dict(self._load_accepted_kinds(wanted_kinds))
+        accepted_orient = self._load_accepted_kinds(wanted_kinds)
+        accepted_cts = self._load_accepted_claim_types(wanted_preds)
+
+        existing_kinds: dict[str, Any] = dict(accepted_orient)
         existing_kinds.update(self._declared_kinds)
-        existing_cts: dict[str, ClaimType] = dict(self._load_accepted_claim_types(wanted_preds))
+        existing_cts: dict[str, ClaimType] = dict(accepted_cts)
         existing_cts.update(self._staged_claim_types)
 
         compilation = compile_subject_schema(
@@ -1040,29 +1122,281 @@ class Tx:
             existing_claim_types=existing_cts,
             localns=namespace,
         )
-        for member in compilation.members:
-            self._definitions.append(member)
-            if member.kind == "subject_kind":
-                self._declared_kinds[member.name] = OrientSubjectKind(
-                    kind=member.name,
-                    rule="minted" if member.minted else "keys",
-                    keys=tuple(member.keys),
+        resolved_entries: list[ResolvedAuthoringDefinition] = []
+
+        for sk_comp in compilation.subject_kinds:
+            kind_name = sk_comp.kind_name
+            orig_sk = self._accepted_subject_kinds.get(kind_name)
+            prev_res_sk = self._resolved.get_subject_kind(kind_name)
+            if sk_comp.member is not None:
+                self._upsert_schema_definition(sk_comp.member)
+                self._declared_kinds[kind_name] = OrientSubjectKind(
+                    kind=kind_name,
+                    rule="minted" if sk_comp.member.minted else "keys",
+                    keys=tuple(sk_comp.member.keys),
                 )
-        accepted_sk_map: dict[str, SubjectKind] = {
-            k: v for k, v in self._accepted_subject_kinds.items() if v is not None
-        }
-        accepted_sk_map.update(self._staged_subject_kinds)
-        batch_resolved = resolved_from_schema_compilation(
-            compilation,
-            accepted_subject_kinds=accepted_sk_map,
-            base_coordinate=self._schema_base_coordinate,
+                lowered_sk = lower_authoring_input(sk_comp.member)
+                assert isinstance(lowered_sk, SubjectKindAuthoringPayload)
+                sk_art = _subject_kind_from_payload(lowered_sk)
+                self._staged_subject_kinds[kind_name] = sk_art
+                sk_action: ResolvedAuthoringAction = "created" if orig_sk is None else "revised"
+                resolved_entries.append(
+                    ResolvedSubjectKind(
+                        artifact=sk_art,
+                        action=sk_action,
+                        attribution=sk_comp.attribution,
+                        base_coordinate=self._schema_base_coordinate,
+                        predecessor=orig_sk,
+                    )
+                )
+            elif orig_sk is None and prev_res_sk is not None:
+                # Repeated declaration of a SubjectKind created earlier in this tx stays "created".
+                resolved_entries.append(prev_res_sk)
+            elif orig_sk is not None:
+                self._staged_subject_kinds.setdefault(kind_name, orig_sk)
+                resolved_entries.append(
+                    ResolvedSubjectKind(
+                        artifact=orig_sk,
+                        action="unchanged",
+                        attribution=sk_comp.attribution,
+                        base_coordinate=self._schema_base_coordinate,
+                        predecessor=orig_sk,
+                    )
+                )
+
+        for ct_comp in compilation.claim_types:
+            pred = ct_comp.predicate
+            orig_ct = self._accepted_claim_types.get(pred)
+            prev_res_ct = self._resolved.get_claim_type(pred)
+            ct_attr = dict(ct_comp.attribution)
+            if "contracts" not in ct_attr and "evidence_admission_policy" in ct_attr:
+                ct_attr["contracts"] = ct_attr["evidence_admission_policy"]
+            if prev_res_ct is not None:
+                merged_attr = dict(prev_res_ct.attribution)
+                for k, origin in ct_attr.items():
+                    if origin == "explicit" or k not in merged_attr:
+                        merged_attr[k] = origin
+            else:
+                merged_attr = ct_attr
+
+            if orig_ct is None:
+                final_ct = ct_comp.claim_type.model_copy(update={"lifecycle": ArtifactLifecycle()})
+                self._upsert_schema_definition(
+                    ClaimTypeInput(kind="claim_type", claim_type=final_ct)
+                )
+                self._staged_claim_types[pred] = final_ct
+                resolved_entries.append(
+                    ResolvedClaimType(
+                        claim_type=final_ct,
+                        action="created",
+                        attribution=merged_attr,
+                        base_coordinate=self._schema_base_coordinate,
+                        predecessor=None,
+                        policy_deltas=(),
+                    )
+                )
+            else:
+                final_ct = ct_comp.claim_type.model_copy(
+                    update={
+                        "lifecycle": ArtifactLifecycle(
+                            predecessor_digest=claim_type_digest(orig_ct).tagged
+                        )
+                    }
+                )
+                if _claim_type_content_digest(final_ct) != _claim_type_content_digest(orig_ct):
+                    self._upsert_schema_definition(
+                        ClaimTypeSuccessionInput(
+                            kind="claim_type_succession",
+                            successor=final_ct,
+                            carry_all=True,
+                        )
+                    )
+                    self._staged_claim_types[pred] = final_ct
+                    deltas = compute_claim_type_policy_deltas(orig_ct, final_ct)
+                    resolved_entries.append(
+                        ResolvedClaimType(
+                            claim_type=final_ct,
+                            action="revised",
+                            attribution=merged_attr,
+                            base_coordinate=self._schema_base_coordinate,
+                            predecessor=orig_ct,
+                            policy_deltas=deltas,
+                        )
+                    )
+                else:
+                    self._remove_schema_definition(("claim_type", pred))
+                    self._staged_claim_types[pred] = orig_ct
+                    resolved_entries.append(
+                        ResolvedClaimType(
+                            claim_type=orig_ct,
+                            action="unchanged",
+                            attribution=merged_attr,
+                            base_coordinate=self._schema_base_coordinate,
+                            predecessor=orig_ct,
+                            policy_deltas=(),
+                        )
+                    )
+
+        batch_resolved = ResolvedAuthoringMap(
+            tuple(resolved_entries), base_coordinate=self._schema_base_coordinate
         )
-        for sk_name, res_sk in batch_resolved.subject_kinds.items():
-            self._staged_subject_kinds[sk_name] = res_sk.artifact
-        for pred_name, res_ct in batch_resolved.claim_types.items():
-            self._staged_claim_types[pred_name] = res_ct.claim_type
         self._resolved = self._resolved.merge(batch_resolved)
         return self
+
+    def _reconcile_definition_into_resolved(self, member: WriteDefinitionInput) -> None:
+        from pydantic import ValidationError
+
+        from cruxible_client.contracts.artifacts import ArtifactLifecycle
+        from cruxible_client.contracts.authoring.inputs import (
+            ClaimTypeInput,
+            ClaimTypeSuccessionInput,
+            SubjectKindInput,
+            lower_authoring_input,
+        )
+        from cruxible_client.contracts.authoring.models import SubjectKindAuthoringPayload
+        from cruxible_client.contracts.claim_type_inputs import (
+            lower_claim_type_input_with_attribution,
+        )
+        from cruxible_client.contracts.claim_types import claim_type_path, render_claim_type
+        from cruxible_client.contracts.errors import FormatError
+        from cruxible_client.contracts.subject_kinds import subject_kind_digest
+
+        if not isinstance(member, (SubjectKindInput, ClaimTypeInput, ClaimTypeSuccessionInput)):
+            return
+        try:
+            self._reconcile_schema_definition_member(
+                member,
+                artifact_lifecycle_cls=ArtifactLifecycle,
+                claim_type_input_cls=ClaimTypeInput,
+                claim_type_succession_cls=ClaimTypeSuccessionInput,
+                subject_kind_input_cls=SubjectKindInput,
+                lower_authoring_input_fn=lower_authoring_input,
+                sk_payload_cls=SubjectKindAuthoringPayload,
+                lower_ct_fn=lower_claim_type_input_with_attribution,
+                ct_path_fn=claim_type_path,
+                render_ct_fn=render_claim_type,
+                sk_digest_fn=subject_kind_digest,
+            )
+        except (CruxibleError, FormatError, ValidationError, ValueError):
+            # Malformed definitions still flow through to the daemon for canonical refusal.
+            return
+
+    def _reconcile_schema_definition_member(
+        self,
+        member: WriteDefinitionInput,
+        *,
+        artifact_lifecycle_cls: Any,
+        claim_type_input_cls: Any,
+        claim_type_succession_cls: Any,
+        subject_kind_input_cls: Any,
+        lower_authoring_input_fn: Any,
+        sk_payload_cls: Any,
+        lower_ct_fn: Any,
+        ct_path_fn: Any,
+        render_ct_fn: Any,
+        sk_digest_fn: Any,
+    ) -> None:
+        if isinstance(member, subject_kind_input_cls):
+            self._load_accepted_kinds((member.name,))
+            orig_sk = self._accepted_subject_kinds.get(member.name)
+            payload = lower_authoring_input_fn(member)
+            assert isinstance(payload, sk_payload_cls)
+            sk_art = _subject_kind_from_payload(payload)
+            if orig_sk is not None and sk_art.lifecycle.predecessor_digest is None:
+                sk_art = sk_art.model_copy(
+                    update={
+                        "lifecycle": artifact_lifecycle_cls(
+                            state=sk_art.lifecycle.state,
+                            predecessor_digest=sk_digest_fn(orig_sk).tagged,
+                        )
+                    }
+                )
+            self._declared_kinds[member.name] = OrientSubjectKind(
+                kind=member.name,
+                rule="minted" if member.minted else "keys",
+                keys=tuple(member.keys),
+            )
+            self._staged_subject_kinds[member.name] = sk_art
+            sk_action: ResolvedAuthoringAction = (
+                "retired" if member.retire else ("created" if orig_sk is None else "revised")
+            )
+            sk_attr: dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]] = {
+                "kind": "explicit",
+                "identity_rule": "explicit",
+                "keys": "explicit" if member.keys else "defaulted",
+                "minted": "explicit" if member.minted else "defaulted",
+                "uniqueness": "explicit" if member.uniqueness is not None else "defaulted",
+                "description": "explicit" if member.description is not None else "defaulted",
+            }
+            entry: ResolvedAuthoringDefinition = ResolvedSubjectKind(
+                artifact=sk_art,
+                action=sk_action,
+                attribution=sk_attr,
+                base_coordinate=self._schema_base_coordinate,
+                predecessor=orig_sk,
+            )
+            self._resolved = self._resolved.merge(
+                ResolvedAuthoringMap((entry,), base_coordinate=self._schema_base_coordinate)
+            )
+            return
+
+        if isinstance(member, (claim_type_input_cls, claim_type_succession_cls)):
+            ct_or_rec = (
+                member.claim_type if isinstance(member, claim_type_input_cls) else member.successor
+            )
+            pred = ct_or_rec.predicate
+            self._load_accepted_claim_types((pred,))
+            orig_ct = self._accepted_claim_types.get(pred)
+            if isinstance(ct_or_rec, ClaimType):
+                final_ct = ct_or_rec
+                ct_action: ResolvedAuthoringAction = (
+                    "retired"
+                    if final_ct.lifecycle.state == "retired"
+                    else (
+                        "created"
+                        if orig_ct is None
+                        else (
+                            "unchanged"
+                            if _claim_type_content_digest(final_ct)
+                            == _claim_type_content_digest(orig_ct)
+                            else "revised"
+                        )
+                    )
+                )
+                ct_attr = _infer_claim_type_review_attribution(orig_ct, final_ct, action=ct_action)
+            else:
+                pred_tree = {} if orig_ct is None else {ct_path_fn(pred): render_ct_fn(orig_ct)}
+                final_ct, raw_attr = lower_ct_fn(ct_or_rec, tree=pred_tree)
+                ct_attr = dict(raw_attr)
+                if "contracts" not in ct_attr and "evidence_admission_policy" in ct_attr:
+                    ct_attr["contracts"] = ct_attr["evidence_admission_policy"]
+                ct_action = (
+                    "retired"
+                    if final_ct.lifecycle.state == "retired"
+                    else (
+                        "created"
+                        if orig_ct is None
+                        else (
+                            "unchanged"
+                            if _claim_type_content_digest(final_ct)
+                            == _claim_type_content_digest(orig_ct)
+                            else "revised"
+                        )
+                    )
+                )
+            self._staged_claim_types[pred] = final_ct
+            deltas = compute_claim_type_policy_deltas(orig_ct, final_ct)
+            ct_entry: ResolvedAuthoringDefinition = ResolvedClaimType(
+                claim_type=final_ct,
+                action=ct_action,
+                attribution=ct_attr,
+                base_coordinate=self._schema_base_coordinate,
+                predecessor=orig_ct,
+                policy_deltas=deltas,
+            )
+            self._resolved = self._resolved.merge(
+                ResolvedAuthoringMap((ct_entry,), base_coordinate=self._schema_base_coordinate)
+            )
 
     def add_definitions(self, *members: WriteDefinitionInput) -> Tx:
         """Append canonical definition input members into this atomic transaction."""
@@ -1076,9 +1410,12 @@ class Tx:
                     member,
                     auto_input_capture_contracts=self._auto_input_capture_contracts,
                 ):
-                    self._definitions.append(member)
+                    self._upsert_schema_definition(member, from_schema=False)
+                    self._reconcile_definition_into_resolved(member)
         else:
-            self._definitions.extend(members)
+            for member in members:
+                self._upsert_schema_definition(member, from_schema=False)
+                self._reconcile_definition_into_resolved(member)
         return self
 
     def _wire_value(
@@ -2536,6 +2873,24 @@ class Tx:
         )
         return self
 
+    def _compiled_authoring_origins(
+        self,
+    ) -> dict[str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]]:
+        from cruxible_client.contracts.claim_types import claim_type_path
+        from cruxible_client.contracts.subject_kinds import subject_kind_path
+
+        origins: dict[
+            str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]
+        ] = {}
+        for item in self._resolved._items:  # noqa: SLF001
+            if item.action == "unchanged":
+                continue
+            if isinstance(item, ResolvedClaimType):
+                origins[claim_type_path(item.predicate)] = dict(item.attribution)
+            elif isinstance(item, ResolvedSubjectKind):
+                origins[subject_kind_path(item.subject_kind)] = dict(item.attribution)
+        return origins
+
     def commit(self) -> TxReceipt:
         """Submit all staged definitions, value changes, and pipelines as one atomic proposal."""
         if self._closed:
@@ -2601,6 +2956,27 @@ class Tx:
                         repair_line="Refresh and rebuild the transaction at the current head.",
                     )
 
+        if self._schema_base_coordinate is not None:
+            if self._default_at or request_at is None or request_at == "head":
+                request_at = self._schema_base_coordinate
+            else:
+                req_oid = (
+                    request_at.git_oid
+                    if isinstance(request_at, AcceptedCoordinate)
+                    else str(request_at)
+                )
+                schema_oid = self._schema_base_coordinate.git_oid
+                if req_oid != schema_oid and not schema_oid.startswith(req_oid):
+                    raise TxRefusalError(
+                        "cruxible.write.slot_changed",
+                        (
+                            "Schema definitions were compiled at coordinate "
+                            f"{schema_oid[:12]}, which disagrees with staged transaction "
+                            f"coordinate {req_oid[:12]}."
+                        ),
+                        repair_line="Refresh and rebuild the transaction at the current head.",
+                    )
+
         if request_at == "head":
             request_at = None
         request = WriteRequest(
@@ -2609,6 +2985,7 @@ class Tx:
             docs=tuple(self._docs),
             changes=tuple(self._changes),
             sources=tuple(self._sources),
+            authoring_origins=self._compiled_authoring_origins(),
             dry_run=self._dry_run,
             accept=self._accept,
             at=request_at,

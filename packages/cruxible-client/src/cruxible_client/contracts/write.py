@@ -1736,6 +1736,33 @@ class WriteRequest(_WriteRequestBase):
             "used to verify affected workspace citations for repin changes in this write."
         ),
     )
+    authoring_origins: dict[
+        str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]
+    ] = Field(
+        default_factory=dict,
+        exclude_if=_omit_empty,
+        description=(
+            "Optional per-member per-field authoring origin attribution keyed by canonical "
+            "artifact path, persisted candidate-bound for proposal review."
+        ),
+    )
+
+    @field_validator("authoring_origins")
+    @classmethod
+    def _authoring_origins_bounds(
+        cls,
+        value: dict[str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]],
+    ) -> dict[str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]]:
+        if len(value) > 500:
+            raise ValueError("authoring_origins supports at most 500 member paths")
+        for path, fields in value.items():
+            if not path or len(path) > 512:
+                raise ValueError("authoring_origins member path must be 1..512 characters")
+            if len(fields) > 128:
+                raise ValueError(
+                    f"authoring_origins[{path!r}] supports at most 128 attributed fields"
+                )
+        return value
 
     @model_validator(mode="after")
     def _nonempty(self) -> WriteRequest:

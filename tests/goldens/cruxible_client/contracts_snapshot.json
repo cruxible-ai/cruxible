@@ -1885,6 +1885,22 @@
                 "title": "Attestation Coverage",
                 "type": "object"
               },
+              "authoring_origins": {
+                "additionalProperties": {
+                  "additionalProperties": {
+                    "enum": [
+                      "explicit",
+                      "defaulted",
+                      "inferred",
+                      "inherited"
+                    ],
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "title": "Authoring Origins",
+                "type": "object"
+              },
               "base_oid": {
                 "title": "Base Oid",
                 "type": "string"
@@ -82656,6 +82672,28 @@
             "type": "object"
           }
         },
+        "authoring_origins": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "authoring_origins",
+          "required": false,
+          "schema": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "enum": [
+                  "explicit",
+                  "defaulted",
+                  "inferred",
+                  "inherited"
+                ],
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "title": "Authoring Origins",
+            "type": "object"
+          }
+        },
         "base_oid": {
           "has_default": false,
           "has_default_factory": false,
@@ -83980,6 +84018,22 @@
           "attestation_coverage": {
             "additionalProperties": true,
             "title": "Attestation Coverage",
+            "type": "object"
+          },
+          "authoring_origins": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "enum": [
+                  "explicit",
+                  "defaulted",
+                  "inferred",
+                  "inherited"
+                ],
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "title": "Authoring Origins",
             "type": "object"
           },
           "base_oid": {

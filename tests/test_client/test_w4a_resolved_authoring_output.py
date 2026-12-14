@@ -37,15 +37,36 @@ from cruxible_client import (
     Subject,
 )
 from cruxible_client.authoring.approval import ReviewedProposal
+from cruxible_client.authoring.resolved_output import compute_claim_type_policy_deltas
 from cruxible_client.authoring.signing import LocalEd25519ApprovalSigner
+from cruxible_client.authoring.tx import TxRefusalError
+from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.authoring.inputs import (
     CaptureContractInput,
     CaptureContractInputRecord,
+    ClaimTypeInput,
+    ClaimTypeSuccessionInput,
+    SubjectKindInput,
 )
 from cruxible_client.contracts.canonical import canonical_bytes
-from cruxible_client.contracts.claim_types import ClaimType, claim_type_digest
+from cruxible_client.contracts.claim_type_inputs import (
+    ClaimTypeInputRecord,
+    lower_claim_type_input,
+)
+from cruxible_client.contracts.claim_types import (
+    ClaimType,
+    claim_type_digest,
+    claim_type_path,
+    render_claim_type,
+)
+from cruxible_client.contracts.get_reads import GetBatchResult, GetResult
 from cruxible_client.contracts.projection import AcceptedCoordinate
-from cruxible_client.contracts.subject_kinds import SubjectKind, subject_kind_digest
+from cruxible_client.contracts.subject_kinds import (
+    SubjectKind,
+    SubjectKindMinted,
+    subject_kind_digest,
+)
+from cruxible_client.contracts.write import WriteRequest
 from cruxible_client.transport.http import CruxibleClient
 from cruxible_core.governance.keys import public_key_hex_from_private_file
 from cruxible_core.runtime.playbill_manager import get_playbill_manager
@@ -557,3 +578,473 @@ def test_resolved_authoring_map_extensibility_protocol_and_public_exports() -> N
     ):
         assert symbol in cruxible_client.__all__
         assert getattr(cruxible_client, symbol) is not None
+
+
+def test_b1_candidate_bound_authoring_origins_distinguish_inherited_vs_explicit_and_creation(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """B1: Proposal.review() preserves exact per-field origins bound to candidate_digest."""
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    # (b) Creation proposal: explicit default-equal vs omitted defaulted + inferred origins!
+    class Alpha(Subject):
+        status: Annotated[
+            Literal["open", "closed"],
+            Field(policy=ClaimPolicy(conflict_result="unresolved")),
+        ]
+
+    class Beta(Subject):
+        status: Literal["open", "closed"]
+
+    with cx.tx(because="Preview alpha/beta creation", dry_run=True) as create_preview:
+        create_preview.schema(Alpha, Beta)
+
+    with cx.tx(because="Propose alpha/beta creation", accept="never") as create_prop:
+        create_prop.schema(Alpha, Beta)
+
+    assert create_preview.receipt is not None
+    assert create_prop.receipt is not None and create_prop.receipt.proposal_id is not None
+    create_review = cx.proposal(create_prop.receipt.proposal_id).review()
+
+    # Exact parity with preview attribution across explicit, defaulted, and inferred!
+    assert create_review.resolved["alpha.status"].attribution["conflict_result"] == "explicit"
+    assert create_review.resolved["beta.status"].attribution["conflict_result"] == "defaulted"
+    assert create_review.resolved["alpha.status"].attribution["precedence"] == "defaulted"
+    assert create_review.resolved["alpha.status"].attribution["value_type"] == "inferred"
+    assert create_review.resolved["alpha.status"].attribution["cardinality"] == "inferred"
+    assert create_review.resolved["alpha.status"].attribution["predicate"] == "inferred"
+    assert create_review.resolved["alpha"].attribution["kind"] == "inferred"
+    assert create_review.resolved["alpha"].attribution["keys"] == "inferred"
+    assert dict(create_review.resolved["alpha.status"].attribution) == dict(
+        create_preview.receipt.resolved["alpha.status"].attribution
+    )
+    assert dict(create_review.resolved["beta.status"].attribution) == dict(
+        create_preview.receipt.resolved["beta.status"].attribution
+    )
+
+    # Install Waiver schema (conflict_result="refuse", evidence_stale_after="P7D").
+    with cx.tx(because="Install waiver schema") as init_tx:
+        init_tx.add_definitions(_WAIVER_TICKET_CONTRACT)
+        init_tx.schema(Maintainer, Advisory, Waiver)
+    assert init_tx.receipt is not None and init_tx.receipt.status == "accepted"
+
+    # (a) Two distinct proposals with IDENTICAL lowered ClaimType (same candidate_digest!):
+    #     - Proposal A: evidence_stale_after=CLEAR (omits conflict_result -> "inherited")
+    #     - Proposal B: evidence_stale_after=CLEAR + conflict_result="refuse" (-> "explicit")
+    class WaiverClearInherited(Subject):
+        kind = "waiver"
+        status: Annotated[
+            Literal["requested", "approved", "revoked"],
+            Field(policy=ClaimPolicy(evidence_stale_after=CLEAR)),
+        ]
+
+    class WaiverClearExplicitRefuse(Subject):
+        kind = "waiver"
+        status: Annotated[
+            Literal["requested", "approved", "revoked"],
+            Field(
+                policy=ClaimPolicy(
+                    evidence_stale_after=CLEAR,
+                    conflict_result="refuse",
+                )
+            ),
+        ]
+
+    with cx.tx(because="Clear freshness only", accept="never") as tx_a:
+        tx_a.schema(WaiverClearInherited)
+    with cx.tx(because="Clear freshness and explicitly confirm refuse", accept="never") as tx_b:
+        tx_b.schema(WaiverClearExplicitRefuse)
+
+    assert tx_a.receipt is not None and tx_a.receipt.proposal_id is not None
+    assert tx_b.receipt is not None and tx_b.receipt.proposal_id is not None
+    assert tx_a.receipt.proposal_id != tx_b.receipt.proposal_id
+
+    review_a = cx.proposal(tx_a.receipt.proposal_id).review()
+    review_b = cx.proposal(tx_b.receipt.proposal_id).review()
+    # Both produce byte-identical ClaimTypes, yet review preserves exact authoring origins.
+    assert review_a.resolved["waiver.status"].digest == review_b.resolved["waiver.status"].digest
+    assert review_a.resolved["waiver.status"].attribution["evidence_stale_after"] == "explicit"
+    assert review_a.resolved["waiver.status"].attribution["conflict_result"] == "inherited"
+    assert review_b.resolved["waiver.status"].attribution["evidence_stale_after"] == "explicit"
+    assert review_b.resolved["waiver.status"].attribution["conflict_result"] == "explicit"
+
+    # (c) Raw WriteRequest without authoring_origins still computes & persists exact origins.
+    raw_outcome = cx._client.write(
+        instance_id,
+        request=WriteRequest(
+            because="Raw SubjectKind without client authoring_origins",
+            definitions=(
+                SubjectKindInput(
+                    kind="subject_kind",
+                    name="raw_kind",
+                    minted=True,
+                    description="Raw kind.",
+                ),
+            ),
+            accept="never",
+            surface="sdk",
+        ),
+    )
+    assert raw_outcome.proposal is not None
+    raw_review = cx.proposal(raw_outcome.proposal.proposal_id).review()
+    assert raw_review.details.authoring_origins.get("subject-kinds/raw_kind.json") is not None
+    assert raw_review.resolved["raw_kind"].attribution["minted"] == "explicit"
+    assert raw_review.resolved["raw_kind"].attribution["description"] == "explicit"
+    assert raw_review.resolved["raw_kind"].attribution["keys"] == "defaulted"
+
+
+def test_b2_authority_and_evidence_rule_deltas_cover_logical_sources_subject_binding_and_scope(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """B2: logical_sources, subject_binding, and allowed_subject_kinds changes emit deltas."""
+    before = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "waiver.status",
+                "cardinality": "one",
+                "allowed_subject_kinds": ["waiver"],
+                "value": {"kind": "string"},
+                "evidence_requirement": "captured",
+                "evidence_admission_policy": {
+                    "rules": [
+                        {
+                            "rule_id": "evidence",
+                            "claim_roles": ["normative"],
+                            "capture_contracts": [
+                                {"contract": "waiver.ticket", "logical_sources": ["verified"]}
+                            ],
+                            "admission": "direct",
+                            "subject_binding": "exact_claim_subject",
+                        }
+                    ]
+                },
+            }
+        ),
+        tree={},
+    )
+    tree = {claim_type_path(before.predicate): render_claim_type(before)}
+
+    # 1. Broaden logical_sources (["verified"] -> []) with same contract name.
+    after_sources = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "waiver.status",
+                "evidence_admission_policy": {
+                    "rules": [
+                        {
+                            "rule_id": "evidence",
+                            "claim_roles": ["normative"],
+                            "capture_contracts": [{"contract": "waiver.ticket"}],
+                            "admission": "direct",
+                            "subject_binding": "exact_claim_subject",
+                        }
+                    ]
+                },
+            }
+        ),
+        tree=tree,
+    )
+    deltas_sources = compute_claim_type_policy_deltas(before, after_sources)
+    assert len(deltas_sources) == 1
+    assert deltas_sources[0].field == "evidence_admission_policy"
+    assert deltas_sources[0].category == "evidence"
+    assert deltas_sources[0].before[0]["capture_contracts"][0]["logical_sources"] == ["verified"]
+    assert deltas_sources[0].after[0]["capture_contracts"][0]["logical_sources"] == []
+
+    # 2. Change subject_binding with same contract name and logical_sources.
+    after_binding = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "waiver.status",
+                "evidence_admission_policy": {
+                    "rules": [
+                        {
+                            "rule_id": "evidence",
+                            "claim_roles": ["normative"],
+                            "capture_contracts": [
+                                {"contract": "waiver.ticket", "logical_sources": ["verified"]}
+                            ],
+                            "admission": "direct",
+                            "subject_binding": "contract_source_mapping",
+                        }
+                    ]
+                },
+            }
+        ),
+        tree=tree,
+    )
+    deltas_binding = compute_claim_type_policy_deltas(before, after_binding)
+    assert len(deltas_binding) == 1
+    assert deltas_binding[0].field == "evidence_admission_policy"
+    assert deltas_binding[0].before[0]["subject_binding"] == "exact_claim_subject"
+    assert deltas_binding[0].after[0]["subject_binding"] == "contract_source_mapping"
+
+    # 3. Expand allowed_subject_kinds -> scope delta!
+    after_scope = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "waiver.status",
+                "allowed_subject_kinds": ["advisory", "waiver"],
+            }
+        ),
+        tree=tree,
+    )
+    deltas_scope = compute_claim_type_policy_deltas(before, after_scope)
+    assert len(deltas_scope) == 1
+    assert deltas_scope[0].field == "allowed_subject_kinds"
+    assert deltas_scope[0].category == "scope"
+    assert deltas_scope[0].before == ("waiver",)
+    assert deltas_scope[0].after == ("advisory", "waiver")
+
+    # End-to-end through real Proposal.review() for logical_sources + scope expansion.
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+    with cx.tx(because="Seed initial waiver schema with logical source restriction") as seed_tx:
+        seed_tx.add_definitions(_WAIVER_TICKET_CONTRACT)
+        seed_tx.schema(Advisory, Maintainer)
+        seed_tx.add_definitions(
+            ClaimTypeInput(kind="claim_type", claim_type=before),
+        )
+    assert seed_tx.receipt is not None and seed_tx.receipt.status == "accepted"
+
+    after_both = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "waiver.status",
+                "allowed_subject_kinds": ["advisory", "waiver"],
+                "evidence_admission_policy": {
+                    "rules": [
+                        {
+                            "rule_id": "evidence",
+                            "claim_roles": ["normative"],
+                            "capture_contracts": [{"contract": "waiver.ticket"}],
+                            "admission": "direct",
+                            "subject_binding": "contract_source_mapping",
+                        }
+                    ]
+                },
+            }
+        ),
+        tree=tree,
+    )
+    with cx.tx(because="Broaden evidence source, binding, and subject kinds", accept="never") as p:
+        p.add_definitions(
+            ClaimTypeSuccessionInput(
+                kind="claim_type_succession",
+                successor=after_both,
+                carry_all=True,
+            )
+        )
+    assert p.receipt is not None and p.receipt.proposal_id is not None
+    rev = cx.proposal(p.receipt.proposal_id).review()
+    fields = {d.field: d for d in rev.policy_deltas}
+    assert "allowed_subject_kinds" in fields
+    assert fields["allowed_subject_kinds"].category == "scope"
+    assert "evidence_admission_policy" in fields
+    assert "No ClaimType policy or authority deltas." not in rev.format_policy_deltas()
+
+
+def test_h4_schema_reads_pin_single_coordinate_across_two_generations(tmp_path: Path) -> None:
+    """H4: schema batch reads pin to one coordinate and reject mixed-generation responses."""
+    import pytest
+
+    coord_a = AcceptedCoordinate(
+        git_oid="a" * 40,
+        semantic_root="sha256:" + "1" * 64,
+        generation_root="sha256:" + "2" * 64,
+        compiler_digest="sha256:" + "3" * 64,
+    )
+    coord_b = AcceptedCoordinate(
+        git_oid="b" * 40,
+        semantic_root="sha256:" + "4" * 64,
+        generation_root="sha256:" + "5" * 64,
+        compiler_digest="sha256:" + "3" * 64,
+    )
+
+    class _TwoGenClient:
+        def __init__(self, *, drift_second: bool = False) -> None:
+            self.drift_second = drift_second
+            self.calls: list[Any] = []
+            self.write_reqs: list[WriteRequest] = []
+
+        def head(self, _instance_id: str, *, at: Any = None) -> Any:
+            from cruxible_client.contracts._root import Head
+
+            return Head(
+                instance="inst_h4",
+                coordinate=coord_a,
+                generation=1,
+            )
+
+        def get_batch(self, _instance_id: str, *, request: Any) -> GetBatchResult:
+            self.calls.append(request)
+            coord = coord_b if (self.drift_second and len(self.calls) >= 2) else coord_a
+            return GetBatchResult(
+                coordinate=coord,
+                results=(),
+                missing=tuple(request.refs),
+            )
+
+        def write(self, _instance_id: str, *, request: WriteRequest) -> Any:
+            self.write_reqs.append(request)
+            from cruxible_client.contracts.get_reads import GetCoordinate
+            from cruxible_client.contracts.write import WriteOutcome
+
+            return WriteOutcome(
+                status="would_accept",
+                coordinate=GetCoordinate(git_oid=coord_a.git_oid[:12], generation=1),
+                accepted_coordinate=coord_a,
+            )
+
+    class SimpleItem(Subject):
+        title: str
+
+    # 1. Unpinned tx: first batch reads head (at=None -> coord_a), second batch pins at=coord_a,
+    #    and WriteRequest submits at=coord_a!
+    mock_ok = _TwoGenClient()
+    cx_ok = Cruxible._from_client(mock_ok, instance_id="inst_h4", workspace=tmp_path)  # type: ignore[arg-type]  # noqa: SLF001
+    with cx_ok.tx(because="Check pinned schema reads", dry_run=True) as tx_ok:
+        tx_ok.schema(SimpleItem)
+    assert len(mock_ok.calls) == 2
+    assert mock_ok.calls[0].at is None
+    assert mock_ok.calls[1].at == coord_a
+    assert len(mock_ok.write_reqs) == 1
+    assert mock_ok.write_reqs[0].at == coord_a
+
+    # 2. Explicit tx(..., at=coord_a): passes at=coord_a on the VERY FIRST batch read!
+    mock_exp = _TwoGenClient()
+    cx_exp = Cruxible._from_client(mock_exp, instance_id="inst_h4", workspace=tmp_path)  # type: ignore[arg-type]  # noqa: SLF001
+    with cx_exp.tx(because="Check explicit at schema reads", dry_run=True, at=coord_a) as tx_exp:
+        tx_exp.schema(SimpleItem)
+    assert mock_exp.calls[0].at == coord_a
+    assert mock_exp.calls[1].at == coord_a
+
+    # 3. Drifting second batch coordinate raises TxRefusalError("cruxible.write.slot_changed").
+    mock_drift = _TwoGenClient(drift_second=True)
+    cx_drift = Cruxible._from_client(mock_drift, instance_id="inst_h4", workspace=tmp_path)  # type: ignore[arg-type]  # noqa: SLF001
+    with pytest.raises(TxRefusalError) as exc_info:
+        with cx_drift.tx(because="Drift check", dry_run=True) as tx_drift:
+            tx_drift.schema(SimpleItem)
+    assert exc_info.value.code == "cruxible.write.slot_changed"
+    _ = GetResult  # keep import clean
+
+
+def test_h5_coalesces_repeated_tx_schema_calls_and_reconciles_add_definitions(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """H5: multiple tx.schema() calls coalesce cleanly and add_definitions() reconciles resolved."""
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    # 1. Repeating a new model declaration stays "created" and commits cleanly!
+    with cx.tx(because="Install schema with repeated new model") as init_tx:
+        init_tx.add_definitions(_WAIVER_TICKET_CONTRACT)
+        init_tx.schema(Maintainer, Advisory, Waiver)
+        init_tx.schema(Waiver)
+
+    assert init_tx.receipt is not None
+    assert init_tx.receipt.status == "accepted"
+    assert init_tx.receipt.resolved["waiver"].action == "created"
+    assert init_tx.receipt.resolved["waiver.status"].action == "created"
+
+    # 2. Two successive tx.schema() edits of the same accepted predicate coalesce into ONE
+    #    ClaimTypeSuccessionInput with cumulative explicit attribution and BOTH deltas!
+    class WaiverEdit1(Subject):
+        kind = "waiver"
+        status: Annotated[
+            Literal["requested", "approved", "revoked"],
+            Field(policy=ClaimPolicy(evidence_stale_after="P3D")),
+        ]
+
+    class WaiverEdit2(Subject):
+        kind = "waiver"
+        status: Annotated[
+            Literal["requested", "approved", "revoked"],
+            Field(policy=ClaimPolicy(conflict_result="unresolved")),
+        ]
+
+    with cx.tx(because="Two stacked edits in one tx") as stack_tx:
+        stack_tx.schema(WaiverEdit1)
+        stack_tx.schema(WaiverEdit2)
+
+    assert stack_tx.receipt is not None
+    assert stack_tx.receipt.status == "accepted"
+    res_stacked = stack_tx.receipt.resolved["waiver.status"]
+    assert res_stacked.action == "revised"
+    assert res_stacked.evidence_stale_after == "P3D"
+    assert res_stacked.conflict_result == "unresolved"
+    assert res_stacked.attribution["evidence_stale_after"] == "explicit"
+    assert res_stacked.attribution["conflict_result"] == "explicit"
+    assert res_stacked.attribution["evidence_requirement"] == "inherited"
+    delta_fields = {d.field for d in res_stacked.policy_deltas}
+    assert delta_fields == {"evidence_stale_after", "resolution_policy.conflict_result"}
+    assert stack_tx.receipt.accepted_coordinate is not None
+    _assert_readback_matches_resolved(
+        cx, stack_tx.receipt.accepted_coordinate, stack_tx.receipt.resolved
+    )
+
+    # 3. No-op tx.schema() followed by add_definitions() reconciles tx.receipt.resolved!
+    current_ct = res_stacked.claim_type
+    override_ct = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {"predicate": "waiver.status", "evidence_freshness": {"stale_after": "P2D"}}
+        ),
+        tree={claim_type_path("waiver.status"): render_claim_type(current_ct)},
+    )
+    with cx.tx(because="No-op schema followed by add_definitions override") as mix_tx:
+        mix_tx.schema(WaiverEdit1, WaiverEdit2)
+        mix_tx.add_definitions(
+            ClaimTypeSuccessionInput(
+                kind="claim_type_succession",
+                successor=override_ct,
+                carry_all=True,
+            )
+        )
+    assert mix_tx.receipt is not None and mix_tx.receipt.status == "accepted"
+    assert mix_tx.receipt.resolved["waiver.status"].evidence_stale_after == "P2D"
+    assert mix_tx.receipt.resolved["waiver.status"].action == "revised"
+    assert mix_tx.receipt.accepted_coordinate is not None
+    _assert_readback_matches_resolved(
+        cx, mix_tx.receipt.accepted_coordinate, mix_tx.receipt.resolved
+    )
+
+
+def test_m3_resolved_authoring_map_preserves_colliding_short_names() -> None:
+    """M3: colliding SubjectKind and ClaimType short names stay in len(), iter(), and to_dict()."""
+    import pytest
+
+    sk = SubjectKind(
+        identity=ArtifactIdentity(kind="SubjectKind", name="waiver.status"),
+        identity_rule=SubjectKindMinted(),
+    )
+    ct = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "waiver.status",
+                "cardinality": "one",
+                "allowed_subject_kinds": ["waiver"],
+                "value": {"kind": "string"},
+            }
+        ),
+        tree={},
+    )
+    res_sk = ResolvedSubjectKind(artifact=sk, action="created", attribution={"kind": "explicit"})
+    res_ct = ResolvedClaimType(
+        claim_type=ct, action="created", attribution={"predicate": "explicit"}
+    )
+
+    rmap = ResolvedAuthoringMap((res_sk, res_ct))
+    assert len(rmap) == 2
+    assert set(rmap) == {"SubjectKind:waiver.status", "ClaimType:waiver.status"}
+    assert rmap["SubjectKind:waiver.status"] is res_sk
+    assert rmap["ClaimType:waiver.status"] is res_ct
+    assert set(rmap.to_dict()["definitions"]) == {
+        "SubjectKind:waiver.status",
+        "ClaimType:waiver.status",
+    }
+    with pytest.raises(KeyError, match="ambiguous short name"):
+        _ = rmap["waiver.status"]

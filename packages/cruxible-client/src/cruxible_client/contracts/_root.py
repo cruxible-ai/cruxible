@@ -1074,6 +1074,10 @@ class ProposalReview(BaseModel):
     #: C14: candidate values and evidence drawn from Captures withheld from this
     #: reader are left out; the candidate digest and every commitment stay.
     withheld: BodyRestricted | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Candidate-bound per-member per-field authoring origin attribution keyed by member path.
+    authoring_origins: dict[
+        str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]
+    ] = Field(default_factory=dict, exclude_if=lambda value: not value)
 
 
 ProposalReviewResponse: TypeAlias = Annotated[

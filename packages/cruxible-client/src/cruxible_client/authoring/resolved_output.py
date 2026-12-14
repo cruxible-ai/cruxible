@@ -70,6 +70,7 @@ if TYPE_CHECKING:
 
 ResolvedAuthoringAction = Literal["created", "revised", "unchanged", "retired"]
 PolicyDeltaCategory = Literal[
+    "scope",
     "evidence",
     "freshness",
     "resolution",
@@ -174,10 +175,15 @@ def _summarize_evidence_policy(policy: ClaimEvidenceAdmissionPolicy) -> list[dic
                 "rule_id": rule.rule_id,
                 "claim_roles": list(rule.claim_roles),
                 "capture_contracts": [
-                    public_name(item.target.name) for item in rule.capture_contracts
+                    {
+                        "contract": public_name(item.target.name),
+                        "logical_sources": list(item.logical_sources),
+                    }
+                    for item in rule.capture_contracts
                 ],
                 "capture_contract_families": list(rule.capture_contract_families),
                 "admission": rule.admission,
+                "subject_binding": rule.subject_binding,
                 "attestation_requirement": rule.attestation_requirement,
             }
         )
@@ -212,6 +218,12 @@ def compute_claim_type_policy_deltas(
                 )
             )
 
+    _check(
+        "allowed_subject_kinds",
+        "scope",
+        before.allowed_subject_kinds,
+        after.allowed_subject_kinds,
+    )
     _check("permitted_roles", "roles", before.permitted_roles, after.permitted_roles)
     _check("default_role", "roles", before.default_role, after.default_role)
     _check(
@@ -655,8 +667,9 @@ class ResolvedAuthoringMap(Mapping[str, Any]):
     __slots__ = (
         "_base_coordinate",
         "_by_identity",
-        "_by_name",
+        "_colliding_names",
         "_coordinate",
+        "_display_keys",
         "_items",
     )
 
@@ -668,22 +681,28 @@ class ResolvedAuthoringMap(Mapping[str, Any]):
         base_coordinate: AcceptedCoordinate | None = None,
     ) -> None:
         by_identity: dict[str, ResolvedAuthoringDefinition] = {}
-        by_name: dict[str, ResolvedAuthoringDefinition] = {}
         ordered_identities: list[str] = []
         for item in definitions:
             ident = item.identity
             if ident not in by_identity:
                 ordered_identities.append(ident)
             by_identity[ident] = item
-            # Preserve unique short-name keys cleanly; if two distinct artifact
-            # kinds collide on a short name, ClaimType wins short-name lookup
-            # while qualified identities always resolve both unambiguously.
-            existing = by_name.get(item.name)
-            if existing is None or existing.identity == ident or item.kind == "claim_type":
-                by_name[item.name] = item
-        self._items = tuple(by_identity[ident] for ident in ordered_identities)
+        items = tuple(by_identity[ident] for ident in ordered_identities)
+        name_counts: dict[str, int] = {}
+        for item in items:
+            name_counts[item.name] = name_counts.get(item.name, 0) + 1
+        colliding: dict[str, tuple[str, ...]] = {}
+        display_keys: dict[str, ResolvedAuthoringDefinition] = {}
+        for item in items:
+            if name_counts[item.name] > 1:
+                display_keys[item.identity] = item
+                colliding[item.name] = (*colliding.get(item.name, ()), item.identity)
+            else:
+                display_keys[item.name] = item
+        self._items = items
         self._by_identity = MappingProxyType(by_identity)
-        self._by_name = MappingProxyType(by_name)
+        self._display_keys = MappingProxyType(display_keys)
+        self._colliding_names = MappingProxyType(colliding)
         self._coordinate = coordinate
         self._base_coordinate = base_coordinate
 
@@ -729,23 +748,29 @@ class ResolvedAuthoringMap(Mapping[str, Any]):
         return item if isinstance(item, ResolvedSubjectKind) else None
 
     def __getitem__(self, key: str) -> Any:
-        if key in self._by_name:
-            return self._by_name[key]
         if key in self._by_identity:
             return self._by_identity[key]
+        if key in self._display_keys:
+            return self._display_keys[key]
+        if key in self._colliding_names:
+            options = ", ".join(repr(ident) for ident in self._colliding_names[key])
+            raise KeyError(
+                f"ambiguous short name {key!r} matches multiple artifact kinds; use one of: "
+                f"{options}"
+            )
         raise KeyError(key)
 
     def __contains__(self, key: object) -> bool:
-        return isinstance(key, str) and (key in self._by_name or key in self._by_identity)
+        return isinstance(key, str) and (key in self._display_keys or key in self._by_identity)
 
     def __iter__(self) -> Iterator[str]:
-        return iter(self._by_name)
+        return iter(self._display_keys)
 
     def __len__(self) -> int:
-        return len(self._by_name)
+        return len(self._display_keys)
 
     def __repr__(self) -> str:
-        keys = ", ".join(repr(k) for k in self._by_name)
+        keys = ", ".join(repr(k) for k in self._display_keys)
         return f"ResolvedAuthoringMap([{keys}])"
 
     def __eq__(self, other: object) -> bool:
@@ -789,7 +814,7 @@ class ResolvedAuthoringMap(Mapping[str, Any]):
                 if self._base_coordinate is None
                 else self._base_coordinate.model_dump(mode="json")
             ),
-            "definitions": {item.name: item.to_dict() for item in self._items},
+            "definitions": {key: item.to_dict() for key, item in self._display_keys.items()},
             "policy_deltas": [delta.to_dict() for delta in self.policy_deltas],
         }
 
@@ -1188,11 +1213,16 @@ def resolved_from_proposal_review(
     entries: list[ResolvedAuthoringDefinition] = []
     all_deltas: list[PolicyAuthorityDelta] = []
     base_coord = review.settlement_base
+    stored_origins_raw = getattr(review, "authoring_origins", None)
+    stored_origins: Mapping[str, Mapping[str, ValueOrigin]] = (
+        stored_origins_raw if isinstance(stored_origins_raw, Mapping) else {}
+    )
 
     for member in review.members:
         disposition = member.disposition
         base_raw = member.base_semantic_artifact
         cand_raw = member.candidate_semantic_artifact
+        persisted = stored_origins.get(member.path)
         if member.artifact_kind == "claim-type":
             before_ct = (
                 ClaimType.model_validate(base_raw) if isinstance(base_raw, Mapping) else None
@@ -1209,9 +1239,14 @@ def resolved_from_proposal_review(
                 action = "revised"
             deltas = compute_claim_type_policy_deltas(before_ct, effective_ct)
             all_deltas.extend(deltas)
-            attribution = _infer_claim_type_review_attribution(
-                before_ct, effective_ct, action=action
-            )
+            if isinstance(persisted, Mapping) and persisted:
+                attribution = dict(persisted)
+                if "contracts" not in attribution and "evidence_admission_policy" in attribution:
+                    attribution["contracts"] = attribution["evidence_admission_policy"]
+            else:
+                attribution = _infer_claim_type_review_attribution(
+                    before_ct, effective_ct, action=action
+                )
             entries.append(
                 ResolvedClaimType(
                     claim_type=effective_ct,
@@ -1239,7 +1274,10 @@ def resolved_from_proposal_review(
                 sk_action = "created"
             else:
                 sk_action = "revised"
-            attribution = _infer_subject_kind_review_attribution(before_sk, effective_sk)
+            if isinstance(persisted, Mapping) and persisted:
+                attribution = dict(persisted)
+            else:
+                attribution = _infer_subject_kind_review_attribution(before_sk, effective_sk)
             entries.append(
                 ResolvedSubjectKind(
                     artifact=effective_sk,

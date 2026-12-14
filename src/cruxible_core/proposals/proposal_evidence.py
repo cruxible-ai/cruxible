@@ -71,6 +71,19 @@ from cruxible_core.storage.preview_fence import is_previewing, refuse_write_whil
 _EvidenceModelT = TypeVar("_EvidenceModelT", bound=BaseModel)
 
 ITEM_REASONS_BUNDLE_TAG = "playbill-proposal-item-reasons-v1"
+AUTHORING_ORIGINS_BUNDLE_TAG: Literal["cruxible-proposal-authoring-origins-v1"] = (
+    "cruxible-proposal-authoring-origins-v1"
+)
+AuthoringOriginValue = Literal["explicit", "defaulted", "inferred", "inherited"]
+
+
+class _AuthoringOriginsRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tag: Literal["cruxible-proposal-authoring-origins-v1"] = AUTHORING_ORIGINS_BUNDLE_TAG
+    proposal_id: str
+    candidate_digest: str
+    origins: dict[str, dict[str, AuthoringOriginValue]]
 
 
 @dataclass(frozen=True)
@@ -253,6 +266,7 @@ class ProposalEvidenceStore:
         self.withdrawals = self._directory("withdrawals")
         self.item_reasons = self._directory("item-reasons")
         self.item_reason_links = self._directory("item-reason-links")
+        self.authoring_origins = self._directory("authoring-origins")
 
     def _directory(self, name: str) -> Path:
         path = self.root / name
@@ -637,6 +651,77 @@ class ProposalEvidenceStore:
         if current.procedure_operation != link.operation:
             return None
         return link.operation
+
+    def write_authoring_origins(
+        self,
+        proposal_id: str,
+        candidate_digest_value: str,
+        origins: Mapping[str, Mapping[str, AuthoringOriginValue]],
+    ) -> Path | None:
+        """Persist candidate-bound per-member authoring origins for one admitted proposal."""
+
+        refuse_write_while_previewing("proposal_evidence.write_authoring_origins")
+        if not origins:
+            return None
+        ProposalDigest.from_tagged(proposal_id)
+        CandidateDigest.from_tagged(candidate_digest_value)
+        normalized = {
+            path: {k: v for k, v in sorted(fields.items(), key=lambda kv: kv[0].encode("utf-8"))}
+            for path, fields in sorted(origins.items(), key=lambda kv: kv[0].encode("utf-8"))
+            if fields
+        }
+        if not normalized:
+            return None
+        record = _AuthoringOriginsRecord(
+            proposal_id=proposal_id,
+            candidate_digest=candidate_digest_value,
+            origins=normalized,
+        )
+        path = self.authoring_origins / f"{proposal_id.removeprefix('sha256:')}.json"
+        _atomic_exclusive_canonical_write(
+            path,
+            canonical_bytes(record.model_dump(mode="json")) + b"\n",
+        )
+        return path
+
+    def read_authoring_origins(
+        self,
+        proposal_id: str,
+        candidate_digest_value: str,
+        *,
+        admission: ProposalAdmissionRecord | None = None,
+    ) -> dict[str, dict[str, AuthoringOriginValue]]:
+        """Read candidate-bound authoring origins, verifying candidate_digest."""
+
+        ProposalDigest.from_tagged(proposal_id)
+        CandidateDigest.from_tagged(candidate_digest_value)
+        current_id = proposal_id
+        current_admission = admission
+        seen: set[str] = {current_id}
+        while True:
+            path = self.authoring_origins / f"{current_id.removeprefix('sha256:')}.json"
+            if path.exists():
+                record = self._read_model(
+                    path, _AuthoringOriginsRecord, label="proposal authoring origins"
+                )
+                if record.proposal_id != current_id:
+                    raise ProposalIntegrityError(
+                        "proposal authoring origins evidence names another proposal"
+                    )
+                if record.candidate_digest != candidate_digest_value:
+                    return {}
+                return {k: dict(v) for k, v in record.origins.items()}
+            if current_admission is None or current_admission.readmits is None:
+                return {}
+            source_id = current_admission.readmits.source_proposal_id
+            if source_id in seen:
+                raise ProposalIntegrityError("proposal readmission links form a cycle")
+            seen.add(source_id)
+            current_id = source_id
+            try:
+                current_admission = self.read_admission(source_id)
+            except (ProposalIntegrityError, ProposalNotFoundError):
+                return {}
 
     def item_reason_page(
         self, operation: str, *, after: str | None, limit: int

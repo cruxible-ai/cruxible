@@ -222,6 +222,12 @@ class ProposalReview(_StrictReviewModel):
         default=None,
         exclude_if=lambda value: value is None,
     )
+    authoring_origins: dict[
+        str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]
+    ] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+    )
 
 
 class ApprovalChallenge(_StrictReviewModel):
@@ -731,7 +737,34 @@ def service_review_playbill_proposal(
         prior_refusal_coverage=prior_refusal_coverage,
         rejection_reason_counts=instance.refusal_index().rejection_reason_counts(instance),
         compiler_upgrade=_compiler_upgrade_notice(candidate, candidate_tree),
+        authoring_origins=_review_authoring_origins(
+            instance,
+            proposal_id=proposal.admission.proposal_id,
+            candidate_digest=candidate.candidate_digest,
+            admission=proposal.admission,
+            members=reviewed_members,
+        ),
     )
+
+
+def _review_authoring_origins(
+    instance: PlaybillInstance,
+    *,
+    proposal_id: str,
+    candidate_digest: str,
+    admission: Any,
+    members: tuple[ReviewedMember, ...],
+) -> dict[str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]]:
+    """Return candidate-bound authoring origins restricted to this review's members."""
+    stored = instance.proposal_evidence().read_authoring_origins(
+        proposal_id,
+        candidate_digest,
+        admission=admission,
+    )
+    if not stored:
+        return {}
+    member_paths = {member.path for member in members}
+    return {path: dict(origins) for path, origins in stored.items() if path in member_paths}
 
 
 def _compiler_upgrade_notice(
