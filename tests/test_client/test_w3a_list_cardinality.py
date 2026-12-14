@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal
@@ -10,7 +12,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cruxible_client import ContendedClaimError, Cruxible, CruxibleClient, Field, Ref, Subject
+from cruxible_client.authoring.schema_stub import render_schema_stub_for, write_schema_stub
 from cruxible_client.contracts.get_reads import GetSubjectCard
+from cruxible_client.contracts.shapes import ListType, StringType
 from tests.test_server.conftest import playbill_http  # noqa: F401
 
 
@@ -239,3 +243,144 @@ def test_list_cardinality_0_1_many_across_typed_untyped_and_pipeline_reads(
             cx.list("w3a_card.advisory")
     finally:
         cx._client.orient = orig_orient  # type: ignore[method-assign]  # noqa: SLF001
+
+
+class NestedBoard(Subject):
+    kind: ClassVar[str] = "w3a_card.nested_board"
+    # Multi-valued collections whose members are themselves lists (cardinality="many", ListType):
+    pairs: Annotated[list[list[str]], Field(max_items=16)] = []
+    constrained_pairs: Annotated[
+        list[list[Annotated[str, Field(min_len=2, max_len=12)]]],
+        Field(max_items=8),
+    ] = []
+    matrices: Annotated[
+        list[list[Annotated[list[str], Field(max_items=4)]]],
+        Field(max_items=6),
+    ] = []
+    # Single list-valued Claim field (cardinality="one", ListType):
+    aliases: Annotated[list[str] | None, Field(list_value=True, max_items=10)] = None
+
+
+def test_generated_schema_stub_nested_list_round_trips_cardinality_and_members(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """Generated schema stubs preserve cardinality='many' for nested lists and
+    cardinality='one' for Field(list_value=True), and reloaded models accept valid
+    nested members while rejecting invalid ones."""
+    client, instance_id, _key = playbill_http
+    workspace = tmp_path / "stub_ws"
+    cx = _make_sdk(client, instance_id, workspace)
+
+    with cx.tx(because="Seed nested-list and list-valued ClaimTypes") as tx:
+        tx.schema(NestedBoard)
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+
+    rendered = render_schema_stub_for(cx._client, instance_id)  # noqa: SLF001
+    assert "pairs: Annotated[list[list[str]], Field(max_items=16)] = []" in rendered
+    assert (
+        "constrained_pairs: Annotated["
+        "list[list[Annotated[str, Field(min_len=2, max_len=12)]]], Field(max_items=8)] = []"
+        in rendered
+    )
+    assert (
+        "matrices: Annotated["
+        "list[list[Annotated[list[str], Field(max_items=4)]]], Field(max_items=6)] = []" in rendered
+    )
+    assert (
+        "aliases: Annotated[list[str] | None, Field(list_value=True, max_items=10)] = None"
+        in rendered
+    )
+
+    assert rendered.types_text is not None
+    assert "pairs: list[list[str]]" in rendered.types_text
+    assert "constrained_pairs: list[list[str]]" in rendered.types_text
+    assert "matrices: list[list[list[str]]]" in rendered.types_text
+    assert "aliases: list[str] | None" in rendered.types_text
+    assert "Field(" not in rendered.types_text
+    assert "Annotated[" not in rendered.types_text
+
+    write_schema_stub(workspace, rendered)
+    stub_dir = workspace / ".cruxible"
+    stub_path = stub_dir / "schema.py"
+    types_path = stub_dir / "schema_types.py"
+    assert stub_path.is_file()
+    assert types_path.is_file()
+
+    # Load the generated schema module (and companion schema_types.py) dynamically.
+    mod_name = f"_w3a_reloaded_schema_{abs(hash(str(stub_path)))}"
+    sys.path.insert(0, str(stub_dir))
+    try:
+        spec = importlib.util.spec_from_file_location(mod_name, stub_path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = module
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(stub_dir))
+        sys.modules.pop(mod_name, None)
+        sys.modules.pop("schema_types", None)
+
+    reloaded_board = module.NestedBoard
+    fields = reloaded_board.subject_fields()
+
+    assert fields["pairs"].cardinality == "many"
+    assert fields["pairs"].spec.list_value is False
+    assert fields["pairs"].field_type == ListType(item=StringType(), max_items=16)
+
+    assert fields["constrained_pairs"].cardinality == "many"
+    assert fields["constrained_pairs"].spec.list_value is False
+    assert fields["constrained_pairs"].field_type == ListType(
+        item=StringType(min_len=2, max_len=12),
+        max_items=8,
+    )
+
+    assert fields["matrices"].cardinality == "many"
+    assert fields["matrices"].spec.list_value is False
+    assert fields["matrices"].field_type == ListType(
+        item=ListType(item=StringType(), max_items=4),
+        max_items=6,
+    )
+
+    assert fields["aliases"].cardinality == "one"
+    assert fields["aliases"].spec.list_value is True
+    assert fields["aliases"].field_type == ListType(item=StringType(), max_items=10)
+
+    # Exercise the reloaded model against the live daemon: valid nested members pass,
+    # invalid members and single-valued list_value fields are rejected cleanly.
+    with cx.tx(because="Create board using reloaded stub model") as tx:
+        board_ref = tx.put(
+            reloaded_board(
+                id="b-1",
+                pairs=[["k1", "v1"]],
+                constrained_pairs=[["ab", "cd"]],
+                matrices=[[["a", "b"], ["c"]]],
+                aliases=["only-alias"],
+            )
+        )
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+
+    with cx.tx(because="Add nested-list members using reloaded stub model") as tx:
+        tx.add_member(board_ref, "pairs", ["k2", "v2"])
+        tx.add_member(board_ref, "matrices", [["x"], ["y", "z"]])
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+
+    loaded = cx.get(reloaded_board, "b-1")
+    assert sorted(loaded.pairs) == [["k1", "v1"], ["k2", "v2"]]
+    assert sorted(loaded.matrices) == [[["a", "b"], ["c"]], [["x"], ["y", "z"]]]
+    assert loaded.aliases == ["only-alias"]
+
+    with cx.tx(because="Remove one nested-list member using reloaded stub model") as tx:
+        tx.remove_member(board_ref, "pairs", ["k1", "v1"])
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+    assert cx.get(reloaded_board, "b-1").pairs == [["k2", "v2"]]
+
+    with cx.tx(because="Invalid nested members must be refused") as tx:
+        with pytest.raises(TypeError, match="expected list, got str"):
+            tx.add_member(board_ref, "pairs", "not-a-list")
+        with pytest.raises(TypeError, match="expected str, got int"):
+            tx.add_member(board_ref, "pairs", ["ok", 123])
+        with pytest.raises(TypeError, match="expected list, got str"):
+            tx.add_member(board_ref, "matrices", ["flat-not-matrix"])
+        with pytest.raises(TypeError, match=r"single list-valued Claim field"):
+            tx.add_member(board_ref, "aliases", "not-a-collection")

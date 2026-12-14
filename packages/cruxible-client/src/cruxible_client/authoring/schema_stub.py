@@ -155,8 +155,9 @@ def _render_type_expr(
     class_names: Mapping[str, str],
     enum_aliases: Mapping[tuple[str, ...], str],
     imports: set[str],
-) -> tuple[str, list[str]]:
-    """Return ``(python_type_expr, field_kwargs)`` for one Cruxible ``FieldType``."""
+    include_list_value: bool = True,
+) -> tuple[str, str, list[str]]:
+    """Return ``(subject_type_expr, patch_type_expr, field_kwargs)`` for one ``FieldType``."""
     kwargs: list[str] = []
     if isinstance(field_type, StringType):
         if field_type.min_len is not None:
@@ -165,36 +166,37 @@ def _render_type_expr(
             kwargs.append(f"max_len={field_type.max_len}")
         if field_type.pattern is not None:
             kwargs.append(f"pattern={json.dumps(field_type.pattern)}")
-        return "str", kwargs
+        return "str", "str", kwargs
     if isinstance(field_type, BoolType):
-        return "bool", kwargs
+        return "bool", "bool", kwargs
     if isinstance(field_type, IntType):
         if field_type.min is not None:
             kwargs.append(f"min={field_type.min}")
         if field_type.max is not None:
             kwargs.append(f"max={field_type.max}")
-        return "int", kwargs
+        return "int", "int", kwargs
     if isinstance(field_type, NumberType):
         if field_type.min is not None:
             kwargs.append(f"min={field_type.min!r}")
         if field_type.max is not None:
             kwargs.append(f"max={field_type.max!r}")
-        return "float", kwargs
+        return "float", "float", kwargs
     if isinstance(field_type, DateTimeType):
         imports.add("datetime")
-        return "datetime", kwargs
+        return "datetime", "datetime", kwargs
     if isinstance(field_type, DateType):
         imports.add("date")
-        return "date", kwargs
+        return "date", "date", kwargs
     if isinstance(field_type, EnumType):
         if field_type.ordered:
             kwargs.append("ordered=True")
         alias = enum_aliases.get(field_type.members)
         if alias is not None:
-            return alias, kwargs
+            return alias, alias, kwargs
         imports.add("Literal")
         members = ", ".join(json.dumps(member) for member in field_type.members)
-        return f"Literal[{members}]", kwargs
+        expr = f"Literal[{members}]"
+        return expr, expr, kwargs
     if isinstance(field_type, SubjectType):
         imports.add("Ref")
         targets = " | ".join(
@@ -202,19 +204,27 @@ def _render_type_expr(
             for target in sorted(field_type.subject_kinds)
             if target in class_names
         )
-        return (f"Ref[{targets}]" if targets else "Ref[Subject]"), kwargs
+        expr = f"Ref[{targets}]" if targets else "Ref[Subject]"
+        return expr, expr, kwargs
     if isinstance(field_type, ListType):
-        inner_expr, _inner_kwargs = _render_type_expr(
+        inner_subject_expr, inner_patch_expr, inner_kwargs = _render_type_expr(
             field_type.item,
             class_names=class_names,
             enum_aliases=enum_aliases,
             imports=imports,
+            include_list_value=False,
         )
-        kwargs.append("list_value=True")
+        if inner_kwargs:
+            imports.add("Annotated")
+            imports.add("Field")
+            inner_field = f"Field({', '.join(inner_kwargs)})"
+            inner_subject_expr = f"Annotated[{inner_subject_expr}, {inner_field}]"
+        if include_list_value:
+            kwargs.append("list_value=True")
         kwargs.append(f"max_items={field_type.max_items}")
-        return f"list[{inner_expr}]", kwargs
+        return f"list[{inner_subject_expr}]", f"list[{inner_patch_expr}]", kwargs
     imports.add("Any")
-    return "Any", kwargs
+    return "Any", "Any", kwargs
 
 
 def _render_wire_type_expr(
@@ -573,7 +583,9 @@ def render_schema_stub(
     enum_counts: dict[tuple[str, ...], int] = {}
     enum_hint_name: dict[tuple[str, ...], str] = {}
     for ct in parsed_types:
-        ft = ct.value.item if isinstance(ct.value, ListType) else ct.value
+        ft = ct.value
+        while isinstance(ft, ListType):
+            ft = ft.item
         if isinstance(ft, EnumType):
             enum_counts[ft.members] = enum_counts.get(ft.members, 0) + len(
                 [k for k in ct.allowed_subject_kinds if k != "semantic.subject"]
@@ -639,11 +651,12 @@ def render_schema_stub(
                 continue
             attr = _field_name_for_kind(kind, ct.predicate, taken)
             taken.add(attr)
-            base_expr, field_kwargs = _render_type_expr(
+            base_expr, patch_base_expr, field_kwargs = _render_type_expr(
                 ct.value,
                 class_names=class_names,
                 enum_aliases=enum_aliases,
                 imports=imports,
+                include_list_value=ct.cardinality != "many",
             )
             wire_expr = _render_wire_type_expr(
                 ct.value,
@@ -662,19 +675,19 @@ def render_schema_stub(
 
             if ct.cardinality == "many":
                 plain_expr = f"list[{base_expr}]"
-                patch_expr = plain_expr
+                patch_expr = f"list[{patch_base_expr}]"
                 row_value_lines.append(f"    {attr}: list[{wire_expr}]")
                 default_suffix = " = []"
                 has_default = True
             elif ct.predicate in key_preds:
                 plain_expr = base_expr
-                patch_expr = base_expr
+                patch_expr = patch_base_expr
                 row_key_lines.append(f"    {attr}: {wire_expr}")
                 default_suffix = ""
                 has_default = False
             else:
                 plain_expr = f"{base_expr} | None"
-                patch_expr = f"{base_expr} | None"
+                patch_expr = f"{patch_base_expr} | None"
                 row_value_lines.append(f"    {attr}: {wire_expr}")
                 default_suffix = " = None"
                 has_default = True
