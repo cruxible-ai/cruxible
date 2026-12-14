@@ -4700,11 +4700,42 @@ def service_playbill_get_with_path(
         from cruxible_core.service.authoring.doc_writes import read_doc_edits
 
         return read_doc_edits(instance, request=request, access=access), None
-    if request.detail == "backlinks":
-        res, path = _get_backlinks_with_path(instance, request, access=access)
-        return (res if request.full_ids else shorten_get_result(res)), path
-    if request.detail == "notes":
-        res, path = _get_notes_with_path(instance, request, access=access)
+    if request.detail in {"backlinks", "notes"}:
+        from cruxible_client.contracts.backlinks import BACKLINKS_MAX_LIMIT, BacklinksRequest
+        from cruxible_core.runtime.direct_ledger import (
+            _ALL_SEMANTIC_PREFIXES,
+            DirectLedgerReadScope,
+            run_with_direct_ledger_fallback,
+        )
+        from cruxible_core.service.discovery.backlinks import _read_coordinate
+
+        probe_req = BacklinksRequest(
+            ref=request.ref,
+            limit=min(request.limit or GET_HISTORY_DEFAULT_LIMIT, BACKLINKS_MAX_LIMIT),
+            cursor=request.cursor,
+            at=request.at,
+            surface=request.surface,
+            full_ids=request.full_ids,
+        )
+        bl_coord = _read_coordinate(instance, probe_req)
+        op = (
+            (lambda: _get_backlinks_with_path(instance, request, access=access))
+            if request.detail == "backlinks"
+            else (lambda: _get_notes_with_path(instance, request, access=access))
+        )
+        (res, path), notices = run_with_direct_ledger_fallback(
+            instance,
+            bl_coord,
+            scope_factory=lambda: DirectLedgerReadScope(
+                tree_prefixes=_ALL_SEMANTIC_PREFIXES,
+                include_backlinks=True,
+                label=f"get_{request.detail}_direct_ledger",
+            ),
+            operation=op,
+        )
+        if notices:
+            merged_notices = tuple(dict.fromkeys((*res.notices, *notices)))
+            res = res.model_copy(update={"notices": merged_notices})
         return (res if request.full_ids else shorten_get_result(res)), path
     continuation, at = _history_continuation(instance, request)
     coordinate = resolve_read_coordinate(instance, at)

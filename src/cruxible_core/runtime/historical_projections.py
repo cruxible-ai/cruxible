@@ -9,6 +9,11 @@ backend in one place without touching retained MVCC serving or retention.
 Design guarantees (``dev.law/bounded-historical-projection-builds``):
 - Build only for a previously verified accepted coordinate when retained state
   cannot serve the read; healthy head and retained reads never enter here.
+- By default (``direct_ledger_exact_lookups=True``), eligible cold/evicted exact
+  historical lookups route directly to the bounded direct-ledger path with zero
+  full projection builds, while wide/general historical queries use bounded
+  ephemeral reconstruction with single-flight sharing and automatic bounded
+  direct-ledger fallback on memory or temporary byte budget refusal.
 - Concurrent readers of the same compatible snapshot share one in-flight build
   and one materialized read-only ephemeral snapshot while preserving instance,
   compiler, trust and per-caller access boundaries.
@@ -160,8 +165,15 @@ class HistoricalProjectionBudget:
     cache_max_entries: int = 4
     #: Idle time-to-live in seconds before a cached ephemeral snapshot is reaped.
     cache_ttl_seconds: float = 15.0
-    #: When True, evicted historical reads skip ephemeral projection builds and
-    #: use the bounded direct-ledger path directly (zero temp piece files).
+    #: When True (production default), eligible cold/evicted exact historical
+    #: lookups route directly to the bounded direct-ledger path without building
+    #: a full ephemeral projection piece, while wide/general historical queries
+    #: still use bounded ephemeral reconstruction with single-flight sharing and
+    #: automatic bounded direct-ledger fallback on memory/temp budget refusal.
+    direct_ledger_exact_lookups: bool = True
+    #: When True, ALL evicted historical reads (including wide/general queries
+    #: and SQL) skip ephemeral projection builds and use the bounded
+    #: direct-ledger path directly (zero temp piece files).
     prefer_direct_ledger: bool = False
 
     def __post_init__(self) -> None:

@@ -1342,19 +1342,37 @@ def service_run_playbill_query(
     if evaluation_time.tzinfo is None or evaluation_time.utcoffset() is None:
         raise DataValidationError("query evaluation_time must be timezone-aware")
     coordinate = accepted_coordinate_at(instance, at)
-    definition = accepted_query_definition(instance, name=name, coordinate=coordinate)
-    with artifact_request():
-        result = evaluate_accepted_query(
-            instance,
-            definition,
-            coordinate=coordinate,
-            evaluation_time=evaluation_time,
-            parameters=parameters,
-            budgets=budgets,
-            external_readers=external_readers,
-            procedure_read=procedure_read,
-            shared_cache=shared_cache,
-        )
+    from cruxible_core.runtime.direct_ledger import (
+        _ALL_SEMANTIC_PREFIXES,
+        DirectLedgerReadScope,
+        run_with_direct_ledger_fallback,
+    )
+
+    def _run_named() -> tuple[AcceptedQueryDefinition, ClaimQueryResult]:
+        definition = accepted_query_definition(instance, name=name, coordinate=coordinate)
+        with artifact_request():
+            result = evaluate_accepted_query(
+                instance,
+                definition,
+                coordinate=coordinate,
+                evaluation_time=evaluation_time,
+                parameters=parameters,
+                budgets=budgets,
+                external_readers=external_readers,
+                procedure_read=procedure_read,
+                shared_cache=shared_cache,
+            )
+        return definition, result
+
+    (definition, result), _notices = run_with_direct_ledger_fallback(
+        instance,
+        coordinate,
+        scope_factory=lambda: DirectLedgerReadScope(
+            tree_prefixes=_ALL_SEMANTIC_PREFIXES,
+            label="named_query_direct_ledger",
+        ),
+        operation=_run_named,
+    )
     receipt = query_execution_receipt(result)
     accepted = AcceptedCoordinate.from_internal(coordinate)
     journal_record_digest: str | None = None

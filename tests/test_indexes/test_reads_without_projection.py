@@ -200,8 +200,10 @@ def test_general_direct_ledger_parity_for_get_query_pagination_and_claim_reads(
     instance, evicted, claim_id = _build_evicted_fixture(tmp_path, subject_count=6)
     access = BodyAccessContext(principal_id="reader", can_read_body=True)
 
-    # Projected reference baseline (cached for fast comparison).
-    proj_mgr = HistoricalProjectionCoordinator()
+    # Projected reference baseline (explicitly built via MVCC ephemeral projection).
+    proj_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(direct_ledger_exact_lookups=False)
+    )
     instance.set_historical_projection_coordinator(proj_mgr)
 
     proj_subject = service_playbill_get(
@@ -261,6 +263,7 @@ def test_general_direct_ledger_parity_for_get_query_pagination_and_claim_reads(
         instance,
         request=ClaimValuesRequest(at=client_at, subject_paths=(f"subjects/{KIND}/wi-1.json",)),
     )
+    assert proj_mgr.stats().builds_started == 1
     instance.clear_ephemeral_projections()
 
     # Forced direct-ledger mode: ZERO projection builds allowed!
@@ -360,7 +363,6 @@ def test_budget_fallback_emits_notice_before_blob_reads_and_never_substitutes_he
 ) -> None:
     """Temp or memory projection budget refusal falls back, notifies first, and serves target."""
     instance, evicted, _claim_id = _build_evicted_fixture(tmp_path)
-    access = BodyAccessContext(principal_id="reader", can_read_body=True)
 
     events: list[str] = []
     notices_seen: list[str] = []
@@ -378,7 +380,8 @@ def test_budget_fallback_emits_notice_before_blob_reads_and_never_substitutes_he
         events.append("notice")
         notices_seen.append(msg)
 
-    # 1. Temp budget too small for SQLite projection piece -> automatic fallback to direct ledger.
+    # 1. Temp budget too small for SQLite projection piece on a wide historical query ->
+    #    automatic fallback from ephemeral projection build to direct ledger.
     temp_mgr = HistoricalProjectionCoordinator(
         budget=HistoricalProjectionBudget(
             max_single_build_bytes=64 * 1024,
@@ -389,20 +392,19 @@ def test_budget_fallback_emits_notice_before_blob_reads_and_never_substitutes_he
     )
     instance.set_historical_projection_coordinator(temp_mgr)
 
-    res = service_playbill_get(
+    temp_qres = service_playbill_query(
         instance,
-        request=GetRequest(ref=WI1, detail="summary", at=evicted.git_oid),
-        access=access,
+        request=QueryRequest(kind=KIND, select=("title",), limit=10, at=evicted.git_oid),
     )
-    assert isinstance(res.card, GetSubjectCard)
-    assert [c.value for c in res.card.claims if c.predicate == "title"] == ["evicted-cited-title"]
-    assert res.coordinate.git_oid == evicted.git_oid[:12]
-    assert res.notices
-    assert any("direct ledger" in n for n in res.notices)
+    assert temp_qres.receipt.coordinate.git_oid == evicted.git_oid
+    temp_titles = {row["subject"]: row["title"] for row in temp_qres.rows}
+    assert temp_titles[WI1] == "evicted-cited-title"
+    assert any("direct ledger" in note for note in temp_qres.notes)
     assert notices_seen
     # Notice MUST be emitted BEFORE any direct-ledger blob scanning begins!
     assert "notice" in events and "blobs_at" in events
     assert events.index("notice") < events.index("blobs_at")
+    assert temp_mgr.stats().builds_refused_temp_budget >= 1
     assert temp_mgr.stats().direct_ledger_fallbacks == 1
     assert list(_projections(instance).glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
 
@@ -960,7 +962,9 @@ def test_direct_ledger_claim_ref_semantics_and_wrong_shard_path_parity(
     bad_shard = "ff" if claim_id[4:6] != "ff" else "00"
     wrong_shard_path = f"claims/{bad_shard}/{claim_id}.json"
 
-    proj_mgr = HistoricalProjectionCoordinator()
+    proj_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(direct_ledger_exact_lookups=False)
+    )
     instance.set_historical_projection_coordinator(proj_mgr)
     proj_qualified = service_read_claim_batch(
         instance,
@@ -977,6 +981,7 @@ def test_direct_ledger_claim_ref_semantics_and_wrong_shard_path_parity(
         request=GetRequest(ref=canonical_path, detail="evidence", at=evicted.git_oid),
         access=access,
     )
+    assert proj_mgr.stats().builds_started == 1
     instance.clear_ephemeral_projections()
 
     direct_mgr = HistoricalProjectionCoordinator(
@@ -1084,7 +1089,9 @@ def test_direct_ledger_preserves_historical_pair_facts_on_evicted_subject_reads(
     access = BodyAccessContext(principal_id="reader", can_read_body=True)
     fixed_time = "2026-12-13T00:00:00Z"
 
-    proj_mgr = HistoricalProjectionCoordinator()
+    proj_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(direct_ledger_exact_lookups=False)
+    )
     instance.set_historical_projection_coordinator(proj_mgr)
     proj_summary = service_playbill_get(
         instance,
@@ -1100,6 +1107,7 @@ def test_direct_ledger_preserves_historical_pair_facts_on_evicted_subject_reads(
         ),
         access=access,
     )
+    assert proj_mgr.stats().builds_started == 1
     instance.clear_ephemeral_projections()
 
     direct_mgr = HistoricalProjectionCoordinator(
@@ -1127,3 +1135,943 @@ def test_direct_ledger_preserves_historical_pair_facts_on_evicted_subject_reads(
     assert proj_pairs.pairs is not None and proj_pairs.pairs.groups
     assert direct_pairs.pairs == proj_pairs.pairs
     assert direct_mgr.stats().builds_started == 0
+
+
+def test_default_production_routing_18_cold_t19_lookups_two_sizes_zero_builds_o1_and_mvcc_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unmodified production default routing serves 18 cold T19 lookups with 0 builds, O(1) blobs,
+    bounded memory/temp bytes, and exact value/proof/citation parity against an MVCC projection.
+
+    Mechanical enforcement anchor for ``dev.law/bounded-historical-projection-builds`` and
+    ``dev.roadmap_item/reads-without-projection`` on unmodified ``PlaybillInstance`` defaults.
+    """
+    from cruxible_client.contracts.accepted_attestations import (
+        attestation_path,
+        render_accepted_attestation,
+    )
+    from cruxible_client.contracts.claim_attestations import claim_attestation_v2_envelope_digest
+    from cruxible_client.contracts.claims import claim_path
+    from cruxible_client.contracts.compact_query import QueryFilterEq
+    from tests.test_claims.test_claim_attestation_service import _request
+
+    fixed_eval_time = "2026-12-13T00:00:00Z"
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+
+    def _normalize_payload(obj: Any) -> Any:
+        raw = obj.model_dump(mode="json", exclude={"evaluation_time"})
+        if isinstance(raw, dict):
+            proof = raw.get("proof")
+            if isinstance(proof, dict) and "admission_evaluation_time" in proof:
+                raw["proof"] = {k: v for k, v in proof.items() if k != "admission_evaluation_time"}
+            why = raw.get("why")
+            if isinstance(why, dict) and "evaluation_time" in why:
+                raw["why"] = {k: v for k, v in why.items() if k != "evaluation_time"}
+        return raw
+
+    def _run_world(
+        subdir: str, *, subject_count: int, extra_generations: int
+    ) -> tuple[dict[str, int], dict[str, int]]:
+        work_dir = tmp_path / subdir
+        work_dir.mkdir(parents=True)
+        instance, owner = seed_write_surface(work_dir)
+        instance.retention = RetentionSettings(generations=2)
+
+        # Verify unmodified production default coordinator (no override, no budget bypass).
+        assert instance._historical_projections is None
+        default_budget = instance.historical_projections.budget
+        assert default_budget == HistoricalProjectionBudget()
+        assert default_budget.direct_ledger_exact_lookups is True
+        assert default_budget.prefer_direct_ledger is False
+
+        open_contract = foreign_source_capture_contract(SOURCE).model_copy(
+            update={"body_access": "open"}
+        )
+        accept_tree(
+            instance,
+            {
+                capture_contract_path(open_contract.identity.name): render_capture_contract(
+                    open_contract
+                )
+            },
+            name=f"open-source-{subdir}",
+        )
+
+        # Seed pre-T19 population with real cited evidence on wi-1 and wi-2 plus unrelated subjects
+        # and a `.json`-suffixed Subject ID.
+        changes: list[Any] = [
+            SetChange(
+                subject=WI1,
+                field="title",
+                value="pre-t19-adv-001",
+                evidence=SectionEvidence(
+                    file=SOURCE,
+                    section=("Reason",),
+                    observation=observed(b"# Reason\nPreT19LegacyPassageAlpha\n", ("Reason",)),
+                ),
+            ),
+            SetChange(subject=WI1, field="status", value="ready"),
+            SetChange(
+                subject=f"{KIND}/wi-2",
+                field="title",
+                value="pre-t19-adv-002",
+                evidence=SectionEvidence(
+                    file=SOURCE,
+                    section=("Detail",),
+                    observation=observed(b"# Detail\nPreT19LegacyPassageBeta\n", ("Detail",)),
+                ),
+            ),
+            SetChange(subject=f"{KIND}/wi-2", field="status", value="blocked"),
+            SetChange(subject=f"{KIND}/sbom.json", field="title", value="pre-t19-sbom"),
+        ]
+        for idx in range(2, subject_count):
+            ref = f"{KIND}/wi-{idx + 1}"
+            changes.append(
+                SetChange(subject=ref, field="title", value=f"pre-t19-adv-{idx + 1:03d}")
+            )
+            changes.append(
+                SetChange(
+                    subject=ref,
+                    field="status",
+                    value="ready" if idx % 2 == 0 else "blocked",
+                )
+            )
+        seed_res = service_playbill_write(
+            instance,
+            request=WriteRequest(
+                because=f"Seed pre-T19 population ({subject_count} subjects)",
+                changes=tuple(changes),
+            ),
+            caller=caller(),
+        )
+        assert seed_res.status == "accepted", seed_res
+
+        # Attach accepted attestations across every Subject's title Claim so attestations/
+        # scales linearly with subject_count.
+        att_files: dict[str, bytes] = {}
+        claim_id_1: str | None = None
+        claim_id_2: str | None = None
+        for idx in range(subject_count):
+            ref = f"{KIND}/wi-{idx + 1}"
+            card = service_playbill_get(
+                instance,
+                request=GetRequest(ref=ref, full_ids=True),
+                access=access,
+            ).card
+            assert isinstance(card, GetSubjectCard)
+            cid = next(c.claim for c in card.claims if c.predicate == "title")
+            if idx == 0:
+                claim_id_1 = cid
+            elif idx == 1:
+                claim_id_2 = cid
+            env = _request(
+                instance, owner, cid, work_dir / f"att-{idx}", stance="support"
+            ).attestation
+            att_files[attestation_path(claim_attestation_v2_envelope_digest(env))] = (
+                render_accepted_attestation(env)
+            )
+        accept_tree(instance, att_files, name=f"pre-t19-attestations-{subdir}")
+        evicted = instance.accepted_coordinate()
+        assert claim_id_1 is not None and claim_id_2 is not None
+
+        # T19-style post-migration revisions advancing well past retention.
+        retained_coord = evicted
+        for step in range(extra_generations):
+            _write(
+                instance,
+                _set(WI1, "title", f"post-t19-migrated-{step}"),
+                _set(f"{KIND}/wi-2", "title", f"post-t19-wi2-{step}"),
+            )
+            if step == extra_generations - 2:
+                retained_coord = instance.accepted_coordinate()
+        instance.evict_projection_pieces()
+
+        proj_dir = _projections(instance)
+        assert not instance.has_retained_projection(evicted)
+        assert instance.has_retained_projection(retained_coord)
+        assert not instance.historical_projections.has_cached_snapshot(proj_dir, evicted)
+
+        # Warm history.sqlite3 before counting read-path Git blob fetches.
+        with instance.accepted_history_reader():
+            pass
+
+        client_at = ClientAcceptedCoordinate(
+            git_oid=evicted.git_oid,
+            semantic_root=evicted.semantic_root,
+            generation_root=evicted.generation_root,
+            compiler_digest=evicted.compiler.rule_digest,
+        )
+
+        # 18 distinct cold/evicted T19-pattern exact lookups.
+        lookups: list[tuple[str, Any]] = [
+            (
+                "01_get_subject_summary",
+                lambda: service_playbill_get(
+                    instance,
+                    request=GetRequest(
+                        ref=WI1,
+                        detail="summary",
+                        at=evicted.git_oid,
+                        evaluation_time=fixed_eval_time,
+                    ),
+                    access=access,
+                ),
+            ),
+            (
+                "02_get_subject_canonical_path",
+                lambda: service_playbill_get(
+                    instance,
+                    request=GetRequest(
+                        ref=f"subjects/{KIND}/wi-1.json",
+                        detail="summary",
+                        at=evicted.git_oid,
+                        evaluation_time=fixed_eval_time,
+                    ),
+                    access=access,
+                ),
+            ),
+            (
+                "03_get_subject_qualified",
+                lambda: service_playbill_get(
+                    instance,
+                    request=GetRequest(
+                        ref=f"Subject:{KIND}/wi-2",
+                        detail="summary",
+                        at=evicted.git_oid,
+                        evaluation_time=fixed_eval_time,
+                    ),
+                    access=access,
+                ),
+            ),
+            (
+                "04_get_subject_json_suffix",
+                lambda: service_playbill_get(
+                    instance,
+                    request=GetRequest(
+                        ref=f"{KIND}/sbom.json",
+                        detail="summary",
+                        at=evicted.git_oid,
+                        evaluation_time=fixed_eval_time,
+                    ),
+                    access=access,
+                ),
+            ),
+            (
+                "05_get_subject_slot_summary",
+                lambda: service_playbill_get(
+                    instance,
+                    request=GetRequest(
+                        ref=f"{WI1}#title",
+                        detail="summary",
+                        at=evicted.git_oid,
+                        evaluation_time=fixed_eval_time,
+                    ),
+                    access=access,
+                ),
+            ),
+            (
+                "06_get_subject_evidence",
+                lambda: service_playbill_get(
+                    instance,
+                    request=GetRequest(
+                        ref=WI1,
+                        detail="evidence",
+                        at=evicted.git_oid,
+                        evaluation_time=fixed_eval_time,
+                    ),
+                    access=access,
+                ),
+            ),
+            (
+                "07_get_subject_proof",
+                lambda: service_playbill_get(
+                    instance,
+                    request=GetRequest(
+                        ref=WI1,
+                        detail="proof",
+                        at=evicted.git_oid,
+                        evaluation_time=fixed_eval_time,
+                    ),
+                    access=access,
+                ),
+            ),
+            (
+                "08_get_subject_why",
+                lambda: service_playbill_get(
+                    instance,
+                    request=GetRequest(
+                        ref=WI1,
+                        detail="why",
+                        at=evicted.git_oid,
+                        evaluation_time=fixed_eval_time,
+                    ),
+                    access=access,
+                ),
+            ),
+            (
+                "09_get_claim_evidence_full",
+                lambda: service_playbill_get(
+                    instance,
+                    request=GetRequest(
+                        ref=claim_id_1,
+                        detail="evidence",
+                        at=evicted.git_oid,
+                        full_coordinate=True,
+                        full_ids=True,
+                        evaluation_time=fixed_eval_time,
+                    ),
+                    access=access,
+                ),
+            ),
+            (
+                "10_get_claim_evidence_qualified",
+                lambda: service_playbill_get(
+                    instance,
+                    request=GetRequest(
+                        ref=f"Claim:{claim_id_1}",
+                        detail="evidence",
+                        at=evicted.git_oid,
+                        full_coordinate=True,
+                        full_ids=True,
+                        evaluation_time=fixed_eval_time,
+                    ),
+                    access=access,
+                ),
+            ),
+            (
+                "11_get_claim_evidence_abbrev",
+                lambda: service_playbill_get(
+                    instance,
+                    request=GetRequest(
+                        ref=claim_id_1[:16],
+                        detail="evidence",
+                        at=evicted.git_oid,
+                        full_coordinate=True,
+                        full_ids=True,
+                        evaluation_time=fixed_eval_time,
+                    ),
+                    access=access,
+                ),
+            ),
+            (
+                "12_get_claim_evidence_canonical_path",
+                lambda: service_playbill_get(
+                    instance,
+                    request=GetRequest(
+                        ref=claim_path(claim_id_1),
+                        detail="evidence",
+                        at=evicted.git_oid,
+                        full_coordinate=True,
+                        full_ids=True,
+                        evaluation_time=fixed_eval_time,
+                    ),
+                    access=access,
+                ),
+            ),
+            (
+                "13_get_claim_summary",
+                lambda: service_playbill_get(
+                    instance,
+                    request=GetRequest(
+                        ref=claim_id_1,
+                        detail="summary",
+                        at=evicted.git_oid,
+                        full_coordinate=True,
+                        full_ids=True,
+                        evaluation_time=fixed_eval_time,
+                    ),
+                    access=access,
+                ),
+            ),
+            (
+                "14_get_claim_proof",
+                lambda: service_playbill_get(
+                    instance,
+                    request=GetRequest(
+                        ref=claim_id_1,
+                        detail="proof",
+                        at=evicted.git_oid,
+                        full_coordinate=True,
+                        full_ids=True,
+                        evaluation_time=fixed_eval_time,
+                    ),
+                    access=access,
+                ),
+            ),
+            (
+                "15_claim_batch_subject",
+                lambda: service_read_claim_batch(
+                    instance,
+                    request=ClaimReadBatchRequest(
+                        at=evicted.git_oid,
+                        subject_paths=(f"subjects/{KIND}/wi-1.json",),
+                    ),
+                    access=access,
+                ),
+            ),
+            (
+                "16_claim_batch_qualified_and_abbrev",
+                lambda: service_read_claim_batch(
+                    instance,
+                    request=ClaimReadBatchRequest(
+                        at=evicted.git_oid,
+                        claim_ids=(f"Claim:{claim_id_1}", claim_id_2[:16]),
+                    ),
+                    access=access,
+                ),
+            ),
+            (
+                "17_claim_values_subject",
+                lambda: service_read_claim_values(
+                    instance,
+                    request=ClaimValuesRequest(
+                        at=client_at,
+                        subject_paths=(f"subjects/{KIND}/wi-1.json",),
+                    ),
+                ),
+            ),
+            (
+                "18_exact_query_subject_id",
+                lambda: service_playbill_query(
+                    instance,
+                    request=QueryRequest(
+                        kind=KIND,
+                        where=(QueryFilterEq(field="subject_id", eq="wi-1"),),
+                        select=("title", "status"),
+                        at=evicted.git_oid,
+                        evaluation_time=fixed_eval_time,
+                    ),
+                ),
+            ),
+        ]
+        assert len(lookups) == 18
+
+        # Healthy head & retained-window reads must incur 0 builds and 0 direct-ledger reads.
+        ctrl_before = instance.historical_projections.stats()
+        head_card = service_playbill_get(
+            instance, request=GetRequest(ref=WI1, detail="summary"), access=access
+        )
+        assert isinstance(head_card.card, GetSubjectCard)
+        assert [c.value for c in head_card.card.claims if c.predicate == "title"] == [
+            f"post-t19-migrated-{extra_generations - 1}"
+        ]
+        ret_card = service_playbill_get(
+            instance,
+            request=GetRequest(ref=WI1, detail="summary", at=retained_coord.git_oid),
+            access=access,
+        )
+        assert isinstance(ret_card.card, GetSubjectCard)
+        ctrl_after = instance.historical_projections.stats()
+        assert ctrl_after.builds_started - ctrl_before.builds_started == 0
+        assert ctrl_after.direct_ledger_reads - ctrl_before.direct_ledger_reads == 0
+
+        blob_reads = 0
+        orig_blobs_at = PlaybillInstance.blobs_at
+        orig_blob_at = PlaybillInstance.blob_at
+
+        def _counting_blobs_at(
+            self: PlaybillInstance, git_oid: str, paths: Any
+        ) -> dict[str, bytes]:
+            nonlocal blob_reads
+            res = orig_blobs_at(self, git_oid, paths)
+            if git_oid == evicted.git_oid:
+                blob_reads += len(res)
+            return res
+
+        def _counting_blob_at(self: PlaybillInstance, git_oid: str, path: str) -> bytes | None:
+            nonlocal blob_reads
+            res = orig_blob_at(self, git_oid, path)
+            if git_oid == evicted.git_oid and res is not None:
+                blob_reads += 1
+            return res
+
+        proj_files_before = sorted(p.name for p in proj_dir.iterdir())
+        stats_before = instance.historical_projections.stats()
+
+        direct_outputs: dict[str, Any] = {}
+        blob_counts: dict[str, int] = {}
+        with monkeypatch.context() as patch:
+            patch.setattr(PlaybillInstance, "blobs_at", _counting_blobs_at)
+            patch.setattr(PlaybillInstance, "blob_at", _counting_blob_at)
+            for name, fn in lookups:
+                blob_reads = 0
+                direct_outputs[name] = fn()
+                blob_counts[name] = blob_reads
+
+        stats_after = instance.historical_projections.stats()
+        builds_delta = stats_after.builds_started - stats_before.builds_started
+        direct_delta = stats_after.direct_ledger_reads - stats_before.direct_ledger_reads
+        assert builds_delta == 0, (
+            f"Expected 0 full builds under default routing, got {builds_delta}"
+        )
+        assert stats_after.builds_completed - stats_before.builds_completed == 0
+        assert direct_delta == 18, f"Expected 18 direct-ledger reads, got {direct_delta}"
+        assert stats_after.total_temp_bytes == 0
+        assert stats_after.peak_estimated_memory_bytes <= default_budget.max_build_memory_bytes
+        assert sorted(p.name for p in proj_dir.iterdir()) == proj_files_before
+        assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+        # Sanity-check pre-T19 values, citations, and attestations were served (never HEAD).
+        ev_full = direct_outputs["09_get_claim_evidence_full"]
+        assert isinstance(ev_full.evidence, GetEvidence)
+        assert ev_full.evidence.value == "pre-t19-adv-001"
+        assert len(ev_full.evidence.captures) == 1
+        assert ev_full.evidence.captures[0].passage is not None
+        assert "PreT19LegacyPassageAlpha" in ev_full.evidence.captures[0].passage
+        assert len(ev_full.evidence.attestations) == 1
+        assert direct_outputs["18_exact_query_subject_id"].rows[0]["title"] == "pre-t19-adv-001"
+
+        # Now build a genuine MVCC reference projection on evicted and verify 100% parity
+        # across all 18 lookups (values, coordinates, proofs, citations, attestations).
+        ref_before = instance.historical_projections.stats()
+        with instance.bind_accepted_projection(evicted):
+            ref_mid = instance.historical_projections.stats()
+            assert ref_mid.builds_started - ref_before.builds_started == 1
+            for name, fn in lookups:
+                expected = fn()
+                assert _normalize_payload(direct_outputs[name]) == _normalize_payload(expected), (
+                    f"Parity mismatch on {name}"
+                )
+        instance.clear_ephemeral_projections()
+        assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+
+        summary = {
+            "builds_started": builds_delta,
+            "direct_ledger_reads": direct_delta,
+            "total_temp_bytes": stats_after.total_temp_bytes,
+            "peak_estimated_memory_bytes": stats_after.peak_estimated_memory_bytes,
+            "total_blob_reads": sum(blob_counts.values()),
+        }
+        return blob_counts, summary
+
+    small_counts, small_summary = _run_world("small", subject_count=6, extra_generations=6)
+    large_counts, large_summary = _run_world("large", subject_count=30, extra_generations=24)
+
+    assert small_summary["builds_started"] == 0
+    assert large_summary["builds_started"] == 0
+    assert small_summary["total_temp_bytes"] == 0
+    assert large_summary["total_temp_bytes"] == 0
+    for name in small_counts:
+        assert large_counts[name] == small_counts[name], (
+            f"Lookup {name} blob reads grew across sizes: "
+            f"small={small_counts[name]} large={large_counts[name]}"
+        )
+
+
+def test_default_production_routing_pairs_c14_attachments_sql_and_oversized_refusal(
+    tmp_path: Path,
+) -> None:
+    """Default production routing preserves pairs, C14, W3D attachments, SQL, and 503 refusals."""
+    from cruxible_client.contracts.authoring.models import (
+        SnapshotSelectionObservation,
+        SnapshotSelectionSelector,
+    )
+    from cruxible_client.contracts.compact_query import QueryFilterEq
+    from cruxible_client.contracts.sources import SnapshotSourceSpec
+    from cruxible_client.contracts.sql_read import SqlReadRequest
+    from cruxible_core.service.discovery.sql_read import service_playbill_sql
+    from tests.core_support._pair_world import (
+        COMPONENT,
+        EXPOSURE,
+        VULN,
+        create,
+        pair_world,
+    )
+    from tests.core_support._pair_world import write as pair_write
+
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+    fixed_time = "2026-12-13T00:00:00Z"
+
+    # 1. Evicted Subject detail="pairs" + card under unmodified default routing -> 0 builds.
+    pair_dir = tmp_path / "pairs"
+    pair_dir.mkdir()
+    p_inst = pair_world(pair_dir)
+    p_inst.retention = RetentionSettings(generations=2)
+    assert p_inst._historical_projections is None
+    pair_write(
+        p_inst,
+        create("c1", COMPONENT, "pkg:pypi/requests@2.31.0"),
+        create("v0", VULN, "CVE-2024-0"),
+        create(
+            "e0",
+            EXPOSURE,
+            {"component": {"created": "c1"}, "vulnerability": {"created": "v0"}},
+        ),
+        {
+            "op": "set",
+            "subject": {"created": "e0"},
+            "field": "justification",
+            "value": "vulnerable_code_not_present",
+        },
+        because="Seed exposure pair.",
+    )
+    p_evicted = p_inst.accepted_coordinate()
+    comp_ref = f"{COMPONENT}/pkg-pypi-requests-2.31.0"
+    for idx in range(4):
+        pair_write(p_inst, create(f"vx{idx}", VULN, f"CVE-2025-{idx}"), because=f"Advance {idx}.")
+    p_inst.evict_projection_pieces()
+    assert not p_inst.has_retained_projection(p_evicted)
+
+    p_before = p_inst.historical_projections.stats()
+    d_sum = service_playbill_get(
+        p_inst,
+        request=GetRequest(
+            ref=comp_ref, detail="summary", at=p_evicted.git_oid, evaluation_time=fixed_time
+        ),
+        access=access,
+    )
+    d_pairs = service_playbill_get(
+        p_inst,
+        request=GetRequest(
+            ref=comp_ref, detail="pairs", at=p_evicted.git_oid, evaluation_time=fixed_time
+        ),
+        access=access,
+    )
+    p_after = p_inst.historical_projections.stats()
+    assert p_after.builds_started - p_before.builds_started == 0
+    with p_inst.bind_accepted_projection(p_evicted):
+        m_sum = service_playbill_get(
+            p_inst,
+            request=GetRequest(
+                ref=comp_ref, detail="summary", at=p_evicted.git_oid, evaluation_time=fixed_time
+            ),
+            access=access,
+        )
+        m_pairs = service_playbill_get(
+            p_inst,
+            request=GetRequest(
+                ref=comp_ref, detail="pairs", at=p_evicted.git_oid, evaluation_time=fixed_time
+            ),
+            access=access,
+        )
+    assert isinstance(d_sum.card, GetSubjectCard) and isinstance(m_sum.card, GetSubjectCard)
+    assert d_sum.card.pairs == m_sum.card.pairs
+    assert d_pairs.pairs == m_pairs.pairs
+    p_inst.clear_ephemeral_projections()
+
+    # 2. W3D ClaimEvidenceAttachment + C14 restricted withholding under unmodified default routing.
+    att_dir = tmp_path / "attachments"
+    att_dir.mkdir()
+    a_inst, _owner = seed_write_surface(att_dir)
+    a_inst.retention = RetentionSettings(generations=2)
+    assert a_inst._historical_projections is None
+
+    def _stage_snap(source_id: str, payload: bytes) -> tuple[dict[str, Any], dict[str, Any]]:
+        import hashlib
+
+        digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+        a_inst.body_store().store(payload)
+        src = {
+            "source_id": source_id,
+            "spec": SnapshotSourceSpec(body_digest=digest, byte_length=len(payload)).model_dump(
+                mode="json"
+            ),
+        }
+        obs = SnapshotSelectionObservation(
+            source_id=source_id,
+            source_content_digest=digest,
+            source_byte_length=len(payload),
+            selector=SnapshotSelectionSelector(mode="whole"),
+            selected_bytes_digest=digest,
+        )
+        ev = {
+            "kind": "snapshot",
+            "source_id": source_id,
+            "whole": True,
+            "observation": obs.model_dump(mode="json"),
+        }
+        return src, ev
+
+    src1, ev1 = _stage_snap("snap.att-base", b"base-evidence-bytes\n")
+    src2, ev2 = _stage_snap("snap.att-extra", b"attached-evidence-bytes\n")
+    w_base = service_playbill_write(
+        a_inst,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed base cited Claim.",
+                "sources": [src1],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "status",
+                        "value": "ready",
+                        "evidence": ev1,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w_base.status == "accepted", w_base
+    att_claim_id = w_base.changes[0].claim
+    assert att_claim_id is not None
+
+    w_extra = service_playbill_write(
+        a_inst,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Attach second citation via W3D ClaimEvidenceAttachment.",
+                "sources": [src2],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "status",
+                        "value": "ready",
+                        "evidence": ev2,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w_extra.status == "accepted", w_extra
+    a_evicted = a_inst.accepted_coordinate()
+    for step in range(4):
+        _write(a_inst, _set(WI1, "title", f"later-att-{step}"))
+    a_inst.evict_projection_pieces()
+    assert not a_inst.has_retained_projection(a_evicted)
+
+    a_before = a_inst.historical_projections.stats()
+    d_att_ev = service_playbill_get(
+        a_inst,
+        request=GetRequest(
+            ref=att_claim_id,
+            detail="evidence",
+            at=a_evicted.git_oid,
+            full_ids=True,
+            full_coordinate=True,
+            evaluation_time=fixed_time,
+        ),
+        access=access,
+    )
+    d_att_card = service_playbill_get(
+        a_inst,
+        request=GetRequest(
+            ref=WI1,
+            detail="summary",
+            at=a_evicted.git_oid,
+            full_ids=True,
+            evaluation_time=fixed_time,
+        ),
+        access=access,
+    )
+    a_after = a_inst.historical_projections.stats()
+    assert a_after.builds_started - a_before.builds_started == 0
+    assert isinstance(d_att_ev.evidence, GetEvidence)
+    assert len(d_att_ev.evidence.captures) == 2
+
+    with a_inst.bind_accepted_projection(a_evicted):
+        m_att_ev = service_playbill_get(
+            a_inst,
+            request=GetRequest(
+                ref=att_claim_id,
+                detail="evidence",
+                at=a_evicted.git_oid,
+                full_ids=True,
+                full_coordinate=True,
+                evaluation_time=fixed_time,
+            ),
+            access=access,
+        )
+        m_att_card = service_playbill_get(
+            a_inst,
+            request=GetRequest(
+                ref=WI1,
+                detail="summary",
+                at=a_evicted.git_oid,
+                full_ids=True,
+                evaluation_time=fixed_time,
+            ),
+            access=access,
+        )
+    assert d_att_ev.model_dump(mode="json", exclude={"evaluation_time"}) == m_att_ev.model_dump(
+        mode="json", exclude={"evaluation_time"}
+    )
+    assert d_att_card.model_dump(mode="json", exclude={"evaluation_time"}) == m_att_card.model_dump(
+        mode="json", exclude={"evaluation_time"}
+    )
+    a_inst.clear_ephemeral_projections()
+
+    # 2b. C14 restricted-capture withholding under unmodified production default routing (0 builds).
+    c14_dir = tmp_path / "c14_default"
+    c14_dir.mkdir()
+    c14_inst, _c14_owner = seed_write_surface(c14_dir)
+    c14_inst.retention = RetentionSettings(generations=2)
+    assert c14_inst._historical_projections is None
+    sealed = foreign_source_capture_contract(SOURCE).model_copy(
+        update={"body_access": "restricted"}
+    )
+    accept_tree(
+        c14_inst,
+        {capture_contract_path(sealed.identity.name): render_capture_contract(sealed)},
+        name="sealed-default-routing",
+    )
+    c14_write = service_playbill_write(
+        c14_inst,
+        request=WriteRequest(
+            because="Restricted evidence under default routing",
+            changes=(
+                SetChange(
+                    subject=WI1,
+                    field="status",
+                    value="ready",
+                    evidence=SectionEvidence(
+                        file=SOURCE,
+                        section=("Reason",),
+                        observation=observed(b"# Reason\nTopSecretDefaultRouting\n", ("Reason",)),
+                    ),
+                ),
+            ),
+        ),
+        caller=caller(),
+    )
+    assert c14_write.status == "accepted", c14_write
+    c14_evicted = c14_inst.accepted_coordinate()
+    c14_card = service_playbill_get(
+        c14_inst,
+        request=GetRequest(ref=WI1, at=c14_evicted.git_oid, full_ids=True),
+        access=access,
+    ).card
+    assert isinstance(c14_card, GetSubjectCard)
+    c14_claim_id = next(c.claim for c in c14_card.claims if c.predicate == "status")
+    for step in range(4):
+        _write(c14_inst, _set(WI1, "title", f"c14-later-{step}"))
+    c14_inst.evict_projection_pieces()
+    assert not c14_inst.has_retained_projection(c14_evicted)
+
+    keyholder = BodyAccessContext(
+        principal_id="keyholder", can_read_body=True, can_read_restricted=True
+    )
+    unprivileged = BodyAccessContext(
+        principal_id="reader", can_read_body=True, can_read_restricted=False
+    )
+    c14_before = c14_inst.historical_projections.stats()
+    c14_priv = service_playbill_get(
+        c14_inst,
+        request=GetRequest(ref=c14_claim_id, detail="evidence", at=c14_evicted.git_oid),
+        access=keyholder,
+    )
+    c14_unpriv = service_playbill_get(
+        c14_inst,
+        request=GetRequest(ref=c14_claim_id, detail="evidence", at=c14_evicted.git_oid),
+        access=unprivileged,
+    )
+    c14_batch_req = ClaimReadBatchRequest(
+        at=c14_evicted.git_oid, subject_paths=(f"subjects/{KIND}/wi-1.json",)
+    )
+    c14_batch_priv = service_read_claim_batch(c14_inst, request=c14_batch_req, access=keyholder)
+    c14_batch_unpriv = service_read_claim_batch(
+        c14_inst, request=c14_batch_req, access=unprivileged
+    )
+    c14_after = c14_inst.historical_projections.stats()
+    assert c14_after.builds_started - c14_before.builds_started == 0
+    assert isinstance(c14_priv.evidence, GetEvidence)
+    assert isinstance(c14_unpriv.evidence, GetEvidence)
+    assert any(
+        cap.passage and "TopSecretDefaultRouting" in cap.passage
+        for cap in c14_priv.evidence.captures
+    )
+    assert all(
+        cap.passage is None and cap.byte_length is None for cap in c14_unpriv.evidence.captures
+    )
+    assert c14_batch_priv.withheld is None
+    assert c14_batch_unpriv.withheld is not None
+    assert sealed.identity.qualified in c14_batch_unpriv.withheld.capture_kinds
+
+    # 3. Evicted SQL + intact oversized-query refusal under default production routing policy
+    #    (direct_ledger_exact_lookups=True, prefer_direct_ledger=False, NO budget bypass).
+    ov_dir = tmp_path / "oversized"
+    ov_dir.mkdir()
+    ov_inst, ov_evicted, ov_claim_id = _build_evicted_fixture(
+        ov_dir, subject_count=40, extra_generations=5
+    )
+
+    # First verify SQL at evicted coordinate under completely unmodified default routing.
+    assert ov_inst._historical_projections is None
+    sql_res = service_playbill_sql(
+        ov_inst,
+        request=SqlReadRequest(
+            sql=(
+                "SELECT subject_id, literal_text FROM subjects s "
+                "JOIN claims c ON c.subject_path = s.path "
+                "WHERE s.subject_id = 'wi-1' AND c.predicate = ? AND c.lifecycle = 'live'"
+            ),
+            params=(f"{KIND}.title",),
+            at=ov_evicted.git_oid,
+        ),
+        can_read_restricted=True,
+    )
+    assert sql_res.coordinate.git_oid == ov_evicted.git_oid
+    assert sql_res.rows == ({"subject_id": "wi-1", "literal_text": "evicted-cited-title"},)
+    ov_inst.clear_ephemeral_projections()
+
+    # Now constrain max_build_memory_bytes so full-kind query and SQL exceed budget while exact
+    # point reads remain comfortably within budget under default routing policy.
+    tight_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_build_memory_bytes=6 * 1024 * 1024,
+            cache_max_bytes=0,
+        )
+    )
+    assert tight_mgr.budget.direct_ledger_exact_lookups is True
+    assert tight_mgr.budget.prefer_direct_ledger is False
+    ov_inst.set_historical_projection_coordinator(tight_mgr)
+
+    # Exact lookups succeed with 0 full projection builds even under tight memory budget!
+    ex_ev = service_playbill_get(
+        ov_inst,
+        request=GetRequest(ref=ov_claim_id, detail="evidence", at=ov_evicted.git_oid),
+        access=access,
+    )
+    assert isinstance(ex_ev.evidence, GetEvidence)
+    assert ex_ev.evidence.value == "evicted-cited-title"
+
+    ex_card = service_playbill_get(
+        ov_inst,
+        request=GetRequest(ref=WI1, detail="summary", at=ov_evicted.git_oid),
+        access=access,
+    )
+    assert isinstance(ex_card.card, GetSubjectCard)
+    assert [c.value for c in ex_card.card.claims if c.predicate == "title"] == [
+        "evicted-cited-title"
+    ]
+
+    ex_query = service_playbill_query(
+        ov_inst,
+        request=QueryRequest(
+            kind=KIND,
+            where=(QueryFilterEq(field="subject_id", eq="wi-1"),),
+            select=("title",),
+            at=ov_evicted.git_oid,
+        ),
+    )
+    assert ex_query.rows[0]["title"] == "evicted-cited-title"
+    assert tight_mgr.stats().builds_started == 0
+
+    # Oversized wide query and SQL MUST STILL refuse with 503 (never bypass budget or serve HEAD)!
+    with pytest.raises(ReadRefusalError) as wide_q_exc:
+        service_playbill_query(
+            ov_inst,
+            request=QueryRequest(kind=KIND, select=("title",), at=ov_evicted.git_oid),
+        )
+    assert wide_q_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert wide_q_exc.value.http_status == 503
+
+    with pytest.raises(ReadRefusalError) as wide_sql_exc:
+        service_playbill_sql(
+            ov_inst,
+            request=SqlReadRequest(
+                sql="SELECT subject_id FROM subjects",
+                at=ov_evicted.git_oid,
+            ),
+            can_read_restricted=True,
+        )
+    assert wide_sql_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert wide_sql_exc.value.http_status == 503
+    assert tight_mgr.stats().total_temp_bytes == 0
+    assert list(_projections(ov_inst).glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []

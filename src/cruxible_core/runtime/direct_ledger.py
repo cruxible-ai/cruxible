@@ -875,6 +875,49 @@ def resolve_narrow_claim_ref_direct(
     return None
 
 
+def _direct_ledger_claim_evidence_attachments(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    claim: ClaimArtifact,
+    guard: DirectLedgerBudgetGuard,
+) -> ClaimArtifact:
+    """Merge any active live ClaimEvidenceAttachments for ``claim`` directly from ledger.
+
+    Uses the coordinate-bounded ``artifact_links`` index so Claims without
+    attachments incur zero extra Git blob reads.
+    """
+    from cruxible_client.contracts.claim_evidence_attachments import (
+        ClaimEvidenceAttachment,
+        parse_claim_evidence,
+    )
+    from cruxible_core.service.evidence.attachments import merge_claim_with_attachments
+
+    target_identity = claim.identity.qualified
+    with instance.accepted_history_reader(at=AcceptedCoordinate.from_internal(coordinate)) as hist:
+        candidate_paths = hist.linked_paths(
+            target_keys=(target_identity,),
+            link_kinds=("claim_evidence_claim",),
+        )
+    if not candidate_paths:
+        return claim
+    entries = instance._ledger.list_tree_with_sizes(coordinate.git_oid, paths=candidate_paths)
+    if not entries:
+        return claim
+    total = sum(max(0, int(entry.size or 0)) for entry in entries)
+    guard.charge_tree_bytes(total, detail="claim-evidence indexed lookup")
+    live_attachments: list[ClaimEvidenceAttachment] = []
+    for start in range(0, len(entries), _DIRECT_LEDGER_BLOB_BATCH):
+        chunk = entries[start : start + _DIRECT_LEDGER_BLOB_BATCH]
+        blobs = instance.blobs_at(coordinate.git_oid, tuple(entry.path for entry in chunk))
+        for path in sorted(blobs):
+            parsed = parse_claim_evidence(blobs[path], path=path)
+            if parsed.claim.qualified == target_identity and parsed.lifecycle.state == "live":
+                live_attachments.append(parsed)
+    if not live_attachments:
+        return claim
+    return merge_claim_with_attachments(claim, tuple(live_attachments))
+
+
 def direct_ledger_claim_evidence(
     instance: PlaybillInstance,
     coordinate: AcceptedProjectionCoordinate,
@@ -967,9 +1010,15 @@ def direct_ledger_claim_evidence(
             captures=law.verdict_captures,
         )
 
+    # Merge any active live ClaimEvidenceAttachments for citations/captures/spans while
+    # keeping unmerged ``claim`` for attestation ``claim_artifact_digest`` matching.
+    effective_claim = _direct_ledger_claim_evidence_attachments(instance, coordinate, claim, guard)
+
     # Bound and read cited Capture envelopes and resolve their CaptureContracts.
     bodies = instance.body_store()
-    cited_digests = tuple(dict.fromkeys(c.capture_digest for c in claim_citation_references(claim)))
+    cited_digests = tuple(
+        dict.fromkeys(c.capture_digest for c in claim_citation_references(effective_claim))
+    )
     envelopes_by_digest: dict[str, Any] = {}
     contract_digests: list[str] = []
     for digest in cited_digests:
@@ -994,7 +1043,7 @@ def direct_ledger_claim_evidence(
 
     admission_accounts = _claim_admission_accounts(
         instance,
-        claim=claim,
+        claim=effective_claim,
         tree=small_tree,
         law=law,
         bodies=bodies,
@@ -1033,7 +1082,7 @@ def direct_ledger_claim_evidence(
     spans = sorted(
         {
             (span.content_digest, span.start_byte, span.end_byte)
-            for mapping in claim.backing.source_mappings
+            for mapping in effective_claim.backing.source_mappings
             for span in mapping.spans
         }
     )
@@ -1136,12 +1185,14 @@ def try_narrow_direct_ledger_get(
 
     if request.detail not in {"evidence"}:
         return None
+    budget = instance.historical_projections.budget
+    if not budget.prefer_direct_ledger and not budget.direct_ledger_exact_lookups:
+        return None
     if not needs_historical_rebuild(instance, coordinate):
         return None
 
     started = time.monotonic()
     verified = verify_direct_ledger_coordinate(instance, coordinate)
-    budget = instance.historical_projections.budget
     guard = DirectLedgerBudgetGuard(
         instance,
         verified,
@@ -1224,6 +1275,9 @@ class DirectLedgerReadScope:
     include_citations: bool = True
     include_backlinks: bool = True
     query_only: bool = True
+    #: When True, this scope targets an O(1) exact historical lookup eligible
+    #: for production default direct-ledger routing (zero projection builds).
+    exact_lookup: bool = False
     label: str = "general_direct_ledger_read"
 
 
@@ -1268,6 +1322,7 @@ _BULK_INDEXED_PREFIXES = frozenset(
         _ARTIFACT_KIND_PREFIXES["subject"],
         _ARTIFACT_KIND_PREFIXES["claim"],
         _ARTIFACT_KIND_PREFIXES["attestation"],
+        _ARTIFACT_KIND_PREFIXES["claim-evidence"],
         _ARTIFACT_KIND_PREFIXES["note"],
         _ARTIFACT_KIND_PREFIXES["document"],
     }
@@ -1330,25 +1385,55 @@ def scope_for_query(request: Any) -> DirectLedgerReadScope:
             label=f"query_listed_{kind}",
         )
     # Compact Subject-kind query: needs vocabulary + subjects + claims + attestations
-    # (NEVER changesets/ or cards/). When follow/named-query/dotted traversal is present,
+    # + claim-evidence (NEVER changesets/ or cards/). When follow/named-query is present,
     # keep all kinds' claims so cross-kind joins preserve exact parity.
     follows = getattr(request, "follow", ()) or ()
-    where = getattr(request, "where", None) or {}
-    select = getattr(request, "select", None) or ()
-    order_by = getattr(request, "order_by", None) or ()
-    has_dotted = (
-        any("." in str(k) for k in where)
-        or any("." in str(f) for f in select)
-        or any("." in str(f) for f in order_by)
-    )
-    needs_cross_kind = bool(follows or getattr(request, "query", None) or has_dotted)
+    where = getattr(request, "where", ()) or ()
+    contains = getattr(request, "contains", None)
+    needs_cross_kind = bool(follows or getattr(request, "query", None))
     prefixes = (
         *_BASE_VOCABULARY_PREFIXES,
         _ARTIFACT_KIND_PREFIXES["subject"],
         _ARTIFACT_KIND_PREFIXES["claim"],
         _ARTIFACT_KIND_PREFIXES["attestation"],
+        _ARTIFACT_KIND_PREFIXES["claim-evidence"],
         _ARTIFACT_KIND_PREFIXES["query-definition"],
     )
+    if not needs_cross_kind and contains is None and where:
+        exact_subject_ids: list[str] = []
+        has_other_slash_ref = False
+        for item in where:
+            field_name = getattr(item, "field", None)
+            operator = getattr(item, "operator", None)
+            value = getattr(item, "value", None)
+            if field_name == "subject_id" and operator == "eq" and isinstance(value, str) and value:
+                exact_subject_ids.append(value)
+            elif (
+                field_name == "subject_id"
+                and operator == "in"
+                and isinstance(value, (tuple, list))
+                and value
+                and all(isinstance(v, str) and v for v in value)
+            ):
+                exact_subject_ids.extend(value)
+            elif operator in {"eq", "ne", "in"}:
+                vals = value if isinstance(value, (tuple, list)) else (value,)
+                if any(isinstance(v, str) and "/" in v for v in vals):
+                    has_other_slash_ref = True
+        if exact_subject_ids and not has_other_slash_ref:
+            return DirectLedgerReadScope(
+                tree_prefixes=prefixes,
+                target_subject_paths=frozenset(
+                    f"subjects/{kind}/{sid}.json" for sid in dict.fromkeys(exact_subject_ids)
+                ),
+                target_subject_kinds=frozenset({str(kind)}),
+                allow_alias_fallback=True,
+                include_backlinks=False,
+                exact_lookup=True,
+                label=f"query_exact_subject_{kind}",
+            )
+        if has_other_slash_ref:
+            needs_cross_kind = True
     return DirectLedgerReadScope(
         tree_prefixes=prefixes,
         target_subject_kinds=frozenset() if needs_cross_kind else frozenset({str(kind)}),
@@ -1362,7 +1447,7 @@ def scope_for_get(request: Any) -> DirectLedgerReadScope:
 
     ref = str(getattr(request, "ref", "")).strip()
     detail = str(getattr(request, "detail", "summary"))
-    full_claim_graph = detail in {"dependents", "why"}
+    full_claim_graph = detail == "dependents"
     # Exact Claim artifact path: require canonical shard equality; wrong-shard paths
     # can never exist as accepted Claims so avoid scanning bulk subtrees.
     if ref.startswith("claims/") and ref.endswith(".json"):
@@ -1372,6 +1457,7 @@ def scope_for_get(request: Any) -> DirectLedgerReadScope:
                 tree_prefixes=_BASE_VOCABULARY_PREFIXES,
                 include_citations=False,
                 include_backlinks=False,
+                exact_lookup=True,
                 label=f"get_claim_invalid_path_{detail}",
             )
         cid = match.group(1)
@@ -1380,12 +1466,14 @@ def scope_for_get(request: Any) -> DirectLedgerReadScope:
             _ARTIFACT_KIND_PREFIXES["subject"],
             _ARTIFACT_KIND_PREFIXES["claim"],
             _ARTIFACT_KIND_PREFIXES["attestation"],
+            _ARTIFACT_KIND_PREFIXES["claim-evidence"],
             _ARTIFACT_KIND_PREFIXES["procedure"],
         )
         return DirectLedgerReadScope(
             tree_prefixes=prefixes,
             target_claim_ids=frozenset() if full_claim_graph else frozenset({cid}),
             include_backlinks=False,
+            exact_lookup=not full_claim_graph,
             label=f"get_claim_{detail}",
         )
     # Exact Subject ref: canonical artifact path (`subjects/<kind>/<id>.json`),
@@ -1409,10 +1497,14 @@ def scope_for_get(request: Any) -> DirectLedgerReadScope:
             _ARTIFACT_KIND_PREFIXES["subject"],
             _ARTIFACT_KIND_PREFIXES["claim"],
             _ARTIFACT_KIND_PREFIXES["attestation"],
+            _ARTIFACT_KIND_PREFIXES["claim-evidence"],
             _ARTIFACT_KIND_PREFIXES["note"],
             _ARTIFACT_KIND_PREFIXES["document"],
             _ARTIFACT_KIND_PREFIXES["procedure"],
         )
+        # Backlinks/notes check global `changed_since_cited` across all backlinks
+        # for a `(source_id, section)`, so keep them on wide/fallback routing.
+        is_exact_subject = not full_claim_graph and detail not in {"backlinks", "notes"}
         return DirectLedgerReadScope(
             tree_prefixes=prefixes,
             target_subject_paths=(
@@ -1421,6 +1513,7 @@ def scope_for_get(request: Any) -> DirectLedgerReadScope:
             target_subject_kinds=frozenset() if full_claim_graph else frozenset({kind}),
             allow_alias_fallback=allow_alias and not full_claim_graph,
             include_backlinks=detail in {"summary", "backlinks", "notes"},
+            exact_lookup=is_exact_subject,
             label=f"get_subject_{detail}",
         )
     if base_ref.startswith(("CLM-", "Claim:CLM-")):
@@ -1430,19 +1523,14 @@ def scope_for_get(request: Any) -> DirectLedgerReadScope:
             _ARTIFACT_KIND_PREFIXES["subject"],
             _ARTIFACT_KIND_PREFIXES["claim"],
             _ARTIFACT_KIND_PREFIXES["attestation"],
+            _ARTIFACT_KIND_PREFIXES["claim-evidence"],
             _ARTIFACT_KIND_PREFIXES["procedure"],
         )
         return DirectLedgerReadScope(
             tree_prefixes=prefixes,
-            target_claim_ids=(
-                frozenset({cid})
-                if (
-                    not full_claim_graph
-                    and (_CLAIM_FULL_RE.fullmatch(cid) or _CLAIM_PREFIX_RE.fullmatch(cid))
-                )
-                else frozenset()
-            ),
+            target_claim_ids=frozenset() if full_claim_graph else frozenset({cid}),
             include_backlinks=False,
+            exact_lookup=not full_claim_graph,
             label=f"get_claim_{detail}",
         )
     return DirectLedgerReadScope(
@@ -1463,6 +1551,7 @@ def scope_for_claim_reads(
         _ARTIFACT_KIND_PREFIXES["subject"],
         _ARTIFACT_KIND_PREFIXES["claim"],
         _ARTIFACT_KIND_PREFIXES["attestation"],
+        _ARTIFACT_KIND_PREFIXES["claim-evidence"],
     ]
     return DirectLedgerReadScope(
         tree_prefixes=tuple(dict.fromkeys(prefixes)),
@@ -1470,6 +1559,7 @@ def scope_for_claim_reads(
         target_claim_ids=frozenset(claim_ids),
         allow_alias_fallback=False,
         include_backlinks=False,
+        exact_lookup=bool(subject_paths or claim_ids),
         label="claim_reads_direct_ledger",
     )
 
@@ -1643,7 +1733,7 @@ def _build_scoped_in_memory_handle(
                 )
                 for entry in subj_entries:
                     initial_entries[entry.path] = entry
-                if not subj_entries and scope.allow_alias_fallback:
+                if len(subj_entries) < len(exact_subject_paths) and scope.allow_alias_fallback:
                     exact_subject_paths = frozenset()
 
             if exact_subject_paths:
@@ -1798,8 +1888,13 @@ def _build_scoped_in_memory_handle(
                     continue
                 parsed_c = parse_claim(raw, path=path)
                 referenced_subjects.add(parsed_c.statement.subject.artifact_path)
-                if isinstance(parsed_c.statement.object, SubjectClaimObject):
-                    referenced_subjects.add(parsed_c.statement.object.address.artifact_path)
+                obj = parsed_c.statement.object
+                if isinstance(obj, SubjectClaimObject):
+                    referenced_subjects.add(obj.address.artifact_path)
+                else:
+                    obj_of = getattr(obj, "of", None)
+                    if isinstance(obj_of, SubjectClaimObject):
+                        referenced_subjects.add(obj_of.address.artifact_path)
             if referenced_subjects:
                 _fetch_extra_paths(referenced_subjects, detail=f"{scope.label} referenced subjects")
             if kind_scoped_mode:
@@ -1825,8 +1920,11 @@ def _build_scoped_in_memory_handle(
                             extra_links, detail=f"{scope.label} linked notes and documents"
                         )
 
-            # Follow-up 4: Fetch ONLY Attestations targeting the loaded Claims.
-            if "attestations" in scope.tree_prefixes:
+            # Follow-up 4: Fetch ONLY Attestations and ClaimEvidenceAttachments targeting
+            # the loaded Claims.
+            want_attestations = "attestations" in scope.tree_prefixes
+            want_attachments = "claim-evidence" in scope.tree_prefixes
+            if want_attestations or want_attachments:
                 retained_claim_identities = sorted(
                     {
                         "Claim:" + path.rsplit("/", 1)[-1].removesuffix(".json")
@@ -1835,11 +1933,19 @@ def _build_scoped_in_memory_handle(
                     }
                 )
                 if retained_claim_identities:
-                    att_paths = history.linked_paths(
+                    link_kinds: list[str] = []
+                    if want_attestations:
+                        link_kinds.append("attestation_claim")
+                    if want_attachments:
+                        link_kinds.append("claim_evidence_claim")
+                    linked_paths = history.linked_paths(
                         target_keys=retained_claim_identities,
-                        link_kinds=("attestation_claim",),
+                        link_kinds=tuple(link_kinds),
                     )
-                    _fetch_extra_paths(att_paths, detail=f"{scope.label} claim attestations")
+                    _fetch_extra_paths(
+                        linked_paths,
+                        detail=f"{scope.label} claim attestations and evidence attachments",
+                    )
 
         # 5. Populate a throwaway in-memory SQLite connection (ZERO files on disk!).
         conn = sqlite3.connect(":memory:")
@@ -1990,6 +2096,18 @@ def direct_ledger_projection_context(
         history_generations=history_generations,
         reason=scope.label,
     )
+    has_narrow_targets = bool(
+        scope.target_subject_paths or scope.target_claim_ids or scope.target_subject_kinds
+    )
+    partial_subjects = has_narrow_targets or ("subjects" not in scope.tree_prefixes)
+    vocab_memo = getattr(instance, "query_vocabulary_memo", None)
+    vocab_key = (
+        coordinate.git_oid,
+        coordinate.semantic_root,
+        coordinate.generation_root,
+        coordinate.compiler.rule_digest,
+    )
+    had_vocab_before = vocab_memo is not None and vocab_memo.get(vocab_key) is not None
     with instance.historical_projections.acquire_direct_ledger_slot(
         directory=directory,
         coordinate=coordinate,
@@ -2012,6 +2130,8 @@ def direct_ledger_projection_context(
             yield notice
         finally:
             _ACTIVE_DIRECT_LEDGER_HANDLES.reset(token)
+            if partial_subjects and not had_vocab_before and vocab_memo is not None:
+                vocab_memo.pop(vocab_key)
             handle._release = None
             handle.close()
             wall_ms = (time.monotonic() - started) * 1000.0
@@ -2036,6 +2156,32 @@ def direct_ledger_projection_context(
 _T = TypeVar("_T")
 
 
+def _is_eligible_exact_lookup(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    scope: DirectLedgerReadScope,
+) -> bool:
+    """Whether ``scope`` qualifies for default direct-ledger exact routing."""
+
+    if not scope.exact_lookup:
+        return False
+    if scope.allow_alias_fallback and scope.target_subject_paths:
+        # Shorthand `<kind>/<id>` (or exact `query` on `subject_id`): confirm
+        # either an exact Subject path exists or its SubjectKind is declared at
+        # this coordinate so non-Subject slash refs never misroute.
+        probe_paths = tuple(
+            dict.fromkeys(
+                (
+                    *sorted(scope.target_subject_paths),
+                    *(f"subject-kinds/{kind}.json" for kind in sorted(scope.target_subject_kinds)),
+                )
+            )
+        )
+        if not instance._ledger.list_tree_with_sizes(coordinate.git_oid, paths=probe_paths):
+            return False
+    return True
+
+
 def run_with_direct_ledger_fallback(
     instance: PlaybillInstance,
     coordinate: AcceptedProjectionCoordinate,
@@ -2043,16 +2189,20 @@ def run_with_direct_ledger_fallback(
     scope_factory: Callable[[], DirectLedgerReadScope],
     operation: Callable[[], _T],
 ) -> tuple[_T, tuple[str, ...]]:
-    """Run ``operation`` with automatic bounded fallback to direct-ledger reads.
+    """Run ``operation`` with default exact direct-ledger routing and bounded fallback.
 
     - Head, retained MVCC, and already-cached ephemeral coordinates run
       ``operation`` directly with zero fallback overhead.
     - When ``budget.prefer_direct_ledger`` is True on an evicted coordinate,
       skips projection assembly completely and runs on the direct-ledger path.
-    - When an ephemeral projection build refuses with memory or temp budget
-      exceeded, emits a notice before slow work and automatically re-runs
-      ``operation`` on the bounded direct-ledger path at the exact requested
-      coordinate.
+    - When ``budget.direct_ledger_exact_lookups`` is True (production default)
+      and the read's scope is an eligible exact historical lookup, routes
+      directly to the bounded direct-ledger path with zero projection builds.
+    - Wide/general historical queries run on the bounded ephemeral projection
+      coordinator (single reconstruction, concurrent sharing, short-lived cache);
+      when a build refuses with memory or temp budget exceeded, emits a notice
+      before slow work and automatically re-runs ``operation`` on the bounded
+      direct-ledger path at the exact requested coordinate.
     - Integrity, coordinate, access, busy, and timeout refusals are never
       swallowed.
     """
@@ -2061,13 +2211,25 @@ def run_with_direct_ledger_fallback(
         if not needs_historical_rebuild(instance, coordinate):
             return operation(), tuple(notices)
         budget = instance.historical_projections.budget
+        scope = scope_factory()
         if budget.prefer_direct_ledger:
             with direct_ledger_projection_context(
                 instance,
                 coordinate,
-                scope=scope_factory(),
+                scope=scope,
                 fallback_reason="direct_ledger_preferred",
                 emit_notice=True,
+            ):
+                return operation(), tuple(notices)
+        if budget.direct_ledger_exact_lookups and _is_eligible_exact_lookup(
+            instance, coordinate, scope
+        ):
+            with direct_ledger_projection_context(
+                instance,
+                coordinate,
+                scope=scope,
+                fallback_reason="direct_ledger_exact",
+                emit_notice=False,
             ):
                 return operation(), tuple(notices)
         try:
@@ -2079,7 +2241,7 @@ def run_with_direct_ledger_fallback(
             with direct_ledger_projection_context(
                 instance,
                 coordinate,
-                scope=scope_factory(),
+                scope=scope,
                 fallback_reason=exc.error_code,
                 emit_notice=True,
             ):

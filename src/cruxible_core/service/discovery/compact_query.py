@@ -2706,6 +2706,35 @@ def _bare_kind_names_query(instance: PlaybillInstance, request: QueryRequest) ->
     if needs_historical_rebuild(instance, coordinate):
         if instance.blob_at(coordinate.git_oid, query_definition_path(kind)) is None:
             return False
+        if instance._ledger.list_tree_with_sizes(
+            coordinate.git_oid, paths=(f"subject-kinds/{kind}.json", f"subjects/{kind}")
+        ):
+            return False
+        from cruxible_core.runtime.direct_ledger import (
+            _BASE_VOCABULARY_PREFIXES,
+            DirectLedgerReadScope,
+            run_with_direct_ledger_fallback,
+        )
+
+        def _check_query_def() -> bool:
+            with instance.bind_accepted_projection(coordinate) as projection:
+                if projection.typed.envelope(f"QueryDefinition:{kind}") is None:
+                    return False
+            return kind not in load_query_vocabulary(instance, coordinate).kinds
+
+        matched, _notices = run_with_direct_ledger_fallback(
+            instance,
+            coordinate,
+            scope_factory=lambda: DirectLedgerReadScope(
+                tree_prefixes=(*_BASE_VOCABULARY_PREFIXES, "query-definitions"),
+                include_citations=False,
+                include_backlinks=False,
+                exact_lookup=True,
+                label="bare_kind_query_def_check",
+            ),
+            operation=_check_query_def,
+        )
+        return matched
     with instance.bind_accepted_projection(coordinate) as projection:
         if projection.typed.envelope(f"QueryDefinition:{kind}") is None:
             return False

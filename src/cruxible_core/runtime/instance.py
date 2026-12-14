@@ -2905,6 +2905,7 @@ class PlaybillInstance:
 
         def links(sequence: int) -> tuple[tuple[str, str, str], ...]:
             from cruxible_client.contracts.accepted_attestations import parse_accepted_attestation
+            from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
             from cruxible_client.contracts.claims import SubjectClaimObject, parse_claim
             from cruxible_client.contracts.documents import parse_document
             from cruxible_client.contracts.notes import parse_note
@@ -2914,7 +2915,7 @@ class PlaybillInstance:
                 generation = recovered.history[sequence]
                 entries = self._ledger.list_tree_with_sizes(
                     generation.oid,
-                    paths=("claims", "attestations", "notes", "documents"),
+                    paths=("claims", "attestations", "claim-evidence", "notes", "documents"),
                 )
                 if not entries:
                     return ()
@@ -2931,10 +2932,13 @@ class PlaybillInstance:
                         subj_kind = subj_path[len("subjects/") :].split("/", 1)[0]
                         if subj_kind:
                             rows.append((subj_kind, path, "claim_subject_kind"))
-                    if isinstance(claim.statement.object, SubjectClaimObject):
-                        rows.append(
-                            (claim.statement.object.address.artifact_path, path, "claim_object")
-                        )
+                    obj = claim.statement.object
+                    if isinstance(obj, SubjectClaimObject):
+                        rows.append((obj.address.artifact_path, path, "claim_object"))
+                    else:
+                        obj_of = getattr(obj, "of", None)
+                        if isinstance(obj_of, SubjectClaimObject):
+                            rows.append((obj_of.address.artifact_path, path, "claim_object"))
                     for pin in claim.pins:
                         if pin.target.kind == "Claim":
                             rows.append((pin.target.qualified, path, "claim_pin"))
@@ -2944,6 +2948,9 @@ class PlaybillInstance:
                 elif path.startswith("attestations/"):
                     att = parse_accepted_attestation(raw, path=path)
                     rows.append((att.statement.claim_identity.qualified, path, "attestation_claim"))
+                elif path.startswith("claim-evidence/"):
+                    ce = parse_claim_evidence(raw, path=path)
+                    rows.append((ce.claim.qualified, path, "claim_evidence_claim"))
                 elif path.startswith("notes/"):
                     note = parse_note(raw, path=path)
                     for target in note.about:

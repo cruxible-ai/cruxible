@@ -345,7 +345,6 @@ def test_concurrent_readers_same_coordinate_share_single_inflight_build(
         budget=HistoricalProjectionBudget(cache_max_bytes=cache_bytes)
     )
     instance.set_historical_projection_coordinator(coord_mgr)
-    access = BodyAccessContext(principal_id="reader", can_read_body=True)
 
     entered = threading.Event()
     release = threading.Event()
@@ -359,13 +358,16 @@ def test_concurrent_readers_same_coordinate_share_single_inflight_build(
     monkeypatch.setattr(ProjectionAssembler, "assemble", _gated_assemble)
 
     def _reader(idx: int) -> list[Any]:
-        card = service_playbill_get(
+        page = service_playbill_query(
             instance,
-            request=GetRequest(ref=f"{KIND}/wi-{idx + 1}", at=evicted_1.git_oid),
-            access=access,
+            request=QueryRequest(
+                kind=KIND,
+                select=("title",),
+                order_by=("title",),
+                at=evicted_1.git_oid,
+            ),
         )
-        assert isinstance(card.card, GetSubjectCard)
-        return [c.value for c in card.card.claims if c.predicate == "title"]
+        return [row["title"] for row in page.rows if row["subject"] == f"{KIND}/wi-{idx + 1}"]
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         f0 = pool.submit(_reader, 0)
@@ -433,10 +435,9 @@ def test_distinct_build_cap_bounded_waiting_and_concurrent_cheap_head_reads(
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         f1 = pool.submit(
-            service_playbill_get,
+            service_playbill_query,
             instance,
-            request=GetRequest(ref=WI1, at=evicted_1.git_oid),
-            access=access,
+            request=QueryRequest(kind=KIND, select=("title",), at=evicted_1.git_oid),
         )
         assert entered.wait(timeout=10.0)
 
@@ -460,20 +461,18 @@ def test_distinct_build_cap_bounded_waiting_and_concurrent_cheap_head_reads(
             patch.setattr(coord_mgr, "_sweep_expired_locked", expire_one)
             patch.setattr(coord_mgr._slot_cond, "wait", interrupt)
             with pytest.raises(KeyboardInterrupt):
-                service_playbill_get(
+                service_playbill_query(
                     instance,
-                    request=GetRequest(ref=WI1, at=evicted_2.git_oid),
-                    access=access,
+                    request=QueryRequest(kind=KIND, select=("title",), at=evicted_2.git_oid),
                 )
         assert not expired.exists()
         assert coord_mgr._deleting_bytes == coord_mgr._active_waiters == 0
 
         # 2nd distinct coordinate queues in the single waiter slot.
         f2 = pool.submit(
-            service_playbill_get,
+            service_playbill_query,
             instance,
-            request=GetRequest(ref=WI1, at=evicted_2.git_oid),
-            access=access,
+            request=QueryRequest(kind=KIND, select=("title",), at=evicted_2.git_oid),
         )
         deadline = time.monotonic() + 5.0
         while coord_mgr.stats().active_waiters < 1 and time.monotonic() < deadline:
@@ -483,10 +482,9 @@ def test_distinct_build_cap_bounded_waiting_and_concurrent_cheap_head_reads(
 
         # 3rd distinct coordinate exceeds max_waiters=1 -> immediate typed refusal!
         with pytest.raises(ReadRefusalError) as busy_exc:
-            service_playbill_get(
+            service_playbill_query(
                 instance,
-                request=GetRequest(ref=WI1, at=evicted_3.git_oid),
-                access=access,
+                request=QueryRequest(kind=KIND, select=("title",), at=evicted_3.git_oid),
             )
         assert busy_exc.value.error_code == "cruxible.read.historical_build_busy"
         assert busy_exc.value.http_status == 503
@@ -508,10 +506,8 @@ def test_distinct_build_cap_bounded_waiting_and_concurrent_cheap_head_reads(
         r1 = f1.result(timeout=15.0)
         r2 = f2.result(timeout=15.0)
 
-    assert isinstance(r1.card, GetSubjectCard)
-    assert isinstance(r2.card, GetSubjectCard)
-    assert [c.value for c in r1.card.claims if c.predicate == "title"] == ["initial-title-0"]
-    assert [c.value for c in r2.card.claims if c.predicate == "title"] == ["revised-at-evicted-2"]
+    assert [row["title"] for row in r1.rows if row["subject"] == WI1] == ["initial-title-0"]
+    assert [row["title"] for row in r2.rows if row["subject"] == WI1] == ["revised-at-evicted-2"]
     stats = coord_mgr.stats()
     assert stats.peak_active_builds == 1
     assert stats.builds_refused_busy == 1
@@ -534,7 +530,6 @@ def test_wait_timeout_refusal_and_clean_release(
         )
     )
     instance.set_historical_projection_coordinator(coord_mgr)
-    access = BodyAccessContext(principal_id="reader", can_read_body=True)
 
     entered = threading.Event()
     release = threading.Event()
@@ -549,24 +544,22 @@ def test_wait_timeout_refusal_and_clean_release(
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(
-            service_playbill_get,
+            service_playbill_query,
             instance,
-            request=GetRequest(ref=WI1, at=evicted_1.git_oid),
-            access=access,
+            request=QueryRequest(kind=KIND, select=("title",), at=evicted_1.git_oid),
         )
         assert entered.wait(timeout=10.0)
         with pytest.raises(ReadRefusalError) as timeout_exc:
-            service_playbill_get(
+            service_playbill_query(
                 instance,
-                request=GetRequest(ref=WI1, at=evicted_1.git_oid),
-                access=access,
+                request=QueryRequest(kind=KIND, select=("title",), at=evicted_1.git_oid),
             )
         assert timeout_exc.value.error_code == "cruxible.read.historical_build_wait_timeout"
         assert timeout_exc.value.http_status == 503
         assert timeout_exc.value.context.get("retryable") is True
         release.set()
         r1 = f1.result(timeout=15.0)
-    assert isinstance(r1.card, GetSubjectCard)
+    assert [row["title"] for row in r1.rows if row["subject"] == WI1] == ["initial-title-0"]
     stats = coord_mgr.stats()
     assert stats.builds_refused_timeout == 1
     assert stats.active_waiters == 0
@@ -605,22 +598,29 @@ def test_single_oversized_build_refused_for_disk_and_memory_with_full_cleanup(
     assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
     assert len(proj_sqlite._TRUSTED_STAMPS) == stamps_before
 
-    # 2. Single build exceeds max_build_memory_bytes (refused pre-read from tree inventory).
+    # 2. Single build exceeds max_build_memory_bytes (refused pre-read from tree inventory
+    #    on wide queries, and also refused on exact direct-ledger reads with zero bypass).
     tiny_mem_mgr = HistoricalProjectionCoordinator(
         budget=HistoricalProjectionBudget(max_build_memory_bytes=1024)
     )
     instance.set_historical_projection_coordinator(tiny_mem_mgr)
     with pytest.raises(ReadRefusalError) as mem_exc:
-        service_playbill_get(
-            instance, request=GetRequest(ref=WI1, at=evicted_1.git_oid), access=access
-        )
+        service_playbill_query(instance, request=QueryRequest(kind=KIND, at=evicted_1.git_oid))
     assert mem_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
     assert mem_exc.value.http_status == 503
     assert mem_exc.value.context.get("retryable") is False
     assert tiny_mem_mgr.stats().builds_refused_memory_budget == 1
+    assert tiny_mem_mgr.stats().direct_ledger_refusals == 1
     assert tiny_mem_mgr.stats().total_temp_bytes == 0
     assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
     assert len(proj_sqlite._TRUSTED_STAMPS) == stamps_before
+    with pytest.raises(ReadRefusalError) as exact_mem_exc:
+        service_playbill_get(
+            instance, request=GetRequest(ref=WI1, at=evicted_1.git_oid), access=access
+        )
+    assert exact_mem_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
+    assert exact_mem_exc.value.http_status == 503
+    assert tiny_mem_mgr.stats().direct_ledger_refusals == 2
 
 
 def test_ttl_lru_oversize_for_cache_abandoned_reader_and_orphan_sweep(
@@ -735,7 +735,9 @@ def test_trust_tamper_refusal_instance_isolation_and_c14_access_boundary(
     instance_b, evicted_b, _evicted_b2, _ret_b = _build_evicted_world(
         tmp_path / "b", subject_count=3, post_generations=21
     )
-    shared_mgr = HistoricalProjectionCoordinator()
+    shared_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(direct_ledger_exact_lookups=False)
+    )
     instance_a.set_historical_projection_coordinator(shared_mgr)
     instance_b.set_historical_projection_coordinator(shared_mgr)
 
@@ -926,7 +928,9 @@ def test_shared_evicted_snapshot_enforces_c14_restricted_capture_withholding(
     instance.evict_projection_pieces()
     assert evicted.git_oid not in _manifest_oids(instance)
 
-    mgr = HistoricalProjectionCoordinator()
+    mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(direct_ledger_exact_lookups=False)
+    )
     instance.set_historical_projection_coordinator(mgr)
     keyholder = BodyAccessContext(
         principal_id="keyholder", can_read_body=True, can_read_restricted=True
@@ -1077,7 +1081,6 @@ def test_concurrent_distinct_builds_cannot_double_spend_temp_byte_budget(
         )
     )
     instance.set_historical_projection_coordinator(mgr)
-    access = BodyAccessContext(principal_id="reader", can_read_body=True)
 
     entered = threading.Event()
     release = threading.Event()
@@ -1093,10 +1096,9 @@ def test_concurrent_distinct_builds_cannot_double_spend_temp_byte_budget(
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(
-            service_playbill_get,
+            service_playbill_query,
             instance,
-            request=GetRequest(ref=WI1, at=evicted_1.git_oid),
-            access=access,
+            request=QueryRequest(kind=KIND, select=("title",), at=evicted_1.git_oid),
         )
         assert entered.wait(timeout=10.0)
         assert mgr.stats().reserved_staging_bytes == cap
@@ -1109,7 +1111,7 @@ def test_concurrent_distinct_builds_cannot_double_spend_temp_byte_budget(
         assert exc.value.context.get("retryable") is True
         release.set()
         res1 = f1.result(timeout=15.0)
-    assert isinstance(res1.card, GetSubjectCard)
+    assert [row["title"] for row in res1.rows if row["subject"] == WI1] == ["initial-title-0"]
     assert mgr.stats().peak_temp_bytes <= cap
     assert mgr.stats().total_temp_bytes == 0
     assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
@@ -1273,7 +1275,6 @@ def test_shutdown_close_forbids_cache_repopulation_and_timer_reaps_idle_entries(
         tmp_path, subject_count=3, post_generations=21
     )
     proj_dir = _projections(instance)
-    access = BodyAccessContext(principal_id="reader", can_read_body=True)
 
     # 1. Two gated in-flight builds finishing after close() leave 0 cached snapshots.
     mgr = HistoricalProjectionCoordinator(
@@ -1292,16 +1293,14 @@ def test_shutdown_close_forbids_cache_repopulation_and_timer_reaps_idle_entries(
     monkeypatch.setattr(ProjectionAssembler, "assemble", _gated)
     with ThreadPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(
-            service_playbill_get,
+            service_playbill_query,
             instance,
-            request=GetRequest(ref=WI1, at=evicted_1.git_oid),
-            access=access,
+            request=QueryRequest(kind=KIND, select=("title",), at=evicted_1.git_oid),
         )
         f2 = pool.submit(
-            service_playbill_get,
+            service_playbill_query,
             instance,
-            request=GetRequest(ref=WI1, at=evicted_2.git_oid),
-            access=access,
+            request=QueryRequest(kind=KIND, select=("title",), at=evicted_2.git_oid),
         )
         both_entered.wait(timeout=10.0)
         mgr.close()
