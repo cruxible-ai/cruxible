@@ -213,6 +213,7 @@ from cruxible_client.transport.http import CruxibleClient, configured_principal_
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.files import WorkspaceCatalog
     from cruxible_client.authoring.links import GuidanceLinkOutcome
+    from cruxible_client.authoring.pipeline_staging import EmitSpec
     from cruxible_client.authoring.source_file import Sources
     from cruxible_client.authoring.vocabulary_file import Vocabulary
     from cruxible_client.contracts.procedures.authored import ProcedureLimits
@@ -2444,9 +2445,11 @@ class Cruxible:
         *,
         inputs: PipelineInput | Sequence[PipelineInput] | Mapping[str, PipelineInput],
         outputs: PipelineTarget
-        | Sequence[PipelineTarget]
-        | Mapping[str, PipelineTarget]
+        | EmitSpec
+        | Sequence[PipelineTarget | EmitSpec]
+        | Mapping[str, PipelineTarget | EmitSpec]
         | None = None,
+        output: PipelineTarget | EmitSpec | None = None,
         fn: Callable[..., Any] | None = None,
         refusals: Sequence[str | PipelineRefusalSpec] | Mapping[str, str | Mapping[str, Any]] = (),
         description: str | None = None,
@@ -2465,8 +2468,8 @@ class Cruxible:
         ``inputs=``, infer ``outputs=`` from its return annotation when omitted,
         and bind it for ``pipe.test(**inputs)``.
 
-        Next: ``pipe.test(**inputs)``, ``with cx.tx(because=...) as tx: tx.stage(pipe)``,
-        ``pipe.publish_provider(file)``, then ``tx.stage(pipe, provider=..., ...)``.
+        Next: ``pipe.test(**inputs)``, ``pipe.plan(cx, line_name=..., expires=...)``,
+        or ``with cx.tx(because=...) as tx: tx.stage(pipe, line_name=..., expires=...)``.
         """
 
         return Pipeline(
@@ -2474,6 +2477,7 @@ class Cruxible:
             name=name,
             inputs=inputs,
             outputs=outputs,
+            output=output,
             fn=fn,
             refusals=refusals,
             description=description,

@@ -18,7 +18,7 @@ import re
 import sys
 import types
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
@@ -41,6 +41,18 @@ from typing import (
 
 from pydantic import TypeAdapter, ValidationError
 
+from cruxible_client.authoring.pipeline_staging import (
+    EmitSpec,
+    LineGrantPreview,
+    ResolvedPipelineCode,
+    build_line_grant_preview,
+    build_provider_code_input,
+    current_tx_pending_definitions,
+    normalize_expires_shorthand,
+    resolve_pipeline_code,
+    snapshot_callable_source,
+    validate_model_vs_effective_schema_drift,
+)
 from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
 from cruxible_client.authoring.procedures import item
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle
@@ -276,6 +288,8 @@ class FilePipelineInput:
     optional: bool = False
     glob: str | None = None
     max_files: int = 100
+    _name_inferred: bool = field(default=False, repr=False, compare=False)
+    _cc_inferred: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _check_field_identifier(self.name, label="file_input name")
@@ -402,6 +416,7 @@ class StatePipelineInput:
     params: tuple[tuple[str, str], ...] = ()
     all: int | None = None
     description: str | None = None
+    _name_inferred: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _check_field_identifier(self.name, label="state_input name")
@@ -495,6 +510,8 @@ class PipelineTarget:
     coordinate: AcceptedCoordinate
     instance_id: str
     records_name: str | None = None
+    _source_model: Any = field(default=None, compare=False, repr=False)
+    _emit_options: dict[str, Any] | None = field(default=None, compare=False, repr=False)
 
     @property
     def predicates(self) -> tuple[str, ...]:
@@ -536,6 +553,8 @@ class PipelinePlan:
     reused_artifacts: tuple[str, ...]
     revised_artifacts: tuple[str, ...]
     digest: str
+    grant: LineGrantPreview | None = None
+    resolved: Any = None
 
     @property
     def capability_ref(self) -> str:
@@ -555,9 +574,26 @@ def _normalize_inputs(
                     f"pipeline input {key!r} must be a file_input, source_input, or state_input"
                 )
             if value.name != key:
-                raise PipelineError(
-                    f"pipeline input mapping key {key!r} does not match input name {value.name!r}"
-                )
+                if getattr(value, "_name_inferred", False):
+                    if isinstance(value, StatePipelineInput):
+                        value = replace(value, name=key, _name_inferred=False)
+                    elif isinstance(value, FilePipelineInput):
+                        old_name = value.name
+                        updates: dict[str, Any] = {"name": key, "_name_inferred": False}
+                        if value.path_param == f"{old_name}_path":
+                            updates["path_param"] = f"{key}_path"
+                        if value._cc_inferred:
+                            if value.capture_contract == f"{old_name}.raw":
+                                updates["capture_contract"] = f"{key}.raw"
+                            if value.logical_source == f"{old_name}.raw":
+                                updates["logical_source"] = f"{key}.raw"
+                            updates["_cc_inferred"] = False
+                        value = replace(value, **updates)
+                else:
+                    raise PipelineError(
+                        f"pipeline input mapping key {key!r} does not match input name "
+                        f"{value.name!r}"
+                    )
             items.append(value)
         result = tuple(items)
     else:
@@ -1956,7 +1992,7 @@ def _format_expires(
     if expires is None:
         return None, None
     if isinstance(expires, str):
-        return expires, None
+        return normalize_expires_shorthand(expires), None
     if isinstance(expires, datetime):
         dt = expires if expires.tzinfo is not None else expires.replace(tzinfo=UTC)
         return None, dt.astimezone(UTC)
@@ -2365,19 +2401,163 @@ def _has_provider_definitions(synth: _SynthesizedMembers) -> bool:
     )
 
 
+def _resolve_emit_specs(
+    cx: Cruxible,
+    raw: EmitSpec
+    | PipelineTarget
+    | Sequence[EmitSpec | PipelineTarget]
+    | Mapping[str, EmitSpec | PipelineTarget],
+    *,
+    pending_definitions: Sequence[WriteDefinitionInput] | None = None,
+    strict_drift: bool = False,
+) -> PipelineTarget | Sequence[PipelineTarget] | Mapping[str, PipelineTarget]:
+    def _one(item: EmitSpec | PipelineTarget) -> PipelineTarget:
+        if isinstance(item, EmitSpec):
+            return build_subject_pipeline_target(
+                cx,
+                item.model_or_kind,
+                fields=item.fields,
+                create=item.create,
+                role=item.role,
+                replaces=item.replaces,
+                key=item.key,
+                records=item.records,
+                pending_definitions=pending_definitions,
+                strict_drift=strict_drift,
+            )
+        return item
+
+    if isinstance(raw, (EmitSpec, PipelineTarget)):
+        return _one(raw)
+    if isinstance(raw, Mapping):
+        return {k: _one(v) for k, v in raw.items()}
+    return tuple(_one(v) for v in raw)
+
+
+def _offline_target_from_emit_spec(spec: EmitSpec) -> PipelineTarget:
+    """Build an offline model-only ``PipelineTarget`` for ``pipe.test()`` on unbound Pipelines."""
+
+    if not _is_subject_type(spec.model_or_kind):
+        raise PipelineError(
+            "Calling pipe.test() on a client-free Pipeline requires a Subject subclass target "
+            "(Emit(Model)), or bind the Pipeline to a Cruxible client via cx.pipeline(...)."
+        )
+    model = cast("type[Subject]", spec.model_or_kind)
+    kind = model.subject_kind()
+    schema_fields = model.subject_fields()
+    if model.minted:
+        raise PipelineError(
+            f"SubjectKind {kind!r} is minted (no key ClaimTypes); pipeline targets require keys"
+        )
+    key_infos = model.key_fields()
+    key_preds = tuple(kf.predicate for kf in key_infos) if key_infos else (f"{kind}.id",)
+    key_map = {} if spec.key is None else dict(spec.key)
+    key_specs: list[PipelineKeyPartSpec] = []
+    for pred in key_preds:
+        leaf = pred.rsplit(".", 1)[-1]
+        vtype = (
+            render_type(schema_fields[leaf].field_type)
+            if leaf in schema_fields
+            else "string{min_len: 1}"
+        )
+        key_specs.append(
+            PipelineKeyPartSpec(
+                name=leaf,
+                predicate=pred,
+                value_type=vtype,
+                source_field=key_map.get(leaf, leaf),
+            )
+        )
+    key_pred_set = set(key_preds)
+    if spec.fields is None:
+        field_pairs = [
+            (info.name, info.predicate)
+            for info in schema_fields.values()
+            if info.predicate not in key_pred_set
+        ]
+    elif isinstance(spec.fields, Mapping):
+        field_pairs = [(str(k), str(v)) for k, v in spec.fields.items()]
+    else:
+        field_pairs = [(str(entry).rsplit(".", 1)[-1], str(entry)) for entry in spec.fields]
+    replaces_tuple = None if spec.replaces is None else tuple(_role_str(r) for r in spec.replaces)
+    field_specs: list[PipelineFieldSpec] = []
+    for row_field, target_field in field_pairs:
+        pred = (
+            target_field
+            if "." in target_field
+            else (
+                schema_fields[target_field].predicate
+                if target_field in schema_fields
+                else f"{kind}.{target_field}"
+            )
+        )
+        info = (
+            next((i for i in schema_fields.values() if i.predicate == pred), None)
+            or schema_fields.get(target_field)
+            or schema_fields.get(row_field)
+        )
+        if info is None:
+            raise PipelineError(f"ClaimType {pred!r} is not declared on model {model.__name__}")
+        permitted = tuple(
+            _role_str(r) for r in (info.spec.permitted_roles or (info.spec.role or "normative",))
+        )
+        ev_req: EvidenceRequirement = info.spec.evidence or (
+            "captured" if permitted == ("observation",) else "self"
+        )
+        chosen_role = _role_str(spec.role or "observation")
+        field_specs.append(
+            PipelineFieldSpec(
+                row_field=row_field,
+                predicate=pred,
+                value_type=render_type(info.field_type),
+                role=chosen_role,
+                evidence_requirement=ev_req,
+                cardinality=info.cardinality,
+                replaces=replaces_tuple,
+                optional=bool(info.optional),
+            )
+        )
+    dummy_coord = AcceptedCoordinate(
+        git_oid="0" * 40,
+        semantic_root="sha256:" + "0" * 64,
+        generation_root="sha256:" + "0" * 64,
+        compiler_digest="sha256:" + "0" * 64,
+    )
+    return PipelineTarget(
+        subject_kind=kind,
+        create=spec.create,
+        key_parts=tuple(key_specs),
+        fields=tuple(field_specs),
+        coordinate=dummy_coord,
+        instance_id="offline",
+        records_name=spec.records,
+        _source_model=model,
+        _emit_options={
+            "fields": spec.fields,
+            "create": spec.create,
+            "role": spec.role,
+            "replaces": spec.replaces,
+            "key": spec.key,
+            "records": spec.records,
+        },
+    )
+
+
 class Pipeline:
     """Declarative single-coordinate pipeline builder staged via ``tx.stage(pipe, ...)``."""
 
     def __init__(
         self,
-        cx: Cruxible,
+        cx_or_name: Cruxible | str,
         *,
-        name: str,
+        name: str | None = None,
         inputs: PipelineInput | Sequence[PipelineInput] | Mapping[str, PipelineInput],
         outputs: PipelineTarget
-        | Sequence[PipelineTarget]
-        | Mapping[str, PipelineTarget]
+        | EmitSpec
+        | Sequence[PipelineTarget | EmitSpec]
+        | Mapping[str, PipelineTarget | EmitSpec]
         | None = None,
+        output: PipelineTarget | EmitSpec | None = None,
         fn: Callable[..., Any] | None = None,
         refusals: Sequence[str | PipelineRefusalSpec] | Mapping[str, str | Mapping[str, Any]] = (),
         description: str | None = None,
@@ -2387,24 +2567,31 @@ class Pipeline:
         hard_caps: ProcedureLimits | None = None,
         decoding_limits: Mapping[str, int] | None = None,
     ) -> None:
-        self._cx = cx
-        self.name = _check_pipeline_name(name)
+        if output is not None and outputs is not None:
+            raise PipelineError("Pass either output= or outputs=, not both.")
+        raw_outputs = output if output is not None else outputs
+
+        if isinstance(cx_or_name, str):
+            if name is not None:
+                raise PipelineError(
+                    "Pass pipeline name either positionally or via name=, not both."
+                )
+            cx: Cruxible | None = None
+            resolved_name = _check_pipeline_name(cx_or_name)
+        else:
+            cx = cx_or_name
+            if name is None:
+                raise PipelineError("Pipeline(cx, name=...) requires name=.")
+            resolved_name = _check_pipeline_name(name)
+
+        self._cx: Any = cx
+        self.name = resolved_name
         self.inputs = _normalize_inputs(inputs)
         if fn is not None:
             _validate_reducer_signature(fn, name=self.name, inputs=self.inputs)
-        resolved_outputs: PipelineTarget | Sequence[PipelineTarget] | Mapping[str, PipelineTarget]
-        if outputs is None:
-            if fn is None:
-                raise PipelineError(
-                    f"pipeline {self.name!r}: pass outputs= or fn= with a typed return annotation"
-                )
-            resolved_outputs = _infer_outputs_from_fn(cx, fn, name=self.name)
-        else:
-            resolved_outputs = outputs
         self._fn = fn
-        self.outputs = _normalize_outputs(resolved_outputs)
-        if any(name == "holds" for name, _ in self.outputs):
-            raise PipelineError("The record set 'holds' is reserved for per-item review.")
+        self._last_tested_source: tuple[Path, str] | None = None
+        self._raw_emit_outputs: Any = None
         self.refusals = _normalize_refusals(refusals)
         raw_doc = (getattr(fn, "__doc__", None) or "").strip() if fn else ""
         fn_doc = raw_doc.splitlines()[0] if raw_doc else ""
@@ -2420,6 +2607,50 @@ class Pipeline:
         self._decoding_limits = dict(DEFAULT_DERIVED_DECODING_LIMITS)
         if decoding_limits is not None:
             self._decoding_limits.update({k: int(v) for k, v in decoding_limits.items()})
+        self._cached_synth: _SynthesizedMembers | None = None
+        self._last_synth: _SynthesizedMembers | None = None
+
+        if cx is None:
+            if raw_outputs is None:
+                raise PipelineError(
+                    f"pipeline {self.name!r}: client-free Pipeline requires output=Emit(...) "
+                    "or outputs=..."
+                )
+            self._raw_emit_outputs = raw_outputs
+            # Build offline targets for local pipe.test() when Emit(Model) is given.
+            if isinstance(raw_outputs, EmitSpec):
+                self.outputs = _normalize_outputs(_offline_target_from_emit_spec(raw_outputs))
+            elif isinstance(raw_outputs, PipelineTarget):
+                self.outputs = _normalize_outputs(raw_outputs)
+            elif isinstance(raw_outputs, Mapping):
+                offline_map = {
+                    k: (_offline_target_from_emit_spec(v) if isinstance(v, EmitSpec) else v)
+                    for k, v in raw_outputs.items()
+                }
+                self.outputs = _normalize_outputs(offline_map)
+            else:
+                offline_seq = tuple(
+                    _offline_target_from_emit_spec(v) if isinstance(v, EmitSpec) else v
+                    for v in raw_outputs
+                )
+                self.outputs = _normalize_outputs(offline_seq)
+            if any(rs_name == "holds" for rs_name, _ in self.outputs):
+                raise PipelineError("The record set 'holds' is reserved for per-item review.")
+            self._coordinate: Any = None
+            return
+
+        resolved_outputs: PipelineTarget | Sequence[PipelineTarget] | Mapping[str, PipelineTarget]
+        if raw_outputs is None:
+            if fn is None:
+                raise PipelineError(
+                    f"pipeline {self.name!r}: pass outputs= or fn= with a typed return annotation"
+                )
+            resolved_outputs = _infer_outputs_from_fn(cx, fn, name=self.name)
+        else:
+            resolved_outputs = _resolve_emit_specs(cx, raw_outputs)
+        self.outputs = _normalize_outputs(resolved_outputs)
+        if any(rs_name == "holds" for rs_name, _ in self.outputs):
+            raise PipelineError("The record set 'holds' is reserved for per-item review.")
 
         # Verify all targets belong to this instance and share one accepted coordinate.
         coords = {target.coordinate for _, target in self.outputs}
@@ -2433,19 +2664,99 @@ class Pipeline:
                 f"pipeline {self.name!r}: every target must be read from the same accepted "
                 "World coordinate"
             )
-        self._coordinate: AcceptedCoordinate = next(iter(coords))
+        self._coordinate = next(iter(coords))
         if cx._pinned:
             cx._assert_coordinate(self._coordinate, source="reference")
-        self._cached_synth: _SynthesizedMembers | None = None
+
+    def _resolve_for_staging(
+        self,
+        cx: Cruxible,
+        *,
+        pending_definitions: Sequence[WriteDefinitionInput] = (),
+        strict_drift: bool = True,
+    ) -> Pipeline:
+        """Bind/re-resolve this pipeline's targets against ``cx`` + ``pending_definitions``."""
+        if self._cx is None:
+            assert self._raw_emit_outputs is not None
+            resolved_out = _resolve_emit_specs(
+                cx,
+                self._raw_emit_outputs,
+                pending_definitions=pending_definitions,
+                strict_drift=strict_drift,
+            )
+            bound = Pipeline(
+                cx,
+                name=self.name,
+                inputs=self.inputs,
+                outputs=resolved_out,
+                fn=self._fn,
+                refusals=self.refusals,
+                description=self.description,
+                rationale=self.rationale,
+                capture_contract=self._explicit_capture_contract,
+                update_claim_type_evidence=self._update_claim_type_evidence,
+                hard_caps=self._hard_caps,
+                decoding_limits=self._decoding_limits,
+            )
+            bound._last_tested_source = self._last_tested_source
+            return bound
+
+        _assert_pipeline_belongs_to(cx, self)
+        self._assert_coordinate_current()
+
+        rebuilt_entries: list[tuple[str, PipelineTarget]] = []
+        changed = False
+        for rs_name, target in self.outputs:
+            source_model = target._source_model
+            emit_opts = target._emit_options
+            if source_model is not None and emit_opts is not None:
+                fresh = build_subject_pipeline_target(
+                    cx,
+                    source_model,
+                    fields=emit_opts.get("fields"),
+                    create=emit_opts.get("create", "if_absent"),
+                    role=emit_opts.get("role"),
+                    replaces=emit_opts.get("replaces"),
+                    key=emit_opts.get("key"),
+                    records=emit_opts.get("records"),
+                    inferred_fields=emit_opts.get("inferred_fields"),
+                    inferred_optional_fields=emit_opts.get("inferred_optional_fields"),
+                    label=emit_opts.get("label", f"pipeline {self.name!r}"),
+                    pending_definitions=pending_definitions,
+                    strict_drift=strict_drift,
+                )
+                if fresh != target:
+                    changed = True
+                rebuilt_entries.append((rs_name, fresh))
+            else:
+                rebuilt_entries.append((rs_name, target))
+        if not changed:
+            return self
+        bound = Pipeline(
+            cx,
+            name=self.name,
+            inputs=self.inputs,
+            outputs={rs_name: tgt for rs_name, tgt in rebuilt_entries},
+            fn=self._fn,
+            refusals=self.refusals,
+            description=self.description,
+            rationale=self.rationale,
+            capture_contract=self._explicit_capture_contract,
+            update_claim_type_evidence=self._update_claim_type_evidence,
+            hard_caps=self._hard_caps,
+            decoding_limits=self._decoding_limits,
+        )
+        bound._last_tested_source = self._last_tested_source
+        return bound
 
     @property
     def coordinate(self) -> AcceptedCoordinate:
         """The single accepted coordinate this pipeline pins its reads and checks against."""
 
-        return self._coordinate
+        return cast(AcceptedCoordinate, self._coordinate)
 
     def _pinned_reader(self) -> Cruxible:
-        return self._cx.at(self._coordinate)
+        return cast("Cruxible", self._cx.at(self._coordinate))
 
     def _fetch_proof(self, reader: Cruxible, ref: str) -> Mapping[str, Any] | None:
         try:
@@ -2603,9 +2914,59 @@ class Pipeline:
         _validate_file_input_capture_contract(self.name, cc_name, existing)
         return None
 
-    def _synthesize(self) -> _SynthesizedMembers:
-        if self._cached_synth is not None:
+    def _synthesize(
+        self,
+        *,
+        pending_definitions: Sequence[WriteDefinitionInput] = (),
+        strict_drift: bool = False,
+    ) -> _SynthesizedMembers:
+        if not pending_definitions and self._cached_synth is not None:
             return self._cached_synth
+
+        if self._cx is None or self._coordinate is None:
+            raise PipelineError(
+                f"pipeline {self.name!r}: client-free Pipeline must be bound to a Cruxible "
+                "client via pipe.plan(cx, ...) or tx.stage(pipe, ...) before synthesis."
+            )
+
+        pending_cts: dict[str, ClaimType] = {}
+        pending_retired_cts: set[str] = set()
+        pending_ccs: dict[str, CaptureContractAny] = {}
+        for defn in pending_definitions:
+            if isinstance(defn, ClaimTypeInput):
+                if defn.claim_type.lifecycle.state == "live":
+                    pending_cts[defn.claim_type.predicate] = defn.claim_type
+                    pending_retired_cts.discard(defn.claim_type.predicate)
+                else:
+                    pending_cts.pop(defn.claim_type.predicate, None)
+                    pending_retired_cts.add(defn.claim_type.predicate)
+            elif isinstance(defn, ClaimTypeSuccessionInput):
+                if defn.successor.lifecycle.state == "live":
+                    pending_cts[defn.successor.predicate] = defn.successor
+                    pending_retired_cts.discard(defn.successor.predicate)
+                else:
+                    pending_cts.pop(defn.successor.predicate, None)
+                    pending_retired_cts.add(defn.successor.predicate)
+            elif isinstance(defn, CaptureContractInput):
+                raw_cc = defn.capture_contract
+                if isinstance(raw_cc, CaptureContractInputRecord):
+                    pending_ccs[raw_cc.name] = lower_capture_contract_input(
+                        raw_cc, predecessor=None
+                    )
+                else:
+                    pending_ccs[raw_cc.identity.name] = raw_cc
+
+        def _effective_claim_type(reader_obj: Cruxible, predicate: str) -> ClaimType | None:
+            if predicate in pending_retired_cts:
+                return None
+            if predicate in pending_cts:
+                return pending_cts[predicate]
+            ct_proof = self._fetch_proof(reader_obj, f"ClaimType:{predicate}")
+            ct_env = ct_proof.get("envelope") if isinstance(ct_proof, Mapping) else None
+            if not isinstance(ct_env, Mapping):
+                return None
+            loaded_ct = ClaimType.model_validate(ct_env)
+            return loaded_ct if loaded_ct.lifecycle.state == "live" else None
 
         reader = self._pinned_reader()
         created: list[str] = []
@@ -2703,16 +3064,22 @@ class Pipeline:
                 cc_clean = inp.capture_contract.removeprefix("CaptureContract:")
                 if cc_clean not in seen_file_ccs:
                     seen_file_ccs.add(cc_clean)
-                    input_cc_rec = self._resolve_file_input_capture_contract(
-                        reader,
-                        cc_name=cc_clean,
-                        derived_cc_name=derived_cc_name,
-                    )
-                    if input_cc_rec is not None:
-                        input_ccs_to_author.append(input_cc_rec)
-                        created.append(f"CaptureContract:{cc_clean}")
-                    else:
+                    if cc_clean in pending_ccs:
+                        _validate_file_input_capture_contract(
+                            self.name, cc_clean, pending_ccs[cc_clean]
+                        )
                         reused.append(f"CaptureContract:{cc_clean}")
+                    else:
+                        input_cc_rec = self._resolve_file_input_capture_contract(
+                            reader,
+                            cc_name=cc_clean,
+                            derived_cc_name=derived_cc_name,
+                        )
+                        if input_cc_rec is not None:
+                            input_ccs_to_author.append(input_cc_rec)
+                            created.append(f"CaptureContract:{cc_clean}")
+                        else:
+                            reused.append(f"CaptureContract:{cc_clean}")
                 reduce_in_fields[inp.name] = f"capture<{cc_clean}>"
                 if inp.name in list_reads:
                     # The builtin result Contract bounds the list independently of the read cap.
@@ -2751,14 +3118,17 @@ class Pipeline:
                     )
             elif isinstance(inp, SourcePipelineInput):
                 cc_clean = inp.capture_contract.removeprefix("CaptureContract:")
-                cc_proof = self._fetch_proof(reader, f"CaptureContract:{cc_clean}")
-                cc_env = cc_proof.get("envelope") if isinstance(cc_proof, Mapping) else None
-                if not isinstance(cc_env, Mapping):
-                    raise PipelineError(
-                        f"pipeline {self.name!r}: CaptureContract {cc_clean!r} "
-                        "is not accepted at this coordinate"
-                    )
-                src_cc = _CAPTURE_CONTRACT_ADAPTER.validate_python(cc_env)
+                if cc_clean in pending_ccs:
+                    src_cc = pending_ccs[cc_clean]
+                else:
+                    cc_proof = self._fetch_proof(reader, f"CaptureContract:{cc_clean}")
+                    cc_env = cc_proof.get("envelope") if isinstance(cc_proof, Mapping) else None
+                    if not isinstance(cc_env, Mapping):
+                        raise PipelineError(
+                            f"pipeline {self.name!r}: CaptureContract {cc_clean!r} "
+                            "is not accepted at this coordinate"
+                        )
+                    src_cc = _CAPTURE_CONTRACT_ADAPTER.validate_python(cc_env)
                 if src_cc.lifecycle.state != "live":
                     raise PipelineError(
                         f"pipeline {self.name!r}: CaptureContract {cc_clean!r} is retired"
@@ -2923,17 +3293,31 @@ class Pipeline:
                             value=QuerySubjectFieldRef(binding="s", field="subject_id"),
                         )
                     ]
+                    if strict_drift:
+                        in_sk, in_cts = _fetch_kind_and_types(
+                            self._cx,
+                            model_kind,
+                            coordinate=self._coordinate,
+                            pending_definitions=pending_definitions,
+                        )
+                        validate_model_vs_effective_schema_drift(
+                            model_cls,
+                            sk_info=in_sk,
+                            claim_types=in_cts,
+                            target_predicates=tuple(
+                                model_fields[fn_name].predicate for fn_name in selected_names
+                            ),
+                            label=f"pipeline {self.name!r} state_input {inp.name!r}",
+                        )
                     for fname in selected_names:
                         finfo = model_fields[fname]
-                        ct_proof = self._fetch_proof(reader, f"ClaimType:{finfo.predicate}")
-                        ct_env = ct_proof.get("envelope") if isinstance(ct_proof, Mapping) else None
-                        if not isinstance(ct_env, Mapping):
+                        ct = _effective_claim_type(reader, finfo.predicate)
+                        if ct is None:
                             raise PipelineError(
                                 f"pipeline {self.name!r}: state_input {inp.name!r} ClaimType "
-                                f"{finfo.predicate!r} is not accepted at this coordinate "
-                                f"(commit tx.schema({model_cls.__name__}) first)"
+                                f"{finfo.predicate!r} is not accepted or staged at this coordinate "
+                                f"(stage tx.schema({model_cls.__name__}) in this transaction)"
                             )
-                        ct = ClaimType.model_validate(ct_env)
                         state_row_fields[fname] = _query_row_field_spelling(ct)
                         proj_fields.append(
                             QueryProjectionField(
@@ -3102,14 +3486,12 @@ class Pipeline:
                 else:
                     assert inp.claim_type is not None
                     ct_name = inp.claim_type.removeprefix("ClaimType:")
-                    ct_proof = self._fetch_proof(reader, f"ClaimType:{ct_name}")
-                    ct_env = ct_proof.get("envelope") if isinstance(ct_proof, Mapping) else None
-                    if not isinstance(ct_env, Mapping):
+                    ct = _effective_claim_type(reader, ct_name)
+                    if ct is None:
                         raise PipelineError(
                             f"pipeline {self.name!r}: ClaimType {ct_name!r} "
-                            "is not accepted at this coordinate"
+                            "is not accepted or staged at this coordinate"
                         )
-                    ct = ClaimType.model_validate(ct_env)
                     resolved_sk = inp.subject_kind or (
                         ct.allowed_subject_kinds[0] if len(ct.allowed_subject_kinds) == 1 else None
                     )
@@ -3285,11 +3667,10 @@ class Pipeline:
                     if field_spec.role not in roles_for_pred:
                         roles_for_pred.append(field_spec.role)
             for pred, needed_roles in predicate_roles.items():
-                ct_proof = self._fetch_proof(reader, f"ClaimType:{pred}")
-                ct_env = ct_proof.get("envelope") if isinstance(ct_proof, Mapping) else None
-                if not isinstance(ct_env, Mapping):
+                from_pending = pred in pending_cts
+                existing_ct = _effective_claim_type(reader, pred)
+                if existing_ct is None:
                     continue
-                existing_ct = ClaimType.model_validate(ct_env)
                 missing_roles = tuple(
                     role
                     for role in needed_roles
@@ -3332,16 +3713,22 @@ class Pipeline:
                 new_policy = existing_ct.evidence_admission_policy.model_copy(
                     update={"rules": merged_rules}
                 )
-                predecessor_digest = claim_type_digest(existing_ct).tagged
-                successor_ct = existing_ct.model_copy(
-                    update={
-                        "evidence_admission_policy": new_policy,
-                        "lifecycle": ArtifactLifecycle(
-                            state="live",
-                            predecessor_digest=predecessor_digest,
-                        ),
-                    }
-                )
+                if from_pending:
+                    # Preserve the staged ClaimType's lifecycle (brand-new or staged succession).
+                    successor_ct = existing_ct.model_copy(
+                        update={"evidence_admission_policy": new_policy}
+                    )
+                else:
+                    predecessor_digest = claim_type_digest(existing_ct).tagged
+                    successor_ct = existing_ct.model_copy(
+                        update={
+                            "evidence_admission_policy": new_policy,
+                            "lifecycle": ArtifactLifecycle(
+                                state="live",
+                                predecessor_digest=predecessor_digest,
+                            ),
+                        }
+                    )
                 claim_type_successions.append(successor_ct)
                 ct_evidence_updated.append(pred)
                 revised.append(f"ClaimType:{pred}")
@@ -3592,7 +3979,9 @@ class Pipeline:
             claim_type_successions=tuple(claim_type_successions),
             procedure_sequence=seq,
         )
-        self._cached_synth = synth
+        self._last_synth = synth
+        if not pending_definitions:
+            self._cached_synth = synth
         return synth
 
     def test(
@@ -3837,6 +4226,7 @@ class Pipeline:
             normalized[rs_name] = checked_rows
             total_rows += len(checked_rows)
 
+        self._last_tested_source = snapshot_callable_source(reducer)
         if holds:
             normalized["holds"] = [hold.model_dump() for hold in holds]
             return normalized, GateOutcome(status="review_required", cause="attention_required")
@@ -3844,10 +4234,126 @@ class Pipeline:
             return normalized, GateOutcome(status="no_changes", cause="no_changes")
         return normalized, GateOutcome(status="settled", cause="settled")
 
-    def plan(self) -> PipelinePlan:
-        """Compute the exact synthesized artifact inventory at the pinned coordinate."""
+    def plan(
+        self,
+        cx: Cruxible | None = None,
+        *,
+        line_name: str | None = None,
+        mandate: PipelineMandateMode | None = None,
+        expires: str | timedelta | datetime | None = None,
+        expires_at: str | datetime | None = None,
+        valid_from: str | datetime | None = None,
+        allow_create: bool | Sequence[str | type[Subject]] | None = None,
+        scope: Literal["preserve", "from_pipeline"] | Sequence[Any] | None = None,
+        bindings: Mapping[str, str] | None = None,
+        provider: str | _HasProviderInstall | ProviderInstallResult | None = None,
+        operation: str | None = None,
+        parameters: Mapping[str, Any] | None = None,
+        code: str | Path | None = None,
+        fn_name: str | None = None,
+        provider_name: str | None = None,
+        lock: str | Path | None = None,
+        dependency_wheels: Sequence[str | Path] = (),
+        wheelhouse: str | Path | None = None,
+        offline: bool = False,
+        extras: Sequence[str] = (),
+        wheel_source: str | Path | None = None,
+        renew_mandate: bool = False,
+        replace_mandate: str | None = None,
+        mandate_name: str | None = None,
+        findings: LineFindings | None = None,
+        pending_definitions: Sequence[WriteDefinitionInput] | None = None,
+    ) -> PipelinePlan:
+        """Compute the exact non-mutating synthesis plan and optional Line grant preview."""
+        eff_cx = cx if cx is not None else self._cx
+        eff_pending = (
+            current_tx_pending_definitions()
+            if pending_definitions is None
+            else tuple(pending_definitions)
+        )
+        has_grant_opts = (
+            any(
+                v is not None
+                for v in (
+                    line_name,
+                    mandate,
+                    expires,
+                    expires_at,
+                    valid_from,
+                    allow_create,
+                    scope,
+                    bindings,
+                    provider,
+                    operation,
+                    parameters,
+                    code,
+                    replace_mandate,
+                    mandate_name,
+                    findings,
+                )
+            )
+            or renew_mandate
+        )
 
-        return self._synthesize().plan
+        if not has_grant_opts and cx is None and not eff_pending:
+            return self._synthesize().plan
+
+        if eff_cx is None:
+            raise PipelineError(
+                f"pipeline {self.name!r}: pass a Cruxible client to pipe.plan(cx, ...)"
+            )
+        bound = self._resolve_for_staging(
+            eff_cx,
+            pending_definitions=eff_pending,
+            strict_drift=True,
+        )
+        if not has_grant_opts:
+            return bound._synthesize(pending_definitions=eff_pending, strict_drift=True).plan
+
+        grant_out: list[LineGrantPreview] = []
+        resolved_pipe_out: list[Pipeline] = []
+        _name, _defs = compile_pipeline_definitions(
+            eff_cx,
+            bound,
+            bindings=bindings,
+            provider=provider,
+            operation=operation,
+            parameters=parameters,
+            mandate=mandate,
+            allow_create=allow_create,
+            expires=expires,
+            expires_at=expires_at,
+            valid_from=valid_from,
+            renew_mandate=renew_mandate,
+            replace_mandate=replace_mandate,
+            scope=scope,
+            line_name=line_name,
+            mandate_name=mandate_name,
+            findings=findings,
+            code=code,
+            fn_name=fn_name,
+            provider_name=provider_name,
+            lock=lock,
+            dependency_wheels=dependency_wheels,
+            wheelhouse=wheelhouse,
+            offline=offline,
+            extras=extras,
+            wheel_source=wheel_source,
+            pending_definitions=eff_pending,
+            dry_run=True,
+            _grant_preview_out=grant_out,
+            _resolved_pipe_out=resolved_pipe_out,
+        )
+        final_pipe = resolved_pipe_out[-1] if resolved_pipe_out else bound
+        base_plan = (
+            final_pipe._last_synth.plan
+            if final_pipe._last_synth is not None
+            else final_pipe._synthesize(pending_definitions=eff_pending, strict_drift=True).plan
+        )
+        grant = grant_out[-1] if grant_out else None
+        from dataclasses import replace as _dc_replace
+
+        return _dc_replace(base_plan, grant=grant)
 
     def _assert_coordinate_current(self) -> None:
         expected = self._coordinate
@@ -4103,25 +4609,40 @@ def _fetch_kind_and_types(
     from cruxible_client.contracts.orient import OrientSubjectKind
 
     sk_info: OrientSubjectKind | None = None
+    sk_retired = False
     claim_types: dict[str, ClaimType] = {}
+    retired_preds: set[str] = set()
 
     for defn in pending_definitions:
-        if isinstance(defn, SubjectKindInput) and defn.name == kind and not defn.retire:
-            sk_info = OrientSubjectKind(
-                kind=defn.name,
-                rule="minted" if defn.minted else "keys",
-                keys=tuple(defn.keys),
-            )
+        if isinstance(defn, SubjectKindInput) and defn.name == kind:
+            if defn.retire:
+                sk_info = None
+                sk_retired = True
+            else:
+                sk_retired = False
+                sk_info = OrientSubjectKind(
+                    kind=defn.name,
+                    rule="minted" if defn.minted else "keys",
+                    keys=tuple(defn.keys),
+                )
         elif isinstance(defn, ClaimTypeInput):
             ct = defn.claim_type
-            if kind in ct.allowed_subject_kinds and ct.lifecycle.state == "live":
+            if ct.lifecycle.state != "live":
+                claim_types.pop(ct.predicate, None)
+                retired_preds.add(ct.predicate)
+            elif kind in ct.allowed_subject_kinds:
+                retired_preds.discard(ct.predicate)
                 claim_types[ct.predicate] = ct
         elif isinstance(defn, ClaimTypeSuccessionInput):
             ct = defn.successor
-            if kind in ct.allowed_subject_kinds and ct.lifecycle.state == "live":
+            if ct.lifecycle.state != "live":
+                claim_types.pop(ct.predicate, None)
+                retired_preds.add(ct.predicate)
+            elif kind in ct.allowed_subject_kinds:
+                retired_preds.discard(ct.predicate)
                 claim_types[ct.predicate] = ct
 
-    if sk_info is None:
+    if sk_info is None and not sk_retired:
         cursor: str | None = None
         while True:
             page = cx._client.orient(
@@ -4152,7 +4673,7 @@ def _fetch_kind_and_types(
             surface="sdk",
         )
         for ct_row in page.claim_types or ():
-            if ct_row.predicate in claim_types:
+            if ct_row.predicate in claim_types or ct_row.predicate in retired_preds:
                 continue
             if ct_row.predicate.startswith(f"{kind}.") or (
                 sk_info is not None and ct_row.predicate in sk_info.keys
@@ -4194,10 +4715,23 @@ def build_subject_pipeline_target(
     inferred_fields: Mapping[str, str] | None = None,
     inferred_optional_fields: frozenset[str] | None = None,
     label: str = "pipeline",
-    pending_definitions: Sequence[WriteDefinitionInput] = (),
+    pending_definitions: Sequence[WriteDefinitionInput] | None = None,
+    strict_drift: bool = False,
 ) -> PipelineTarget:
     """Build a canonical ``PipelineTarget`` from a ``Subject`` class or accepted kind name."""
     from cruxible_client.contracts.get_reads import GetRequest
+
+    eff_pending = (
+        current_tx_pending_definitions()
+        if pending_definitions is None
+        else tuple(pending_definitions)
+    )
+    pending_predicates: set[str] = set()
+    for defn in eff_pending:
+        if isinstance(defn, ClaimTypeInput):
+            pending_predicates.add(defn.claim_type.predicate)
+        elif isinstance(defn, ClaimTypeSuccessionInput):
+            pending_predicates.add(defn.successor.predicate)
 
     coord = _head_coord(cx)
     is_model = _is_subject_type(model_or_kind)
@@ -4214,7 +4748,7 @@ def build_subject_pipeline_target(
         raise TypeError(f"target expects a Subject subclass or kind string, got {model_or_kind!r}")
 
     sk_info, claim_types = _fetch_kind_and_types(
-        cx, kind, coordinate=coord, pending_definitions=pending_definitions
+        cx, kind, coordinate=coord, pending_definitions=eff_pending
     )
 
     if sk_info is None:
@@ -4222,6 +4756,13 @@ def build_subject_pipeline_target(
             raise PipelineError(
                 f"no accepted SubjectKind declares {kind!r}; "
                 "author it first or pass a Subject class"
+            )
+        if strict_drift:
+            validate_model_vs_effective_schema_drift(
+                model,
+                sk_info=None,
+                claim_types=claim_types,
+                label=label,
             )
         key_infos = model.key_fields()
         if model.minted:
@@ -4231,6 +4772,13 @@ def build_subject_pipeline_target(
         key_preds = tuple(kf.predicate for kf in key_infos) if key_infos else (f"{kind}.id",)
     else:
         if not sk_info.keys:
+            if strict_drift and model is not None:
+                validate_model_vs_effective_schema_drift(
+                    model,
+                    sk_info=sk_info,
+                    claim_types=claim_types,
+                    label=label,
+                )
             raise PipelineError(
                 f"SubjectKind {kind!r} is minted (no key ClaimTypes); pipeline targets require keys"
             )
@@ -4258,6 +4806,7 @@ def build_subject_pipeline_target(
         )
 
     key_pred_set = set(key_preds)
+    orig_fields_arg = fields
     if inferred_fields is not None:
         row_preds = {
             name: field if "." in field else f"{kind}.{field}"
@@ -4299,6 +4848,22 @@ def build_subject_pipeline_target(
         field_pairs = [(str(k), str(v)) for k, v in fields.items()]
     else:
         field_pairs = [(str(entry).rsplit(".", 1)[-1], str(entry)) for entry in fields]
+
+    resolved_predicates: list[str] = []
+    for _rf, tf in field_pairs:
+        resolved_predicates.append(
+            tf
+            if "." in tf
+            else (schema_fields[tf].predicate if tf in schema_fields else f"{kind}.{tf}")
+        )
+    if strict_drift and model is not None:
+        validate_model_vs_effective_schema_drift(
+            model,
+            sk_info=sk_info,
+            claim_types=claim_types,
+            target_predicates=tuple([*key_preds, *resolved_predicates]),
+            label=label,
+        )
 
     replaces_tuple: tuple[ClaimRoleName, ...] | None = (
         None if replaces is None else tuple(_role_str(item_role) for item_role in replaces)
@@ -4346,7 +4911,18 @@ def build_subject_pipeline_target(
             if is_model
             else None
         )
-        if ct is not None:
+        use_model_for_local_preview = (
+            not strict_drift
+            and matched_info is not None
+            and ct is not None
+            and pred not in pending_predicates
+            and (
+                render_type(parse_type(render_type(ct.value)))
+                != render_type(parse_type(render_type(matched_info.field_type)))
+                or ct.cardinality != matched_info.cardinality
+            )
+        )
+        if ct is not None and not use_model_for_local_preview:
             permitted = tuple(_role_str(r) for r in ct.permitted_roles)
             ev_req: EvidenceRequirement = ct.evidence_requirement
             vtype_str = render_type(ct.value)
@@ -4396,7 +4972,7 @@ def build_subject_pipeline_target(
             )
         )
 
-    return build_pipeline_target(
+    built = build_pipeline_target(
         subject_kind=kind,
         create=create,
         key_specs=key_specs,
@@ -4404,6 +4980,23 @@ def build_subject_pipeline_target(
         coordinate=coord,
         instance_id=cx._instance_id,
         records_name=records,
+    )
+    from dataclasses import replace as _dc_replace
+
+    return _dc_replace(
+        built,
+        _source_model=model_or_kind,
+        _emit_options={
+            "fields": orig_fields_arg,
+            "create": create,
+            "role": role,
+            "replaces": replaces,
+            "key": key,
+            "records": records,
+            "inferred_fields": inferred_fields,
+            "inferred_optional_fields": inferred_optional_fields,
+            "label": label,
+        },
     )
 
 
@@ -4460,8 +5053,16 @@ def _provider_definition_inputs(synth: _SynthesizedMembers) -> list[WriteDefinit
     return out
 
 
-def _synth_to_inputs(pipe: Pipeline) -> list[WriteDefinitionInput]:
-    synth = pipe._synthesize()
+def _synth_to_inputs(
+    pipe: Pipeline,
+    *,
+    pending_definitions: Sequence[WriteDefinitionInput] = (),
+    strict_drift: bool = False,
+) -> list[WriteDefinitionInput]:
+    synth = pipe._synthesize(
+        pending_definitions=pending_definitions,
+        strict_drift=strict_drift,
+    )
     out: list[WriteDefinitionInput] = _provider_definition_inputs(synth)
     for q_spec in synth.query_definitions_to_author:
         out.append(QueryDefinitionInput(kind="query_definition", query_definition=q_spec))
@@ -4532,6 +5133,27 @@ def _reconcile_explicit_capture_contract(
     return False
 
 
+def _merge_evidence_rules(
+    base_ct: ClaimType,
+    extra_rules: Sequence[ClaimEvidenceAdmissionRule],
+) -> ClaimType:
+    """Merge additive pipeline evidence admission rules into ``base_ct`` without duplicating."""
+    existing_by_id = {rule.rule_id: rule for rule in base_ct.evidence_admission_policy.rules}
+    merged = list(base_ct.evidence_admission_policy.rules)
+    changed = False
+    for rule in extra_rules:
+        if rule.rule_id in existing_by_id:
+            continue
+        merged.append(rule)
+        existing_by_id[rule.rule_id] = rule
+        changed = True
+    if not changed:
+        return base_ct
+    merged.sort(key=lambda item: item.rule_id)
+    new_policy = base_ct.evidence_admission_policy.model_copy(update={"rules": tuple(merged)})
+    return base_ct.model_copy(update={"evidence_admission_policy": new_policy})
+
+
 def _merge_staged_pipeline_definitions(
     existing_defs: list[WriteDefinitionInput],
     new_defs: Sequence[WriteDefinitionInput],
@@ -4539,14 +5161,16 @@ def _merge_staged_pipeline_definitions(
     pipeline: Pipeline,
     auto_input_capture_contracts: dict[str, str] | None = None,
 ) -> list[WriteDefinitionInput]:
-    """Filter duplicate synthesized definitions when staging multiple Lines in one tx.
+    """Filter duplicate synthesized definitions and merge additive ClaimType evidence rules.
 
     Preserves explicit ``CaptureContractInput`` definitions already staged in the same
-    transaction (refusing incompatible shapes/grades) while letting genuine conflicts on
-    other definitions reach the server unchanged.
+    transaction (refusing incompatible shapes/grades) and merges additive pipeline derived
+    CaptureContract evidence admission rules directly into any already-staged
+    ``ClaimTypeInput`` or ``ClaimTypeSuccessionInput`` (from ``tx.schema(...)``) so atomic
+    schema + pipeline transactions never collide on ``claim-types/<pred>.json``.
     """
 
-    synth = pipeline._synthesize()
+    synth = pipeline._last_synth or pipeline._synthesize()
     auto_input_cc_names = {rec.name for rec in synth.input_capture_contracts_to_author}
     seen_sigs = {_definition_signature(item) for item in existing_defs}
     existing_ccs: dict[str, CaptureContractInput] = {
@@ -4554,11 +5178,32 @@ def _merge_staged_pipeline_definitions(
         for item in existing_defs
         if isinstance(item, CaptureContractInput)
     }
+    existing_ct_idx: dict[str, int] = {}
+    for idx, existing_defn in enumerate(existing_defs):
+        if isinstance(existing_defn, ClaimTypeInput):
+            existing_ct_idx[existing_defn.claim_type.predicate] = idx
+        elif isinstance(existing_defn, ClaimTypeSuccessionInput):
+            existing_ct_idx[existing_defn.successor.predicate] = idx
+
     to_append: list[WriteDefinitionInput] = []
     for defn in new_defs:
         sig = _definition_signature(defn)
         if sig in seen_sigs:
             continue
+        if isinstance(defn, ClaimTypeSuccessionInput):
+            pred = defn.successor.predicate
+            if pred in existing_ct_idx:
+                target_idx = existing_ct_idx[pred]
+                prev = existing_defs[target_idx]
+                extra_rules = defn.successor.evidence_admission_policy.rules
+                if isinstance(prev, ClaimTypeInput):
+                    updated_ct = _merge_evidence_rules(prev.claim_type, extra_rules)
+                    existing_defs[target_idx] = prev.model_copy(update={"claim_type": updated_ct})
+                    continue
+                if isinstance(prev, ClaimTypeSuccessionInput):
+                    updated_ct = _merge_evidence_rules(prev.successor, extra_rules)
+                    existing_defs[target_idx] = prev.model_copy(update={"successor": updated_ct})
+                    continue
         if isinstance(defn, CaptureContractInput):
             defn_name = _capture_contract_input_name(defn)
             if defn_name in auto_input_cc_names and defn_name in existing_ccs:
@@ -4639,7 +5284,7 @@ def _assert_pipeline_belongs_to(cx: Cruxible, pipe: Pipeline) -> None:
 
 
 def _expected_pipeline_coordinate(pipe: Pipeline) -> AcceptedCoordinate:
-    return pipe._coordinate
+    return cast(AcceptedCoordinate, pipe._coordinate)
 
 
 def _resolve_allow_create(
@@ -4720,6 +5365,34 @@ def _resolve_scope_option(
     return "explicit", explicit_items
 
 
+def _should_infer_code_on_revision(
+    cx: Cruxible,
+    pipe: Pipeline,
+    closure: Any,
+    override_lines: set[str],
+) -> bool:
+    """Return True when revising a carried Line backed by a CAS Python provider with a real fn."""
+    fn = pipe._fn
+    if fn is None or not inspect.isfunction(fn) or fn.__name__ == "<lambda>":
+        return False
+    for line_name in override_lines:
+        spec = closure.line_specs.get(line_name)
+        if spec is None:
+            continue
+        reduce_binding = spec.bindings.get("reduce")
+        if reduce_binding is None:
+            continue
+        try:
+            got = cx._get(reduce_binding.build.target.qualified, "proof", None, pipe.coordinate)
+            proof = got.proof if isinstance(got.proof, Mapping) else None
+            env = proof.get("envelope") if isinstance(proof, Mapping) else None
+            if isinstance(env, Mapping) and env.get("artifact_format") == "cruxible-provider-v8":
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def compile_pipeline_definitions(
     cx: Cruxible,
     pipe: Pipeline,
@@ -4743,15 +5416,33 @@ def compile_pipeline_definitions(
     trigger_name: str | None = None,
     findings: LineFindings | None = None,
     prior_retired_mandates: frozenset[str] = frozenset(),
+    code: str | Path | None = None,
+    fn_name: str | None = None,
+    provider_name: str | None = None,
+    lock: str | Path | None = None,
+    dependency_wheels: Sequence[str | Path] = (),
+    wheelhouse: str | Path | None = None,
+    offline: bool = False,
+    extras: Sequence[str] = (),
+    wheel_source: str | Path | None = None,
+    pending_definitions: Sequence[WriteDefinitionInput] = (),
+    dry_run: bool = False,
+    _grant_preview_out: list[LineGrantPreview] | None = None,
+    _resolved_pipe_out: list[Pipeline] | None = None,
+    _resolved_code_out: list[ResolvedPipelineCode] | None = None,
 ) -> tuple[str, tuple[WriteDefinitionInput, ...]]:
     """Compile a new pipeline registration or atomic single-tx pipeline succession."""
     if not isinstance(pipe, Pipeline):
         raise TypeError(
-            f"tx.stage() expects a Pipeline from cx.pipeline(...), got {type(pipe).__name__}"
+            f"tx.stage() expects a Pipeline from cx.pipeline(...) or Pipeline(...), "
+            f"got {type(pipe).__name__}"
         )
-    _assert_pipeline_belongs_to(cx, pipe)
-    pipe._assert_coordinate_current()
-
+    if code is not None and (
+        provider is not None or (bindings is not None and "reduce" in bindings)
+    ):
+        raise PipelineError(
+            "Pass either code= or provider=/bindings['reduce'], not both when staging a pipeline."
+        )
     if mandate is not None and (
         not isinstance(mandate, str) or mandate not in _VALID_MANDATE_MODES
     ):
@@ -4791,6 +5482,15 @@ def compile_pipeline_definitions(
             "or renew_mandate=True (same-identity renewal), not both."
         )
 
+    eff_pending = tuple(pending_definitions)
+    pipe = pipe._resolve_for_staging(
+        cx,
+        pending_definitions=eff_pending,
+        strict_drift=True,
+    )
+    if _resolved_pipe_out is not None:
+        _resolved_pipe_out.append(pipe)
+
     # Omitted mandate= on any new bound Line (or fresh replacement Mandate) ALWAYS
     # defaults to "propose"; automatic settlement requires explicit mandate="settle".
     # Same-identity renew_mandate=True on an existing settle grant preserves settle
@@ -4817,6 +5517,7 @@ def compile_pipeline_definitions(
     )
     has_line_options = bool(
         eff_bindings
+        or code is not None
         or schedule is not None
         or line_name is not None
         or parameters is not None
@@ -4831,8 +5532,62 @@ def compile_pipeline_definitions(
         or findings is not None
     )
 
-    members: list[WriteDefinitionInput] = _synth_to_inputs(pipe)
+    members: list[WriteDefinitionInput] = _synth_to_inputs(
+        pipe,
+        pending_definitions=eff_pending,
+        strict_drift=True,
+    )
     exists = _procedure_exists(cx, pipe.name, coordinate=pipe.coordinate)
+    resolved_code: ResolvedPipelineCode | None = None
+
+    def _attach_code_member(code_obj: ResolvedPipelineCode) -> None:
+        nonlocal resolved_code
+        resolved_code = code_obj
+        if _resolved_code_out is not None:
+            _resolved_code_out.append(code_obj)
+        prov_input = build_provider_code_input(
+            cx,
+            code_obj,
+            compiled_defs=members,
+            pipe=pipe,
+            dry_run=dry_run,
+        )
+        members.append(prov_input)
+        eff_bindings["reduce"] = f"{code_obj.provider_name}#{code_obj.operation_name}"
+
+    def _emit_grant_preview(final_defs: Sequence[WriteDefinitionInput]) -> None:
+        if _grant_preview_out is None:
+            return
+        preview = build_line_grant_preview(
+            cx,
+            pipe=pipe,
+            compiled_defs=final_defs,
+            line_name=eff_line_name,
+            explicit_mandate=mandate,
+            explicit_expires=explicit_expires,
+            explicit_scope=scope,
+            explicit_allow_create=allow_create,
+            resolved_code=resolved_code,
+            coordinate=pipe.coordinate,
+        )
+        if preview is not None:
+            _grant_preview_out.append(preview)
+
+    if code is not None:
+        _attach_code_member(
+            resolve_pipeline_code(
+                pipe,
+                code=code,
+                fn_name=fn_name,
+                provider_name=provider_name,
+                lock=lock,
+                dependency_wheels=dependency_wheels,
+                wheelhouse=wheelhouse,
+                offline=offline,
+                extras=extras,
+                wheel_source=wheel_source,
+            )
+        )
 
     if exists:
         from cruxible_client.authoring.automation import (
@@ -5010,6 +5765,21 @@ def compile_pipeline_definitions(
                             f"replace_mandate={m_summary.name!r}, mandate_name=<fresh_name>, "
                             "mandate='settle', expires=... for a fresh settle Mandate."
                         )
+
+            if (
+                resolved_code is None
+                and provider is None
+                and "reduce" not in eff_bindings
+                and _should_infer_code_on_revision(cx, pipe, closure, override_lines)
+            ):
+                _attach_code_member(
+                    resolve_pipeline_code(
+                        pipe,
+                        code=None,
+                        fn_name=fn_name,
+                        provider_name=provider_name,
+                    )
+                )
 
             for line_summary in closure.affected_lines:
                 spec = closure.line_specs[line_summary.name]
@@ -5267,6 +6037,7 @@ def compile_pipeline_definitions(
                         line_name=trig_line,
                     )
                 )
+            _emit_grant_preview(members)
             return pipe.name, tuple(members)
 
     if clean_replace_mandate is not None:
@@ -5277,11 +6048,21 @@ def compile_pipeline_definitions(
 
     if has_line_options:
         if not eff_bindings:
-            raise PipelineError(
-                f"Staging a Line, Mandate, or Trigger for {pipe.name!r} requires provider= or "
-                "bindings= (publish the reducer first, or omit Line/Mandate/Trigger options to "
-                "register only the Procedure)."
-            )
+            if pipe._fn is not None:
+                _attach_code_member(
+                    resolve_pipeline_code(
+                        pipe,
+                        code=None,
+                        fn_name=fn_name,
+                        provider_name=provider_name,
+                    )
+                )
+            else:
+                raise PipelineError(
+                    f"Staging a Line, Mandate, or Trigger for {pipe.name!r} requires code=, "
+                    "provider=, or bindings= (or bind fn= on the Pipeline for safe single-file "
+                    "stdlib inference)."
+                )
         max_auth: Literal["observe", "propose", "settle"] = (
             "settle" if eff_mandate == "settle" else "propose"
         )
@@ -5367,6 +6148,7 @@ def compile_pipeline_definitions(
                     line_name=eff_line_name,
                 )
             )
+        _emit_grant_preview(members)
 
     return pipe.name, tuple(members)
 

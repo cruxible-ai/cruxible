@@ -18,6 +18,14 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from cruxible_client import advanced, contracts, errors
     from cruxible_client.authoring.cite import CitationSpec, cite
+    from cruxible_client.authoring.pipeline import Pipeline
+    from cruxible_client.authoring.pipeline_staging import (
+        Emit,
+        LineGrantDelta,
+        LineGrantPreview,
+        OverlappingMandateInfo,
+        Read,
+    )
     from cruxible_client.authoring.resolved_output import (
         PolicyAuthorityDelta,
         ResolvedAuthoringDefinition,
@@ -40,6 +48,7 @@ if TYPE_CHECKING:
     from cruxible_client.authoring.sdk_types import RunSourceCapture
     from cruxible_client.authoring.tx import Tx, TxReceipt, TxRefusalError, TxStatus
     from cruxible_client.contracts.gate_outcome import GateOutcome
+    from cruxible_client.contracts.proposal_summary import ReviewedProviderCodeDiff
     from cruxible_client.contracts.write import SnapshotEvidence
     from cruxible_client.transport.http import CruxibleClient
 
@@ -50,10 +59,23 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
     "ContendedClaimError": ("cruxible_client.authoring.schema", "ContendedClaimError"),
     "Cruxible": ("cruxible_client.authoring.sdk", "Cruxible"),
     "CruxibleClient": ("cruxible_client.transport.http", "CruxibleClient"),
+    "Emit": ("cruxible_client.authoring.pipeline_staging", "Emit"),
     "Field": ("cruxible_client.authoring.schema", "Field"),
     "GateOutcome": ("cruxible_client.contracts.gate_outcome", "GateOutcome"),
+    "LineGrantDelta": ("cruxible_client.authoring.pipeline_staging", "LineGrantDelta"),
+    "LineGrantPreview": ("cruxible_client.authoring.pipeline_staging", "LineGrantPreview"),
+    "OverlappingMandateInfo": (
+        "cruxible_client.authoring.pipeline_staging",
+        "OverlappingMandateInfo",
+    ),
+    "Pipeline": ("cruxible_client.authoring.pipeline", "Pipeline"),
     "PolicyAuthorityDelta": ("cruxible_client.authoring.resolved_output", "PolicyAuthorityDelta"),
+    "Read": ("cruxible_client.authoring.pipeline_staging", "Read"),
     "Ref": ("cruxible_client.authoring.schema", "Ref"),
+    "ReviewedProviderCodeDiff": (
+        "cruxible_client.contracts.proposal_summary",
+        "ReviewedProviderCodeDiff",
+    ),
     "ResolvedAuthoringDefinition": (
         "cruxible_client.authoring.resolved_output",
         "ResolvedAuthoringDefinition",
@@ -86,15 +108,22 @@ __all__ = [
     "ContendedClaimError",
     "Cruxible",
     "CruxibleClient",
+    "Emit",
     "Field",
     "GateOutcome",
+    "LineGrantDelta",
+    "LineGrantPreview",
+    "OverlappingMandateInfo",
+    "Pipeline",
     "PolicyAuthorityDelta",
+    "Read",
     "Ref",
     "ResolvedAuthoringDefinition",
     "ResolvedAuthoringMap",
     "ResolvedClaimType",
     "ResolvedReviewedProposal",
     "ResolvedSubjectKind",
+    "ReviewedProviderCodeDiff",
     "RunSourceCapture",
     "SchemaDefinitionError",
     "SnapshotEvidence",
