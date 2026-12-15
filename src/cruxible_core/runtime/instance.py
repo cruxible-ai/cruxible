@@ -2919,38 +2919,28 @@ class PlaybillInstance:
             from cruxible_client.contracts.semantic import SemanticAddress
             from cruxible_core.indexes.evidence.backlinks import section_target
 
-            sources = blobs_by_seq.pop(sequence, None)
-            if sources is None:
-                generation = recovered.history[sequence]
-                entries = self._ledger.list_tree_with_sizes(
-                    generation.oid,
-                    paths=("claims", "attestations", "claim-evidence", "notes", "documents"),
-                )
-                if not entries:
-                    return ()
-                sources = self._ledger.blobs_at(
-                    generation.oid, tuple(entry.path for entry in entries)
-                )
-            rows: list[tuple[str, str, str]] = []
-            for path, raw in sources.items():
+            link_prefixes = ("claims/", "attestations/", "claim-evidence/", "notes/", "documents/")
+
+            def _extract_blob_links(path: str, raw: bytes) -> set[tuple[str, str, str]]:
+                extracted: set[tuple[str, str, str]] = set()
                 if path.startswith("claims/"):
                     claim = parse_claim(raw, path=path)
                     subj_path = claim.statement.subject.artifact_path
-                    rows.append((subj_path, path, "claim_subject"))
+                    extracted.add((subj_path, path, "claim_subject"))
                     subj_kind = (
                         subj_path[len("subjects/") :].split("/", 1)[0]
                         if subj_path.startswith("subjects/")
                         else ""
                     )
                     if subj_kind:
-                        rows.append((subj_kind, path, "claim_subject_kind"))
+                        extracted.add((subj_kind, path, "claim_subject_kind"))
                     obj = claim.statement.object
                     if isinstance(obj, SubjectClaimObject):
-                        rows.append((obj.address.artifact_path, path, "claim_object"))
+                        extracted.add((obj.address.artifact_path, path, "claim_object"))
                     else:
                         obj_of = getattr(obj, "of", None)
                         if isinstance(obj_of, SubjectClaimObject):
-                            rows.append((obj_of.address.artifact_path, path, "claim_object"))
+                            extracted.add((obj_of.address.artifact_path, path, "claim_object"))
                     if (
                         subj_kind
                         and isinstance(obj, LiteralClaimObject)
@@ -2958,7 +2948,7 @@ class PlaybillInstance:
                         and claim.statement.subject == SemanticAddress.whole_artifact(subj_path)
                     ):
                         if claim.statement.predicate == "semantic.alias":
-                            rows.append(
+                            extracted.add(
                                 (
                                     f"{subj_kind}\x00{normalize_discovery_term(obj.value)}",
                                     path,
@@ -2967,7 +2957,7 @@ class PlaybillInstance:
                             )
                         if claim.statement.qualifier is None:
                             val_hash = hashlib.sha256(obj.value.encode("utf-8")).hexdigest()[:32]
-                            rows.append(
+                            extracted.add(
                                 (
                                     f"{subj_kind}\x00{claim.statement.predicate}\x00{val_hash}",
                                     path,
@@ -2976,28 +2966,30 @@ class PlaybillInstance:
                             )
                     for pin in claim.pins:
                         if pin.target.kind == "Claim":
-                            rows.append((pin.target.qualified, path, "claim_pin"))
+                            extracted.add((pin.target.qualified, path, "claim_pin"))
                     if claim.backing is not None:
                         for digest in getattr(claim.backing, "input_claim_digests", ()) or ():
-                            rows.append((str(digest), path, "claim_input_digest"))
+                            extracted.add((str(digest), path, "claim_input_digest"))
                         for cap_digest in getattr(claim.backing, "capture_digests", ()) or ():
-                            rows.append((str(cap_digest), path, "claim_capture"))
+                            extracted.add((str(cap_digest), path, "claim_capture"))
                 elif path.startswith("attestations/"):
                     att = parse_accepted_attestation(raw, path=path)
-                    rows.append((att.statement.claim_identity.qualified, path, "attestation_claim"))
+                    extracted.add(
+                        (att.statement.claim_identity.qualified, path, "attestation_claim")
+                    )
                 elif path.startswith("claim-evidence/"):
                     ce = parse_claim_evidence(raw, path=path)
-                    rows.append((ce.claim.qualified, path, "claim_evidence_claim"))
+                    extracted.add((ce.claim.qualified, path, "claim_evidence_claim"))
                     for cap_digest in getattr(ce.backing, "capture_digests", ()) or ():
-                        rows.append((str(cap_digest), path, "claim_evidence_capture"))
+                        extracted.add((str(cap_digest), path, "claim_evidence_capture"))
                 elif path.startswith("notes/"):
                     note = parse_note(raw, path=path)
-                    rows.append(
+                    extracted.add(
                         (section_target(note.source_id, note.section), path, "note_section")
                     )
                     for target in note.about:
                         if target.kind == "Subject":
-                            rows.append((f"subjects/{target.name}.json", path, "note_about"))
+                            extracted.add((f"subjects/{target.name}.json", path, "note_about"))
                 elif path.startswith("documents/"):
                     doc = parse_document(raw, path=path)
                     for link in doc.links:
@@ -3007,7 +2999,48 @@ class PlaybillInstance:
                             and link.target_identity.startswith("Subject:")
                         ):
                             subj_ref = link.target_identity.removeprefix("Subject:")
-                            rows.append((f"subjects/{subj_ref}.json", path, "doc_about"))
+                            extracted.add((f"subjects/{subj_ref}.json", path, "doc_about"))
+                return extracted
+
+            sources = blobs_by_seq.pop(sequence, None)
+            if sources is None:
+                generation = recovered.history[sequence]
+                if sequence == 0:
+                    entries = self._ledger.list_tree_with_sizes(
+                        generation.oid,
+                        paths=("claims", "attestations", "claim-evidence", "notes", "documents"),
+                    )
+                    if not entries:
+                        return ()
+                    sources = self._ledger.blobs_at(
+                        generation.oid, tuple(entry.path for entry in entries)
+                    )
+                else:
+                    changed_paths = tuple(
+                        p
+                        for p in self._ledger.changed_tree_paths(
+                            recovered.history[sequence - 1].oid, generation.oid
+                        )
+                        if p.startswith(link_prefixes)
+                    )
+                    if not changed_paths:
+                        return ()
+                    sources = self._ledger.blobs_at(generation.oid, changed_paths)
+            indexed_paths = tuple(p for p in sources if p.startswith(link_prefixes))
+            if not indexed_paths:
+                return ()
+            prev_blobs: Mapping[str, bytes] = (
+                self._ledger.blobs_at(recovered.history[sequence - 1].oid, indexed_paths)
+                if sequence > 0
+                else {}
+            )
+            rows: list[tuple[str, str, str]] = []
+            for path in indexed_paths:
+                curr_links = _extract_blob_links(path, sources[path])
+                prev_raw = prev_blobs.get(path)
+                if prev_raw is not None:
+                    curr_links.difference_update(_extract_blob_links(path, prev_raw))
+                rows.extend(curr_links)
             return tuple(rows)
 
         with self._accepted_history_index.read(

@@ -175,6 +175,30 @@ def _proof_canonical_bytes(model: BaseModel) -> bytes:
 _register_value_encoder(DependencyProofReference, _proof_canonical_bytes)
 
 
+def _proof_dedup_key(
+    reference: DependencyProofReference,
+) -> tuple[str, str, str, str, str, str] | bytes:
+    """Bijective deduplication key matching ``dependency_proof_order(reference)``.
+
+    Exact ASCII strings are already NFC and surrogate-free, so two validated
+    ``DependencyProofReference`` records with ASCII fields share canonical
+    bytes if and only if their six scalar fields match. Non-ASCII or copied
+    unusual records fall back to ``dependency_proof_order``.
+    """
+    if type(reference) is DependencyProofReference and not getattr(reference, "model_extra", None):
+        fields = (
+            reference.tag,
+            reference.source_path,
+            reference.source_artifact_digest,
+            reference.target_path,
+            reference.target_artifact_digest,
+            reference.pin_role,
+        )
+        if all(type(value) is str and value.isascii() for value in fields):
+            return fields
+    return dependency_proof_order(reference)
+
+
 @sealed_memo
 def dependency_proof_order(reference: DependencyProofReference) -> bytes:
     """A proof reference's canonical bytes: the order proof sets are sorted and unique in.
@@ -624,7 +648,7 @@ def _verify_multi_member_binding(
         if closure_proof.tag != "playbill-closure-proof-v4":
             raise ValueError(f"{label} closure proof version disagrees with candidate version")
         scope_set = set(paths)
-        seen_proofs: set[bytes] = set()
+        seen_proofs: set[tuple[str, str, str, str, str, str] | bytes] = set()
         for member, evidence in zip(members, law_evidence, strict=True):
             if (
                 not isinstance(evidence, MemberLawEvaluationV3)
@@ -640,10 +664,10 @@ def _verify_multi_member_binding(
                     raise ValueError(
                         f"{label} member dependency proof ref is not owned by {member.path}"
                     )
-                encoded = dependency_proof_order(ref)
-                if encoded in seen_proofs:
+                proof_key = _proof_dedup_key(ref)
+                if proof_key in seen_proofs:
                     raise ValueError(f"{label} duplicate dependency proof reference across members")
-                seen_proofs.add(encoded)
+                seen_proofs.add(proof_key)
     if candidate_member_evidence_digest(members) != closure_proof.member_evidence_digest:
         raise ValueError(f"{label} closure member-evidence digest does not reproduce")
 

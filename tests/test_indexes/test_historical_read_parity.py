@@ -3697,10 +3697,21 @@ def test_r2_bounded_dependent_hint_mvcc_and_direct_ledger_5a_parity(
         because="Seed root + 43 dependents.",
     )
     root_a = _claim_id_for(inst_a, WI1, "title")
+    root_a_digests: list[str] = []
     tree_a = dict(inst_a.tree_at(inst_a.accepted_coordinate().git_oid))
-    root_a_digest = claim_artifact_digest(
-        parse_claim(tree_a[claim_path(root_a)], path=claim_path(root_a))
-    ).tagged
+    root_a_digests.append(
+        claim_artifact_digest(
+            parse_claim(tree_a[claim_path(root_a)], path=claim_path(root_a))
+        ).tagged
+    )
+    for root_rev in ("r5a-root-v2", "r5a-root-v3"):
+        _write(inst_a, SetChange(subject=WI1, field="title", value=root_rev))
+        cur_root_tree = inst_a.tree_at(inst_a.accepted_coordinate().git_oid)
+        root_a_digests.append(
+            claim_artifact_digest(
+                parse_claim(cur_root_tree[claim_path(root_a)], path=claim_path(root_a))
+            ).tagged
+        )
     dep_paths_a = [
         p
         for p in sorted(tree_a)
@@ -3711,10 +3722,12 @@ def test_r2_bounded_dependent_hint_mvcc_and_direct_ledger_5a_parity(
         and parse_claim(tree_a[p], path=p).statement.predicate == f"{KIND}.title"
     ]
     assert len(dep_paths_a) == 43
-    # Create 2 live revisions + 1 retirement revision per dependent (3 historical edges x 43 = 129).
-    for rev_idx in range(3):
+    # Create 3 distinct input-digest edges per dependent (across root_a's 3 revisions) + retire
+    # so delta artifact_links records 3 distinct historical edges x 43 = 129 rows (> row_cap=128)
+    # across 43 distinct paths (< distinct_cap=64).
+    for rev_idx in range(4):
         cur_tree = dict(inst_a.tree_at(inst_a.accepted_coordinate().git_oid))
-        is_retire = rev_idx == 2
+        is_retire = rev_idx == 3
         for dp in dep_paths_a:
             dep = parse_claim(cur_tree[dp], path=dp)
             if is_retire:
@@ -3744,7 +3757,7 @@ def test_r2_bounded_dependent_hint_mvcc_and_direct_ledger_5a_parity(
                         ),
                         "backing": dep.backing.model_copy(
                             update={
-                                "input_claim_digests": (root_a_digest,),
+                                "input_claim_digests": tuple(sorted(root_a_digests[: rev_idx + 1])),
                                 "reducer_digest": "sha256:" + "8" * 64,
                             }
                         ),

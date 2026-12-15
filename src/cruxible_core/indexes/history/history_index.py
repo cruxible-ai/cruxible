@@ -1493,7 +1493,7 @@ LinkLoader = Callable[[int], Sequence[ArtifactLinkRow]]
 #: Derivation version folded into the history verification chain seed.
 #: Bump whenever ``artifact_links`` or any chained table adds/changes derived rows
 #: so existing ``.verified.json`` checkpoints rebuild cleanly on reopen.
-_HISTORY_CHAIN_VERSION = 2
+_HISTORY_CHAIN_VERSION = 3
 _HISTORY_CHAIN_SEED = (
     "sha256:"
     + hashlib.sha256(
