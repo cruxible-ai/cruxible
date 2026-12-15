@@ -1273,3 +1273,182 @@ def test_typeddict_postponed_requiredness_inheritance_generics_and_recursion_par
 
     with pytest.raises(ValueError, match="recursive file-input model reference"):
         compile_file_input_model_schema(_TDRecursiveNode)
+
+
+def test_s2_bug2_bug3_allof_anyof_oneof_siblings_fail_fast_and_single_source_shim_parity() -> None:
+    """S2 BUG-2/3 (Option A): allOf evaluated, anyOf/oneOf never short-circuit sibling keywords,
+    unsupported JSON Schema keywords fail fast at compile time, and local validation and the
+    packaged cas_python shim source execute the exact same single-source runtime.
+    """
+    import ast
+    import importlib.resources
+    from types import SimpleNamespace
+
+    from cruxible_client.contracts._cas_python_ast import inspect_cas_python_dependencies
+    from cruxible_client.contracts._file_model_schema import (
+        FILE_MODEL_VALIDATOR_RUNTIME_SOURCE,
+        compile_file_input_model_schema,
+        validate_file_input_payload,
+        validate_json_against_schema,
+    )
+
+    # 1. Packaged single-source resource exists, is pure-stdlib, and has no __future__ import.
+    resource = importlib.resources.files("cruxible_client.contracts").joinpath(
+        "_file_model_validator_runtime.py"
+    )
+    assert resource.is_file()
+    assert "from __future__" not in FILE_MODEL_VALIDATOR_RUNTIME_SOURCE
+    dep_check = inspect_cas_python_dependencies(ast.parse(FILE_MODEL_VALIDATOR_RUNTIME_SOURCE))
+    assert dep_check.relative_imports == ()
+    assert dep_check.non_stdlib_imports == ()
+    assert dep_check.dynamic_loading == ()
+
+    # Execute the embedded runtime source in a clean namespace (exactly as a cas_python shim does).
+    shim_ns: dict[str, Any] = {}
+    exec(compile(FILE_MODEL_VALIDATOR_RUNTIME_SOURCE, "<shim_validator>", "exec"), shim_ns)
+    shim_validate_json = shim_ns["__cruxible_validate_json_schema__"]
+    shim_validate_view = shim_ns["__cruxible_validate_file_view__"]
+
+    def _assert_parity(schema: dict[str, Any], value: Any, *, expect_valid: bool) -> None:
+        local_errs = validate_json_against_schema(value, schema)
+        shim_errs = shim_validate_json(value, schema)
+        assert local_errs == shim_errs
+        assert (local_errs == []) is expect_valid, (value, schema, local_errs)
+
+        raw = json.dumps(value).encode("utf-8")
+        ok_local, err_local = validate_file_input_payload(
+            raw, schema, input_name="feed", path_label="feed.json"
+        )
+        err_shim = shim_validate_view(
+            SimpleNamespace(raw_bytes=raw, coordinate={"relative_path": "feed.json"}),
+            schema,
+            "feed",
+        )
+        assert ok_local is expect_valid
+        assert err_local == err_shim
+
+    # 2. allOf enforcement (compile + local + shim parity).
+    allof_schema = compile_file_input_model_schema(
+        {
+            "type": "object",
+            "allOf": [
+                {"required": ["a"], "properties": {"a": {"type": "integer", "minimum": 1}}},
+                {"required": ["b"], "properties": {"b": {"type": "string", "minLength": 2}}},
+            ],
+        },
+        label="allof_test",
+    )
+    _assert_parity(allof_schema, {"a": 1, "b": "ok"}, expect_valid=True)
+    _assert_parity(allof_schema, {"a": 1}, expect_valid=False)
+    _assert_parity(allof_schema, {"a": 0, "b": "ok"}, expect_valid=False)
+    _assert_parity(allof_schema, {"a": 1, "b": "x"}, expect_valid=False)
+
+    # 3. anyOf + sibling keywords MUST evaluate siblings even when an anyOf branch matches!
+    anyof_sibling_obj = compile_file_input_model_schema(
+        {
+            "type": "object",
+            "anyOf": [{"required": ["a"]}, {"required": ["b"]}],
+            "required": ["always"],
+            "properties": {"always": {"type": "string", "minLength": 3}},
+        },
+        label="anyof_sibling_obj",
+    )
+    _assert_parity(anyof_sibling_obj, {"a": 1, "always": "yes"}, expect_valid=True)
+    _assert_parity(anyof_sibling_obj, {"a": 1}, expect_valid=False)
+    _assert_parity(anyof_sibling_obj, {"a": 1, "always": "no"}, expect_valid=False)
+    _assert_parity(anyof_sibling_obj, {"always": "yes"}, expect_valid=False)
+
+    anyof_sibling_scalar = compile_file_input_model_schema(
+        {"anyOf": [{"type": "string"}, {"type": "null"}], "minLength": 3},
+        label="anyof_sibling_scalar",
+    )
+    _assert_parity(anyof_sibling_scalar, None, expect_valid=True)
+    _assert_parity(anyof_sibling_scalar, "abc", expect_valid=True)
+    _assert_parity(anyof_sibling_scalar, "ab", expect_valid=False)
+
+    # 4. oneOf + sibling keywords MUST evaluate siblings even when exactly one branch matches!
+    oneof_sibling = compile_file_input_model_schema(
+        {
+            "type": "object",
+            "oneOf": [
+                {"properties": {"kind": {"const": "x"}}, "required": ["kind", "x"]},
+                {"properties": {"kind": {"const": "y"}}, "required": ["kind", "y"]},
+            ],
+            "required": ["common"],
+            "properties": {"common": {"type": "integer", "minimum": 10}},
+        },
+        label="oneof_sibling",
+    )
+    _assert_parity(oneof_sibling, {"kind": "x", "x": 1, "common": 10}, expect_valid=True)
+    _assert_parity(oneof_sibling, {"kind": "x", "x": 1}, expect_valid=False)
+    _assert_parity(oneof_sibling, {"kind": "x", "x": 1, "common": 5}, expect_valid=False)
+
+    # 5. items=False after prefixItems rejects trailing extra elements.
+    tuple_schema = compile_file_input_model_schema(
+        {
+            "type": "array",
+            "prefixItems": [{"type": "integer"}, {"type": "string"}],
+            "items": False,
+        },
+        label="tuple_strict",
+    )
+    _assert_parity(tuple_schema, [1, "a"], expect_valid=True)
+    _assert_parity(tuple_schema, [1, "a", "extra"], expect_valid=False)
+
+    # 6. Fail fast at compile time on unsupported JSON Schema keywords and formats.
+    unsupported_schemas: list[dict[str, Any]] = [
+        {"not": {"type": "null"}},
+        {"if": {"type": "integer"}, "then": {"minimum": 0}, "else": {"type": "string"}},
+        {"type": "object", "patternProperties": {"^x_": {"type": "string"}}},
+        {"type": "object", "dependentSchemas": {"a": {"required": ["b"]}}},
+        {"type": "object", "dependentRequired": {"a": ["b"]}},
+        {"type": "array", "contains": {"type": "integer"}},
+        {"type": "object", "propertyNames": {"minLength": 2}},
+        {"type": "array", "uniqueItems": True},
+        {"type": "object", "minProperties": 1},
+        {"type": "object", "maxProperties": 2},
+        {"type": "object", "unevaluatedProperties": False},
+        {"type": "array", "additionalItems": False},
+        {"type": "string", "format": "email"},
+        {"type": "string", "format": "uuid"},
+        {"type": "integer", "multipleOf": 0},
+        {"type": "bogus"},
+    ]
+    for bad_schema in unsupported_schemas:
+        with pytest.raises(ValueError, match="unsupported|non-zero"):
+            compile_file_input_model_schema(bad_schema, label="bad_kw")
+
+    # 7. Object properties literally named 'not'/'if'/'contains'/'title' are allowed, AND
+    # Pydantic discriminated unions still compile and validate cleanly!
+    literal_prop_schema = compile_file_input_model_schema(
+        {
+            "type": "object",
+            "required": ["not", "if", "contains"],
+            "properties": {
+                "not": {"type": "string"},
+                "if": {"type": "integer"},
+                "contains": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+        label="literal_props",
+    )
+    _assert_parity(literal_prop_schema, {"not": "ok", "if": 1, "contains": True}, expect_valid=True)
+    _assert_parity(literal_prop_schema, {"not": "ok", "if": 1}, expect_valid=False)
+
+    class _VarA(BaseModel):
+        kind: Literal["a"]
+        count: int
+
+    class _VarB(BaseModel):
+        kind: Literal["b"]
+        name: str
+
+    class _DiscRoot(BaseModel):
+        item: Annotated[_VarA | _VarB, PydanticField(discriminator="kind")]
+
+    _DiscRoot.model_rebuild(_types_namespace={"_VarA": _VarA, "_VarB": _VarB})
+    disc_schema = compile_file_input_model_schema(_DiscRoot, label="disc_root")
+    _assert_parity(disc_schema, {"item": {"kind": "a", "count": 3}}, expect_valid=True)
+    _assert_parity(disc_schema, {"item": {"kind": "b", "name": "ok"}}, expect_valid=True)
+    _assert_parity(disc_schema, {"item": {"kind": "a", "name": "wrong"}}, expect_valid=False)
