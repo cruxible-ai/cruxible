@@ -136,9 +136,7 @@ def _isolated_state(tmp_path: Path) -> Iterator[Path]:
         reset_runtime_credential_store()
         reset_registry()
         reset_permissions()
-        if prev_env is None:
-            os.environ.pop("CRUXIBLE_STATE_ROOT", None)
-        else:
+        if prev_env is not None:
             os.environ["CRUXIBLE_STATE_ROOT"] = prev_env
 
 

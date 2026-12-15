@@ -2342,7 +2342,7 @@ def test_r1_m2_served_holds_1500_unrelated_new_capture_attestations_o1_and_parit
     assert zero_vm["1000"] <= zero_vm["10"] * 1.15 + 64, zero_vm
 
     # Add 1 real examined_existing unsure door hold on real_cids[0] among 1,500 new_captures.
-    hold_at = datetime.now(UTC) - timedelta(seconds=1)
+    hold_at = now - timedelta(seconds=1)
     req_hold = _attestation(
         inst,
         world.owner,

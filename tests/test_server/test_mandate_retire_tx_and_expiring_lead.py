@@ -421,7 +421,7 @@ def test_mandate_expiring_lead_clamped_to_quarter_ttl_and_repair_text(tmp_path: 
         "mandate_name": "triage",
         "line": "triage-line",
     }
-    assert row.repair.command is None
+    assert row.repair.command == "cruxible write --example"
     sdk_line = next_repair_command(
         row.repair.operation,
         arguments=row.repair.arguments,

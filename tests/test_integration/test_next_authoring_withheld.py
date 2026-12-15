@@ -75,7 +75,7 @@ def test_the_identity_gate_joins_the_tier_and_profile_gates() -> None:
     (kept,) = _view(surface="mcp", caller_rung=1, tools=("cruxible_next",)).render([row])
 
     assert kept.repair_requires is not None
-    assert kept.repair_requires.because == ("tier", "profile", "authoring")
+    assert kept.repair_requires.because == ("tier", "allowlist", "authoring")
     dumped = kept.repair_requires.model_dump(mode="json")
     assert dumped["authoring_refusal"]["code"] == "cruxible.identity.credential_unbound"
     # The served model reads it back.

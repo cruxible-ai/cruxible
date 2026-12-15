@@ -88,6 +88,7 @@ def _verify_cold_replay(instance: PlaybillInstance, tmp_path: Path) -> None:
             "*-wal",
             "*-shm",
             "pack-*.keep",
+            "*.lock",
         ),
     )
     (replay_root / "projections").mkdir(exist_ok=True)

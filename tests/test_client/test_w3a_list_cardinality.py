@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal
 
@@ -48,7 +48,7 @@ def _make_sdk(client: TestClient, instance_id: str, workspace: Path) -> Cruxible
         transport,
         instance_id=instance_id,
         workspace=workspace,
-        clock=lambda: datetime(2026, 12, 14, 12, tzinfo=UTC),
+        clock=lambda: datetime.now(UTC) + timedelta(minutes=1),
     )
 
 
@@ -61,6 +61,7 @@ def test_list_cardinality_0_1_many_across_typed_untyped_and_pipeline_reads(
     client, instance_id, _key = playbill_http
     workspace = tmp_path / "ws"
     cx = _make_sdk(client, instance_id, workspace)
+    before_writes = datetime.now(UTC) - timedelta(hours=1)
 
     with cx.tx(because="Seed list cardinality vocabulary") as tx:
         tx.schema(Maintainer, Advisory, DigestReport)
@@ -214,6 +215,13 @@ def test_list_cardinality_0_1_many_across_typed_untyped_and_pipeline_reads(
     assert pipe_by_id["adv-2"]["tags"] == ["auth", "crypto"]
     assert pipe_by_id["adv-2"]["aliases"] == []
 
+    # Earlier evaluation_time before Claim observation preserves empty cardinality="many" lists.
+    pipe.test(evaluation_time=before_writes)
+    early_by_id = {row["subject_id"]: row for row in seen_rows}
+    assert early_by_id["adv-0"]["tags"] == []
+    assert early_by_id["adv-1"]["tags"] == []
+    assert early_by_id["adv-2"]["tags"] == []
+
     # 7. Contention distinction: list_value (cardinality="one") contends on 2 live Claims,
     # whereas cardinality="many" never contends.
     cx.set(
@@ -307,19 +315,28 @@ def test_generated_schema_stub_nested_list_round_trips_cardinality_and_members(
     assert stub_path.is_file()
     assert types_path.is_file()
 
-    # Load the generated schema module (and companion schema_types.py) dynamically.
+    # Load the generated schema module (and companion schema_types.py) dynamically
+    # without mutating sys.path.
     mod_name = f"_w3a_reloaded_schema_{abs(hash(str(stub_path)))}"
-    sys.path.insert(0, str(stub_dir))
+    prior_schema_types = sys.modules.get("schema_types")
     try:
+        types_spec = importlib.util.spec_from_file_location("schema_types", types_path)
+        assert types_spec is not None and types_spec.loader is not None
+        types_module = importlib.util.module_from_spec(types_spec)
+        sys.modules["schema_types"] = types_module
+        types_spec.loader.exec_module(types_module)
+
         spec = importlib.util.spec_from_file_location(mod_name, stub_path)
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
         sys.modules[mod_name] = module
         spec.loader.exec_module(module)
     finally:
-        sys.path.remove(str(stub_dir))
         sys.modules.pop(mod_name, None)
-        sys.modules.pop("schema_types", None)
+        if prior_schema_types is None:
+            sys.modules.pop("schema_types", None)
+        else:
+            sys.modules["schema_types"] = prior_schema_types
 
     reloaded_board = module.NestedBoard
     fields = reloaded_board.subject_fields()
