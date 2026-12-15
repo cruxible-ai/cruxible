@@ -5126,3 +5126,169 @@ def test_s4_u2_evicted_subject_field_why_cross_subject_retired_citation_neighbor
     assert ev_slot == ret_slot
     assert ev_subject == ret_subject
     assert ev_claim == ret_claim
+
+
+def test_r1_evicted_empty_slot_why_never_triggers_unrelated_citation_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Astra R1 #7: an evicted `kind/id#empty_field` `detail='why'` read under
+    `prefer_direct_ledger=True` must NOT fall back to unrelated live Claims on the Subject
+    when narrowing citation neighbor seeds (avoiding spurious citation-budget refusals).
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from cruxible_client.contracts.captures import foreign_source_capture_contract
+    from cruxible_client.contracts.policies import (
+        ClaimEvidenceAdmissionPolicy,
+        ClaimEvidenceAdmissionRule,
+    )
+    from cruxible_client.contracts.write import CaptureEvidence
+    from cruxible_core.runtime import direct_ledger as dl_mod
+    from cruxible_core.runtime.direct_ledger import needs_historical_rebuild
+    from cruxible_core.service.discovery.get import service_playbill_get_with_path
+    from tests.core_support._write_support import _claim_type as write_claim_type
+
+    inst, _owner = seed_write_surface(tmp_path)
+    inst.retention = RetentionSettings(generations=2)
+    access = BodyAccessContext(principal_id="owner", can_read_body=True, can_read_restricted=True)
+
+    open_cc = foreign_source_capture_contract(SOURCE).model_copy(update={"body_access": "open"})
+    shared_ct = write_claim_type("r1_shared_slot", value_type={"type": "string"}).model_copy(
+        update={
+            "evidence_requirement": "captured",
+            "evidence_admission_policy": ClaimEvidenceAdmissionPolicy(
+                rules=(
+                    ClaimEvidenceAdmissionRule(
+                        rule_id="r1-shared-slot",
+                        claim_roles=("observation",),
+                        capture_contracts=(open_cc.identity.name,),
+                        admission="direct",
+                        subject_binding="exact_claim_subject",
+                    ),
+                )
+            ),
+        }
+    )
+    empty_ct = write_claim_type("r1_empty_slot", value_type={"type": "string"})
+    accept_tree(
+        inst,
+        {
+            claim_type_path(f"{KIND}.r1_shared_slot"): render_claim_type(shared_ct),
+            claim_type_path(f"{KIND}.r1_empty_slot"): render_claim_type(empty_ct),
+            capture_contract_path(open_cc.identity.name): render_capture_contract(open_cc),
+        },
+        name="r1-empty-slot-cc",
+    )
+
+    doc = b"# R1EmptySlot\nShared capture body on unrelated slot.\n"
+    w_wi2 = service_playbill_write(
+        inst,
+        request=WriteRequest(
+            because="Write WI2#status creating the shared Capture.",
+            changes=(
+                SetChange(
+                    subject=WI2,
+                    field="status",
+                    value="ready",
+                    evidence=SectionEvidence(
+                        file=SOURCE,
+                        section=("R1EmptySlot",),
+                        observation=observed(doc, ("R1EmptySlot",)),
+                    ),
+                ),
+            ),
+            full_ids=True,
+        ),
+        caller=caller(),
+    )
+    assert w_wi2.status == "accepted"
+    wi2_claim_id = w_wi2.changes[0].claim
+    assert wi2_claim_id is not None
+    with inst.bind_accepted_projection(inst.accepted_coordinate()) as proj:
+        c2_art = proj.typed.source(f"Claim:{wi2_claim_id}")
+    shared_cap_digest = c2_art.backing.capture_digests[0]
+
+    # Populate WI1#r1_shared_slot and WI3#r1_shared_slot citing shared_cap_digest;
+    # leave WI1#r1_empty_slot completely EMPTY!
+    for subj, val in ((WI1, "wi1-val"), (WI3, "wi3-val")):
+        w_s = service_playbill_write(
+            inst,
+            request=WriteRequest(
+                because=f"Populate {subj}#r1_shared_slot",
+                changes=(
+                    SetChange(
+                        subject=subj,
+                        field="r1_shared_slot",
+                        value=val,
+                        evidence=CaptureEvidence(capture=shared_cap_digest),
+                    ),
+                ),
+                full_ids=True,
+            ),
+            caller=caller(),
+        )
+        assert w_s.status == "accepted"
+
+    target_coord = inst.accepted_coordinate()
+    eval_iso = (datetime.now(UTC) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Retained baseline: empty slot raises cruxible.get.ref_not_found.
+    with pytest.raises(ReadRefusalError) as ret_exc:
+        service_playbill_get_with_path(
+            inst,
+            request=GetRequest(
+                ref=f"{WI1}#r1_empty_slot",
+                detail="why",
+                at=target_coord.git_oid,
+                evaluation_time=eval_iso,
+                full_coordinate=True,
+                full_ids=True,
+            ),
+            access=access,
+        )
+    assert ret_exc.value.error_code == "cruxible.get.ref_not_found"
+
+    # Evict target_coord out of retention.
+    for i in range(4):
+        w_ev = service_playbill_write(
+            inst,
+            request=WriteRequest(
+                because=f"Evict R1 empty-slot coordinate ({i})",
+                changes=(SetChange(subject=WI3, field="title", value=f"ev-r1-{i}"),),
+            ),
+            caller=caller(),
+        )
+        assert w_ev.status == "accepted"
+    inst.evict_projection_pieces()
+    assert needs_historical_rebuild(inst, target_coord)
+
+    # Tighten citation neighbor caps to 1 under prefer_direct_ledger=True: any fallback to
+    # WI1#r1_shared_slot (3 claims sharing shared_cap_digest) would hit a 503 budget refusal!
+    from dataclasses import replace
+
+    monkeypatch.setattr(
+        inst.historical_projections,
+        "_budget",
+        replace(inst.historical_projections._budget, prefer_direct_ledger=True),
+    )
+    monkeypatch.setattr(dl_mod, "_CITATION_NEIGHBOR_PATH_CAP", 1)
+    monkeypatch.setattr(dl_mod, "_CITATION_NEIGHBOR_ROW_CAP", 1)
+    _clear_all_cold_caches(inst)
+
+    st0 = inst.historical_projections.stats()
+    with pytest.raises(ReadRefusalError) as ev_exc:
+        service_playbill_get_with_path(
+            inst,
+            request=GetRequest(
+                ref=f"{WI1}#r1_empty_slot",
+                detail="why",
+                at=target_coord.git_oid,
+                evaluation_time=eval_iso,
+                full_coordinate=True,
+                full_ids=True,
+            ),
+            access=access,
+        )
+    assert ev_exc.value.error_code == "cruxible.get.ref_not_found"
+    assert inst.historical_projections.stats().builds_started == st0.builds_started

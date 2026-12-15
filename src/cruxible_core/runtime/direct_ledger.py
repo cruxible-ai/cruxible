@@ -2509,16 +2509,27 @@ def _build_scoped_in_memory_handle(
                     parsed_c = parse_claim(raw, path=path)
                     if parsed_c.lifecycle.state == "live":
                         live_seed_claims.append(parsed_c)
-                if not target_claim_entries and scope.slot_field_hint and live_seed_claims:
+                if not target_claim_entries and scope.slot_field_hint:
                     base_hint = scope.slot_field_hint.split("[", 1)[0].strip()
-                    narrowed = [
-                        c
-                        for c in live_seed_claims
-                        if c.statement.predicate == base_hint
-                        or c.statement.predicate.endswith(f".{base_hint}")
-                    ]
-                    if narrowed:
-                        live_seed_claims = narrowed
+                    narrowed: list[Any] = []
+                    if exact_subject_paths:
+                        for c in live_seed_claims:
+                            subj_path = c.statement.subject.artifact_path
+                            if subj_path not in exact_subject_paths:
+                                continue
+                            subj_kind = (
+                                subj_path[len("subjects/") :].split("/", 1)[0]
+                                if subj_path.startswith("subjects/")
+                                else ""
+                            )
+                            if c.statement.predicate == base_hint or (
+                                subj_kind and c.statement.predicate == f"{subj_kind}.{base_hint}"
+                            ):
+                                narrowed.append(c)
+                    # Only a single live Claim in the requested slot renders a `why` card;
+                    # empty (`ref_not_found`) and ambiguous (`ref_ambiguous`) slots must not
+                    # fall back to unrelated live Claims on the Subject.
+                    live_seed_claims = narrowed if len(narrowed) == 1 else []
                 live_target_identities: set[str] = set()
                 target_capture_digests: set[str] = set()
                 for parsed_c in live_seed_claims:

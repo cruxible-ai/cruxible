@@ -1084,7 +1084,12 @@ def _canonical_object(
 _PayloadT = TypeVar("_PayloadT")
 
 
-def canonical_authored_claims(payload: _PayloadT, read: Callable[[str], bytes | None]) -> _PayloadT:
+def canonical_authored_claims(
+    payload: _PayloadT,
+    read: Callable[[str], bytes | None],
+    *,
+    identity_map: dict[str, str] | None = None,
+) -> _PayloadT:
     """Rewrite authored Claim literals into their ClaimType's canonical form (v8).
 
     Lowering stores the canonical value anyway; doing it before identities are
@@ -1157,6 +1162,11 @@ def canonical_authored_claims(payload: _PayloadT, read: Callable[[str], bytes | 
 
     if isinstance(payload, ChangeSetAuthoringPayload):
         rewritten = tuple(canonical(member) for member in payload.members)
+        if identity_map is not None:
+            for orig, written in zip(payload.members, rewritten, strict=True):
+                identity_map[authoring_member_identity(orig)] = authoring_member_identity(
+                    cast(AuthoringChangeSetMember, written)
+                )
         if all(new is old for new, old in zip(rewritten, payload.members, strict=True)):
             return payload
         by_identity: dict[str, int] = {}

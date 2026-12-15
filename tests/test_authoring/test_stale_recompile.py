@@ -431,3 +431,202 @@ def test_bug_s3_01_deferred_many_slot_add_recompile_across_occupancy_and_control
     with pytest.raises((ProposalStale, ClientProposalStale)) as direct_exc:
         recompile_proposal(inst_direct, src_direct, preview=True)
     assert direct_exc.value.reason == "cruxible.authoring.existing_claim_dispositions_incomplete"
+
+
+def test_r1_coexisting_many_remaps_by_identity_when_canonicalization_reorders_members(
+    tmp_path: Path,
+) -> None:
+    """Astra R1 #4: coexisting_many_members remaps by exact pre->post canonical identity,
+    never by sorted member index, so literal canonicalization that reorders ChangeSet
+    members cannot mark a sibling scalar Claim instead of the `many` Claim.
+    """
+    import base64
+
+    from cruxible_client.contracts.authoring.models import (
+        AuthoringClaimStatement,
+        ChangeSetAuthoringPayload,
+        ClaimAuthoringPayload,
+        SelfSourceBody,
+        authoring_member_identity,
+    )
+    from cruxible_client.contracts.claim_types import ClaimType, claim_type_path, render_claim_type
+    from cruxible_client.contracts.claims import LiteralClaimObject, SemanticAddress
+    from cruxible_client.contracts.errors import ProposalStale as ClientProposalStale
+    from cruxible_client.contracts.write import AddChange, SetChange, WriteRequest
+    from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
+    from cruxible_core.authoring.lowering import canonical_authored_claims
+    from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from tests.core_support._identity_support import accept_tree
+    from tests.core_support._write_support import (
+        KIND,
+        _claim_type,
+        caller,
+        seed_write_surface,
+    )
+
+    wi1 = f"{KIND}/wi-1"
+    inst, _owner = seed_write_surface(tmp_path)
+    canon_tag_pred = f"{KIND}.canon_tag"
+    canon_ct = ClaimType.model_validate(
+        {
+            **_claim_type(
+                "canon_tag",
+                cardinality="many",
+                value_type={"type": "string"},
+            ).model_dump(mode="python"),
+            "canonical_form": ("casefold",),
+        }
+    )
+    accept_tree(
+        inst,
+        {claim_type_path(canon_tag_pred): render_claim_type(canon_ct)},
+        name="add-canon-tag",
+    )
+
+    subj_addr = SemanticAddress.whole_artifact(f"subjects/{wi1}.json")
+    source = SelfSourceBody(
+        content_base64=base64.b64encode(b"canonicalization order test").decode("ascii")
+    )
+
+    # Find an uppercase literal whose pre-canonical identity sorts AFTER the scalar title
+    # member, while its lowercased canonical identity sorts BEFORE the scalar title member.
+    scalar_member = ClaimAuthoringPayload(
+        statement=AuthoringClaimStatement(
+            subject=subj_addr,
+            predicate=f"{KIND}.title",
+            object=LiteralClaimObject(value="scalar-title-v1"),
+            role="observation",
+        ),
+        rationale="scalar title write",
+        source=source,
+    )
+    scalar_id = authoring_member_identity(scalar_member)
+    git_oid = inst.accepted_coordinate().git_oid
+
+    chosen_raw_tag: str | None = None
+    chosen_many_member: ClaimAuthoringPayload | None = None
+    chosen_canon_id: str | None = None
+    for idx in range(64):
+        raw_val = f"TAG_REORDER_{idx:03d}"
+        cand_many = ClaimAuthoringPayload(
+            statement=AuthoringClaimStatement(
+                subject=subj_addr,
+                predicate=canon_tag_pred,
+                object=LiteralClaimObject(value=raw_val),
+                role="observation",
+            ),
+            rationale="canonicalizing many write",
+            source=source,
+        )
+        cand_raw_id = authoring_member_identity(cand_many)
+        canon_cand = canonical_authored_claims(cand_many, lambda path: inst.blob_at(git_oid, path))
+        cand_canon_id = authoring_member_identity(canon_cand)
+        if cand_raw_id > scalar_id and cand_canon_id < scalar_id:
+            chosen_raw_tag = raw_val
+            chosen_many_member = cand_many
+            chosen_canon_id = cand_canon_id
+            break
+    assert (
+        chosen_raw_tag is not None
+        and chosen_many_member is not None
+        and chosen_canon_id is not None
+    )
+
+    # Pre-canonical order is [scalar_member (idx 0), chosen_many_member (idx 1)];
+    # post-canonical order swaps them to [canon_many (idx 0), scalar_member (idx 1)].
+    raw_many_id = authoring_member_identity(chosen_many_member)
+    payload = ChangeSetAuthoringPayload(
+        members=(scalar_member, chosen_many_member),
+        rationale="Mixed scalar + canonicalizing many Claim",
+    )
+    coord = AuthoringIntentCoordinator.for_instance(inst)
+    actor = AuthenticatedActor(actor_id="owner")
+    created = coord.create(
+        actor=actor,
+        payload=payload,
+        canonical_timestamp="2026-12-15T12:00:00.000000Z",
+        coexisting_many_members=(raw_many_id,),
+    ).intent
+    assert isinstance(created.payload, ChangeSetAuthoringPayload)
+    post_ids = [authoring_member_identity(m) for m in created.payload.members]
+    assert post_ids == [chosen_canon_id, scalar_id]
+
+    persisted_many = set(coord.store.coexisting_many_members(created.intent_id, actor_id="owner"))
+    assert persisted_many == {chosen_canon_id}, (
+        f"Expected only canonical many member {chosen_canon_id}, got {persisted_many} "
+        f"(scalar_id={scalar_id})"
+    )
+    assert scalar_id not in persisted_many
+
+    # Submit the intent, land a concurrent distinct `canon_tag`, and confirm activation succeeds!
+    sub = coord.submit(created.intent_id, actor=actor)
+    assert sub.status.proposal_id is not None
+    w_conc = service_playbill_write(
+        inst,
+        request=WriteRequest(
+            because="Concurrent distinct canon_tag add",
+            changes=(AddChange(subject=wi1, field="canon_tag", value="other-tag"),),
+            full_ids=True,
+        ),
+        caller=caller(),
+    )
+    assert w_conc.status == "accepted"
+    act = service_activate_playbill_proposal(
+        inst,
+        proposal_id=sub.status.proposal_id,
+        activated_by="owner",
+    )
+    assert act.model_dump(mode="json").get("status") == "accepted"
+
+    # Negative check: on a fresh Subject (wi2, empty title), the scalar title member is
+    # NOT marked coexisting_many, so a concurrent title write still refuses stale recompile.
+    wi2 = f"{KIND}/wi-2"
+    subj_addr2 = SemanticAddress.whole_artifact(f"subjects/{wi2}.json")
+    second_scalar = ClaimAuthoringPayload(
+        statement=AuthoringClaimStatement(
+            subject=subj_addr2,
+            predicate=f"{KIND}.title",
+            object=LiteralClaimObject(value="scalar-title-v2"),
+            role="observation",
+        ),
+        rationale="second scalar title write",
+        source=source,
+    )
+    second_many = ClaimAuthoringPayload(
+        statement=AuthoringClaimStatement(
+            subject=subj_addr2,
+            predicate=canon_tag_pred,
+            object=LiteralClaimObject(value=chosen_raw_tag + "_B"),
+            role="observation",
+        ),
+        rationale="second canonicalizing many write",
+        source=source,
+    )
+    ordered_second = tuple(
+        sorted((second_scalar, second_many), key=lambda m: authoring_member_identity(m).encode())
+    )
+    created2 = coord.create(
+        actor=actor,
+        payload=ChangeSetAuthoringPayload(
+            members=ordered_second,
+            rationale="Second mixed scalar + canonicalizing many Claim",
+        ),
+        canonical_timestamp="2026-12-15T12:01:00.000000Z",
+        coexisting_many_members=(authoring_member_identity(second_many),),
+    ).intent
+    sub2 = coord.submit(created2.intent_id, actor=actor)
+    assert sub2.status.proposal_id is not None
+    w_title = service_playbill_write(
+        inst,
+        request=WriteRequest(
+            because="Concurrent conflicting scalar title update",
+            changes=(SetChange(subject=wi2, field="title", value="scalar-title-concurrent"),),
+            full_ids=True,
+        ),
+        caller=caller(),
+    )
+    assert w_title.status == "accepted"
+    src2 = _proposal_result(inst, sub2.status.proposal_id)
+    with pytest.raises((ProposalStale, ClientProposalStale)):
+        recompile_proposal(inst, src2, preview=True)

@@ -638,3 +638,177 @@ def test_item9_preview_sees_caught_up_erasure_journal_without_writing_disk(
     assert store.for_capture(world.capture) == erased.erasure
     with sqlite3.connect(store.path) as raw_conn:
         assert raw_conn.execute("SELECT COUNT(*) FROM erasures").fetchone()[0] == 1
+
+
+def test_r1_erasure_preview_is_o1_and_creates_no_wal_shm_sidecars(
+    world: ErasureWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Astra R1 #1 & #5: preview lookups stay O(1) across 10 vs 1,000 rows without calling
+    sqlite3.Connection.backup, and never create -wal/-shm sidecars on closed WAL databases
+    (while still reading active uncheckpointed WAL frames without mutating self.root).
+    """
+    import hashlib
+    import sqlite3
+    from typing import Any
+
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+    from cruxible_core.evidence import capture_erasures as ce_mod
+    from cruxible_core.indexes.resident import close_idle_connections
+    from cruxible_core.storage.preview_fence import previewing
+
+    erased = _erase(world, dry_run=False, at=_erase(world).coordinate.digest)
+    assert erased.erasure is not None
+    store = CaptureErasureStore(world.instance)
+    assert store.for_capture(world.capture) == erased.erasure
+    assert store.path.is_file()
+
+    def _root_snapshot() -> dict[str, tuple[int, str]]:
+        return {
+            p.name: (p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest())
+            for p in sorted(store.root.iterdir())
+            if p.is_file()
+        }
+
+    # --- Finding #5a: closed WAL-mode erasures.sqlite3 creates ZERO -wal/-shm sidecars ---
+    raw_conn = sqlite3.connect(store.path)
+    try:
+        assert str(raw_conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower() == "wal"
+        raw_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        raw_conn.close()
+    close_idle_connections()
+    assert not Path(f"{store.path}-wal").exists()
+    assert not Path(f"{store.path}-shm").exists()
+    snap_closed_wal = _root_snapshot()
+    with previewing():
+        assert store.for_capture(world.capture) == erased.erasure
+        assert world.body in store.for_bodies((world.body,))
+        assert store.captures_with_prefix(world.capture.removeprefix("sha256:")[:12], limit=5) == (
+            world.capture,
+        )
+    assert _root_snapshot() == snap_closed_wal
+    assert not Path(f"{store.path}-wal").exists()
+    assert not Path(f"{store.path}-shm").exists()
+
+    # --- Finding #5b: active uncheckpointed WAL frame is visible without mutating store.root ---
+    extra_cap = "sha256:" + "ab" * 32
+    extra_body = "sha256:" + "cd" * 32
+    extra_rec = erased.erasure.model_copy(
+        update={
+            "capture_digest": extra_cap,
+            "body_digests": (extra_body,),
+            "because": "uncheckpointed wal row",
+        }
+    )
+    coord_json = AcceptedCoordinate.from_internal(
+        world.instance.accepted_coordinate()
+    ).model_dump_json()
+    wal_writer = sqlite3.connect(store.path)
+    try:
+        wal_writer.execute("PRAGMA wal_autocheckpoint=0")
+        wal_writer.execute(
+            "INSERT INTO erasures VALUES (?,?,?,?)",
+            (999_999, extra_cap, extra_rec.model_dump_json(), coord_json),
+        )
+        wal_writer.execute(
+            "INSERT INTO erased_bodies VALUES (?,?,?)",
+            (extra_body, 999_999, extra_cap),
+        )
+        wal_writer.execute("INSERT OR REPLACE INTO progress VALUES (1,?)", (999_999,))
+        wal_writer.commit()
+        assert Path(f"{store.path}-wal").stat().st_size > 0
+        snap_active_wal = _root_snapshot()
+        with previewing():
+            assert store.for_capture(extra_cap) == extra_rec
+            assert extra_body in store.for_bodies((extra_body,))
+        assert _root_snapshot() == snap_active_wal
+    finally:
+        wal_writer.execute("DELETE FROM erasures WHERE sequence=999999")
+        wal_writer.execute("DELETE FROM erased_bodies WHERE sequence=999999")
+        wal_writer.execute("INSERT OR REPLACE INTO progress VALUES (1,1)")
+        wal_writer.commit()
+        wal_writer.execute("PRAGMA journal_mode=DELETE")
+        wal_writer.close()
+
+    # --- Finding #1: two-size O(1) cost check (10 rows vs 1,000 rows, 0 journal delta) ---
+    def _seed_rows(total: int) -> tuple[str, str]:
+        raw_conn = sqlite3.connect(store.path)
+        try:
+            existing = int(
+                raw_conn.execute("SELECT MAX(sequence) FROM erasures").fetchone()[0] or 1
+            )
+            last_cap = world.capture
+            last_body = world.body
+            for seq in range(existing + 1, total + 1):
+                cap = f"sha256:{seq:08x}" + "0" * 56
+                body = f"sha256:{(seq + 1_000_000):08x}" + "0" * 56
+                rec = erased.erasure.model_copy(
+                    update={
+                        "capture_digest": cap,
+                        "body_digests": (body,),
+                        "because": f"scale row {seq}",
+                    }
+                )
+                raw_conn.execute(
+                    "INSERT INTO erasures VALUES (?,?,?,?)",
+                    (seq, cap, rec.model_dump_json(), coord_json),
+                )
+                raw_conn.execute("INSERT INTO erased_bodies VALUES (?,?,?)", (body, seq, cap))
+                last_cap, last_body = cap, body
+            raw_conn.execute("INSERT OR REPLACE INTO progress VALUES (1,?)", (total,))
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+        return last_cap, last_body
+
+    def _measure_preview_work(target_cap: str, target_body: str, *, clear_cache: bool) -> int:
+        if clear_cache:
+            ce_mod._LAST_SYNCED_LOG.clear()  # noqa: SLF001
+            close_idle_connections()
+        steps = 0
+        orig_connect = sqlite3.connect
+
+        class _CountingConnection(sqlite3.Connection):
+            def backup(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+                raise AssertionError("preview must not call sqlite3.Connection.backup")
+
+        def _traced_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+            kwargs.setdefault("factory", _CountingConnection)
+            conn = orig_connect(*args, **kwargs)
+
+            def _tick() -> int:
+                nonlocal steps
+                steps += 1
+                return 0
+
+            conn.set_progress_handler(_tick, 1)
+            return conn
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sqlite3, "connect", _traced_connect)
+            with previewing():
+                got_cap = store.for_capture(target_cap)
+                got_bodies = store.for_bodies((target_body,))
+                got_prefix = store.captures_with_prefix(
+                    target_cap.removeprefix("sha256:")[:16], limit=5
+                )
+        assert got_cap is not None and got_cap.capture_digest == target_cap
+        assert target_body in got_bodies
+        assert target_cap in got_prefix
+        return steps
+
+    cap_10, body_10 = _seed_rows(10)
+    steps_10_cold = _measure_preview_work(cap_10, body_10, clear_cache=True)
+    steps_10_warm = _measure_preview_work(cap_10, body_10, clear_cache=False)
+
+    cap_1000, body_1000 = _seed_rows(1000)
+    steps_1000_cold = _measure_preview_work(cap_1000, body_1000, clear_cache=True)
+    steps_1000_warm = _measure_preview_work(cap_1000, body_1000, clear_cache=False)
+
+    assert steps_1000_warm <= int(steps_10_warm * 1.5) + 64, (
+        f"preview warm VM steps grew: 10={steps_10_warm}, 1000={steps_1000_warm}"
+    )
+    assert steps_1000_cold <= int(steps_10_cold * 1.5) + 64, (
+        f"preview cold VM steps grew: 10={steps_10_cold}, 1000={steps_1000_cold}"
+    )
