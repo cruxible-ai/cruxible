@@ -98,7 +98,7 @@ def _write(instance: PlaybillInstance, *changes: Any, because: str = "step") -> 
         request=WriteRequest(because=because, changes=changes),
         caller=caller(),
     )
-    assert res.status == "accepted", res
+    assert res.status == "accepted", res.model_dump(mode="json")
     return res
 
 
@@ -193,6 +193,17 @@ def _clear_read_memos(instance: PlaybillInstance) -> None:
     instance.query_vocabulary_memo.clear()
     instance.parsed_claim_memo.clear()
     instance.admission_artifact_memo.clear()
+
+
+def _clear_all_cold_caches(instance: PlaybillInstance) -> None:
+    """Clear instance memos plus ALL THREE process-level verdict/envelope caches."""
+    from cruxible_core.service.discovery.claim_status import reset_claim_resolution_memo
+    from cruxible_core.service.evidence import evidence as evidence_mod
+
+    _clear_read_memos(instance)
+    cm_mod._ENVELOPES.clear()
+    evidence_mod._AVAILABILITY_MEMO.clear()
+    reset_claim_resolution_memo(slots=True)
 
 
 def test_f1_prior_revision_dependents_hint_and_dependents_detail_parity(
@@ -1626,47 +1637,118 @@ def test_f3_unindexed_withheld_zero_cas_reads_across_evidence_summary_and_proof(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Finding 3: with cold _ENVELOPES, unindexed withheld Captures trigger ZERO CAS envelope
-    or byte reads across ALL THREE detail modes (evidence, summary, proof), for BOTH
-    unprivileged BodyAccessContext and access=None, on BOTH retained MVCC and evicted reads.
+    """Finding 1 (R2) + Finding 3 (R1): with ALL THREE caches cold (_ENVELOPES,
+    _AVAILABILITY_MEMO, and reset_claim_resolution_memo(slots=True)), unindexed withheld
+    Captures trigger ZERO CAS envelope/byte reads across ALL THREE detail modes
+    (evidence, summary, proof) for both unprivileged BodyAccessContext and access=None,
+    AND shared _RESOLUTION_MEMO / _SLOT_MEMO never contaminate verdicts across callers
+    in EITHER order (unprivileged->privileged AND privileged->unprivileged) on BOTH
+    retained MVCC and evicted direct-ledger paths.
     """
+    import hashlib
+    from datetime import UTC, datetime, timedelta
+
+    from cruxible_client.contracts.authoring.models import (
+        SnapshotSelectionObservation,
+        SnapshotSelectionSelector,
+    )
+    from cruxible_client.contracts.captures import snapshot_source_capture_contract
+    from cruxible_client.contracts.policies import (
+        ClaimEvidenceAdmissionPolicy,
+        ClaimEvidenceAdmissionRule,
+    )
+    from cruxible_client.contracts.sources import SnapshotSourceSpec
+    from cruxible_core.service.discovery.claim_status import reset_claim_resolution_memo
     from cruxible_core.service.discovery.get import service_playbill_get_with_path
     from cruxible_core.service.evidence import evidence as evidence_mod
     from cruxible_core.storage.capture_envelope_index import CaptureEnvelopeIndex
+    from tests.core_support._write_support import _claim_type as write_claim_type
 
     inst, _owner = seed_write_surface(tmp_path)
     inst.retention = RetentionSettings(generations=2)
 
-    sealed = foreign_source_capture_contract(SOURCE).model_copy(
+    sealed = snapshot_source_capture_contract("snap.f3-secret").model_copy(
         update={"body_access": "restricted"}
+    )
+    sealed_pred = f"{KIND}.f3_sealed_status"
+    sealed_ct = write_claim_type("f3_sealed_status", value_type={"type": "string"}).model_copy(
+        update={
+            "evidence_admission_policy": ClaimEvidenceAdmissionPolicy(
+                rules=(
+                    ClaimEvidenceAdmissionRule(
+                        rule_id="f3-sealed-direct",
+                        claim_roles=("observation",),
+                        capture_contracts=(sealed.identity.name,),
+                        admission="direct",
+                        subject_binding="exact_claim_subject",
+                    ),
+                )
+            ),
+        }
     )
     accept_tree(
         inst,
-        {capture_contract_path(sealed.identity.name): render_capture_contract(sealed)},
+        {
+            claim_type_path(sealed_pred): render_claim_type(sealed_ct),
+            capture_contract_path(sealed.identity.name): render_capture_contract(sealed),
+        },
         name="sealed-f3",
     )
-    _write(
+    sec_payload = b"UnindexedF3SecretPayload\n"
+    sec_digest = "sha256:" + hashlib.sha256(sec_payload).hexdigest()
+    inst.body_store().store(sec_payload)
+    w_f3 = service_playbill_write(
         inst,
-        SetChange(
-            subject=WI1,
-            field="status",
-            value="ready",
-            evidence=SectionEvidence(
-                file=SOURCE,
-                section=("Reason",),
-                observation=observed(b"# Reason\nUnindexedF3Secret\n", ("Reason",)),
-            ),
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed restricted Claim for Finding 3.",
+                "sources": [
+                    {
+                        "source_id": "snap.f3-secret",
+                        "spec": SnapshotSourceSpec(
+                            body_digest=sec_digest, byte_length=len(sec_payload)
+                        ).model_dump(mode="json"),
+                    }
+                ],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "f3_sealed_status",
+                        "value": "ready",
+                        "evidence": {
+                            "kind": "snapshot",
+                            "source_id": "snap.f3-secret",
+                            "whole": True,
+                            "observation": SnapshotSelectionObservation(
+                                source_id="snap.f3-secret",
+                                source_content_digest=sec_digest,
+                                source_byte_length=len(sec_payload),
+                                selector=SnapshotSelectionSelector(mode="whole"),
+                                selected_bytes_digest=sec_digest,
+                            ).model_dump(mode="json"),
+                        },
+                    }
+                ],
+                "full_ids": True,
+            }
         ),
-        because="Seed restricted Claim for Finding 3.",
+        caller=caller(),
     )
-    claim_id = _claim_id_for(inst, WI1, "status")
+    assert w_f3.status == "accepted", w_f3.model_dump(mode="json")
+    claim_id = w_f3.changes[0].claim
+    assert claim_id is not None
     target_coord = inst.accepted_coordinate()
+    eval_iso = (datetime.now(UTC) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     unprivileged = BodyAccessContext(
         principal_id="reader", can_read_body=True, can_read_restricted=False
     )
+    privileged = BodyAccessContext(
+        principal_id="owner", can_read_body=True, can_read_restricted=True
+    )
 
-    def _assert_zero_cas_for_all_modes(phase: str) -> None:
+    def _assert_zero_cas_and_memo_isolation(phase: str) -> None:
         env_reads: list[str] = []
         cas_reads: list[str] = []
         orig_cm = cm_mod.capture_envelope
@@ -1692,12 +1774,12 @@ def test_f3_unindexed_withheld_zero_cas_reads_across_evidence_summary_and_proof(
             patch.setattr(cm_mod, "capture_envelope", _spy_cm)
             patch.setattr(evidence_mod, "capture_envelope", _spy_ev)
             patch.setattr(ContentAddressedBodyStore, "_verified_bytes", _spy_cas)
+            # 1. Cold-cache zero CAS/envelope reads across ALL THREE detail modes.
             for detail in ("evidence", "summary", "proof"):
                 for acc_label, acc in (("unprivileged", unprivileged), ("none", None)):
                     env_reads.clear()
                     cas_reads.clear()
-                    _clear_read_memos(inst)
-                    cm_mod._ENVELOPES.clear()
+                    _clear_all_cold_caches(inst)
                     before = inst.historical_projections.stats()
                     res, _ = service_playbill_get_with_path(
                         inst,
@@ -1705,7 +1787,7 @@ def test_f3_unindexed_withheld_zero_cas_reads_across_evidence_summary_and_proof(
                             ref=claim_id,
                             detail=detail,
                             at=target_coord.git_oid,
-                            evaluation_time=FIXED_EVAL_TIME,
+                            evaluation_time=eval_iso,
                             full_coordinate=True,
                             full_ids=True,
                         ),
@@ -1722,17 +1804,127 @@ def test_f3_unindexed_withheld_zero_cas_reads_across_evidence_summary_and_proof(
                     if detail == "evidence":
                         assert isinstance(res.evidence, GetEvidence)
                         assert res.evidence.captures == ()
+                    elif detail == "summary":
+                        assert isinstance(res.card, GetClaimCard)
+                        assert res.card.verdict in {"stale", "stale_evidence"}
+                        assert "stale" in res.card.flags
+
+            # 2. Cross-caller memo isolation: Order A (cold unprivileged -> immediate privileged).
+            _clear_all_cold_caches(inst)
+            env_reads.clear()
+            cas_reads.clear()
+            unpriv_first, _ = service_playbill_get_with_path(
+                inst,
+                request=GetRequest(
+                    ref=claim_id,
+                    detail="summary",
+                    at=target_coord.git_oid,
+                    evaluation_time=eval_iso,
+                    full_coordinate=True,
+                    full_ids=True,
+                ),
+                access=unprivileged,
+            )
+            assert isinstance(unpriv_first.card, GetClaimCard)
+            assert "stale" in unpriv_first.card.flags
+            assert not env_reads and not cas_reads
+
+            # Immediately call privileged WITHOUT clearing _RESOLUTION_MEMO or _SLOT_MEMO!
+            priv_second, _ = service_playbill_get_with_path(
+                inst,
+                request=GetRequest(
+                    ref=claim_id,
+                    detail="summary",
+                    at=target_coord.git_oid,
+                    evaluation_time=eval_iso,
+                    full_coordinate=True,
+                    full_ids=True,
+                ),
+                access=privileged,
+            )
+            assert isinstance(priv_second.card, GetClaimCard)
+            assert priv_second.card.verdict == "supported", (
+                f"[{phase}] privileged caller contaminated by unprivileged memo: {priv_second.card}"
+            )
+            assert "stale" not in priv_second.card.flags
+            assert priv_second.card.status == "accepted"
+
+            # 3. Cross-caller memo isolation: Order B (cold privileged -> immediate unprivileged),
+            #    verifying BOTH _RESOLUTION_MEMO AND _SLOT_MEMO cannot contaminate unprivileged!
+            _clear_all_cold_caches(inst)
+            priv_first, _ = service_playbill_get_with_path(
+                inst,
+                request=GetRequest(
+                    ref=claim_id,
+                    detail="summary",
+                    at=target_coord.git_oid,
+                    evaluation_time=eval_iso,
+                    full_coordinate=True,
+                    full_ids=True,
+                ),
+                access=privileged,
+            )
+            assert isinstance(priv_first.card, GetClaimCard)
+            assert priv_first.card.verdict == "supported"
+            assert "stale" not in priv_first.card.flags
+            assert priv_first.card.status == "accepted"
+
+            # Immediately call unprivileged WITHOUT clearing _RESOLUTION_MEMO or _SLOT_MEMO!
+            env_reads.clear()
+            cas_reads.clear()
+            unpriv_second, _ = service_playbill_get_with_path(
+                inst,
+                request=GetRequest(
+                    ref=claim_id,
+                    detail="summary",
+                    at=target_coord.git_oid,
+                    evaluation_time=eval_iso,
+                    full_coordinate=True,
+                    full_ids=True,
+                ),
+                access=unprivileged,
+            )
+            assert isinstance(unpriv_second.card, GetClaimCard)
+            assert "stale" in unpriv_second.card.flags, (
+                f"[{phase}] unprivileged caller contaminated by privileged _RESOLUTION_MEMO: "
+                f"{unpriv_second.card}"
+            )
+            assert not env_reads and not cas_reads
+
+            # Also clear ONLY _RESOLUTION_MEMO (keeping _SLOT_MEMO warm from privileged!) and
+            # confirm _SLOT_MEMO never contaminates unprivileged or reopens the withheld envelope.
+            reset_claim_resolution_memo(slots=False)
+            env_reads.clear()
+            cas_reads.clear()
+            unpriv_slot, _ = service_playbill_get_with_path(
+                inst,
+                request=GetRequest(
+                    ref=claim_id,
+                    detail="summary",
+                    at=target_coord.git_oid,
+                    evaluation_time=eval_iso,
+                    full_coordinate=True,
+                    full_ids=True,
+                ),
+                access=unprivileged,
+            )
+            assert isinstance(unpriv_slot.card, GetClaimCard)
+            assert "stale" in unpriv_slot.card.flags, (
+                f"[{phase}] unprivileged caller contaminated by privileged _SLOT_MEMO: "
+                f"{unpriv_slot.card}"
+            )
+            assert not env_reads and not cas_reads
 
     # Retained MVCC check
     assert inst.has_retained_projection(target_coord)
-    _assert_zero_cas_for_all_modes("retained_mvcc")
+    _assert_zero_cas_and_memo_isolation("retained_mvcc")
 
     # Evicted direct-ledger check
     for step in range(4):
         _write(inst, SetChange(subject=WI1, field="title", value=f"evict-f3-{step}"))
     inst.evict_projection_pieces()
     assert not inst.has_retained_projection(target_coord)
-    _assert_zero_cas_for_all_modes("evicted_direct_ledger")
+    _assert_zero_cas_and_memo_isolation("evicted_direct_ledger")
 
 
 def test_f4_freshness_horizon_missing_restricted_envelope_and_mixed_capture_proof_parity(
@@ -2575,10 +2767,12 @@ def test_f6_ledger_replay_size_guard_fail_closed_on_git_error_and_empty_listing(
 
 def test_f7_sqlite_write_tx_headroom_refuses_120_captures_under_4mib_while_allowing_1mib_passage(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Finding 7: SQLite write-phase rollback-journal headroom stays reserved through citation
-    population until COMMIT completes — refusing a 120-Capture Claim under a 4 MiB cap with
-    503 while still allowing a valid 1 MiB mapped-passage read under the same 4 MiB cap.
+    """Finding 7 + M1: SQLite write-phase rollback-journal headroom stays reserved through
+    an explicit BEGIN transaction across citation population until pre-commit sampling and
+    COMMIT complete — refusing a 120-Capture Claim under a 4 MiB cap with 503 while still
+    allowing a valid 1 MiB mapped-passage read under the same 4 MiB cap.
     """
     import hashlib
 
@@ -2588,6 +2782,7 @@ def test_f7_sqlite_write_tx_headroom_refuses_120_captures_under_4mib_while_allow
     )
     from cruxible_client.contracts.captures import snapshot_source_capture_contract
     from cruxible_client.contracts.sources import SnapshotSourceSpec
+    from cruxible_core.runtime import direct_ledger as dl_mod
 
     inst, _owner = seed_write_surface(tmp_path)
     inst.retention = RetentionSettings(generations=2)
@@ -2750,29 +2945,63 @@ def test_f7_sqlite_write_tx_headroom_refuses_120_captures_under_4mib_while_allow
     inst.set_historical_projection_coordinator(cap_4mib)
     access = BodyAccessContext(principal_id="reader", can_read_body=True)
 
-    # 1. Valid 1 MiB mapped-passage read MUST succeed under 4 MiB with 0 full builds.
-    _clear_read_memos(inst)
-    cm_mod._ENVELOPES.clear()
-    ok_1mib = service_playbill_get(
-        inst,
-        request=GetRequest(
-            ref=claim_1mib_id,
-            detail="evidence",
-            at=evicted.git_oid,
-            evaluation_time=FIXED_EVAL_TIME,
-            full_ids=True,
-        ),
-        access=access,
-    )
+    # 1. Valid 1 MiB mapped-passage read MUST succeed under 4 MiB with 0 full builds,
+    #    and M1: SQLite memory resampling during citation population must observe
+    #    `conn.in_transaction is True` until COMMIT completes (then `False` post-commit).
+    tx_states: list[tuple[str, bool]] = []
+    orig_mem_usage = dl_mod._sqlite_memory_usage_bytes
+    orig_end_tx = dl_mod.DirectLedgerBudgetGuard.end_sqlite_write_transaction
+
+    def _spy_mem_usage(conn: sqlite3.Connection, *, include_journal: bool = True) -> int:
+        tx_states.append(("sample", bool(conn.in_transaction)))
+        return orig_mem_usage(conn, include_journal=include_journal)
+
+    def _spy_end_tx(self: Any, *args: Any, **kwargs: Any) -> Any:
+        tx_states.append(("end_tx", bool(self._sqlite_write_tx_active)))
+        return orig_end_tx(self, *args, **kwargs)
+
+    _clear_all_cold_caches(inst)
+    with monkeypatch.context() as patch:
+        patch.setattr(dl_mod, "_sqlite_memory_usage_bytes", _spy_mem_usage)
+        patch.setattr(dl_mod.DirectLedgerBudgetGuard, "end_sqlite_write_transaction", _spy_end_tx)
+        ok_1mib = service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=claim_1mib_id,
+                detail="evidence",
+                at=evicted.git_oid,
+                evaluation_time=FIXED_EVAL_TIME,
+                full_ids=True,
+            ),
+            access=access,
+        )
     assert isinstance(ok_1mib.evidence, GetEvidence)
     assert len(ok_1mib.evidence.captures) == 1
     assert ok_1mib.evidence.captures[0].passage is not None
     assert ok_1mib.evidence.captures[0].passage.startswith("ValidOneMiBPassage-")
     assert cap_4mib.stats().builds_started == 0
+    # Verify explicit BEGIN transaction ordering: every pre-commit sample in Phase 1 and
+    # Phase 2b saw `in_transaction=True`, followed by post-commit `in_transaction=False`
+    # immediately before `end_sqlite_write_transaction`.
+    end_indices = [idx for idx, (kind, _flag) in enumerate(tx_states) if kind == "end_tx"]
+    assert len(end_indices) >= 2, f"Expected Phase 1 + Phase 2b transactions: {tx_states}"
+    prev = 0
+    for end_idx in end_indices:
+        phase_samples = [flag for kind, flag in tx_states[prev:end_idx] if kind == "sample"]
+        assert len(phase_samples) >= 2, (
+            f"Missing pre/post-commit samples: {tx_states[prev:end_idx]}"
+        )
+        assert all(phase_samples[:-1]), (
+            f"All write-phase samples before COMMIT must have in_transaction=True: {phase_samples}"
+        )
+        assert phase_samples[-1] is False, (
+            f"Post-commit sample before end_sqlite_write_transaction must have "
+            f"in_transaction=False: {phase_samples}"
+        )
+        prev = end_idx + 1
 
     # 2. 120-Capture Claim MUST be refused with typed 503 BEFORE COMMIT under the same 4 MiB cap!
-    _clear_read_memos(inst)
-    cm_mod._ENVELOPES.clear()
+    _clear_all_cold_caches(inst)
     with pytest.raises(ReadRefusalError) as cap_exc:
         service_playbill_get(
             inst,
@@ -2788,3 +3017,821 @@ def test_f7_sqlite_write_tx_headroom_refuses_120_captures_under_4mib_while_allow
     assert cap_exc.value.http_status == 503
     assert cap_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
     assert cap_4mib.stats().builds_started == 0
+
+
+def test_r2_mixed_proof_after_revision_evidence_replace_preserves_open_span(
+    tmp_path: Path,
+) -> None:
+    """R2 Finding 2: replacing a mixed Claim (1 open readable + 1 restricted Capture) under
+    revision_evidence='replace' removes the restricted Capture from HEAD. When the historical
+    restricted envelope is also missing, retained MVCC and evicted direct-ledger proof at the
+    older coordinate MUST BOTH preserve the open readable span in both copies while redacting
+    the unavailable restricted Capture fail-closed.
+    """
+    import hashlib
+
+    from cruxible_client.contracts.authoring.models import (
+        SnapshotSelectionObservation,
+        SnapshotSelectionSelector,
+    )
+    from cruxible_client.contracts.captures import snapshot_source_capture_contract
+    from cruxible_client.contracts.claims import claim_citation_references
+    from cruxible_client.contracts.policies import (
+        ClaimEvidenceAdmissionPolicy,
+        ClaimEvidenceAdmissionRule,
+    )
+    from cruxible_client.contracts.sources import SnapshotSourceSpec
+    from tests.core_support._write_support import _claim_type as write_claim_type
+
+    inst, _owner = seed_write_surface(tmp_path)
+    inst.retention = RetentionSettings(generations=3)
+
+    open_cc = snapshot_source_capture_contract("snap.r2-open").model_copy(
+        update={"body_access": "open"}
+    )
+    open_cc_v2 = snapshot_source_capture_contract("snap.r2-open-v2").model_copy(
+        update={"body_access": "open"}
+    )
+    sealed_cc = snapshot_source_capture_contract("snap.r2-secret").model_copy(
+        update={"body_access": "restricted"}
+    )
+    pred = f"{KIND}.r2_replace_mix"
+    ct = write_claim_type("r2_replace_mix", value_type={"type": "string"}).model_copy(
+        update={
+            "revision_evidence": "replace",
+            "evidence_admission_policy": ClaimEvidenceAdmissionPolicy(
+                rules=(
+                    ClaimEvidenceAdmissionRule(
+                        rule_id="r2-direct",
+                        claim_roles=("observation",),
+                        capture_contracts=(
+                            open_cc.identity.name,
+                            open_cc_v2.identity.name,
+                            sealed_cc.identity.name,
+                        ),
+                        admission="direct",
+                        subject_binding="exact_claim_subject",
+                    ),
+                )
+            ),
+        }
+    )
+    accept_tree(
+        inst,
+        {
+            claim_type_path(pred): render_claim_type(ct),
+            capture_contract_path(open_cc.identity.name): render_capture_contract(open_cc),
+            capture_contract_path(open_cc_v2.identity.name): render_capture_contract(open_cc_v2),
+            capture_contract_path(sealed_cc.identity.name): render_capture_contract(sealed_cc),
+        },
+        name="r2-replace-contracts",
+    )
+
+    def _stage_snap(source_id: str, payload: bytes) -> tuple[dict[str, Any], dict[str, Any], str]:
+        digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+        inst.body_store().store(payload)
+        src = {
+            "source_id": source_id,
+            "spec": SnapshotSourceSpec(body_digest=digest, byte_length=len(payload)).model_dump(
+                mode="json"
+            ),
+        }
+        obs = SnapshotSelectionObservation(
+            source_id=source_id,
+            source_content_digest=digest,
+            source_byte_length=len(payload),
+            selector=SnapshotSelectionSelector(mode="whole"),
+            selected_bytes_digest=digest,
+        )
+        return (
+            src,
+            {
+                "kind": "snapshot",
+                "source_id": source_id,
+                "whole": True,
+                "observation": obs.model_dump(mode="json"),
+            },
+            digest,
+        )
+
+    src_open, ev_open, commit_open = _stage_snap("snap.r2-open", b"R2OpenReadableSpan\n")
+    src_sec, ev_sec, commit_sec = _stage_snap("snap.r2-secret", b"R2SecretWithheldSpan\n")
+    w1 = service_playbill_write(
+        inst,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed mixed open+restricted Claim.",
+                "sources": [src_open, src_sec],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "r2_replace_mix",
+                        "value": "v1-mixed",
+                        "evidence": [ev_open, ev_sec],
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w1.status == "accepted", w1
+    claim_id = w1.changes[0].claim
+    assert claim_id is not None
+    target_coord = inst.accepted_coordinate()
+
+    owner = BodyAccessContext(principal_id="owner", can_read_body=True, can_read_restricted=True)
+    unpriv = BodyAccessContext(principal_id="reader", can_read_body=True, can_read_restricted=False)
+
+    with inst.bind_accepted_projection(target_coord) as proj:
+        raw_c = proj.typed.source(f"Claim:{claim_id}")
+    digests = [ref.capture_digest for ref in claim_citation_references(raw_c)]
+    by_commit = {
+        cm_mod.capture_envelope(inst.body_store(), d, access=owner).commitment.digest: d
+        for d in digests
+    }
+    sec_digest = by_commit[commit_sec]
+
+    # Revise Claim at HEAD with revision_evidence="replace" so the restricted Capture leaves HEAD!
+    src_v2, ev_v2, _ = _stage_snap("snap.r2-open-v2", b"R2ReplacementOpenOnly\n")
+    w2 = service_playbill_write(
+        inst,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Replace mixed Claim evidence so restricted Capture leaves HEAD.",
+                "sources": [src_v2],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "r2_replace_mix",
+                        "value": "v2-open-only",
+                        "evidence": ev_v2,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w2.status == "accepted", w2
+    head_coord = inst.accepted_coordinate()
+    assert inst.has_retained_projection(target_coord)
+    with inst.bind_accepted_projection(head_coord) as head_proj:
+        assert (
+            head_proj.typed.connection.execute(
+                "SELECT 1 FROM captures WHERE capture_digest = ?", (sec_digest,)
+            ).fetchone()
+            is None
+        ), "Restricted Capture must have left HEAD captures table"
+
+    def _span_lists(node: Any) -> list[list[str]]:
+        out: list[list[str]] = []
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k == "spans" and isinstance(v, list):
+                    out.append(
+                        [
+                            str(s["content_digest"])
+                            for s in v
+                            if isinstance(s, dict) and isinstance(s.get("content_digest"), str)
+                        ]
+                    )
+                else:
+                    out.extend(_span_lists(v))
+        elif isinstance(node, list):
+            for item in node:
+                out.extend(_span_lists(item))
+        return out
+
+    # Delete historical restricted Capture envelope from CAS.
+    store = inst.body_store()
+    sec_path = store._path(sec_digest)
+    orig_sec = sec_path.read_bytes()
+    sec_path.unlink()
+    assert store.availability(sec_digest) == "missing"
+
+    try:
+        _clear_all_cold_caches(inst)
+        ret_proof = service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=claim_id,
+                detail="proof",
+                at=target_coord.git_oid,
+                evaluation_time=FIXED_EVAL_TIME,
+                full_coordinate=True,
+                full_ids=True,
+            ),
+            access=unpriv,
+        )
+        assert ret_proof.proof is not None
+        ret_spans = _span_lists(ret_proof.proof)
+        ret_nonempty = [s for s in ret_spans if s]
+        assert len(ret_nonempty) >= 2, f"Expected preserved open spans in both copies: {ret_spans}"
+        assert all(s == [commit_open] for s in ret_nonempty), f"Retained spans: {ret_spans}"
+        assert all(commit_sec not in s for s in ret_spans)
+
+        for step in range(4):
+            _write(inst, SetChange(subject=WI2, field="title", value=f"evict-r2-f2-{step}"))
+        inst.evict_projection_pieces()
+        assert not inst.has_retained_projection(target_coord)
+
+        before = inst.historical_projections.stats()
+        _clear_all_cold_caches(inst)
+        ev_proof = service_playbill_get(
+            inst,
+            request=GetRequest(
+                ref=claim_id,
+                detail="proof",
+                at=target_coord.git_oid,
+                evaluation_time=FIXED_EVAL_TIME,
+                full_coordinate=True,
+                full_ids=True,
+            ),
+            access=unpriv,
+        )
+        after = inst.historical_projections.stats()
+        assert after.builds_started - before.builds_started == 0
+        assert ev_proof.proof is not None
+        ev_spans = _span_lists(ev_proof.proof)
+        assert ev_spans == ret_spans, f"Evicted spans diverged from retained: {ev_spans}"
+        assert ev_proof.model_dump(mode="json") == ret_proof.model_dump(mode="json")
+    finally:
+        sec_path.write_bytes(orig_sec)
+        assert store.availability(sec_digest) == "present"
+
+
+def test_r2_historical_why_preserves_retirement_context_span_and_shared_restricted_capture(
+    tmp_path: Path,
+) -> None:
+    """R2 Finding 3: evicted historical detail='why' preserves retirement_context identically
+    to retained MVCC for BOTH:
+    (a) same_version_span across cross-predicate same-Subject retired + live Claims;
+    (b) shared restricted Capture ('capture' relation) on both same-Subject and cross-Subject
+        Claims hydrated from HEAD with zero CAS reads on the restricted Capture.
+    """
+    import hashlib
+
+    from cruxible_client.contracts.authoring.models import (
+        SnapshotSelectionObservation,
+        SnapshotSelectionSelector,
+    )
+    from cruxible_client.contracts.captures import snapshot_source_capture_contract
+    from cruxible_client.contracts.policies import (
+        ClaimEvidenceAdmissionPolicy,
+        ClaimEvidenceAdmissionRule,
+    )
+    from cruxible_client.contracts.sources import SnapshotSourceSpec
+    from cruxible_client.contracts.write import CaptureEvidence
+    from tests.core_support._write_support import _claim_type as write_claim_type
+
+    inst, _owner = seed_write_surface(tmp_path)
+    inst.retention = RetentionSettings(generations=2)
+
+    open_cc = foreign_source_capture_contract(SOURCE).model_copy(update={"body_access": "open"})
+    sealed_src = "snap.r2-sealed-why"
+    sealed_cc = snapshot_source_capture_contract(sealed_src).model_copy(
+        update={"body_access": "restricted"}
+    )
+    shared_rule = ClaimEvidenceAdmissionRule(
+        rule_id="r2-why-shared",
+        claim_roles=("observation",),
+        capture_contracts=(sealed_cc.identity.name,),
+        admission="direct",
+        subject_binding="exact_claim_subject",
+    )
+    shared_orig_ct = write_claim_type(
+        "shared_cap_origin", value_type={"type": "string"}
+    ).model_copy(
+        update={
+            "evidence_requirement": "captured",
+            "evidence_admission_policy": ClaimEvidenceAdmissionPolicy(rules=(shared_rule,)),
+        }
+    )
+    shared_ct = write_claim_type("shared_cap_note", value_type={"type": "string"}).model_copy(
+        update={
+            "evidence_requirement": "captured",
+            "evidence_admission_policy": ClaimEvidenceAdmissionPolicy(rules=(shared_rule,)),
+        }
+    )
+    accept_tree(
+        inst,
+        {
+            claim_type_path(f"{KIND}.shared_cap_origin"): render_claim_type(shared_orig_ct),
+            claim_type_path(f"{KIND}.shared_cap_note"): render_claim_type(shared_ct),
+            capture_contract_path(open_cc.identity.name): render_capture_contract(open_cc),
+            capture_contract_path(sealed_cc.identity.name): render_capture_contract(sealed_cc),
+        },
+        name="r2-why-contracts",
+    )
+
+    # (a) Cross-predicate same-Subject Claims sharing overlapping spans of the SAME source version
+    #     via two distinct sections (`Shared` and `Shared > Sub`) -> `same_version_span`!
+    shared_doc = b"# Shared\nParent lead.\n## Sub\nNested detail.\n"
+    _write(
+        inst,
+        SetChange(
+            subject=WI1,
+            field="status",
+            value="ready",
+            evidence=SectionEvidence(
+                file=SOURCE,
+                section=("Shared",),
+                observation=observed(shared_doc, ("Shared",)),
+            ),
+        ),
+        SetChange(
+            subject=WI1,
+            field="title",
+            value="shared-span-title",
+            evidence=SectionEvidence(
+                file=SOURCE,
+                section=("Shared", "Sub"),
+                observation=observed(shared_doc, ("Shared", "Sub")),
+            ),
+        ),
+        because="Seed cross-predicate same-Subject Claims on overlapping spans.",
+    )
+    retired_span_id = _claim_id_for(inst, WI1, "status")
+    live_span_id = _claim_id_for(inst, WI1, "title")
+    _write(inst, RetireChange(target=retired_span_id), because="Retire status Claim.")
+
+    # (b) Claims sharing ONE restricted Capture (same-Subject AND cross-Subject!),
+    #     one retired and two live, with the restricted Capture remaining live at HEAD.
+    sealed_doc = b"Shared restricted snapshot observation.\n"
+    sealed_dig = "sha256:" + hashlib.sha256(sealed_doc).hexdigest()
+    inst.body_store().store(sealed_doc)
+    w_orig = service_playbill_write(
+        inst,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed retired restricted Claim.",
+                "sources": [
+                    {
+                        "source_id": sealed_src,
+                        "spec": SnapshotSourceSpec(
+                            body_digest=sealed_dig, byte_length=len(sealed_doc)
+                        ).model_dump(mode="json"),
+                    }
+                ],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI2,
+                        "field": "shared_cap_origin",
+                        "value": "origin-sealed",
+                        "evidence": {
+                            "kind": "snapshot",
+                            "source_id": sealed_src,
+                            "whole": True,
+                            "observation": SnapshotSelectionObservation(
+                                source_id=sealed_src,
+                                source_content_digest=sealed_dig,
+                                source_byte_length=len(sealed_doc),
+                                selector=SnapshotSelectionSelector(mode="whole"),
+                                selected_bytes_digest=sealed_dig,
+                            ).model_dump(mode="json"),
+                        },
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w_orig.status == "accepted", w_orig.model_dump(mode="json")
+    retired_cap_id = w_orig.changes[0].claim
+    assert retired_cap_id is not None
+    with inst.bind_accepted_projection(inst.accepted_coordinate()) as proj:
+        shared_cap_digest = proj.typed.source(f"Claim:{retired_cap_id}").backing.capture_digests[0]
+    _write(
+        inst,
+        SetChange(
+            subject=WI2,
+            field="shared_cap_note",
+            value="same-subj-shared-restricted",
+            evidence=CaptureEvidence(capture=shared_cap_digest),
+        ),
+        SetChange(
+            subject=WI3,
+            field="shared_cap_note",
+            value="cross-subj-shared-restricted",
+            evidence=CaptureEvidence(capture=shared_cap_digest),
+        ),
+        because="Share exact restricted Capture across same-Subject and cross-Subject live Claims.",
+    )
+    live_same_subj_cap_id = _claim_id_for(inst, WI2, "shared_cap_note")
+    live_cross_subj_cap_id = _claim_id_for(inst, WI3, "shared_cap_note")
+    _write(inst, RetireChange(target=retired_cap_id), because="Retire original restricted Claim.")
+
+    target_coord = inst.accepted_coordinate()
+    assert inst.has_retained_projection(target_coord)
+
+    unpriv = BodyAccessContext(principal_id="reader", can_read_body=True, can_read_restricted=False)
+    priv = BodyAccessContext(principal_id="owner", can_read_body=True, can_read_restricted=True)
+
+    # Capture retained MVCC baselines for all 3 Claims under both unprivileged & privileged callers.
+    retained: dict[tuple[str, str], Any] = {}
+    for cid in (live_span_id, live_same_subj_cap_id, live_cross_subj_cap_id):
+        for acc_label, acc in (("unpriv", unpriv), ("priv", priv)):
+            res = service_playbill_get(
+                inst,
+                request=GetRequest(
+                    ref=cid,
+                    detail="why",
+                    at=target_coord.git_oid,
+                    evaluation_time=FIXED_EVAL_TIME,
+                    full_coordinate=True,
+                    full_ids=True,
+                ),
+                access=acc,
+            )
+            assert res.why is not None
+            rc = res.why.get("retirement_context")
+            assert rc is not None, f"Expected retirement_context for {cid} ({acc_label})"
+            kinds = {item["relation_kind"] for item in rc["shared_with_retired"]}
+            if cid == live_span_id:
+                assert "same_version_span" in kinds, rc
+            else:
+                assert "capture" in kinds, rc
+            retained[(cid, acc_label)] = res
+
+    for step in range(4):
+        _write(inst, SetChange(subject=WI4, field="title", value=f"evict-r2-why-{step}"))
+    inst.evict_projection_pieces()
+    assert not inst.has_retained_projection(target_coord)
+
+    before = inst.historical_projections.stats()
+    for cid in (live_span_id, live_same_subj_cap_id, live_cross_subj_cap_id):
+        for acc_label, acc in (("unpriv", unpriv), ("priv", priv)):
+            _clear_all_cold_caches(inst)
+            ev = service_playbill_get(
+                inst,
+                request=GetRequest(
+                    ref=cid,
+                    detail="why",
+                    at=target_coord.git_oid,
+                    evaluation_time=FIXED_EVAL_TIME,
+                    full_coordinate=True,
+                    full_ids=True,
+                ),
+                access=acc,
+            )
+            assert ev.model_dump(mode="json") == retained[(cid, acc_label)].model_dump(
+                mode="json"
+            ), f"Historical why parity mismatch for {cid} ({acc_label})"
+    after = inst.historical_projections.stats()
+    assert after.builds_started - before.builds_started == 0
+
+
+def test_r2_hydrated_restricted_capture_respects_max_citation_envelope_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 Finding 4: a ~1,920-byte hydrated restricted Capture MUST NOT bypass
+    max_citation_envelope_bytes=64 for EITHER unprivileged or privileged callers across
+    evidence, proof, and summary — refusing with typed 503 BEFORE reading CAS bytes.
+    """
+    inst, _owner = seed_write_surface(tmp_path)
+    inst.retention = RetentionSettings(generations=2)
+
+    sealed = foreign_source_capture_contract(SOURCE).model_copy(
+        update={"body_access": "restricted"}
+    )
+    accept_tree(
+        inst,
+        {capture_contract_path(sealed.identity.name): render_capture_contract(sealed)},
+        name="r2-f4-sealed",
+    )
+    long_heading = "BudgetCheck-" + ("Q" * 900)
+    doc_bytes = f"# {long_heading}\nOversized restricted envelope body.\n".encode("utf-8")
+    _write(
+        inst,
+        SetChange(
+            subject=WI1,
+            field="status",
+            value="ready",
+            evidence=SectionEvidence(
+                file=SOURCE,
+                section=(long_heading,),
+                observation=observed(doc_bytes, (long_heading,)),
+            ),
+        ),
+        because="Seed hydrated restricted Capture > 1500 bytes for max_citation_envelope_bytes.",
+    )
+    claim_id = _claim_id_for(inst, WI1, "status")
+    target_coord = inst.accepted_coordinate()
+    with inst.bind_accepted_projection(target_coord) as proj:
+        cap_digest = proj.typed.source(f"Claim:{claim_id}").backing.capture_digests[0]
+    env_size = inst.body_store()._path(cap_digest).stat().st_size
+    assert env_size >= 1500, f"Expected envelope >= 1500 bytes, got {env_size}"
+
+    for step in range(4):
+        _write(inst, SetChange(subject=WI2, field="title", value=f"evict-r2-f4-{step}"))
+    inst.evict_projection_pieces()
+    assert not inst.has_retained_projection(target_coord)
+    # Confirm Capture is still present in HEAD captures table so unprivileged path hydrates it!
+    with inst.bind_accepted_projection(inst.accepted_coordinate()) as head_proj:
+        assert (
+            head_proj.typed.connection.execute(
+                "SELECT 1 FROM captures WHERE capture_digest = ?", (cap_digest,)
+            ).fetchone()
+            is not None
+        )
+
+    tight_mgr = HistoricalProjectionCoordinator(
+        budget=HistoricalProjectionBudget(
+            max_citation_envelope_bytes=64,
+            cache_max_bytes=0,
+        )
+    )
+    inst.set_historical_projection_coordinator(tight_mgr)
+
+    unpriv = BodyAccessContext(principal_id="reader", can_read_body=True, can_read_restricted=False)
+    priv = BodyAccessContext(principal_id="owner", can_read_body=True, can_read_restricted=True)
+
+    cas_reads: list[str] = []
+    orig_cas = ContentAddressedBodyStore._verified_bytes
+
+    def _spy_cas(self: ContentAddressedBodyStore, digest: str, *args: Any, **kwargs: Any) -> bytes:
+        if digest == cap_digest:
+            cas_reads.append(digest)
+        return orig_cas(self, digest, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ContentAddressedBodyStore, "_verified_bytes", _spy_cas)
+        for detail in ("evidence", "proof", "summary"):
+            for acc_label, acc in (("unprivileged", unpriv), ("privileged", priv)):
+                cas_reads.clear()
+                _clear_all_cold_caches(inst)
+                with pytest.raises(ReadRefusalError) as exc_info:
+                    service_playbill_get(
+                        inst,
+                        request=GetRequest(
+                            ref=claim_id,
+                            detail=detail,
+                            at=target_coord.git_oid,
+                            evaluation_time=FIXED_EVAL_TIME,
+                            full_coordinate=True,
+                            full_ids=True,
+                        ),
+                        access=acc,
+                    )
+                assert exc_info.value.http_status == 503, (detail, acc_label, exc_info.value)
+                assert (
+                    exc_info.value.error_code
+                    == "cruxible.read.historical_build_memory_budget_exceeded"
+                )
+                assert not cas_reads, (
+                    f"detail={detail} access={acc_label} opened over-budget envelope: {cas_reads}"
+                )
+    assert tight_mgr.stats().builds_started == 0
+
+
+def test_r2_bounded_dependent_hint_mvcc_and_direct_ledger_5a_parity(
+    tmp_path: Path,
+) -> None:
+    """R2 Finding 5 (Maintainer Ruling 5a): BOTH retained MVCC and evicted direct-ledger
+    evaluate the exact same bounded candidate/row policy and return IDENTICAL hints +
+    bounded SQLite VM steps across:
+    (a) 43 retired dependents x 3 historical edges each (= 129 rows > row_cap=128) -> True == True;
+    (b) 1 retired edge repeated 129 vs 4,000 times -> True == True with flat VM steps on BOTH;
+    (c) live-edge control -> True == True, and below-cap retired control -> False == False.
+    """
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+
+    def _measure_summary(inst: PlaybillInstance, *, root_id: str, oid: str) -> tuple[Any, int]:
+        vm_steps = 0
+
+        def _tick() -> int:
+            nonlocal vm_steps
+            vm_steps += 1
+            return 0
+
+        with inst.accepted_history_reader() as hr:
+            hist_conn = hr._connection
+        hist_conn.set_progress_handler(_tick, 1)
+        try:
+            _clear_all_cold_caches(inst)
+            res = service_playbill_get(
+                inst,
+                request=GetRequest(
+                    ref=root_id,
+                    detail="summary",
+                    at=oid,
+                    evaluation_time=FIXED_EVAL_TIME,
+                    full_coordinate=True,
+                    full_ids=True,
+                ),
+                access=access,
+            )
+        finally:
+            hist_conn.set_progress_handler(None, 0)
+        return res, vm_steps
+
+    # (a) 43 retired dependents x 3 historical edges each (= 129 rows > row_cap=128)
+    dir_a = tmp_path / "case-43x3"
+    dir_a.mkdir(parents=True)
+    inst_a, _ = seed_write_surface(dir_a)
+    inst_a.retention = RetentionSettings(generations=2)
+    _allow_derivation_on_field(inst_a, "title")
+    _write(
+        inst_a,
+        SetChange(subject=WI1, field="title", value="r5a-root-v1"),
+        *(
+            SetChange(subject=f"{KIND}/d43-{i:02d}", field="title", value=f"d43-{i:02d}")
+            for i in range(43)
+        ),
+        because="Seed root + 43 dependents.",
+    )
+    root_a = _claim_id_for(inst_a, WI1, "title")
+    tree_a = dict(inst_a.tree_at(inst_a.accepted_coordinate().git_oid))
+    root_a_digest = claim_artifact_digest(
+        parse_claim(tree_a[claim_path(root_a)], path=claim_path(root_a))
+    ).tagged
+    dep_paths_a = [
+        p
+        for p in sorted(tree_a)
+        if p.startswith("claims/")
+        and parse_claim(tree_a[p], path=p).statement.subject.artifact_path.startswith(
+            f"subjects/{KIND}/d43-"
+        )
+        and parse_claim(tree_a[p], path=p).statement.predicate == f"{KIND}.title"
+    ]
+    assert len(dep_paths_a) == 43
+    # Create 2 live revisions + 1 retirement revision per dependent (3 historical edges x 43 = 129).
+    for rev_idx in range(3):
+        cur_tree = dict(inst_a.tree_at(inst_a.accepted_coordinate().git_oid))
+        is_retire = rev_idx == 2
+        for dp in dep_paths_a:
+            dep = parse_claim(cur_tree[dp], path=dp)
+            if is_retire:
+                updated_dep = dep.model_copy(
+                    update={
+                        "lifecycle": dep.lifecycle.model_copy(
+                            update={
+                                "state": "retired",
+                                "predecessor_digest": claim_artifact_digest(dep).tagged,
+                            }
+                        ),
+                        "retirement": ClaimRetirementAttribution(reason="was-rescinded"),
+                    }
+                )
+            else:
+                non_claim_pins = tuple(pin for pin in dep.pins if pin.role != "input-claim")
+                updated_dep = dep.model_copy(
+                    update={
+                        "pins": non_claim_pins,
+                        "statement": dep.statement.model_copy(
+                            update={
+                                "role": "derivation",
+                                "object": dep.statement.object.model_copy(
+                                    update={"value": f"d43-rev-{rev_idx}"}
+                                ),
+                            }
+                        ),
+                        "backing": dep.backing.model_copy(
+                            update={
+                                "input_claim_digests": (root_a_digest,),
+                                "reducer_digest": "sha256:" + "8" * 64,
+                            }
+                        ),
+                        "lifecycle": dep.lifecycle.model_copy(
+                            update={
+                                "state": "live",
+                                "predecessor_digest": claim_artifact_digest(dep).tagged,
+                            }
+                        ),
+                    }
+                )
+            cur_tree[dp] = render_claim(updated_dep)
+        _accept_historical_derivation_tree(inst_a, cur_tree)
+
+    coord_a = inst_a.accepted_coordinate()
+    assert inst_a.has_retained_projection(coord_a)
+    ret_a, _ = _measure_summary(inst_a, root_id=root_a, oid=coord_a.git_oid)
+    assert isinstance(ret_a.card, GetClaimCard)
+    assert _has_dependents_hint(ret_a.card) is True
+
+    for step in range(4):
+        _write(inst_a, SetChange(subject=WI2, field="title", value=f"evict-43x3-{step}"))
+    inst_a.evict_projection_pieces()
+    assert not inst_a.has_retained_projection(coord_a)
+    before_a = inst_a.historical_projections.stats()
+    ev_a, _ = _measure_summary(inst_a, root_id=root_a, oid=coord_a.git_oid)
+    assert inst_a.historical_projections.stats().builds_started - before_a.builds_started == 0
+    assert isinstance(ev_a.card, GetClaimCard)
+    assert _has_dependents_hint(ev_a.card) is True
+    assert ev_a.model_dump(mode="json") == ret_a.model_dump(mode="json")
+    inst_a._accepted_history_index.close()
+
+    # (b) 1 retired edge repeated 129 vs 4,000 times -> BOTH MVCC and direct-ledger return True
+    #     with flat O(1) SQLite VM steps across 129 vs 4,000!
+    rep_vm: dict[str, dict[int, int]] = {"mvcc": {}, "direct": {}}
+    for repeat_count in (129, 4000):
+        dir_b = tmp_path / f"case-rep-{repeat_count}"
+        dir_b.mkdir(parents=True)
+        inst_b, _ = seed_write_surface(dir_b)
+        inst_b.retention = RetentionSettings(generations=2)
+        _allow_derivation_on_field(inst_b, "title")
+        _write(
+            inst_b,
+            SetChange(subject=WI1, field="title", value="rep-root-v1"),
+            SetChange(subject=WI2, field="title", value="rep-dep-v1"),
+        )
+        root_b = _claim_id_for(inst_b, WI1, "title")
+        dep_b = _claim_id_for(inst_b, WI2, "title")
+        tree_b = inst_b.tree_at(inst_b.accepted_coordinate().git_oid)
+        root_b_digest = claim_artifact_digest(
+            parse_claim(tree_b[claim_path(root_b)], path=claim_path(root_b))
+        ).tagged
+        _attach_digest_only_input(
+            inst_b, dependent_claim_id=dep_b, consumed_digest=root_b_digest, retire=True
+        )
+        coord_b = inst_b.accepted_coordinate()
+        assert inst_b.has_retained_projection(coord_b)
+
+        # Inject historical duplicate rows for the single retired edge into artifact_links.
+        with inst_b.accepted_history_reader():
+            pass
+        writer = inst_b._accepted_history_index._writer
+        assert writer is not None
+        writer.execute("PRAGMA foreign_keys=OFF")
+        dep_path_b = claim_path(dep_b)
+        writer.executemany(
+            "INSERT OR IGNORE INTO artifact_links(sequence,target_key,source_path,link_kind) "
+            "VALUES (?,?,?,?)",
+            [(-i, root_b_digest, dep_path_b, "claim_input_digest") for i in range(1, repeat_count)],
+        )
+        writer.commit()
+        inst_b._accepted_history_index._stamp = inst_b._accepted_history_index._file_stamp()
+        inst_b._accepted_history_index.invalidate()
+
+        ret_b, vm_mvcc = _measure_summary(inst_b, root_id=root_b, oid=coord_b.git_oid)
+        assert isinstance(ret_b.card, GetClaimCard)
+        assert _has_dependents_hint(ret_b.card) is True
+
+        for step in range(4):
+            _write(inst_b, SetChange(subject=WI3, field="title", value=f"evict-rep-{step}"))
+        inst_b.evict_projection_pieces()
+        assert not inst_b.has_retained_projection(coord_b)
+        before_b = inst_b.historical_projections.stats()
+        ev_b, vm_dl = _measure_summary(inst_b, root_id=root_b, oid=coord_b.git_oid)
+        assert inst_b.historical_projections.stats().builds_started - before_b.builds_started == 0
+        assert isinstance(ev_b.card, GetClaimCard)
+        assert _has_dependents_hint(ev_b.card) is True
+        assert ev_b.model_dump(mode="json") == ret_b.model_dump(mode="json")
+        rep_vm["mvcc"][repeat_count] = vm_mvcc
+        rep_vm["direct"][repeat_count] = vm_dl
+        inst_b._accepted_history_index.close()
+
+    assert rep_vm["mvcc"][4000] <= rep_vm["mvcc"][129] + 2500, f"MVCC VM steps grew: {rep_vm}"
+    assert rep_vm["direct"][4000] <= rep_vm["direct"][129] + 2500, f"DL VM steps grew: {rep_vm}"
+
+    # (c) Live-edge control + below-cap retired control -> exact True == True / False == False.
+    dir_c = tmp_path / "case-controls"
+    dir_c.mkdir(parents=True)
+    inst_c, _ = seed_write_surface(dir_c)
+    inst_c.retention = RetentionSettings(generations=2)
+    _allow_derivation_on_field(inst_c, "title")
+    _write(
+        inst_c,
+        SetChange(subject=WI1, field="title", value="ctrl-live-root"),
+        SetChange(subject=WI2, field="title", value="ctrl-live-dep"),
+        SetChange(subject=WI3, field="title", value="ctrl-ret-root"),
+        SetChange(subject=WI4, field="title", value="ctrl-ret-dep"),
+    )
+    live_root = _claim_id_for(inst_c, WI1, "title")
+    live_dep = _claim_id_for(inst_c, WI2, "title")
+    ret_root = _claim_id_for(inst_c, WI3, "title")
+    ret_dep = _claim_id_for(inst_c, WI4, "title")
+    tree_c = inst_c.tree_at(inst_c.accepted_coordinate().git_oid)
+    live_root_dig = claim_artifact_digest(
+        parse_claim(tree_c[claim_path(live_root)], path=claim_path(live_root))
+    ).tagged
+    ret_root_dig = claim_artifact_digest(
+        parse_claim(tree_c[claim_path(ret_root)], path=claim_path(ret_root))
+    ).tagged
+    _attach_digest_only_input(
+        inst_c, dependent_claim_id=live_dep, consumed_digest=live_root_dig, retire=False
+    )
+    _attach_digest_only_input(
+        inst_c, dependent_claim_id=ret_dep, consumed_digest=ret_root_dig, retire=True
+    )
+    coord_c = inst_c.accepted_coordinate()
+    ret_live_c, _ = _measure_summary(inst_c, root_id=live_root, oid=coord_c.git_oid)
+    ret_ret_c, _ = _measure_summary(inst_c, root_id=ret_root, oid=coord_c.git_oid)
+    assert _has_dependents_hint(ret_live_c.card) is True
+    assert _has_dependents_hint(ret_ret_c.card) is False
+
+    for step in range(4):
+        _write(inst_c, SetChange(subject=f"{KIND}/adv-c", field="title", value=f"adv-{step}"))
+    inst_c.evict_projection_pieces()
+    assert not inst_c.has_retained_projection(coord_c)
+    ev_live_c, _ = _measure_summary(inst_c, root_id=live_root, oid=coord_c.git_oid)
+    ev_ret_c, _ = _measure_summary(inst_c, root_id=ret_root, oid=coord_c.git_oid)
+    assert ev_live_c.model_dump(mode="json") == ret_live_c.model_dump(mode="json")
+    assert ev_ret_c.model_dump(mode="json") == ret_ret_c.model_dump(mode="json")
+    inst_c._accepted_history_index.close()

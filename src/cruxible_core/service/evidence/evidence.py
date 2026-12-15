@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import pickle
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Mapping, MutableSet
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableSet
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import datetime, timedelta
@@ -129,6 +129,39 @@ class PlaybillClaimVerdictQuery(_StrictEvidenceServiceModel):
         return value
 
 
+def _suppressed_unindexed_digests(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    digests: Iterable[str],
+) -> set[str]:
+    """Return unindexed withheld Capture digests suppressed for the active caller (C14)."""
+
+    from cruxible_core.runtime.direct_ledger import active_direct_ledger_handle
+    from cruxible_core.service.evidence.body_access import (
+        active_body_access,
+        unindexed_withheld_digests,
+    )
+
+    suppressed: set[str] = set()
+    active_dl = active_direct_ledger_handle(instance, coordinate)
+    if active_dl is not None:
+        suppressed.update(getattr(active_dl, "_direct_ledger_unindexed_withheld", ()))
+    caller_access = active_body_access()
+    if caller_access is not None and not caller_access.can_read_restricted:
+        wanted = tuple(dict.fromkeys(str(d) for d in digests if d))
+        if wanted:
+            suppressed.update(
+                unindexed_withheld_digests(
+                    instance,
+                    coordinate,
+                    wanted,
+                    access=caller_access,
+                    projection=active_dl,
+                )
+            )
+    return suppressed
+
+
 def _accepted_claim_artifact(claim: ClaimArtifact) -> AcceptedClaim:
     return AcceptedClaim(
         path=claim_path(claim.identity.name),
@@ -168,6 +201,10 @@ class VerdictReads:
     # this slot was derived: its verdicts rest on inconsistent observations and
     # must not be remembered.
     inconsistent: bool = False
+    # Set when caller-scoped withholding suppressed one or more unindexed
+    # Captures during verdict derivation: caller-dependent answers must never
+    # populate shared slot or resolution memos.
+    access_filtered: bool = False
     # The body-store objects the verdicts' replay availability read, each with
     # the file identity that read used (taken at the read, never afterwards).
     body_identities: dict[str, CasFileIdentity | None] = dataclass_field(default_factory=dict)
@@ -211,6 +248,7 @@ class VerdictReads:
         for claim_id, sets in other.reobservation_sets.items():
             self.reobservation_sets.setdefault(claim_id, sets)
         self.inconsistent = self.inconsistent or other.inconsistent
+        self.access_filtered = self.access_filtered or other.access_filtered
         self.note_bodies(other.body_identities if other.bodies_complete else None)
         for digest, bodies in other.capture_bodies.items():
             self.note_capture_bodies(digest, bodies)
@@ -476,6 +514,10 @@ class ClaimVerdictReadContext:
             self._recording.reobservation_keys.setdefault(claim_id, keys)
             self._recording.reobservation_sets.setdefault(claim_id, sets)
 
+    def note_access_filtered(self) -> None:
+        if self._recording is not None:
+            self._recording.access_filtered = True
+
     def note_capture(
         self,
         digest: str,
@@ -558,7 +600,17 @@ class ClaimVerdictReadContext:
             ) as history:
                 for path, head in history.claim_law_heads(tuple(sorted(reads.law_paths))).items():
                     values[("law", path)] = head
+        suppressed_unindexed: set[str] = set()
+        if reads.captures:
+            suppressed_unindexed = _suppressed_unindexed_digests(
+                self.instance, self.coordinate, reads.captures
+            )
         for digest in sorted(reads.captures):
+            if digest in suppressed_unindexed:
+                values[("capture", digest)] = False
+                if bodies is not None:
+                    bodies.note_bodies(None)
+                continue
             used: dict[str, CasFileIdentity | None] = {}
             values[("capture", digest)] = _current_replay_available(
                 self.instance, digest, readers={}, store=self.body_store(), bodies=used
@@ -870,11 +922,19 @@ def _replay_available(
     if not _verified(store, capture_digest_value):
         return False
     access = BodyAccessContext(principal_id="playbill-verdict", can_read_body=True)
+    if isinstance(instance, PlaybillInstance):
+        from cruxible_core.runtime.direct_ledger import guard_direct_ledger_citation_envelope
+
+        guard_direct_ledger_citation_envelope(capture_digest_value, store)
     try:
         envelope = capture_envelope(store, capture_digest_value, access=access)
     except CasError:
         # Damaged since it verified: unavailable, as above.
         return False
+    if isinstance(instance, PlaybillInstance):
+        from cruxible_core.runtime.direct_ledger import record_direct_ledger_citation_envelope
+
+        record_direct_ledger_citation_envelope(capture_digest_value, store)
     if isinstance(envelope.source, CasSourceReference):
         noted.append(envelope.source.content_digest)
         return _verified(store, envelope.source.content_digest)
@@ -1384,27 +1444,17 @@ def evaluate_claim_verdict_context(
     # C14: suppress replay envelope reads for unindexed withheld Captures under
     # an unprivileged caller while keeping Claim-wide freshness & attachment-law
     # integrity checks active.
-    from cruxible_core.runtime.direct_ledger import active_direct_ledger_handle
-    from cruxible_core.service.evidence.body_access import (
-        active_body_access,
-        unindexed_withheld_digests,
-    )
-
-    suppressed_unindexed: set[str] = set()
-    active_dl = active_direct_ledger_handle(instance, coordinate)
-    if active_dl is not None:
-        suppressed_unindexed.update(getattr(active_dl, "_direct_ledger_unindexed_withheld", ()))
-    caller_access = active_body_access()
-    if caller_access is not None and not caller_access.can_read_restricted and all_verdict_captures:
-        suppressed_unindexed.update(
-            unindexed_withheld_digests(
-                instance,
-                coordinate,
-                (item.capture_digest for item in all_verdict_captures),
-                access=caller_access,
-                projection=active_dl,
-            )
+    suppressed_unindexed = (
+        _suppressed_unindexed_digests(
+            instance,
+            coordinate,
+            (item.capture_digest for item in all_verdict_captures),
         )
+        if all_verdict_captures
+        else set()
+    )
+    if suppressed_unindexed:
+        read_context.note_access_filtered()
     used: dict[str, dict[str, CasFileIdentity | None]] = {}
     captures = tuple(
         item.model_copy(
@@ -1425,6 +1475,14 @@ def evaluate_claim_verdict_context(
         for item in all_verdict_captures
     )
     for item in captures:
+        if item.capture_digest in suppressed_unindexed:
+            read_context.note_capture(
+                item.capture_digest,
+                False,
+                None,
+                bodies_known=True,
+            )
+            continue
         bodies = used.get(item.capture_digest, {})
         read_context.note_capture(
             item.capture_digest,

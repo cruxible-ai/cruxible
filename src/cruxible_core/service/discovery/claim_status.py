@@ -65,9 +65,10 @@ _RESOLUTION_MEMO: (
 # Per-slot answers carried across coordinates. Each entry keeps the exact read
 # set its verdicts consulted and the values those reads returned; it is served
 # at another coordinate only after every read is re-read and matches, and only
-# inside its time-invariance interval. Bounded; nothing depends on it.
+# inside its time-invariance interval. Partitioned by caller access scope so
+# unprivileged and privileged callers never contaminate each other.
 _SLOT_MEMO_CAPACITY = 16384
-_SLOT_MEMO: "OrderedDict[tuple[str, str, bytes], _RememberedSlot]" = OrderedDict()
+_SLOT_MEMO: "OrderedDict[tuple[str, str, str, bytes], _RememberedSlot]" = OrderedDict()
 
 
 @dataclass(frozen=True)
@@ -97,18 +98,31 @@ def _resolution_key(claim: ClaimArtifact) -> bytes:
     )
 
 
+def _access_scope() -> str:
+    """Partition memo keys between unprivileged and full/privileged callers (C14)."""
+
+    from cruxible_core.service.evidence.body_access import active_body_access
+
+    caller_access = active_body_access()
+    if caller_access is not None and not caller_access.can_read_restricted:
+        return "unprivileged"
+    return "full"
+
+
 def _resolution_memo_key(
     instance: PlaybillInstance,
     *,
     identities: tuple[str, ...],
     at: AcceptedCoordinate,
     input_fingerprint: str | None,
+    access_scope: str,
 ) -> tuple[str, str, str, str]:
+    scoped_fp = f"{input_fingerprint}|{access_scope}" if input_fingerprint is not None else ""
     return memo_key(
         instance_root=str(instance.root),
         coordinate_digest=canonical_bytes(at.model_dump(mode="json")).hex(),
         claim_set_digest=claim_set_digest(identities),
-        input_fingerprint=input_fingerprint or "",
+        input_fingerprint=scoped_fp,
     )
 
 
@@ -125,10 +139,15 @@ def remembered_resolution_statuses(
     input_fingerprint = verdict_input_fingerprint(instance)
     if input_fingerprint is None:
         return None
+    access_scope = _access_scope()
     remembered = memo_get(
         _RESOLUTION_MEMO,
         _resolution_memo_key(
-            instance, identities=identities, at=at, input_fingerprint=input_fingerprint
+            instance,
+            identities=identities,
+            at=at,
+            input_fingerprint=input_fingerprint,
+            access_scope=access_scope,
         ),
     )
     if remembered is None or not interval_holds(remembered[2], evaluation_time=evaluation_time):
@@ -170,11 +189,13 @@ def claim_resolution_statuses(
     """
 
     input_fingerprint = verdict_input_fingerprint(instance)
+    access_scope = _access_scope()
     key = _resolution_memo_key(
         instance,
         identities=tuple(claim.identity.qualified for claim in claims),
         at=at,
         input_fingerprint=input_fingerprint,
+        access_scope=access_scope,
     )
     remembered = None if input_fingerprint is None else memo_get(_RESOLUTION_MEMO, key)
     if remembered is not None:
@@ -223,7 +244,7 @@ def claim_resolution_statuses(
     if remember:
         candidates: dict[bytes, _RememberedSlot] = {}
         for slot_key, group in live_groups.items():
-            entry = memo_get(_SLOT_MEMO, (root, compiler, slot_key))
+            entry = memo_get(_SLOT_MEMO, (root, compiler, access_scope, slot_key))
             if (
                 entry is not None
                 and entry.members == _slot_members(group)
@@ -311,10 +332,11 @@ def claim_resolution_statuses(
         group_statuses: dict[str, ClaimStatus] = {}
         _apply_resolution_statuses(resolution, group_statuses, slots=slots)
         statuses.update(group_statuses)
-        if reads is not None and reads.inconsistent:
-            # Inconsistent observations: nothing from this derivation is remembered.
+        if reads is not None and (reads.inconsistent or reads.access_filtered):
+            # Inconsistent or caller-withheld observations: nothing from this
+            # derivation is remembered in shared slot or resolution memos.
             remember = False
-        if reads is not None and not reads.inconsistent:
+        if reads is not None and not reads.inconsistent and not reads.access_filtered:
             derived[slot_key] = (reads, group_boundaries, group_statuses)
             bodies_read.note_bodies(reads.body_identities if reads.bodies_complete else None)
     if derived:
@@ -350,7 +372,7 @@ def claim_resolution_statuses(
             )
             memo_put(
                 _SLOT_MEMO,
-                (root, compiler, slot_key),
+                (root, compiler, access_scope, slot_key),
                 remembered_slot,
                 capacity=_SLOT_MEMO_CAPACITY,
             )

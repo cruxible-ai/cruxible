@@ -1794,14 +1794,17 @@ def _claim_card(
         ):
             dependents_exist = bool(dependents_override[claim.identity.qualified])
         else:
-            dependents_exist = has_live_dependents(
-                projection.typed.connection,
-                claim.identity.name,
-                claim_digest=None if row is None else row.artifact_digest,
-                predecessor_digest=None if row is None else row.predecessor_digest,
-                revision=int(row.revision) if row is not None else 1,
-                prior_digests=history_prior_digests_lookup(instance, coordinate),
-            )
+            with instance.accepted_history_reader(
+                at=AcceptedCoordinate.from_internal(coordinate)
+            ) as history:
+                dependents_exist = has_live_dependents(
+                    projection.typed.connection,
+                    claim.identity.name,
+                    claim_digest=None if row is None else row.artifact_digest,
+                    predecessor_digest=None if row is None else row.predecessor_digest,
+                    revision=int(row.revision) if row is not None else 1,
+                    history=history,
+                )
         contenders = tuple(
             cast(ClaimArtifact, projection.typed.source(f"Claim:{item.claim_id}"))
             for item in slot
@@ -3402,7 +3405,14 @@ def _claim_evidence(
                     producer_qualified=vc.producer.qualified if version else None,
                 )
         else:
+            from cruxible_core.runtime.direct_ledger import (
+                guard_direct_ledger_citation_envelope,
+                record_direct_ledger_citation_envelope,
+            )
+
+            guard_direct_ledger_citation_envelope(account.capture_digest, bodies)
             envelope = capture_envelope(bodies, account.capture_digest, access=_SERVICE_ACCESS)
+            record_direct_ledger_citation_envelope(account.capture_digest, bodies)
             # One stat when nothing was ever erased; a lookup only for an absent body.
             erasure = erased_body(instance, envelope)
             source = getattr(envelope.source, "source_identity", None)
@@ -4609,9 +4619,15 @@ def _proof(
                 "envelope": None,
                 "notice": notice.model_dump(mode="json"),
             }
-        envelope = capture_envelope(
-            instance.body_store(), resolved.identity, access=_SERVICE_ACCESS
+        from cruxible_core.runtime.direct_ledger import (
+            guard_direct_ledger_citation_envelope,
+            record_direct_ledger_citation_envelope,
         )
+
+        body_store = instance.body_store()
+        guard_direct_ledger_citation_envelope(resolved.identity, body_store)
+        envelope = capture_envelope(body_store, resolved.identity, access=_SERVICE_ACCESS)
+        record_direct_ledger_citation_envelope(resolved.identity, body_store)
         return {
             "coordinate": at.model_dump(mode="json"),
             "capture_digest": resolved.identity,

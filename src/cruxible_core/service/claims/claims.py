@@ -668,7 +668,11 @@ def _claim_admission_accounts(
             superseded_contracts[digest] = superseded
         return superseded
 
-    from cruxible_core.runtime.direct_ledger import active_direct_ledger_handle
+    from cruxible_core.runtime.direct_ledger import (
+        active_direct_ledger_handle,
+        guard_direct_ledger_citation_envelope,
+        record_direct_ledger_citation_envelope,
+    )
     from cruxible_core.service.evidence.body_access import (
         active_body_access,
         unindexed_withheld_digests,
@@ -702,6 +706,7 @@ def _claim_admission_accounts(
                 continue
             envelope = cached_envelope
         else:
+            guard_direct_ledger_citation_envelope(citation.capture_digest, bodies)
             try:
                 envelope = capture_envelope(
                     bodies,
@@ -714,6 +719,7 @@ def _claim_admission_accounts(
                 # The accepted citation remains; its missing metadata supplies no
                 # admission account. The verdict reports replay unavailability.
                 continue
+            record_direct_ledger_citation_envelope(citation.capture_digest, bodies)
             if envelopes is not None:
                 envelopes[citation.capture_digest] = envelope
         contract = _resolve_contract(envelope.capture_contract_digest)
@@ -1076,7 +1082,10 @@ def service_explain_playbill_claim(
         result, _notices = run_with_direct_ledger_fallback(
             instance,
             coordinate,
-            scope_factory=lambda: scope_for_claim_reads(claim_ids=(bare_hint,)),
+            scope_factory=lambda: scope_for_claim_reads(
+                claim_ids=(bare_hint,),
+                include_citation_neighbors=True,
+            ),
             operation=lambda: _execute_explain_playbill_claim(
                 instance,
                 identity=identity,
@@ -1206,12 +1215,19 @@ def _execute_explain_playbill_claim(
                 item.kind_identity,
                 logical_src,
             )
+    from cruxible_core.runtime.direct_ledger import (
+        guard_direct_ledger_citation_envelope,
+        record_direct_ledger_citation_envelope,
+    )
+
     for digest in effective_claim.backing.capture_digests:
         if digest in withheld:
             continue
+        body_store = instance.body_store()
+        guard_direct_ledger_citation_envelope(digest, body_store)
         try:
             envelope = capture_envelope(
-                instance.body_store(),
+                body_store,
                 digest,
                 access=BodyAccessContext(principal_id="playbill-service", can_read_body=True),
             )
@@ -1231,6 +1247,7 @@ def _execute_explain_playbill_claim(
                         logical_src,
                     )
             continue
+        record_direct_ledger_citation_envelope(digest, body_store)
         spans = tuple(
             span
             for mapping in effective_claim.backing.source_mappings

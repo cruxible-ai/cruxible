@@ -458,6 +458,32 @@ def withheld_commitments(
     return set(found.values()), len(found) == len(wanted)
 
 
+def readable_commitments(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    captures: Iterable[str],
+    *,
+    projection: ProjectionHandle | None = None,
+) -> set[str]:
+    """Evidence commitments positively established for open readable Captures.
+
+    Used only as a conservative allowlist when an unavailable withheld Capture
+    has no citation-index row: spans over positively verified open commitments
+    stay visible while unknown or withheld commitments remain stripped (fail closed).
+    """
+
+    wanted = sorted(set(captures))
+    if not wanted:
+        return set()
+    sql = "SELECT evidence_commitment_digest FROM captures WHERE capture_digest IN ({})"
+    if projection is not None:
+        rows = select_in(projection.typed.connection, sql, wanted)
+    else:
+        with instance.bind_accepted_projection(coordinate) as bound:
+            rows = select_in(bound.typed.connection, sql, wanted)
+    return {str(commitment) for (commitment,) in rows}
+
+
 #: What an absence witness keeps when its Capture is withheld: which run judged
 #: which Capture, never the selector or counts it read from the body.
 _WITNESS_KEPT = ("run_id", "node_id", "procedure_digest", "capture", "logical_source")
@@ -469,13 +495,16 @@ def redact_claim_evidence(
     captures: set[str],
     commitments: set[str],
     every_span: bool = False,
+    allowed_commitments: Iterable[str] = (),
 ) -> object:
     """A served payload without what is read from withheld Captures (C14).
 
     Accepted statement values stay. Removed, in every nested copy (facts, law
     evidence, history, review members, proposal records):
 
-    - exact spans over a withheld Capture's commitment (``every_span``: all);
+    - exact spans over a withheld Capture's commitment (``every_span``: all
+      except commitments positively established in ``allowed_commitments`` and
+      not in ``commitments``);
     - an evidence basis naming a withheld Capture (extracted, capture,
       measured) keeps only its basis, Capture digest and the ``withheld`` mark:
       record locators, field paths, record keys, extract specs, declared fields
@@ -487,9 +516,19 @@ def redact_claim_evidence(
       extractor, enumerated key digest and expect coordinate go.
     """
 
+    allowed = (
+        allowed_commitments
+        if isinstance(allowed_commitments, (set, frozenset))
+        else frozenset(allowed_commitments)
+    )
+
     def walk(item: object) -> object:
         return redact_claim_evidence(
-            item, captures=captures, commitments=commitments, every_span=every_span
+            item,
+            captures=captures,
+            commitments=commitments,
+            every_span=every_span,
+            allowed_commitments=allowed,
         )
 
     if isinstance(value, list):
@@ -525,7 +564,10 @@ def redact_claim_evidence(
                 for span in item
                 if not (
                     isinstance(span, dict)
-                    and (every_span or span.get("content_digest") in commitments)
+                    and (
+                        span.get("content_digest") in commitments
+                        or (every_span and span.get("content_digest") not in allowed)
+                    )
                 )
             ]
             result[key] = kept
@@ -582,14 +624,27 @@ def withhold_evidence_payload(
     """
 
     resolver = resolver or capture_access_resolver(instance, coordinate)
-    withheld, notice = resolver.withheld(named_captures(payload), access or NO_RESTRICTED_ACCESS)
+    all_captures = named_captures(payload)
+    withheld, notice = resolver.withheld(all_captures, access or NO_RESTRICTED_ACCESS)
     if notice is None:
         return payload, None
     commitments, complete = withheld_commitments(
         instance, coordinate, withheld, projection=resolver.projection
     )
+    allowed: set[str] = set()
+    if not complete:
+        readable = sorted(set(all_captures) - set(withheld))
+        if readable:
+            allowed = (
+                readable_commitments(instance, coordinate, readable, projection=resolver.projection)
+                - commitments
+            )
     redacted = redact_claim_evidence(
-        payload, captures=set(withheld), commitments=commitments, every_span=not complete
+        payload,
+        captures=set(withheld),
+        commitments=commitments,
+        every_span=not complete,
+        allowed_commitments=allowed,
     )
     assert isinstance(redacted, dict)
     return redacted, notice
@@ -607,6 +662,7 @@ __all__ = [
     "citation_access",
     "fallback_capture_source_label",
     "named_captures",
+    "readable_commitments",
     "redact_claim_evidence",
     "scoped_body_access",
     "unindexed_withheld_digests",

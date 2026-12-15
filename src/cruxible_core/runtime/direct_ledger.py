@@ -202,6 +202,27 @@ def active_direct_ledger_guard() -> DirectLedgerBudgetGuard | None:
     return _ACTIVE_DIRECT_LEDGER_GUARD.get()
 
 
+def guard_direct_ledger_citation_envelope(digest: str, bodies: Any) -> None:
+    """Enforce active direct-ledger Capture envelope budgets before any CAS read."""
+
+    guard = active_direct_ledger_guard()
+    if guard is not None:
+        guard.before_citation_envelope(digest, bodies)
+
+
+def record_direct_ledger_citation_envelope(digest: str, bodies: Any) -> None:
+    """Record retained Capture envelope bytes after a guarded downstream CAS read."""
+
+    guard = active_direct_ledger_guard()
+    if guard is None:
+        return
+    size = _stat_cas_size(digest, bodies)
+    if size is None:
+        size = _stat_cas_size(digest, guard._instance._disk_body_store())
+    if size is not None:
+        guard.record_retained_citation_envelope(digest, size)
+
+
 @contextlib.contextmanager
 def collect_direct_ledger_notices() -> Iterator[list[str]]:
     """Collect any direct-ledger notices emitted within one top-level read request."""
@@ -655,6 +676,8 @@ class DirectLedgerBudgetGuard:
     def before_citation_envelope(self, digest: str, bodies: Any) -> None:
         byte_length = _stat_cas_size(digest, bodies)
         if byte_length is None:
+            byte_length = _stat_cas_size(digest, self._instance._disk_body_store())
+        if byte_length is None:
             return
         if byte_length > self._budget.max_citation_envelope_bytes:
             self._refuse(
@@ -825,6 +848,11 @@ class DirectLedgerReadScope:
     #: When True, targeted Claim point reads also fetch slot contenders on the
     #: same Subject and upstream pinned Claims (omitted by evidence/proof/history).
     include_claim_neighbors: bool = True
+    #: When True (e.g. ``detail="why"`` / ``service_explain_playbill_claim``), preserve
+    #: cross-predicate same-Subject Claims and Claims sharing cited Captures so
+    #: ``retirement_context`` (``capture``, ``exact_external``, ``same_version_span``)
+    #: matches retained MVCC without widening ``evidence``/``summary``/``proof``.
+    include_citation_neighbors: bool = False
     #: When True, targeted Claim summary reads run a bounded streaming reverse-link
     #: probe for the ``detail="dependents"`` discovery hint without materializing
     #: dependent Claims into the scoped SQLite handle.
@@ -1057,6 +1085,7 @@ def scope_for_get(request: Any) -> DirectLedgerReadScope:
             target_claim_ids=frozenset() if full_claim_graph else frozenset({cid}),
             include_backlinks=False,
             include_claim_neighbors=detail in {"summary", "why"},
+            include_citation_neighbors=detail == "why",
             include_dependents_hint=detail == "summary",
             lazy_vocabulary=is_exact_claim,
             narrow_memory_budget=detail in {"evidence", "summary", "proof", "history"},
@@ -1130,6 +1159,7 @@ def scope_for_get(request: Any) -> DirectLedgerReadScope:
             target_claim_ids=frozenset() if full_claim_graph else frozenset({cid}),
             include_backlinks=False,
             include_claim_neighbors=detail in {"summary", "why"},
+            include_citation_neighbors=detail == "why",
             include_dependents_hint=detail == "summary",
             lazy_vocabulary=is_exact_claim,
             narrow_memory_budget=detail in {"evidence", "summary", "proof", "history"},
@@ -1146,6 +1176,7 @@ def scope_for_claim_reads(
     *,
     subject_paths: Sequence[str] = (),
     claim_ids: Sequence[str] = (),
+    include_citation_neighbors: bool = False,
 ) -> DirectLedgerReadScope:
     """Compute the minimal semantic tree scope for claim values/batch reads."""
 
@@ -1164,6 +1195,7 @@ def scope_for_claim_reads(
         allow_alias_fallback=False,
         include_backlinks=False,
         include_claim_neighbors=True,
+        include_citation_neighbors=include_citation_neighbors,
         include_dependents_hint=False,
         lazy_vocabulary=claim_only,
         exact_lookup=bool(subject_paths or claim_ids),
@@ -1302,12 +1334,43 @@ def _read_retained_mvcc_captures(
                 ref_keys,
             )
         ]
+        groups_by_digest: dict[str, set[tuple[str, str]]] = {}
+        for row in cap_rows:
+            cap_digest = str(row[0])
+            sample_use = head_proj.typed.connection.execute(
+                "SELECT owner_key, use_key FROM citation_uses "
+                "WHERE capture_digest = ? AND owner_kind = 'Claim' LIMIT 1",
+                (cap_digest,),
+            ).fetchone()
+            if sample_use is None:
+                continue
+            groups_for_cap = groups_by_digest.setdefault(cap_digest, set())
+            for g_kind, g_key in head_proj.typed.connection.execute(
+                "SELECT group_kind, group_key FROM citation_group_members "
+                "WHERE claim_identity = ? AND citation_id = ?",
+                (sample_use[0], sample_use[1]),
+            ):
+                groups_for_cap.add((str(g_kind), str(g_key)))
+    src_by_key = {str(row[0]): row for row in src_rows}
     for row in cap_rows:
         digest = str(row[0])
         evidence_commitment = str(row[2])
         logical_source_id = None if row[4] is None else str(row[4])
+        source_ref_key = str(row[5])
         digest_kind = str(row[8])
-        hydrated[digest] = (logical_source_id, evidence_commitment, digest_kind, ())
+        groups: set[tuple[str, str]] = {("capture", digest)}
+        groups.update(groups_by_digest.get(digest, ()))
+        src = src_by_key.get(source_ref_key)
+        if src is not None and str(src[1]) == "external":
+            version_key = src[5]
+            if version_key is not None and (src[7] is not None or src[9] is not None):
+                groups.add(("same_version_span", str(version_key)))
+        hydrated[digest] = (
+            logical_source_id,
+            evidence_commitment,
+            digest_kind,
+            tuple(sorted(groups)),
+        )
     return src_rows, cap_rows, hydrated
 
 
@@ -1496,159 +1559,168 @@ def _populate_direct_ledger_citations(
         hydrated_cap_rows.extend(extra_cap)
         hydrated_summaries.update(extra_hydrated)
 
-    # 3. Phase 2b (SQLite WRITE TRANSACTION): reserve rollback-journal headroom
-    #    for the entire citation write transaction until COMMIT completes.
+    # 3. Phase 2b (SQLite WRITE TRANSACTION): issue explicit BEGIN so nested
+    #    SAVEPOINT / RELEASE inside `populate_citations` merges into this outer
+    #    transaction rather than committing early, keeping rollback-journal
+    #    headroom active through the final pre-commit memory sample and COMMIT.
     guard.begin_sqlite_write_transaction()
-    _write_hydrated_captures(conn, hydrated_src_rows, hydrated_cap_rows)
+    conn.execute("BEGIN")
+    try:
+        _write_hydrated_captures(conn, hydrated_src_rows, hydrated_cap_rows)
 
-    preloaded_bodies = _PreloadedCitationBodies(disk_bodies, preloaded_bytes)
-    capture_sections: dict[str, tuple[str, tuple[str, ...], str] | None] = {}
-    capture_observed_at: dict[str, int] = {}
+        preloaded_bodies = _PreloadedCitationBodies(disk_bodies, preloaded_bytes)
+        capture_sections: dict[str, tuple[str, tuple[str, ...], str] | None] = {}
+        capture_observed_at: dict[str, int] = {}
 
-    if not unavailable_captures and not unindexed_withheld and not hydrated_summaries:
-        incoming_claims = {row.identity for row in parsed.envelopes if row.kind == "claim"}
-        published = {
-            "Claim": {
-                str(row[0])
-                for row in select_in(
-                    conn,
-                    "SELECT identity FROM claims WHERE identity IN ({})",
-                    sorted(incoming_claims),
-                )
-            },
-            "attestation": {
-                str(row[0])
-                for row in select_in(
-                    conn,
-                    "SELECT envelope_digest FROM attestations WHERE identity IN ({})",
-                    [row.identity for row in parsed.envelopes if row.kind == "attestation"],
-                )
-            },
-        }
-        populate_citations(
-            conn,
-            sources,
-            bodies=preloaded_bodies,
-            owner_exists=lambda kind, identity: identity in published[kind],
-            input_guard=None,
-            capture_sections=capture_sections,
-            capture_observed_at=capture_observed_at,
-        )
-        _sample_sqlite_memory()
-        if scope.include_backlinks:
-            refresh_backlinks(
+        if not unavailable_captures and not unindexed_withheld and not hydrated_summaries:
+            incoming_claims = {row.identity for row in parsed.envelopes if row.kind == "claim"}
+            published = {
+                "Claim": {
+                    str(row[0])
+                    for row in select_in(
+                        conn,
+                        "SELECT identity FROM claims WHERE identity IN ({})",
+                        sorted(incoming_claims),
+                    )
+                },
+                "attestation": {
+                    str(row[0])
+                    for row in select_in(
+                        conn,
+                        "SELECT envelope_digest FROM attestations WHERE identity IN ({})",
+                        [row.identity for row in parsed.envelopes if row.kind == "attestation"],
+                    )
+                },
+            }
+            populate_citations(
                 conn,
-                parsed=parsed,
-                sources=sources,
-                replaced=(),
+                sources,
                 bodies=preloaded_bodies,
+                owner_exists=lambda kind, identity: identity in published[kind],
                 input_guard=None,
                 capture_sections=capture_sections,
                 capture_observed_at=capture_observed_at,
-                attached_live_claims=attached_live_claims,
             )
-        rebuild_evidence_counts(conn)
-        _sample_sqlite_memory()
-        conn.commit()
-        guard.end_sqlite_write_transaction(
-            _sqlite_memory_usage_bytes(conn, include_journal=False),
-            keep_temp_headroom=not scope.query_only,
-        )
-        return frozenset()
-
-    # Degraded or MVCC-hydrated path: index all loaded envelopes via canonical
-    # `_insert_capture`, preserve hydrated immutable Capture rows, and record
-    # `citation_uses` for every cited Capture so Subject/Claim evidence, proof,
-    # and freshness reads stay aligned with retained MVCC without failing.
-    summaries: dict[str, Any] = dict(hydrated_summaries)
-    for idx, digest in enumerate(sorted(preloaded_bytes), start=1):
-        summaries[digest] = _insert_capture(
-            conn,
-            digest,
-            preloaded_bodies,
-            capture_sections=capture_sections,
-            capture_observed_at=capture_observed_at,
-        )
-        if idx % 16 == 0:
             _sample_sqlite_memory()
-    _sample_sqlite_memory()
-    owned = [identity for identity, _claim in claims]
-    active_attached = _active_claim_evidence_citations(conn, owned)
-    added_claim_captures: dict[str, tuple[str | None, str, str]] = {}
-    for identity, claim in claims:
-        seen_cids: set[str] = set()
-        for ref in claim_citation_references(claim):
-            seen_cids.add(ref.citation_id)
-            conn.execute(
-                "INSERT OR IGNORE INTO claim_inline_citations VALUES (?,?)",
-                (identity, ref.citation_id),
-            )
-            conn.execute(
-                "INSERT OR IGNORE INTO citation_uses VALUES ('Claim',?,?,?,?,?)",
-                (identity, ref.citation_id, ref.capture_digest, ref.origin, ref.role),
-            )
-            summary = summaries.get(ref.capture_digest)
-            if summary is not None:
-                logical_source_id, commitment_digest, digest_kind, groups = summary
-                added_claim_captures.setdefault(
-                    ref.capture_digest, (logical_source_id, commitment_digest, digest_kind)
+            if scope.include_backlinks:
+                refresh_backlinks(
+                    conn,
+                    parsed=parsed,
+                    sources=sources,
+                    replaced=(),
+                    bodies=preloaded_bodies,
+                    input_guard=None,
+                    capture_sections=capture_sections,
+                    capture_observed_at=capture_observed_at,
+                    attached_live_claims=attached_live_claims,
                 )
-                if groups:
-                    conn.executemany(
-                        "INSERT OR IGNORE INTO citation_group_members VALUES (?,?,?,?)",
-                        [(kind, key, identity, ref.citation_id) for kind, key in groups],
+            rebuild_evidence_counts(conn)
+            _sample_sqlite_memory()
+            if not conn.in_transaction:
+                raise RuntimeError("citation write transaction ended before pre-commit COMMIT")
+            conn.commit()
+        else:
+            # Degraded or MVCC-hydrated path: index all loaded envelopes via canonical
+            # `_insert_capture`, preserve hydrated immutable Capture rows, and record
+            # `citation_uses` for every cited Capture so Subject/Claim evidence, proof,
+            # and freshness reads stay aligned with retained MVCC without failing.
+            summaries: dict[str, Any] = dict(hydrated_summaries)
+            for idx, digest in enumerate(sorted(preloaded_bytes), start=1):
+                summaries[digest] = _insert_capture(
+                    conn,
+                    digest,
+                    preloaded_bodies,
+                    capture_sections=capture_sections,
+                    capture_observed_at=capture_observed_at,
+                )
+                if idx % 16 == 0:
+                    _sample_sqlite_memory()
+            _sample_sqlite_memory()
+            owned = [identity for identity, _claim in claims]
+            active_attached = _active_claim_evidence_citations(conn, owned)
+            added_claim_captures: dict[str, tuple[str | None, str, str]] = {}
+            for identity, claim in claims:
+                seen_cids: set[str] = set()
+                for ref in claim_citation_references(claim):
+                    seen_cids.add(ref.citation_id)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO claim_inline_citations VALUES (?,?)",
+                        (identity, ref.citation_id),
                     )
-        for citation_id, digest, origin, role in active_attached.get(identity, ()):
-            if citation_id in seen_cids:
-                continue
-            seen_cids.add(citation_id)
-            conn.execute(
-                "INSERT OR IGNORE INTO citation_uses VALUES ('Claim',?,?,?,?,?)",
-                (identity, citation_id, digest, origin, role),
-            )
-            summary = summaries.get(digest)
-            if summary is not None:
-                logical_source_id, commitment_digest, digest_kind, groups = summary
-                added_claim_captures.setdefault(
-                    digest, (logical_source_id, commitment_digest, digest_kind)
-                )
-                if groups:
-                    conn.executemany(
-                        "INSERT OR IGNORE INTO citation_group_members VALUES (?,?,?,?)",
-                        [(kind, key, identity, citation_id) for kind, key in groups],
+                    conn.execute(
+                        "INSERT OR IGNORE INTO citation_uses VALUES ('Claim',?,?,?,?,?)",
+                        (identity, ref.citation_id, ref.capture_digest, ref.origin, ref.role),
                     )
-    for att_key, att in attestations:
-        for digest in att.statement.cited_capture_digests:
-            conn.execute(
-                "INSERT OR IGNORE INTO citation_uses VALUES ('attestation',?,?,?,NULL,NULL)",
-                (att_key, digest, digest),
-            )
-    if added_claim_captures:
-        conn.executemany(
-            "INSERT OR IGNORE INTO claim_cited_captures VALUES (?,?,?,?)",
-            [
-                (digest, logical_id, commitment_digest, digest_kind)
-                for digest, (logical_id, commitment_digest, digest_kind) in sorted(
-                    added_claim_captures.items()
+                    summary = summaries.get(ref.capture_digest)
+                    if summary is not None:
+                        logical_source_id, commitment_digest, digest_kind, groups = summary
+                        added_claim_captures.setdefault(
+                            ref.capture_digest,
+                            (logical_source_id, commitment_digest, digest_kind),
+                        )
+                        if groups:
+                            conn.executemany(
+                                "INSERT OR IGNORE INTO citation_group_members VALUES (?,?,?,?)",
+                                [(kind, key, identity, ref.citation_id) for kind, key in groups],
+                            )
+                for citation_id, digest, origin, role in active_attached.get(identity, ()):
+                    if citation_id in seen_cids:
+                        continue
+                    seen_cids.add(citation_id)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO citation_uses VALUES ('Claim',?,?,?,?,?)",
+                        (identity, citation_id, digest, origin, role),
+                    )
+                    summary = summaries.get(digest)
+                    if summary is not None:
+                        logical_source_id, commitment_digest, digest_kind, groups = summary
+                        added_claim_captures.setdefault(
+                            digest, (logical_source_id, commitment_digest, digest_kind)
+                        )
+                        if groups:
+                            conn.executemany(
+                                "INSERT OR IGNORE INTO citation_group_members VALUES (?,?,?,?)",
+                                [(kind, key, identity, citation_id) for kind, key in groups],
+                            )
+            for att_key, att in attestations:
+                for digest in att.statement.cited_capture_digests:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO citation_uses "
+                        "VALUES ('attestation',?,?,?,NULL,NULL)",
+                        (att_key, digest, digest),
+                    )
+            if added_claim_captures:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO claim_cited_captures VALUES (?,?,?,?)",
+                    [
+                        (digest, logical_id, commitment_digest, digest_kind)
+                        for digest, (logical_id, commitment_digest, digest_kind) in sorted(
+                            added_claim_captures.items()
+                        )
+                    ],
                 )
-            ],
-        )
-    if scope.include_backlinks:
-        all_preloaded = all(d in preloaded_bytes for d in ordered_digests)
-        refresh_backlinks(
-            conn,
-            parsed=parsed,
-            sources=sources,
-            replaced=(),
-            bodies=preloaded_bodies if all_preloaded else None,
-            input_guard=None,
-            capture_sections=capture_sections if all_preloaded else None,
-            capture_observed_at=capture_observed_at if all_preloaded else None,
-            attached_live_claims=attached_live_claims,
-        )
-    rebuild_evidence_counts(conn)
-    _sample_sqlite_memory()
-    conn.commit()
+            if scope.include_backlinks:
+                all_preloaded = all(d in preloaded_bytes for d in ordered_digests)
+                refresh_backlinks(
+                    conn,
+                    parsed=parsed,
+                    sources=sources,
+                    replaced=(),
+                    bodies=preloaded_bodies if all_preloaded else None,
+                    input_guard=None,
+                    capture_sections=capture_sections if all_preloaded else None,
+                    capture_observed_at=capture_observed_at if all_preloaded else None,
+                    attached_live_claims=attached_live_claims,
+                )
+            rebuild_evidence_counts(conn)
+            _sample_sqlite_memory()
+            if not conn.in_transaction:
+                raise RuntimeError("citation write transaction ended before pre-commit COMMIT")
+            conn.commit()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     guard.end_sqlite_write_transaction(
         _sqlite_memory_usage_bytes(conn, include_journal=False),
         keep_temp_headroom=not scope.query_only,
@@ -1679,37 +1751,21 @@ def _probe_direct_ledger_live_dependents(
     scan_limit = max(1, int(blast_radius_mod._HAS_DEPENDENTS_SCAN_LIMIT))
     target_identity = target_claim.identity.qualified
     current_digest = claim_artifact_digest(target_claim).tagged
-    candidates = blast_radius_mod.claim_candidate_digests(
-        target_identity,
+    probe = blast_radius_mod.collect_bounded_dependent_candidates(
+        history,
+        target_identity=target_identity,
+        target_path=target_path,
         artifact_digest=current_digest,
         predecessor_digest=target_claim.lifecycle.predecessor_digest,
         revision=history.revision_of(target_path, current_digest),
-        prior_digests=lambda ident: blast_radius_mod.prior_digests_from_history(history, ident),
+        scan_limit=scan_limit,
     )
-    if candidates.truncated:
+    if probe.truncated:
         return True
-    pin_paths, pin_truncated = history.linked_paths_bounded(
-        target_keys=(target_identity,),
-        link_kinds=("claim_pin",),
-        limit=scan_limit,
-    )
-    if pin_truncated:
-        return True
-    dig_paths, dig_truncated = history.linked_paths_bounded(
-        target_keys=candidates.digests,
-        link_kinds=("claim_input_digest",),
-        limit=scan_limit,
-    )
-    if dig_truncated:
-        return True
-    candidate_paths = tuple(
-        p for p in dict.fromkeys((*pin_paths, *dig_paths)) if p and p != target_path
-    )
+    candidate_paths = probe.candidate_paths
     if not candidate_paths:
         return False
-    if len(candidate_paths) > scan_limit:
-        return True
-    candidate_digest_set = frozenset(candidates.digests)
+    candidate_digest_set = probe.candidate_digests
     unloaded: list[str] = []
     for path in candidate_paths:
         raw = loaded_sources.get(path)
@@ -2207,36 +2263,45 @@ def _build_scoped_in_memory_handle(
                         if p.startswith("claims/") and p not in sources
                     )
                     if cand_paths:
-                        cand_entries = [
-                            e
-                            for e in ledger.list_tree_with_sizes(
-                                verified.git_oid, paths=tuple(cand_paths)
+                        if scope.include_citation_neighbors:
+                            # `why` / explain reads need cross-predicate same-Subject
+                            # Claims so `same_version_span` / `exact_external` retirement
+                            # context matches retained MVCC.
+                            _fetch_extra_paths(
+                                cand_paths,
+                                detail=f"{scope.label} subject citation neighbors",
                             )
-                            if e.path not in sources
-                        ]
-                        for start in range(0, len(cand_entries), _DIRECT_LEDGER_BLOB_BATCH):
-                            batch = cand_entries[start : start + _DIRECT_LEDGER_BLOB_BATCH]
-                            batch_bytes = sum(max(0, e.size or 0) for e in batch)
-                            guard.check_transient_bytes(
-                                batch_bytes * _TREE_MEMORY_AMPLIFICATION,
-                                detail=f"{scope.label} slot contender scan",
-                            )
-                            blobs = ledger.read_blobs(tuple(e.oid for e in batch))
-                            for e in batch:
-                                c_raw = blobs.get(e.oid)
-                                if c_raw is None:
-                                    continue
-                                cand = parse_claim(c_raw, path=e.path)
-                                if (
-                                    cand.statement.subject.artifact_path,
-                                    cand.statement.predicate,
-                                ) in target_slots:
-                                    guard.charge_tree_bytes(
-                                        len(c_raw),
-                                        claim_count=1,
-                                        detail=f"{scope.label} slot contender",
-                                    )
-                                    sources[e.path] = c_raw
+                        else:
+                            cand_entries = [
+                                e
+                                for e in ledger.list_tree_with_sizes(
+                                    verified.git_oid, paths=tuple(cand_paths)
+                                )
+                                if e.path not in sources
+                            ]
+                            for start in range(0, len(cand_entries), _DIRECT_LEDGER_BLOB_BATCH):
+                                batch = cand_entries[start : start + _DIRECT_LEDGER_BLOB_BATCH]
+                                batch_bytes = sum(max(0, e.size or 0) for e in batch)
+                                guard.check_transient_bytes(
+                                    batch_bytes * _TREE_MEMORY_AMPLIFICATION,
+                                    detail=f"{scope.label} slot contender scan",
+                                )
+                                blobs = ledger.read_blobs(tuple(e.oid for e in batch))
+                                for e in batch:
+                                    c_raw = blobs.get(e.oid)
+                                    if c_raw is None:
+                                        continue
+                                    cand = parse_claim(c_raw, path=e.path)
+                                    if (
+                                        cand.statement.subject.artifact_path,
+                                        cand.statement.predicate,
+                                    ) in target_slots:
+                                        guard.charge_tree_bytes(
+                                            len(c_raw),
+                                            claim_count=1,
+                                            detail=f"{scope.label} slot contender",
+                                        )
+                                        sources[e.path] = c_raw
             if target_claim_entries and scope.include_dependents_hint:
                 for entry in target_claim_entries:
                     raw = sources.get(entry.path)
@@ -2365,6 +2430,87 @@ def _build_scoped_in_memory_handle(
                         linked_paths,
                         detail=f"{scope.label} claim attestations and evidence attachments",
                     )
+
+            # Follow-up 4a: For `why` / explain reads, pull Claims (and owning Claims of
+            # live attachments) that share any Capture cited by the target Claim(s),
+            # including cross-Subject retired/live Claims, so `capture` retirement context
+            # matches retained MVCC without widening other detail modes.
+            if target_claim_entries and scope.include_citation_neighbors:
+                from cruxible_client.contracts.claim_evidence_attachments import (
+                    parse_claim_evidence as _parse_ce_neighbor,
+                )
+
+                target_identities: set[str] = set()
+                target_capture_digests: set[str] = set()
+                for entry in target_claim_entries:
+                    raw = sources.get(entry.path)
+                    if raw is None:
+                        continue
+                    parsed_c = parse_claim(raw, path=entry.path)
+                    target_identities.add(parsed_c.identity.qualified)
+                    for ref in claim_citation_references(parsed_c):
+                        target_capture_digests.add(ref.capture_digest)
+                for path, raw in list(sources.items()):
+                    if not path.startswith("claim-evidence/"):
+                        continue
+                    ce_obj = _parse_ce_neighbor(raw, path=path)
+                    if (
+                        ce_obj.lifecycle.state == "live"
+                        and ce_obj.claim.qualified in target_identities
+                    ):
+                        for cit in ce_obj.backing.citations:
+                            target_capture_digests.add(cit.capture_digest)
+                if target_capture_digests:
+                    shared_cap_paths = history.linked_paths(
+                        target_keys=target_capture_digests,
+                        link_kinds=("claim_capture", "claim_evidence_capture"),
+                    )
+                    newly_fetched = _fetch_extra_paths(
+                        shared_cap_paths,
+                        detail=f"{scope.label} shared-capture citation neighbors",
+                    )
+                    extra_owners: set[str] = set()
+                    for n_path, n_raw in newly_fetched.items():
+                        if n_path.startswith("claim-evidence/"):
+                            ce_obj = _parse_ce_neighbor(n_raw, path=n_path)
+                            if ce_obj.lifecycle.state == "live":
+                                extra_owners.add(claim_path(ce_obj.claim.name))
+                    if extra_owners:
+                        newly_fetched.update(
+                            _fetch_extra_paths(
+                                extra_owners,
+                                detail=f"{scope.label} shared-capture attachment owners",
+                            )
+                        )
+                    new_claim_ids: set[str] = set()
+                    new_subjects: set[str] = set()
+                    for n_path, n_raw in newly_fetched.items():
+                        if not n_path.startswith("claims/"):
+                            continue
+                        parsed_n = parse_claim(n_raw, path=n_path)
+                        new_claim_ids.add(parsed_n.identity.qualified)
+                        new_subjects.add(parsed_n.statement.subject.artifact_path)
+                        n_obj = parsed_n.statement.object
+                        if isinstance(n_obj, SubjectClaimObject):
+                            new_subjects.add(n_obj.address.artifact_path)
+                        else:
+                            n_obj_of = getattr(n_obj, "of", None)
+                            if isinstance(n_obj_of, SubjectClaimObject):
+                                new_subjects.add(n_obj_of.address.artifact_path)
+                    if new_subjects:
+                        _fetch_extra_paths(
+                            new_subjects,
+                            detail=f"{scope.label} shared-capture neighbor subjects",
+                        )
+                    if new_claim_ids and want_attachments:
+                        neighbor_atts = history.linked_paths(
+                            target_keys=new_claim_ids,
+                            link_kinds=("claim_evidence_claim",),
+                        )
+                        _fetch_extra_paths(
+                            neighbor_atts,
+                            detail=f"{scope.label} shared-capture neighbor attachments",
+                        )
 
             # Follow-up 4b: When ``scope.lazy_vocabulary`` is enabled, fetch ONLY the
             # exact ClaimTypes (plus short-name collision probes), SubjectKinds, and
@@ -2623,6 +2769,7 @@ def _build_scoped_in_memory_handle(
                 guard.record_sqlite_memory(observed_bytes)
 
             guard.begin_sqlite_write_transaction()
+            conn.execute("BEGIN")
 
             parsed = parse_static_owners(
                 sources,
@@ -2682,6 +2829,8 @@ def _build_scoped_in_memory_handle(
             # strictly BEFORE COMMIT, and release it only AFTER static COMMIT completes.
             pre_static_commit = _sqlite_memory_usage_bytes(conn, include_journal=False)
             guard.record_sqlite_memory(pre_static_commit)
+            if not conn.in_transaction:
+                raise RuntimeError("static write transaction ended before pre-commit COMMIT")
             conn.commit()
             post_static_commit = _sqlite_memory_usage_bytes(conn, include_journal=False)
             guard.end_sqlite_write_transaction(
@@ -2982,7 +3131,9 @@ __all__ = [
     "direct_ledger_projection_context",
     "estimate_direct_ledger_memory_bytes",
     "format_direct_ledger_fallback_notice",
+    "guard_direct_ledger_citation_envelope",
     "needs_historical_rebuild",
+    "record_direct_ledger_citation_envelope",
     "record_direct_ledger_notice",
     "run_with_direct_ledger_fallback",
     "scope_for_claim_reads",
