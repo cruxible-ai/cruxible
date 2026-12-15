@@ -2842,9 +2842,8 @@ def build_line_grant_preview(
     mandate_inps = [d for d in compiled_defs if isinstance(d, ProcedureMandateInput)]
     active_mandate = next(
         (m for m in mandate_inps if not m.retire and m.line_name == eff_line),
-        next((m for m in mandate_inps if not m.retire), None),
+        None,
     )
-    retired_mandate = next((m for m in mandate_inps if m.retire), None)
 
     targets = tuple(sorted({target.subject_kind for _, target in pipe.outputs}))
     predicates = tuple(sorted({f.predicate for _, target in pipe.outputs for f in target.fields}))
@@ -2853,6 +2852,26 @@ def build_line_grant_preview(
         line_name=eff_line,
         target_predicates=predicates,
         coordinate=coordinate,
+    )
+    same_line_mandate_names = {o.mandate_name for o in overlaps if o.same_line}
+    if prior_mandate is not None:
+        same_line_mandate_names.add(prior_mandate.identity.name)
+    retired_mandate = next(
+        (
+            m
+            for m in mandate_inps
+            if m.retire
+            and (
+                m.line_name == eff_line
+                or m.name in same_line_mandate_names
+                or (
+                    m.line_name is None
+                    and not same_line_mandate_names
+                    and m.name == f"{eff_line}.mandate"
+                )
+            )
+        ),
+        None,
     )
 
     eff_max_authority: Literal["observe", "propose", "settle"] = line_inp.max_authority or "propose"

@@ -649,7 +649,7 @@ def _build(
 
 
 #: Bump whenever cached provider code diff metadata in ``review_builds.metadata`` changes.
-_PROVIDER_CODE_CACHE_VERSION = 1
+_PROVIDER_CODE_CACHE_VERSION = 2
 
 
 def _build_provider_code_cache(
@@ -674,15 +674,21 @@ def _build_provider_code_cache(
             "provider_code_diffs": [],
             "provider_code_diff_paths": {},
         }
+    line_paths = tuple(
+        member.path
+        for member in candidate.members
+        if member.path.startswith("lines/") and member.path.endswith(".json")
+    )
+    review_paths = (*provider_paths, *line_paths)
     from cruxible_core.providers.cas_code import build_reviewed_provider_code_diffs
 
     base = instance.coordinate_for_oid(base_oid)
-    base_blobs = instance.blobs_at(base_oid, provider_paths)
-    candidate_blobs = instance.proposal_blobs(tree_oid, provider_paths, proposal_id=proposal_id)
+    base_blobs = instance.blobs_at(base_oid, review_paths)
+    candidate_blobs = instance.proposal_blobs(tree_oid, review_paths, proposal_id=proposal_id)
     requires_admin, code_diffs, diff_by_path = build_reviewed_provider_code_diffs(
         instance,
         base=base,
-        member_paths=provider_paths,
+        member_paths=review_paths,
         base_blobs=base_blobs,
         candidate_blobs=candidate_blobs,
         can_read_body=True,

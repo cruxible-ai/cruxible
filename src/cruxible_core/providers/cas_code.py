@@ -2037,6 +2037,57 @@ def _bounded_code_diff(text: str) -> tuple[str, bool]:
     return text[:REVIEW_CODE_DIFF_MAX_CHARS] + "\n... [truncated]", True
 
 
+def _line_bound_predecessors(
+    member_paths: Sequence[str],
+    base_blobs: Mapping[str, bytes],
+    candidate_blobs: Mapping[str, bytes],
+) -> dict[tuple[str, str], set[str]]:
+    """Map ``(provider_name, new_build_key)`` to replaced prior ``provider/build_key`` names."""
+    from cruxible_client.contracts.procedures.line_specs import parse_line_spec
+
+    line_paths = tuple(
+        path for path in member_paths if path.startswith("lines/") and path.endswith(".json")
+    )
+    if not line_paths:
+        return {}
+    by_new_build: dict[tuple[str, str], set[str]] = {}
+    for line_path in line_paths:
+        cand_raw = candidate_blobs.get(line_path)
+        base_raw = base_blobs.get(line_path)
+        if cand_raw is None or base_raw is None or cand_raw == base_raw:
+            continue
+        try:
+            base_line = parse_line_spec(base_raw, path=line_path)
+            cand_line = parse_line_spec(cand_raw, path=line_path)
+        except Exception:
+            continue
+        base_builds_by_provider: dict[str, set[str]] = {}
+        for existing_binding in base_line.bindings.values():
+            base_target = existing_binding.build.target.name
+            base_prov, sep, base_bk = base_target.partition("/")
+            if sep and base_bk:
+                base_builds_by_provider.setdefault(base_prov, set()).add(base_target)
+
+        for slot, cand_binding in cand_line.bindings.items():
+            cand_target = cand_binding.build.target.name
+            cand_prov, sep, cand_bk = cand_target.partition("/")
+            if not sep or not cand_bk:
+                continue
+            prior_binding = base_line.bindings.get(slot)
+            if prior_binding is not None:
+                base_target = prior_binding.build.target.name
+                base_prov, b_sep, base_bk = base_target.partition("/")
+                if b_sep and base_prov == cand_prov and base_bk != cand_bk:
+                    by_new_build.setdefault((cand_prov, cand_bk), set()).add(base_target)
+            else:
+                prior_same_prov = {
+                    t for t in base_builds_by_provider.get(cand_prov, ()) if t != cand_target
+                }
+                if prior_same_prov:
+                    by_new_build.setdefault((cand_prov, cand_bk), set()).update(prior_same_prov)
+    return by_new_build
+
+
 def build_reviewed_provider_code_diffs(
     instance: PlaybillInstance,
     *,
@@ -2048,9 +2099,10 @@ def build_reviewed_provider_code_diffs(
 ) -> tuple[bool, tuple[ReviewedProviderCodeDiff, ...], dict[str, ReviewedProviderCodeDiff]]:
     """Build ``(requires_admin, code_diffs, diff_by_path)`` for Provider members in a proposal.
 
-    Reads ONLY the candidate's ``providers/`` paths and O(1) predecessor rows —
+    Reads ONLY the candidate's ``providers/`` and ``lines/`` paths and O(1) predecessor rows —
     never scans the instance tree.
     """
+    from cruxible_client.contracts.providers import provider_path
 
     provider_paths = tuple(
         path for path in member_paths if path.startswith("providers/") and path.endswith(".json")
@@ -2058,6 +2110,7 @@ def build_reviewed_provider_code_diffs(
     if not provider_paths:
         return False, (), {}
 
+    line_predecessors = _line_bound_predecessors(member_paths, base_blobs, candidate_blobs)
     requires_admin = False
     diffs: list[ReviewedProviderCodeDiff] = []
     by_path: dict[str, ReviewedProviderCodeDiff] = {}
@@ -2104,6 +2157,16 @@ def build_reviewed_provider_code_diffs(
             prev_parsed = parse_provider(base_raw, path=path)
             if isinstance(prev_parsed, NamedProviderBuild):
                 predecessor = prev_parsed
+        if predecessor is None and parsed.build_key is not None:
+            prior_targets = line_predecessors.get((parsed.provider_name, parsed.build_key))
+            if prior_targets and len(prior_targets) == 1:
+                prior_path = provider_path(next(iter(prior_targets)))
+                if prior_path != path:
+                    prior_raw = instance.blob_at(base.git_oid, prior_path)
+                    if prior_raw is not None:
+                        prev_parsed = parse_provider(prior_raw, path=prior_path)
+                        if isinstance(prev_parsed, NamedProviderBuild):
+                            predecessor = prev_parsed
         if predecessor is None:
             predecessor = _predecessor_provider_build(
                 instance,

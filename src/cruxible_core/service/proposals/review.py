@@ -676,15 +676,16 @@ def service_review_playbill_proposal(
     )
     from cruxible_core.providers.cas_code import build_reviewed_provider_code_diffs
 
-    provider_member_paths = tuple(
+    provider_and_line_paths = tuple(
         member.path
         for member in candidate.members
-        if member.path.startswith("providers/") and member.path.endswith(".json")
+        if (member.path.startswith("providers/") or member.path.startswith("lines/"))
+        and member.path.endswith(".json")
     )
     requires_admin, code_diffs, _diff_by_path = build_reviewed_provider_code_diffs(
         instance,
         base=base,
-        member_paths=provider_member_paths,
+        member_paths=provider_and_line_paths,
         base_blobs=base_tree,
         candidate_blobs=candidate_tree,
         can_read_body=access.can_read_body,

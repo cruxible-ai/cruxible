@@ -129,6 +129,8 @@ def _assert_pipeline_readback_matches(
     cx: Cruxible,
     coord: AcceptedCoordinate,
     resolved: ResolvedAuthoringMap,
+    *,
+    target_line_name: str | None = None,
 ) -> None:
     """Verify every Procedure, Provider, Line, and Mandate in ``resolved`` against readback."""
     snap = cx.at(coord)
@@ -145,8 +147,37 @@ def _assert_pipeline_readback_matches(
         )
         assert res_proc.coordinate == coord
 
+    readback_lines: dict[str, LineSpec] = {}
+    for line_name, res_line in resolved.lines.items():
+        got = snap.get(f"Line:{line_name}", detail="proof").value
+        assert isinstance(got, Mapping)
+        readback = LineSpec.model_validate(got["envelope"])
+        readback_lines[line_name] = readback
+        assert res_line.artifact == readback
+        assert res_line.digest == line_spec_digest(readback).tagged
+        assert canonical_bytes(res_line.artifact.model_dump(mode="json")) == canonical_bytes(
+            readback.model_dump(mode="json")
+        )
+        assert res_line.coordinate == coord
+
+    checked_line_name = (
+        target_line_name
+        if target_line_name is not None
+        else (next(iter(readback_lines)) if len(readback_lines) == 1 else None)
+    )
+    checked_line_bindings = (
+        {b.build.target.qualified for b in readback_lines[checked_line_name].bindings.values()}
+        if checked_line_name is not None and checked_line_name in readback_lines
+        else None
+    )
+
     for _prov_name, res_prov in resolved.providers.items():
         assert res_prov.build_key is not None
+        if checked_line_bindings is not None:
+            assert res_prov.identity in checked_line_bindings, (
+                f"ResolvedProvider {res_prov.identity} does not match pinned bindings of "
+                f"Line:{checked_line_name} ({sorted(checked_line_bindings)})"
+            )
         got = snap.get(res_prov.identity, detail="proof").value
         assert isinstance(got, Mapping)
         readback = NamedProviderBuild.model_validate(got["envelope"])
@@ -157,17 +188,6 @@ def _assert_pipeline_readback_matches(
             readback.model_dump(mode="json")
         )
         assert res_prov.coordinate == coord
-
-    for line_name, res_line in resolved.lines.items():
-        got = snap.get(f"Line:{line_name}", detail="proof").value
-        assert isinstance(got, Mapping)
-        readback = LineSpec.model_validate(got["envelope"])
-        assert res_line.artifact == readback
-        assert res_line.digest == line_spec_digest(readback).tagged
-        assert canonical_bytes(res_line.artifact.model_dump(mode="json")) == canonical_bytes(
-            readback.model_dump(mode="json")
-        )
-        assert res_line.coordinate == coord
 
     for mandate_name, res_mandate in resolved.mandates.items():
         got = snap.get(f"ProcedureMandate:{mandate_name}", detail="proof").value
@@ -1403,7 +1423,7 @@ def test_b1_multi_line_targeted_code_revision_and_inherited_origins(
                 assert view.procedures["w3c.ml"].policy_deltas == ()
 
             # 5. Pinned readback matches accepted receipt byte-for-byte.
-            _assert_pipeline_readback_matches(cx, coord, acc_res)
+            _assert_pipeline_readback_matches(cx, coord, acc_res, target_line_name="w3c.ml_a")
             return coord, acc_res, acc_prov.artifact
 
         coord_v2, acc_v2, v2_build = _revise_ml_a(
@@ -1420,9 +1440,11 @@ def test_b1_multi_line_targeted_code_revision_and_inherited_origins(
         assert coord_v3.git_oid != coord_v2.git_oid != coord_v1.git_oid
 
         # Historical readback pinned to coord_v1 and coord_v2 still holds after coord_v3 lands.
-        _assert_pipeline_readback_matches(cx, coord_v1, init_tx.receipt.resolved)
-        _assert_pipeline_readback_matches(cx, coord_v2, acc_v2)
-        _assert_pipeline_readback_matches(cx, coord_v3, acc_v3)
+        _assert_pipeline_readback_matches(
+            cx, coord_v1, init_tx.receipt.resolved, target_line_name="w3c.ml_a"
+        )
+        _assert_pipeline_readback_matches(cx, coord_v2, acc_v2, target_line_name="w3c.ml_a")
+        _assert_pipeline_readback_matches(cx, coord_v3, acc_v3, target_line_name="w3c.ml_a")
     finally:
         gen.close()
 
@@ -2021,5 +2043,725 @@ def test_b2_b3_b4_m1_m2_m4_resolved_policy_parity_and_roundtrip_matrix(
             policy_deltas=nested_deltas,
         )
         assert json.dumps(nested_line.to_dict())
+    finally:
+        gen.close()
+
+
+def test_r2_finding1_same_source_different_filename_provider_hydration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 Finding #1: same-source different-filename builds hydrate the targeted Line's build."""
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer = next(gen)
+    try:
+        cx = _make_sdk(test_client, instance_id, tmp_path / "ws")
+        with cx.tx(because="Seed Ticket schema and feed contract for R2 #1") as seed:
+            seed.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="w3c.feed",
+                        shape="http_response",
+                        grade="observed",
+                    ),
+                )
+            )
+            seed.schema(Ticket)
+
+        identical_source = (
+            "def classify(feed) -> list[dict[str, str]]:\n"
+            '    return [{"id": "t1", "status": "open"}]\n'
+        )
+        classify_file = tmp_path / "classify.py"
+        other_file = tmp_path / "other.py"
+        classify_file.write_text(identical_source, encoding="utf-8")
+        other_file.write_text(identical_source, encoding="utf-8")
+        fn_classify = _load_fn(classify_file, "classify", "_w3c_r2_f1_classify")
+        fn_other = _load_fn(other_file, "classify", "_w3c_r2_f1_other")
+
+        pipe_a = Pipeline(
+            "w3c.same_src",
+            inputs={
+                "feed": cx.file_input(
+                    "feed",
+                    capture_contract="w3c.feed",
+                    logical_source="w3c.feed",
+                )
+            },
+            output=Emit(Ticket, fields=("status",), role="observation"),
+            fn=fn_classify,
+            description="Same-source different-filename pipeline.",
+        )
+        pipe_b = Pipeline(
+            "w3c.same_src",
+            inputs={
+                "feed": cx.file_input(
+                    "feed",
+                    capture_contract="w3c.feed",
+                    logical_source="w3c.feed",
+                )
+            },
+            output=Emit(Ticket, fields=("status",), role="observation"),
+            fn=fn_other,
+            description="Same-source different-filename pipeline.",
+        )
+
+        # Install ml_a and ml_b on classify.py, then revise ml_b to other.py (identical source).
+        with cx.tx(because="Install ml_a and ml_b on classify.py") as init_tx:
+            init_tx.stage(
+                pipe_a,
+                line_name="w3c.f1_ml_a",
+                parameters={"path": "a.json"},
+                expires="30d",
+            )
+            init_tx.stage(
+                pipe_a,
+                line_name="w3c.f1_ml_b",
+                parameters={"path": "b.json"},
+                expires="30d",
+            )
+        assert init_tx.receipt is not None and init_tx.receipt.status == "accepted"
+        with cx.tx(because="Rebind ml_b to other.py with identical source bytes") as rebind_tx:
+            rebind_tx.stage(pipe_b, line_name="w3c.f1_ml_b")
+        assert rebind_tx.receipt is not None and rebind_tx.receipt.status == "accepted"
+        coord1 = rebind_tx.receipt.accepted_coordinate
+        assert coord1 is not None
+        line_a_spec = rebind_tx.receipt.resolved.lines["w3c.f1_ml_a"].artifact
+        line_b_spec = rebind_tx.receipt.resolved.lines["w3c.f1_ml_b"].artifact
+        assert line_a_spec is not None and line_b_spec is not None
+        key_classify = line_a_spec.bindings["reduce"].build.target.name.split("/", 1)[1]
+        key_other = line_b_spec.bindings["reduce"].build.target.name.split("/", 1)[1]
+        assert key_classify != key_other
+
+        # Revise ONLY ml_b parameters (keeping other.py unchanged).
+        plan = pipe_b.plan(cx, line_name="w3c.f1_ml_b", parameters={"path": "b2.json"})
+        assert plan.resolved is not None
+        with cx.tx(because="Dry run ml_b param edit", dry_run=True) as dry_tx:
+            dry_tx.stage(pipe_b, line_name="w3c.f1_ml_b", parameters={"path": "b2.json"})
+        with cx.tx(because="Propose ml_b param edit", accept="never") as prop_tx:
+            prop_tx.stage(pipe_b, line_name="w3c.f1_ml_b", parameters={"path": "b2.json"})
+        assert prop_tx.receipt is not None and prop_tx.receipt.proposal_id is not None
+        review = cx.proposal(prop_tx.receipt.proposal_id).review()
+        with cx.tx(because="Accept ml_b param edit") as acc_tx:
+            acc_tx.stage(pipe_b, line_name="w3c.f1_ml_b", parameters={"path": "b2.json"})
+        assert acc_tx.receipt is not None and acc_tx.receipt.accepted_coordinate is not None
+        coord2 = acc_tx.receipt.accepted_coordinate
+
+        assert dry_tx.receipt is not None
+        for view in (
+            plan.resolved,
+            dry_tx.receipt.resolved,
+            prop_tx.receipt.resolved,
+            acc_tx.receipt.resolved,
+        ):
+            prov = view.providers["w3c.same_src.provider"]
+            assert prov.build_key == key_other
+            assert prov.filename == "other.py"
+            assert prov.action == "unchanged"
+            assert prov.policy_deltas == ()
+            assert (
+                view.lines["w3c.f1_ml_b"].bindings["reduce"]
+                == f"w3c.same_src.provider/{key_other}#reduce"
+            )
+            assert (
+                view.lines["w3c.f1_ml_a"].bindings["reduce"]
+                == f"w3c.same_src.provider/{key_classify}#reduce"
+            )
+            assert view.lines["w3c.f1_ml_a"].action == "unchanged"
+        assert "w3c.same_src.provider" not in review.resolved.providers
+        assert (
+            review.resolved.lines["w3c.f1_ml_b"].bindings["reduce"]
+            == f"w3c.same_src.provider/{key_other}#reduce"
+        )
+        assert (
+            acc_tx.receipt.resolved.lines["w3c.f1_ml_b"].policy_deltas
+            == review.resolved.lines["w3c.f1_ml_b"].policy_deltas
+            == dry_tx.receipt.resolved.lines["w3c.f1_ml_b"].policy_deltas
+            == plan.resolved.lines["w3c.f1_ml_b"].policy_deltas
+        )
+        _assert_pipeline_readback_matches(
+            cx, coord2, acc_tx.receipt.resolved, target_line_name="w3c.f1_ml_b"
+        )
+        _assert_pipeline_readback_matches(
+            cx, coord1, rebind_tx.receipt.resolved, target_line_name="w3c.f1_ml_b"
+        )
+    finally:
+        gen.close()
+
+
+def test_r2_finding2_procedure_only_dry_run_preserves_targeted_sibling_build(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 Finding #2: Procedure-only dry run targeting ml_b keeps ml_b's v2 build."""
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer = next(gen)
+    try:
+        cx = _make_sdk(test_client, instance_id, tmp_path / "ws")
+        with cx.tx(because="Seed Ticket schema and feed contract for R2 #2") as seed:
+            seed.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="w3c.feed",
+                        shape="http_response",
+                        grade="observed",
+                    ),
+                )
+            )
+            seed.schema(Ticket)
+
+        v1_file = tmp_path / "f2_v1.py"
+        v1_file.write_text(
+            "def classify(feed) -> list[dict[str, str]]:\n"
+            '    return [{"id": "t1", "status": "open"}]\n',
+            encoding="utf-8",
+        )
+        v2_file = tmp_path / "f2_v2.py"
+        v2_file.write_text(
+            "def classify(feed) -> list[dict[str, str]]:\n"
+            '    return [{"id": "t1", "status": "closed"}]\n',
+            encoding="utf-8",
+        )
+        fn_v1 = _load_fn(v1_file, "classify", "_w3c_r2_f2_v1")
+        fn_v2 = _load_fn(v2_file, "classify", "_w3c_r2_f2_v2")
+
+        def _make_pipe(feed_path: str, fn: Any) -> Pipeline:
+            return Pipeline(
+                "w3c.f2_proc",
+                inputs={
+                    "feed": Read.file(
+                        feed_path,
+                        name="feed",
+                        capture_contract="w3c.feed",
+                        logical_source="w3c.feed",
+                    )
+                },
+                output=Emit(Ticket, fields=("status",), role="observation"),
+                fn=fn,
+                description="Procedure-only multi-Line pipeline.",
+            )
+
+        with cx.tx(because="Install ml_a and ml_b on v1") as init_tx:
+            init_tx.stage(_make_pipe("feed.json", fn_v1), line_name="w3c.f2_ml_a", expires="30d")
+            init_tx.stage(_make_pipe("feed.json", fn_v1), line_name="w3c.f2_ml_b", expires="30d")
+        assert init_tx.receipt is not None and init_tx.receipt.status == "accepted"
+        with cx.tx(because="Revise ml_b to v2 while ml_a stays on v1") as v2_tx:
+            v2_tx.stage(_make_pipe("feed.json", fn_v2), line_name="w3c.f2_ml_b")
+        assert v2_tx.receipt is not None and v2_tx.receipt.status == "accepted"
+        line_a_spec = v2_tx.receipt.resolved.lines["w3c.f2_ml_a"].artifact
+        line_b_spec = v2_tx.receipt.resolved.lines["w3c.f2_ml_b"].artifact
+        assert line_a_spec is not None and line_b_spec is not None
+        key_v1 = line_a_spec.bindings["reduce"].build.target.name.split("/", 1)[1]
+        key_v2 = line_b_spec.bindings["reduce"].build.target.name.split("/", 1)[1]
+        assert key_v1 != key_v2
+
+        # Change ONLY the Procedure input path, targeting ml_b (which keeps unchanged v2).
+        pipe_v2_input = _make_pipe("feed_v2.json", fn_v2)
+        plan = pipe_v2_input.plan(cx, line_name="w3c.f2_ml_b")
+        assert plan.resolved is not None
+        with cx.tx(because="Dry run Procedure-only edit on ml_b", dry_run=True) as dry_tx:
+            dry_tx.stage(pipe_v2_input, line_name="w3c.f2_ml_b")
+        with cx.tx(because="Propose Procedure-only edit on ml_b", accept="never") as prop_tx:
+            prop_tx.stage(pipe_v2_input, line_name="w3c.f2_ml_b")
+        assert prop_tx.receipt is not None and prop_tx.receipt.proposal_id is not None
+        review = cx.proposal(prop_tx.receipt.proposal_id).review()
+        with cx.tx(because="Accept Procedure-only edit on ml_b") as acc_tx:
+            acc_tx.stage(pipe_v2_input, line_name="w3c.f2_ml_b")
+        assert acc_tx.receipt is not None and acc_tx.receipt.accepted_coordinate is not None
+        assert dry_tx.receipt is not None
+
+        for view in (
+            plan.resolved,
+            dry_tx.receipt.resolved,
+            prop_tx.receipt.resolved,
+            acc_tx.receipt.resolved,
+        ):
+            prov = view.providers["w3c.f2_proc.provider"]
+            assert prov.build_key == key_v2
+            assert prov.action == "unchanged"
+            assert prov.policy_deltas == ()
+            assert (
+                view.lines["w3c.f2_ml_b"].bindings["reduce"]
+                == f"w3c.f2_proc.provider/{key_v2}#reduce"
+            )
+            assert (
+                view.lines["w3c.f2_ml_a"].bindings["reduce"]
+                == f"w3c.f2_proc.provider/{key_v1}#reduce"
+            )
+            assert {d.field for d in view.lines["w3c.f2_ml_b"].policy_deltas} == {"procedure"}
+            assert {d.field for d in view.lines["w3c.f2_ml_a"].policy_deltas} == {"procedure"}
+        assert "w3c.f2_proc.provider" not in review.resolved.providers
+        for compiled in (review.resolved, acc_tx.receipt.resolved):
+            assert (
+                dry_tx.receipt.resolved.lines["w3c.f2_ml_b"].policy_deltas
+                == compiled.lines["w3c.f2_ml_b"].policy_deltas
+            )
+            assert (
+                dry_tx.receipt.resolved.lines["w3c.f2_ml_a"].policy_deltas
+                == compiled.lines["w3c.f2_ml_a"].policy_deltas
+            )
+        _assert_pipeline_readback_matches(
+            cx,
+            acc_tx.receipt.accepted_coordinate,
+            acc_tx.receipt.resolved,
+            target_line_name="w3c.f2_ml_b",
+        )
+    finally:
+        gen.close()
+
+
+def test_r2_finding3_switched_target_multi_line_and_standalone_ambiguous_review_predecessor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 Finding #3 (3a): switched-target multi-Line review uses line-bound predecessor."""
+    from cruxible_client.contracts.authoring.inputs import LineInput, ProviderCodeInput
+    from cruxible_client.contracts.procedures.line_specs import (
+        line_spec_path,
+        render_line_spec,
+    )
+    from cruxible_client.contracts.providers import provider_path
+    from cruxible_core.providers.cas_code import build_reviewed_provider_code_diffs
+
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer = next(gen)
+    try:
+        cx = _make_sdk(test_client, instance_id, tmp_path / "ws")
+        with cx.tx(because="Seed Ticket schema and feed contract for R2 #3") as seed:
+            seed.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="w3c.feed",
+                        shape="http_response",
+                        grade="observed",
+                    ),
+                )
+            )
+            seed.schema(Ticket)
+
+        code_file = tmp_path / "f3_reducer.py"
+
+        def _make_pipe(tag: str, status: str) -> Pipeline:
+            code_file.write_text(
+                "def classify(feed) -> list[dict[str, str]]:\n"
+                f"    # {tag}\n"
+                f'    return [{{"id": "t1", "status": "{status}"}}]\n',
+                encoding="utf-8",
+            )
+            fn = _load_fn(code_file, "classify", f"_w3c_r2_f3_{tag}")
+            return Pipeline(
+                "w3c.f3_sw",
+                inputs={
+                    "feed": cx.file_input(
+                        "feed",
+                        capture_contract="w3c.feed",
+                        logical_source="w3c.feed",
+                    )
+                },
+                output=Emit(Ticket, fields=("status",), role="observation"),
+                fn=fn,
+                description="Switched-target multi-Line pipeline.",
+            )
+
+        # 1. Both ml_a and ml_b start on v1.
+        pipe_v1 = _make_pipe("v1", "open")
+        with cx.tx(because="Install ml_a and ml_b on v1") as tx_v1:
+            tx_v1.stage(
+                pipe_v1, line_name="w3c.f3_ml_a", parameters={"path": "a.json"}, expires="30d"
+            )
+            tx_v1.stage(
+                pipe_v1, line_name="w3c.f3_ml_b", parameters={"path": "b.json"}, expires="30d"
+            )
+        assert tx_v1.receipt is not None and tx_v1.receipt.accepted_coordinate is not None
+        coord_v1 = tx_v1.receipt.accepted_coordinate
+        v1_build = tx_v1.receipt.resolved.providers["w3c.f3_sw.provider"].artifact
+        assert v1_build is not None
+
+        # 2. Revise ml_a: v1 -> v2 (ml_b stays on v1).
+        pipe_v2 = _make_pipe("v2", "closed")
+        with cx.tx(because="Revise ml_a to v2") as tx_v2:
+            tx_v2.stage(pipe_v2, line_name="w3c.f3_ml_a")
+        assert tx_v2.receipt is not None and tx_v2.receipt.accepted_coordinate is not None
+        coord_v2 = tx_v2.receipt.accepted_coordinate
+        v2_build = tx_v2.receipt.resolved.providers["w3c.f3_sw.provider"].artifact
+        assert v2_build is not None and v2_build.build_key != v1_build.build_key
+        _assert_pipeline_readback_matches(
+            cx, coord_v2, tx_v2.receipt.resolved, target_line_name="w3c.f3_ml_a"
+        )
+
+        # 3. Switch target to ml_b: v1 -> v3! ALL 5 surfaces + summary MUST report v1 -> v3.
+        pipe_v3 = _make_pipe("v3", "open")
+        plan_v3 = pipe_v3.plan(cx, line_name="w3c.f3_ml_b")
+        assert plan_v3.resolved is not None
+        with cx.tx(because="Dry run ml_b v1->v3", dry_run=True) as dry_v3:
+            dry_v3.stage(pipe_v3, line_name="w3c.f3_ml_b")
+        with cx.tx(because="Propose ml_b v1->v3", accept="never") as prop_v3:
+            prop_v3.stage(pipe_v3, line_name="w3c.f3_ml_b")
+        assert prop_v3.receipt is not None and prop_v3.receipt.proposal_id is not None
+        pid_v3 = prop_v3.receipt.proposal_id
+        review_v3 = cx.proposal(pid_v3).review()
+        summary_v3 = cx._client.review_proposal(cx._instance_id, pid_v3, detail=False)  # noqa: SLF001
+        with cx.tx(because="Accept ml_b v1->v3") as acc_v3:
+            acc_v3.stage(pipe_v3, line_name="w3c.f3_ml_b")
+        assert acc_v3.receipt is not None and acc_v3.receipt.accepted_coordinate is not None
+        coord_v3 = acc_v3.receipt.accepted_coordinate
+        v3_build = acc_v3.receipt.resolved.providers["w3c.f3_sw.provider"].artifact
+        assert v3_build is not None
+        assert dry_v3.receipt is not None
+
+        expected_prov_deltas = review_v3.resolved.providers["w3c.f3_sw.provider"].policy_deltas
+        assert len(expected_prov_deltas) == 1
+        assert expected_prov_deltas[0].field == "source_digest"
+        assert expected_prov_deltas[0].before == v1_build.source_digest
+        assert expected_prov_deltas[0].after == v3_build.source_digest
+        assert len(summary_v3.code_diffs) == 1
+        assert summary_v3.code_diffs[0].predecessor_source_digest == v1_build.source_digest
+        assert summary_v3.code_diffs[0].source_digest == v3_build.source_digest
+        assert "# v1" in (summary_v3.code_diffs[0].diff or "")
+        assert "# v3" in (summary_v3.code_diffs[0].diff or "")
+
+        for view in (
+            plan_v3.resolved,
+            dry_v3.receipt.resolved,
+            prop_v3.receipt.resolved,
+            review_v3.resolved,
+            acc_v3.receipt.resolved,
+        ):
+            assert view.providers["w3c.f3_sw.provider"].policy_deltas == expected_prov_deltas
+        for compiled in (dry_v3.receipt.resolved, review_v3.resolved, acc_v3.receipt.resolved):
+            assert compiled.providers["w3c.f3_sw.provider"].build_key == v3_build.build_key
+        _assert_pipeline_readback_matches(
+            cx, coord_v1, tx_v1.receipt.resolved, target_line_name="w3c.f3_ml_a"
+        )
+        _assert_pipeline_readback_matches(
+            cx, coord_v2, tx_v2.receipt.resolved, target_line_name="w3c.f3_ml_a"
+        )
+        _assert_pipeline_readback_matches(
+            cx, coord_v3, acc_v3.receipt.resolved, target_line_name="w3c.f3_ml_b"
+        )
+
+        # 4. Standalone Provider revision (no changed Line) STILL falls back to global latest (v3).
+        from cruxible_client.authoring.pipeline import _synth_to_inputs
+        from cruxible_client.authoring.pipeline_staging import (
+            build_provider_code_input,
+            resolve_pipeline_code,
+        )
+
+        pipe_v4 = _make_pipe("v4", "closed")
+        bound_v4 = pipe_v4._resolve_for_staging(cx)  # noqa: SLF001
+        synth_v4 = _synth_to_inputs(bound_v4, strict_drift=True)
+        resolved_code_v4 = resolve_pipeline_code(bound_v4, code=None)
+        prov_inp_v4 = build_provider_code_input(
+            cx, resolved_code_v4, compiled_defs=synth_v4, pipe=bound_v4, dry_run=False
+        )
+        assert isinstance(prov_inp_v4, ProviderCodeInput)
+        with cx.tx(because="Standalone provider v4 without Line edit", accept="never") as solo_tx:
+            solo_tx.add_definitions(prov_inp_v4)
+        assert solo_tx.receipt is not None and solo_tx.receipt.proposal_id is not None
+        solo_review = cx.proposal(solo_tx.receipt.proposal_id).review()
+        solo_prov = solo_review.resolved.providers["w3c.f3_sw.provider"]
+        assert solo_prov.action == "revised"
+        assert len(solo_prov.policy_deltas) == 1
+        assert solo_prov.policy_deltas[0].before == v3_build.source_digest
+        assert solo_prov.policy_deltas[0].after == resolved_code_v4.source_digest
+
+        # 5. Ambiguous two-Line rebinding (ml_a v2->v4 AND ml_b v3->v4 in one proposal) falls back
+        #    safely to global head (v3) without crashing or misreporting.
+        inst = get_playbill_manager().get(instance_id)
+        base_coord_v3 = inst.coordinate_for_oid(coord_v3.git_oid)
+        v4_art = solo_prov.artifact
+        assert v4_art is not None
+        v4_path = provider_path(v4_art.identity.name)
+        from cruxible_client.contracts.providers import render_provider
+
+        v4_bytes = render_provider(v4_art)
+        path_a = line_spec_path("w3c.f3_ml_a")
+        path_b = line_spec_path("w3c.f3_ml_b")
+        raw_a = inst.blob_at(coord_v3.git_oid, path_a)
+        raw_b = inst.blob_at(coord_v3.git_oid, path_b)
+        assert raw_a is not None and raw_b is not None
+        spec_a = LineSpec.model_validate(json.loads(raw_a))
+        spec_b = LineSpec.model_validate(json.loads(raw_b))
+        v4_pin = spec_a.bindings["reduce"].build.model_copy(
+            update={
+                "target": v4_art.identity,
+                "artifact_digest": provider_digest(v4_art).tagged,
+            }
+        )
+        cand_a = render_line_spec(
+            spec_a.model_copy(
+                update={
+                    "bindings": {
+                        "reduce": spec_a.bindings["reduce"].model_copy(update={"build": v4_pin})
+                    }
+                }
+            )
+        )
+        cand_b = render_line_spec(
+            spec_b.model_copy(
+                update={
+                    "bindings": {
+                        "reduce": spec_b.bindings["reduce"].model_copy(update={"build": v4_pin})
+                    }
+                }
+            )
+        )
+        req_admin, ambig_diffs, _by_path = build_reviewed_provider_code_diffs(
+            inst,
+            base=base_coord_v3,
+            member_paths=(v4_path, path_a, path_b),
+            base_blobs={path_a: raw_a, path_b: raw_b},
+            candidate_blobs={v4_path: v4_bytes, path_a: cand_a, path_b: cand_b},
+            can_read_body=True,
+        )
+        assert req_admin is True
+        assert len(ambig_diffs) == 1
+        assert ambig_diffs[0].predecessor_source_digest == v3_build.source_digest
+        assert ambig_diffs[0].source_digest == resolved_code_v4.source_digest
+        _ = LineInput  # keep import checked
+    finally:
+        gen.close()
+
+
+def test_r2_finding4_parameter_key_order_and_unicode_nfc_delta_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 Finding #4: reversed parameter keys and NFD/NFC Unicode match across all 5 surfaces."""
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer = next(gen)
+    try:
+        cx = _make_sdk(test_client, instance_id, tmp_path / "ws")
+        with cx.tx(because="Seed Ticket schema and feed contract for R2 #4") as seed:
+            seed.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="w3c.feed",
+                        shape="http_response",
+                        grade="observed",
+                    ),
+                )
+            )
+            seed.schema(Ticket)
+
+        code_file = tmp_path / "f4_reducer.py"
+        code_file.write_text(
+            "def classify(feed, extra) -> list[dict[str, str]]:\n"
+            '    return [{"id": "t1", "status": "open"}]\n',
+            encoding="utf-8",
+        )
+        fn = _load_fn(code_file, "classify", "_w3c_r2_f4")
+        pipe = Pipeline(
+            "w3c.f4_params",
+            inputs={
+                "feed": cx.file_input(
+                    "feed",
+                    capture_contract="w3c.feed",
+                    logical_source="w3c.feed",
+                    path_param="path",
+                ),
+                "extra": cx.file_input(
+                    "extra",
+                    capture_contract="w3c.feed",
+                    logical_source="w3c.feed",
+                    path_param="z_path",
+                ),
+            },
+            output=Emit(Ticket, fields=("status",), role="observation"),
+            fn=fn,
+            description="Two-parameter canonicalization pipeline.",
+        )
+
+        with cx.tx(because="Install two-parameter pipeline") as init_tx:
+            init_tx.stage(
+                pipe,
+                line_name="w3c.f4_params",
+                parameters={"z_path": "b.json", "path": "a.json"},
+                expires="30d",
+            )
+        assert init_tx.receipt is not None and init_tx.receipt.accepted_coordinate is not None
+        coord1 = init_tx.receipt.accepted_coordinate
+        _assert_pipeline_readback_matches(cx, coord1, init_tx.receipt.resolved)
+
+        # Revise with REVERSED keys and DECOMPOSED NFD Unicode ("cafe\u0301.json").
+        nfd_params = {"z_path": "cafe\u0301.json", "path": "c.json"}
+        nfc_expected = {"path": "c.json", "z_path": "caf\u00e9.json"}
+        plan = pipe.plan(cx, line_name="w3c.f4_params", parameters=nfd_params)
+        assert plan.resolved is not None
+        with cx.tx(because="Dry run reversed NFD params", dry_run=True) as dry_tx:
+            dry_tx.stage(pipe, line_name="w3c.f4_params", parameters=nfd_params)
+        with cx.tx(because="Propose reversed NFD params", accept="never") as prop_tx:
+            prop_tx.stage(pipe, line_name="w3c.f4_params", parameters=nfd_params)
+        assert prop_tx.receipt is not None and prop_tx.receipt.proposal_id is not None
+        review = cx.proposal(prop_tx.receipt.proposal_id).review()
+        with cx.tx(because="Accept reversed NFD params") as acc_tx:
+            acc_tx.stage(pipe, line_name="w3c.f4_params", parameters=nfd_params)
+        assert acc_tx.receipt is not None and acc_tx.receipt.accepted_coordinate is not None
+        assert dry_tx.receipt is not None
+
+        expected_deltas = review.resolved.lines["w3c.f4_params"].policy_deltas
+        assert len(expected_deltas) == 1
+        assert expected_deltas[0].field == "parameters"
+        assert expected_deltas[0].after == nfc_expected
+        assert list(expected_deltas[0].after.keys()) == ["path", "z_path"]
+        assert "caf\u00e9.json" in expected_deltas[0].summary
+        for view in (
+            plan.resolved,
+            dry_tx.receipt.resolved,
+            prop_tx.receipt.resolved,
+            review.resolved,
+            acc_tx.receipt.resolved,
+        ):
+            line = view.lines["w3c.f4_params"]
+            assert line.policy_deltas == expected_deltas
+            assert list(line.parameters.keys()) == ["path", "z_path"]
+            assert line.parameters["z_path"] == "caf\u00e9.json"
+            assert json.dumps(view.to_dict())
+        _assert_pipeline_readback_matches(
+            cx, acc_tx.receipt.accepted_coordinate, acc_tx.receipt.resolved
+        )
+
+        # Re-staging with NFC equivalent in reversed key order produces ZERO delta (unchanged).
+        nfc_reversed = {"z_path": "caf\u00e9.json", "path": "c.json"}
+        plan_noop = pipe.plan(cx, line_name="w3c.f4_params", parameters=nfc_reversed)
+        assert plan_noop.resolved is not None
+        assert plan_noop.resolved.lines["w3c.f4_params"].policy_deltas == ()
+        assert plan_noop.resolved.lines["w3c.f4_params"].action == "unchanged"
+        with cx.tx(because="Dry run NFC equivalent params", dry_run=True) as dry_noop:
+            dry_noop.stage(pipe, line_name="w3c.f4_params", parameters=nfc_reversed)
+        assert dry_noop.receipt is not None and dry_noop.receipt.status == "unchanged"
+        assert dry_noop.receipt.resolved.coordinate is None
+        assert dry_noop.receipt.resolved.policy_deltas == ()
+    finally:
+        gen.close()
+
+
+def test_r2_finding5_targeted_mandate_retirement_preserves_sibling_grant_and_origins(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 Finding #5: retiring ml_a Mandate reports ml_a retirement and keeps ml_b inherited."""
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer = next(gen)
+    try:
+        cx = _make_sdk(test_client, instance_id, tmp_path / "ws")
+        with cx.tx(because="Seed Ticket schema and feed contract for R2 #5") as seed:
+            seed.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="w3c.feed",
+                        shape="http_response",
+                        grade="observed",
+                    ),
+                )
+            )
+            seed.schema(Ticket)
+
+        code_file = tmp_path / "f5_reducer.py"
+        code_file.write_text(
+            "def classify(feed) -> list[dict[str, str]]:\n"
+            '    return [{"id": "t1", "status": "open"}]\n',
+            encoding="utf-8",
+        )
+        fn = _load_fn(code_file, "classify", "_w3c_r2_f5")
+        pipe = Pipeline(
+            "w3c.f5_ret",
+            inputs={
+                "feed": cx.file_input(
+                    "feed",
+                    capture_contract="w3c.feed",
+                    logical_source="w3c.feed",
+                )
+            },
+            output=Emit(Ticket, fields=("status",), role="observation"),
+            fn=fn,
+            description="Multi-Line mandate retirement pipeline.",
+        )
+
+        # Install two sibling Lines, both with active propose Mandates.
+        with cx.tx(because="Install ml_a and ml_b with propose Mandates") as init_tx:
+            init_tx.stage(
+                pipe, line_name="w3c.f5_ml_a", parameters={"path": "a.json"}, expires="30d"
+            )
+            init_tx.stage(
+                pipe, line_name="w3c.f5_ml_b", parameters={"path": "b.json"}, expires="30d"
+            )
+        assert init_tx.receipt is not None and init_tx.receipt.accepted_coordinate is not None
+        coord1 = init_tx.receipt.accepted_coordinate
+
+        # Target ml_a with mandate="none" (retire ml_a.mandate, leave ml_b.mandate untouched).
+        plan = pipe.plan(cx, line_name="w3c.f5_ml_a", mandate="none")
+        assert plan.grant is not None
+        assert plan.grant.line_name == "w3c.f5_ml_a"
+        assert plan.grant.mandate_name == "w3c.f5_ml_a.mandate"
+        assert plan.grant.action == "retired"
+        assert plan.grant.mandate == "none"
+        assert [(d.field, d.before, d.after) for d in plan.grant.deltas] == [
+            ("grants", "propose", "none")
+        ]
+
+        with cx.tx(because="Dry run retire ml_a mandate", dry_run=True) as dry_tx:
+            dry_tx.stage(pipe, line_name="w3c.f5_ml_a", mandate="none")
+        assert dry_tx.receipt is not None and len(dry_tx.receipt.grants) == 1
+        assert dry_tx.receipt.grants[0].mandate_name == "w3c.f5_ml_a.mandate"
+        assert dry_tx.receipt.grants[0].action == "retired"
+
+        with cx.tx(because="Propose retire ml_a mandate", accept="never") as prop_tx:
+            prop_tx.stage(pipe, line_name="w3c.f5_ml_a", mandate="none")
+        assert prop_tx.receipt is not None and prop_tx.receipt.proposal_id is not None
+        review = cx.proposal(prop_tx.receipt.proposal_id).review()
+
+        with cx.tx(because="Accept retire ml_a mandate") as acc_tx:
+            acc_tx.stage(pipe, line_name="w3c.f5_ml_a", mandate="none")
+        assert acc_tx.receipt is not None and acc_tx.receipt.accepted_coordinate is not None
+        coord2 = acc_tx.receipt.accepted_coordinate
+
+        expected_retire_deltas = review.resolved.mandates["w3c.f5_ml_a.mandate"].policy_deltas
+        assert [(d.field, d.before, d.after) for d in expected_retire_deltas] == [
+            ("grants", "propose", "none")
+        ]
+        for view in (
+            plan.resolved,
+            dry_tx.receipt.resolved,
+            prop_tx.receipt.resolved,
+            review.resolved,
+            acc_tx.receipt.resolved,
+        ):
+            m_a = view.mandates["w3c.f5_ml_a.mandate"]
+            assert m_a.action == "retired"
+            assert m_a.policy_deltas == expected_retire_deltas
+        assert "w3c.f5_ml_b.mandate" not in review.resolved.mandates
+
+        for view in (
+            plan.resolved,
+            dry_tx.receipt.resolved,
+            prop_tx.receipt.resolved,
+            acc_tx.receipt.resolved,
+        ):
+            m_b = view.mandates["w3c.f5_ml_b.mandate"]
+            assert m_b.action == "unchanged"
+            assert m_b.policy_deltas == ()
+            for key in (
+                "grants",
+                "valid_from",
+                "expires_at",
+                "namespace",
+                "scope",
+                "subject_creation",
+                "suspended",
+            ):
+                assert m_b.attribution[key] == "inherited"
+
+        _assert_pipeline_readback_matches(
+            cx, coord2, acc_tx.receipt.resolved, target_line_name="w3c.f5_ml_a"
+        )
+        _assert_pipeline_readback_matches(
+            cx, coord1, init_tx.receipt.resolved, target_line_name="w3c.f5_ml_a"
+        )
     finally:
         gen.close()

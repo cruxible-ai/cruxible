@@ -12,6 +12,7 @@ resolved definition types in ``.resolved`` without breaking W4A callers.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -27,6 +28,7 @@ from cruxible_client.contracts._provider_shared import (
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle
 from cruxible_client.contracts.authoring.inputs import ProcedureMandateInput, lower_authoring_input
 from cruxible_client.contracts.authoring.models import SubjectKindAuthoringPayload
+from cruxible_client.contracts.canonical import normalize_canonical
 from cruxible_client.contracts.claim_type_inputs import (
     ValueOrigin,
     format_human_iso_duration,
@@ -45,6 +47,7 @@ from cruxible_client.contracts.claim_types import (
     RevisionEvidence,
     claim_type_digest,
 )
+from cruxible_client.contracts.errors import CanonicalEncodingError
 from cruxible_client.contracts.identity_normalizers import NoneNormalizer
 from cruxible_client.contracts.policies import (
     ClaimAdmissionPolicy,
@@ -123,14 +126,41 @@ PolicyDeltaCategory = Literal[
 
 
 def _plain_value(value: Any) -> Any:
-    """Recursively convert read-only mappings into plain JSON-serializable structures."""
+    """Recursively convert mappings to sorted plain dicts and NFC-normalize strings."""
+    if isinstance(value, str):
+        return (
+            value
+            if value.isascii() or unicodedata.is_normalized("NFC", value)
+            else unicodedata.normalize("NFC", value)
+        )
     if isinstance(value, Mapping):
-        return {k: _plain_value(v) for k, v in value.items()}
+        items = [(_plain_value(k), _plain_value(v)) for k, v in value.items()]
+        if all(isinstance(k, str) for k, _ in items):
+            items.sort(key=lambda item: item[0].encode("utf-8"))
+        return dict(items)
     if isinstance(value, list):
         return [_plain_value(v) for v in value]
     if isinstance(value, tuple):
         return tuple(_plain_value(v) for v in value)
     return value
+
+
+def _to_wire_containers(value: Any) -> Any:
+    """Convert read-only mappings and tuples into JSON-compatible dict/list containers."""
+    if isinstance(value, Mapping):
+        return {k: _to_wire_containers(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_wire_containers(v) for v in value]
+    return value
+
+
+def _canonical_parameters(value: Any) -> Any:
+    """Normalize Line parameters identically to server ``LineSpec`` canonicalization."""
+    wire = _to_wire_containers(value)
+    try:
+        return normalize_canonical(wire)
+    except CanonicalEncodingError:
+        return _plain_value(wire)
 
 
 @dataclass(frozen=True)
@@ -873,7 +903,12 @@ def _line_deltas(
         ("max_authority", "authority", before.max_authority, authority),
         ("procedure", "procedure", before.procedure.artifact_digest, procedure),
         ("bindings", "bindings", PreviewLinePins.binding_refs(before), dict(bindings)),
-        ("parameters", "bindings", _plain_value(before.parameters), _plain_value(parameters)),
+        (
+            "parameters",
+            "bindings",
+            _canonical_parameters(before.parameters),
+            _canonical_parameters(parameters),
+        ),
     )
 
 
@@ -1506,16 +1541,14 @@ class ResolvedAuthoringMap(Mapping[str, Any]):
     def _with_preview_pins(self, preview: PipelinePreviewPins) -> ResolvedAuthoringMap:
         """Replace symbolic references without presenting a preview as accepted."""
         updated_lines: dict[str, ResolvedLine] = {}
-        changed_slot_builds: dict[str, list[str]] = {}
-        all_preview_builds: dict[str, list[str]] = {}
+        changed_slot_builds: dict[str, dict[str, None]] = {}
+        all_preview_builds: dict[str, dict[str, None]] = {}
 
-        def _record_build(target: dict[str, list[str]], ref_str: str) -> None:
+        def _record_build(target: dict[str, dict[str, None]], ref_str: str) -> None:
             prov_part = ref_str.partition("#")[0].removeprefix("Provider:")
             prov_name, sep, build_key = prov_part.partition("/")
             if sep and build_key:
-                bucket = target.setdefault(prov_name, [])
-                if build_key not in bucket:
-                    bucket.append(build_key)
+                target.setdefault(prov_name, {})[build_key] = None
 
         for item in self._items:
             if not isinstance(item, ResolvedLine):
@@ -1600,13 +1633,20 @@ class ResolvedAuthoringMap(Mapping[str, Any]):
                         )
                     )
             elif isinstance(item, ResolvedProvider):
-                cand_keys = (
-                    changed_slot_builds.get(item.provider_name)
-                    or all_preview_builds.get(item.provider_name)
-                    or []
-                )
-                if cand_keys:
-                    bk = cand_keys[0]
+                changed_keys = changed_slot_builds.get(item.provider_name)
+                all_keys = all_preview_builds.get(item.provider_name)
+                bk: str | None
+                if changed_keys:
+                    bk = next(iter(changed_keys))
+                elif item.build_key is not None:
+                    bk = item.build_key
+                elif item.predecessor is not None and not item.policy_deltas:
+                    bk = item.predecessor.build_key
+                elif all_keys:
+                    bk = next(iter(all_keys))
+                else:
+                    bk = None
+                if bk is not None:
                     is_same = (
                         item.predecessor is not None
                         and item.predecessor.build_key == bk
@@ -1621,14 +1661,6 @@ class ResolvedAuthoringMap(Mapping[str, Any]):
                                 if is_same
                                 else ("revised" if item.predecessor is not None else item.action)
                             ),
-                        )
-                    )
-                elif item.predecessor is not None and not item.policy_deltas:
-                    items.append(
-                        replace(
-                            item,
-                            build_key=item.predecessor.build_key,
-                            action="unchanged",
                         )
                     )
                 else:
@@ -2110,15 +2142,13 @@ def _bound_provider_refs(
     lines: Iterable[LineSpec],
     names: set[str],
 ) -> dict[str, tuple[str, ...]]:
-    refs: dict[str, list[str]] = {}
+    refs: dict[str, dict[str, None]] = {}
     for line in lines:
         for binding in line.bindings.values():
             target = binding.build.target
             name = target.name.partition("/")[0]
             if name in names:
-                bucket = refs.setdefault(name, [])
-                if target.qualified not in bucket:
-                    bucket.append(target.qualified)
+                refs.setdefault(name, {})[target.qualified] = None
     return {name: tuple(vals) for name, vals in refs.items()}
 
 
@@ -2258,12 +2288,33 @@ def _select_hydrated_provider_build(
     if len(candidates) == 1:
         return candidates[0][1]
 
+    if item.build_key is not None:
+        for pref, build in candidates:
+            if pref == item.identity or build.build_key == item.build_key:
+                return build
+
     def _matches_digests(build: NamedProviderBuild) -> bool:
         _, _, _, _, b_wheel, b_source = _provider_metadata_from_build(build)
         return b_wheel == item.wheel_digest and b_source == item.source_digest
 
+    def _matches_metadata(build: NamedProviderBuild) -> bool:
+        _, b_filename, b_fn_name, _, b_wheel, b_source = _provider_metadata_from_build(build)
+        if b_wheel != item.wheel_digest or b_source != item.source_digest:
+            return False
+        if item.filename is not None and b_filename != item.filename:
+            return False
+        if item.function_name is not None and b_fn_name != item.function_name:
+            return False
+        return True
+
+    for pref, build in candidates:
+        if pref in changed_slot_refs and _matches_metadata(build):
+            return build
     for pref, build in candidates:
         if pref in changed_slot_refs and _matches_digests(build):
+            return build
+    for _pref, build in candidates:
+        if _matches_metadata(build):
             return build
     for _pref, build in candidates:
         if _matches_digests(build):
@@ -2510,7 +2561,7 @@ def resolved_from_pipeline_staging(
                 expected_pinned = f"{matched_prior.identity.name}#{op_part}"
                 if prior_binding_refs.get(slot) == expected_pinned:
                     line_bindings[slot] = expected_pinned
-        line_params = _plain_value(dict(line_inp.parameters or {}))
+        line_params = _canonical_parameters(dict(line_inp.parameters or {}))
         bindings_unchanged = (
             prev_line is not None and PreviewLinePins.binding_refs(prev_line) == line_bindings
         )
@@ -2559,7 +2610,10 @@ def resolved_from_pipeline_staging(
                 if (is_target_line and explicit_parameters is not None)
                 else (
                     "inherited"
-                    if (prev_line is not None and _plain_value(prev_line.parameters) == line_params)
+                    if (
+                        prev_line is not None
+                        and _canonical_parameters(prev_line.parameters) == line_params
+                    )
                     else "defaulted"
                 )
             ),
@@ -2735,7 +2789,12 @@ def resolved_from_pipeline_staging(
                 else ("explicit" if (prev_m is not None or m_inp.suspended) else "defaulted")
             ),
         }
-        if grant_preview is not None and grant_preview.mandate_name == m_inp.name:
+        if (
+            grant_preview is not None
+            and is_target_mandate
+            and grant_preview.line_name == m_line_name
+            and grant_preview.mandate_name == m_inp.name
+        ):
             for k, v in grant_preview.attribution.items():
                 if k in m_attr:
                     m_attr[k] = v
@@ -2973,12 +3032,12 @@ def hydrate_accepted_pipeline_resolved(
                 )
                 continue
         elif isinstance(item, ResolvedProvider):
-            candidate_refs = list(provider_refs_by_name.get(item.provider_name, ()))
-            if item.build_key and item.identity not in candidate_refs:
-                candidate_refs.append(item.identity)
+            candidate_refs = dict.fromkeys(provider_refs_by_name.get(item.provider_name, ()))
+            if item.build_key:
+                candidate_refs[item.identity] = None
             build = _select_hydrated_provider_build(
                 item,
-                candidate_refs,
+                tuple(candidate_refs),
                 envelopes,
                 changed_slot_refs=changed_slot_refs,
             )
