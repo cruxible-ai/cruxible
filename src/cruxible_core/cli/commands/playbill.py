@@ -9315,7 +9315,7 @@ def retire(
     Subjects whose value it is must be re-pointed or retired first (the refusal
     lists each). To merge, alias the survivor with this Subject's id first.
     """
-    _ensure("RetireRequest")
+    _ensure("RetireRequest", "as_write_request")
 
     if value is not None and field is None:
         raise click.UsageError("VALUE needs FIELD: cruxible retire SUBJECT FIELD VALUE")

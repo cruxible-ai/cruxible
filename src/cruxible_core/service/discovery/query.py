@@ -777,9 +777,16 @@ class _AcceptedQueryFactsRead:
         reobservation_keys = None
         attached_captures_by_claim: dict[str, tuple[CaptureVerdictEvidence, ...]] = {}
         uncached_claims: list[tuple[str, ClaimArtifact]] = []
-        for path in self._claim_paths:
+        prefetched_evidence: dict[str, ClaimLawEvidence] = {}
+        ordered_paths = sorted(self._claim_paths, key=lambda item: item.encode("utf-8"))
+        for path in ordered_paths:
             if path in self._rows:
                 continue
+            # Keep the historical refusal order: full-history reads check law evidence
+            # before parsing Claim bytes, while live-only reads parse lifecycle first so
+            # retired Claims never demand law evidence.
+            if include_retired:
+                prefetched_evidence[path] = evidence_for(path)
             claim = self._claims.get(path)
             if claim is None:
                 claim = parse_claim(tree[path], path=path)
@@ -855,11 +862,13 @@ class _AcceptedQueryFactsRead:
                 return keys if observed.observed(claim.identity.name, keys) else None
 
         with bound:
-            for path in sorted(self._claim_paths, key=lambda item: item.encode("utf-8")):
+            for path in ordered_paths:
                 # The full-history path historically looked up evidence before
                 # parsing the Claim; live-only reads parsed lifecycle first and
                 # never demanded evidence for retired heads. Keep both orders.
-                evidence = evidence_for(path) if include_retired else None
+                evidence = (
+                    prefetched_evidence.get(path) or evidence_for(path) if include_retired else None
+                )
                 claim = self._claims.get(path)
                 if claim is None:
                     claim = parse_claim(tree[path], path=path)

@@ -57,6 +57,40 @@ _SQLITE_RECURSIVE = getattr(sqlite3, "SQLITE_RECURSIVE", 33)
 _SAFE_KIND_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 _NON_IDENT_RE = re.compile(r"[^a-z0-9]+")
 _NONCE_SENTINEL = "__cx_sql_"
+# Built-in and common SQLite virtual-table / table-valued-function modules that must
+# never be mistaken for ephemeral CTEs even on SQLite builds compiled without
+# SQLITE_INTROSPECTION_PRAGMAS (where PRAGMA module_list is unavailable or empty).
+_KNOWN_SQLITE_VIRTUAL_TABLES = frozenset(
+    {
+        "bytecode",
+        "carray",
+        "completion",
+        "csv",
+        "dbpage",
+        "dbstat",
+        "eval",
+        "fsdir",
+        "fts3",
+        "fts3tokenize",
+        "fts4",
+        "fts4aux",
+        "fts5",
+        "fts5vocab",
+        "generate_series",
+        "geopoly",
+        "json_each",
+        "json_tree",
+        "memstat",
+        "rtree",
+        "rtree_i32",
+        "sqlite_dbdata",
+        "sqlite_dbpage",
+        "sqlite_dbptr",
+        "sqlite_stmt",
+        "tables_used",
+        "zipfile",
+    }
+)
 
 _COMMON_COLS = frozenset(
     {
@@ -364,9 +398,9 @@ def _table_columns(conn: sqlite3.Connection, table_name: str) -> tuple[str, ...]
     return tuple(str(row[1]) for row in rows)
 
 
-def _extract_sql_identifiers(sql: str) -> frozenset[str]:
-    """Extract lowercase SQLite identifiers, skipping string literals and comments."""
-    idents: set[str] = set()
+def _tokenize_sql_for_analysis(sql: str) -> list[tuple[str, str]]:
+    """Tokenize SQLite identifiers and structural punctuation, skipping strings/comments."""
+    tokens: list[tuple[str, str]] = []
     i = 0
     n = len(sql)
     while i < n:
@@ -409,7 +443,7 @@ def _extract_sql_identifiers(sql: str) -> frozenset[str]:
                 buf.append(sql[i])
                 i += 1
             if buf:
-                idents.add("".join(buf).lower())
+                tokens.append(("ident", "".join(buf).lower()))
             continue
         # Bracket-quoted identifier: [...]
         if ch == "[":
@@ -421,7 +455,7 @@ def _extract_sql_identifiers(sql: str) -> frozenset[str]:
                 ident = sql[i + 1 : end]
                 i = end + 1
             if ident:
-                idents.add(ident.lower())
+                tokens.append(("ident", ident.lower()))
             continue
         # Bare SQLite identifier
         if ch.isalpha() or ch == "_" or ord(ch) >= 0x80:
@@ -429,10 +463,78 @@ def _extract_sql_identifiers(sql: str) -> frozenset[str]:
             i += 1
             while i < n and (sql[i].isalnum() or sql[i] in ("_", "$") or ord(sql[i]) >= 0x80):
                 i += 1
-            idents.add(sql[start:i].lower())
+            tokens.append(("ident", sql[start:i].lower()))
             continue
+        if ch in ("(", ")", ","):
+            tokens.append(("punct", ch))
         i += 1
-    return frozenset(idents)
+    return tokens
+
+
+def _extract_sql_identifiers(sql: str) -> frozenset[str]:
+    """Extract lowercase SQLite identifiers, skipping string literals and comments."""
+    return frozenset(val for kind, val in _tokenize_sql_for_analysis(sql) if kind == "ident")
+
+
+def _extract_declared_cte_names(sql: str) -> frozenset[str]:
+    """Extract lowercase CTE names declared via ``WITH [RECURSIVE] name [(...)] AS (...)``.
+
+    Used as a positive allowlist for unqualified ephemeral CTE probes so SQLite
+    builds lacking ``PRAGMA module_list`` can never treat eponymous virtual tables
+    (such as ``json_each`` or ``dbstat``) as ephemeral CTEs.
+    """
+    tokens = _tokenize_sql_for_analysis(sql)
+    ctes: set[str] = set()
+    n = len(tokens)
+
+    def _skip_parens(pos: int) -> int:
+        depth = 0
+        while pos < n:
+            tok = tokens[pos]
+            if tok == ("punct", "("):
+                depth += 1
+            elif tok == ("punct", ")"):
+                depth -= 1
+                if depth == 0:
+                    return pos + 1
+            pos += 1
+        return n
+
+    def _scan_range(start: int, end: int) -> None:
+        pos = start
+        while pos < end:
+            if tokens[pos] == ("ident", "with"):
+                pos += 1
+                if pos < end and tokens[pos] == ("ident", "recursive"):
+                    pos += 1
+                while pos < end and tokens[pos][0] == "ident":
+                    cte_name = tokens[pos][1]
+                    pos += 1
+                    if pos < end and tokens[pos] == ("punct", "("):
+                        pos = _skip_parens(pos)
+                    if pos >= end or tokens[pos] != ("ident", "as"):
+                        break
+                    pos += 1
+                    if pos < end and tokens[pos] == ("ident", "not"):
+                        pos += 1
+                    if pos < end and tokens[pos] == ("ident", "materialized"):
+                        pos += 1
+                    if pos >= end or tokens[pos] != ("punct", "("):
+                        break
+                    ctes.add(cte_name)
+                    body_start = pos + 1
+                    body_end = _skip_parens(pos)
+                    _scan_range(body_start, max(body_start, body_end - 1))
+                    pos = body_end
+                    if pos < end and tokens[pos] == ("punct", ","):
+                        pos += 1
+                        continue
+                    break
+                continue
+            pos += 1
+
+    _scan_range(0, n)
+    return frozenset(ctes)
 
 
 def _temp_view_select_map(
@@ -717,6 +819,7 @@ def execute_bounded_sql(
     statement = _normalize_single_sql(sql)
     _validate_sql_params(params)
     tokens = _extract_sql_identifiers(statement)
+    declared_cte_names = _extract_declared_cte_names(statement)
     if _NONCE_SENTINEL in statement.lower() or any(t.startswith(_NONCE_SENTINEL) for t in tokens):
         raise ReadRefusalError(
             "cruxible.sql.disallowed",
@@ -839,10 +942,12 @@ def execute_bounded_sql(
             conn._dirty_temp = True  # noqa: SLF001
 
         # Snapshot every existing table/view across main and temp plus registered
-        # virtual-table modules (e.g. json_each, dbstat) so unqualified
-        # ``SQLITE_READ(name, "", None, None)`` probes for MATERIALIZED/recursive CTEs
-        # can NEVER resolve to any real database object or eponymous virtual table.
-        db_object_names: set[str] = {
+        # virtual-table modules (e.g. json_each, dbstat) AND a static blocklist of
+        # known SQLite virtual tables (for builds without SQLITE_INTROSPECTION_PRAGMAS)
+        # so unqualified ``SQLITE_READ(name, "", None, None)`` probes for
+        # MATERIALIZED/recursive CTEs can NEVER resolve to any real database object
+        # or eponymous virtual table.
+        db_object_names: set[str] = set(_KNOWN_SQLITE_VIRTUAL_TABLES) | {
             str(row[0]).lower()
             for row in raw_conn.execute(
                 "SELECT name FROM sqlite_master UNION ALL SELECT name FROM sqlite_temp_master"
@@ -897,7 +1002,8 @@ def execute_bounded_sql(
                 #    that cannot resolve to any unexposed object, module, or system table.
                 if dbname is None and c == "":
                     if t in allowed_public_cols or (
-                        t not in all_db_objects
+                        t in declared_cte_names
+                        and t not in all_db_objects
                         and not t.startswith(("sqlite_", "pragma_", _NONCE_SENTINEL))
                     ):
                         return sqlite3.SQLITE_OK

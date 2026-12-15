@@ -781,3 +781,38 @@ def test_sql_response_budget_streams_clamps_values_and_accounts_for_full_envelop
     )
     assert ok_res.row_count == 1
     assert len(ok_res.model_dump_json().encode("utf-8")) <= SQL_MAX_RESPONSE_BYTES
+
+
+def test_sql_blocks_virtual_tables_without_pragma_module_list() -> None:
+    """Eponymous virtual tables stay refused even when PRAGMA module_list is unavailable."""
+
+    class _NoModuleListConn(sqlite3.Connection):
+        def execute(self, sql: str, *args: object) -> sqlite3.Cursor:
+            if sql.strip().upper() == "PRAGMA MODULE_LIST":
+                raise sqlite3.OperationalError("PRAGMA module_list unavailable")
+            return super().execute(sql, *args)
+
+    conn = sqlite3.connect(":memory:", factory=_NoModuleListConn, check_same_thread=False)
+    try:
+        for forbidden in (
+            "SELECT COUNT(*) FROM json_each('[1,2]')",
+            "SELECT COUNT(*) FROM json_tree('[1,2]')",
+            "SELECT COUNT(*) FROM dbstat",
+            "WITH json_each AS MATERIALIZED (SELECT 1) SELECT COUNT(*) FROM json_each",
+        ):
+            with pytest.raises(ReadRefusalError) as exc_info:
+                execute_bounded_sql(conn, sql=forbidden)
+            assert exc_info.value.error_code == "cruxible.sql.disallowed", forbidden
+
+        # Legitimate materialized, chained, and recursive CTEs still work cleanly.
+        _cols, rows, _trunc = execute_bounded_sql(
+            conn,
+            sql=(
+                "WITH a AS MATERIALIZED (SELECT 1 AS x), "
+                "b(y) AS (SELECT x + 1 FROM a) "
+                "SELECT COUNT(*) AS n FROM b"
+            ),
+        )
+        assert rows == ({"n": 1},)
+    finally:
+        conn.close()

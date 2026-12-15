@@ -10,12 +10,22 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
+import types
 from collections.abc import Mapping
 from copy import deepcopy
 from datetime import date, datetime
 from decimal import Decimal
 from fractions import Fraction
-from typing import Any
+from typing import (
+    Annotated,
+    Any,
+    Union,
+    get_args,
+    get_origin,
+    get_type_hints,
+    is_typeddict,
+)
 
 from pydantic import TypeAdapter
 
@@ -162,13 +172,96 @@ def _canonicalize_compiled_schema(node: Any) -> Any:
     return out
 
 
+def _normalize_typeddicts_for_pydantic(
+    tp: Any,
+    *,
+    _memo: dict[type[Any], type[Any]] | None = None,
+) -> Any:
+    """Convert stdlib ``typing.TypedDict`` annotations to ``typing_extensions.TypedDict``.
+
+    On Python < 3.12, Pydantic's ``TypeAdapter`` rejects stdlib ``typing.TypedDict``
+    classes. Normalizing them recursively lets callers use standard ``from typing import
+    TypedDict`` uniformly across Python 3.11, 3.12, and 3.13.
+    """
+    if sys.version_info >= (3, 12):
+        return tp
+
+    from typing_extensions import (
+        NotRequired as _ExtNotRequired,
+    )
+    from typing_extensions import (
+        Required as _ExtRequired,
+    )
+    from typing_extensions import (
+        TypedDict as _ExtTypedDict,
+    )
+
+    _req_origins: set[Any] = {_ExtRequired, _ExtNotRequired}
+    for _mod in (sys.modules.get("typing"),):
+        if _mod is not None:
+            for _attr in ("Required", "NotRequired"):
+                _val = getattr(_mod, _attr, None)
+                if _val is not None:
+                    _req_origins.add(_val)
+
+    memo = _memo if _memo is not None else {}
+    if isinstance(tp, type) and is_typeddict(tp):
+        cached = memo.get(tp)
+        if cached is not None:
+            return cached
+        if type(tp).__module__ != "typing":
+            return tp
+        total = bool(getattr(tp, "__total__", True))
+        req_keys: frozenset[str] = frozenset(getattr(tp, "__required_keys__", ()))
+        opt_keys: frozenset[str] = frozenset(getattr(tp, "__optional_keys__", ()))
+        hints = get_type_hints(tp, include_extras=True)
+        converted_fields: dict[str, Any] = {}
+        for field_name, field_ann in hints.items():
+            inner_ann = field_ann
+            if get_origin(inner_ann) in _req_origins:
+                inner_args = get_args(inner_ann)
+                if inner_args:
+                    inner_ann = inner_args[0]
+            norm_ann = _normalize_typeddicts_for_pydantic(inner_ann, _memo=memo)
+            if total and field_name in opt_keys:
+                norm_ann = _ExtNotRequired[norm_ann]  # type: ignore[valid-type]
+            elif not total and field_name in req_keys:
+                norm_ann = _ExtRequired[norm_ann]  # type: ignore[valid-type]
+            converted_fields[field_name] = norm_ann
+        rebuilt: type[Any] = _ExtTypedDict(tp.__name__, converted_fields, total=total)  # type: ignore[misc]
+        memo[tp] = rebuilt
+        return rebuilt
+
+    origin = get_origin(tp)
+    if origin is None:
+        return tp
+    args = get_args(tp)
+    if not args:
+        return tp
+    if origin is Annotated:
+        new_base = _normalize_typeddicts_for_pydantic(args[0], _memo=memo)
+        if new_base is args[0]:
+            return tp
+        return Annotated[(new_base, *args[1:])]
+    new_args = tuple(_normalize_typeddicts_for_pydantic(a, _memo=memo) for a in args)
+    if all(new is old for new, old in zip(new_args, args, strict=True)):
+        return tp
+    if origin is types.UnionType or origin is Union:
+        return Union[new_args]
+    try:
+        return origin[new_args[0] if len(new_args) == 1 else new_args]
+    except TypeError:
+        return tp
+
+
 def compile_file_input_model_schema(model: Any, *, label: str = "file_input") -> dict[str, Any]:
     """Compile a Pydantic model, TypedDict, dataclass, type hint, or JSON schema dict."""
     if isinstance(model, Mapping):
         raw_schema: dict[str, Any] = dict(model)
     else:
         try:
-            adapter: TypeAdapter[Any] = TypeAdapter(model)
+            normalized = _normalize_typeddicts_for_pydantic(model)
+            adapter: TypeAdapter[Any] = TypeAdapter(normalized)
             raw_schema = adapter.json_schema()
         except Exception as exc:
             raise ValueError(
