@@ -4879,3 +4879,250 @@ def test_bug_s5_01_single_vs_batched_claim_and_get_batch_restricted_parity(
 
             # Phase 2: Evicted direct-ledger
             _run_phase("evicted", http)
+
+
+def test_s4_u1_direct_ledger_listed_kind_exhaustiveness_and_evicted_mandate_query(
+    tmp_path: Path,
+) -> None:
+    """S4-U1 (dev.law/bounded-historical-projection-builds): direct-ledger query scopes
+    derive listed kinds exhaustively from ``listed_kinds.LISTED_KINDS`` and return exact
+    parity for evicted ``query(kind="ProcedureMandate")`` across default,
+    ``prefer_direct_ledger=True``, and tight-budget automatic fallback modes.
+    """
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from cruxible_client.contracts.compact_query import QueryRequest
+    from cruxible_core.runtime.direct_ledger import (
+        _ALL_SEMANTIC_PREFIXES,
+        listed_kind_tree_prefixes,
+        needs_historical_rebuild,
+        scope_for_query,
+    )
+    from cruxible_core.service.discovery.compact_query import service_playbill_query
+    from cruxible_core.service.discovery.listed_kinds import LISTED_KINDS
+    from tests.core_support._write_support import _shell, render_subject, subject_path
+    from tests.test_proposals.test_delegated_settlement import _world as settle_world
+
+    # 1. Structural exhaustiveness check: every listed kind maps to its canonical ledger folder.
+    folder_map = listed_kind_tree_prefixes()
+    assert set(folder_map) == set(LISTED_KINDS)
+    for listed_kind, folder in folder_map.items():
+        scope = scope_for_query(QueryRequest(kind=listed_kind))
+        assert folder in scope.tree_prefixes, (listed_kind, folder, scope.tree_prefixes)
+        assert folder in _ALL_SEMANTIC_PREFIXES, (listed_kind, folder)
+
+    # 2. Live evicted parity for query(kind="ProcedureMandate") across all 3 budget modes.
+    d = tmp_path / "s4_u1"
+    d.mkdir(parents=True, exist_ok=True)
+    inst, *_ = settle_world(d)
+    inst.retention = RetentionSettings(generations=2)
+    target_coord = inst.accepted_coordinate()
+    when = datetime(2026, 6, 1, tzinfo=UTC)
+
+    ret_pm = service_playbill_query(
+        inst,
+        request=QueryRequest.model_validate(
+            {"kind": "ProcedureMandate", "at": target_coord.git_oid, "evaluation_time": when}
+        ),
+    )
+    assert [r.get("name") for r in ret_pm.rows] == ["triage"]
+
+    for i in range(4):
+        sid = f"evict-s4-u1-{i}"
+        accept_tree(
+            inst,
+            {subject_path(KIND, sid): render_subject(_shell(sid))},
+            name=f"evict-s4-u1-{i}",
+        )
+    inst.evict_projection_pieces()
+    assert needs_historical_rebuild(inst, target_coord)
+
+    orig_budget = inst.historical_projections._budget
+    for label, budget in (
+        ("default", orig_budget),
+        ("prefer_direct_ledger", replace(orig_budget, prefer_direct_ledger=True)),
+        ("tight_temp_fallback", replace(orig_budget, max_temp_bytes=1)),
+    ):
+        inst.historical_projections._budget = budget
+        inst.historical_projections.clear()
+        st0 = inst.historical_projections.stats()
+        q = service_playbill_query(
+            inst,
+            request=QueryRequest.model_validate(
+                {"kind": "ProcedureMandate", "at": target_coord.git_oid, "evaluation_time": when}
+            ),
+        )
+        st1 = inst.historical_projections.stats()
+        assert [r.get("name") for r in q.rows] == ["triage"], (label, q.rows)
+        assert q.rows == ret_pm.rows, label
+        if label == "prefer_direct_ledger":
+            assert st1.builds_started - st0.builds_started == 0
+        elif label == "tight_temp_fallback":
+            assert q.notes, "Expected direct-ledger fallback notice under tight temp budget"
+    inst.historical_projections._budget = orig_budget
+
+
+def test_s4_u2_evicted_subject_field_why_cross_subject_retired_citation_neighbors(
+    tmp_path: Path,
+) -> None:
+    """S4-U2 (dev.law/bounded-historical-projection-builds): evicted
+    ``get("kind/id#field", detail="why")`` and ``get("kind/id", detail="why")`` discover
+    cross-Subject retired citation neighbors under default exact direct-ledger routing
+    (zero projection builds), matching retained MVCC identically.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from cruxible_client.contracts.policies import (
+        ClaimEvidenceAdmissionPolicy,
+        ClaimEvidenceAdmissionRule,
+    )
+    from cruxible_client.contracts.write import CaptureEvidence
+    from cruxible_core.runtime.direct_ledger import needs_historical_rebuild
+    from cruxible_core.service.discovery.get import service_playbill_get_with_path
+    from tests.core_support._write_support import _claim_type as write_claim_type
+
+    inst, _owner = seed_write_surface(tmp_path)
+    inst.retention = RetentionSettings(generations=2)
+    access = BodyAccessContext(principal_id="owner", can_read_body=True, can_read_restricted=True)
+
+    open_cc = foreign_source_capture_contract(SOURCE).model_copy(update={"body_access": "open"})
+    shared_ct = write_claim_type("s4_u2_shared", value_type={"type": "string"}).model_copy(
+        update={
+            "evidence_requirement": "captured",
+            "evidence_admission_policy": ClaimEvidenceAdmissionPolicy(
+                rules=(
+                    ClaimEvidenceAdmissionRule(
+                        rule_id="s4-u2-shared",
+                        claim_roles=("observation",),
+                        capture_contracts=(open_cc.identity.name,),
+                        admission="direct",
+                        subject_binding="exact_claim_subject",
+                    ),
+                )
+            ),
+        }
+    )
+    accept_tree(
+        inst,
+        {
+            claim_type_path(f"{KIND}.s4_u2_shared"): render_claim_type(shared_ct),
+            capture_contract_path(open_cc.identity.name): render_capture_contract(open_cc),
+        },
+        name="s4-u2-cc",
+    )
+
+    doc = b"# S4U2Shared\nShared capture body for cross-Subject citation neighbor.\n"
+    w_wi2 = service_playbill_write(
+        inst,
+        request=WriteRequest(
+            because="Write WI2#status creating the shared Capture.",
+            changes=(
+                SetChange(
+                    subject=WI2,
+                    field="status",
+                    value="ready",
+                    evidence=SectionEvidence(
+                        file=SOURCE,
+                        section=("S4U2Shared",),
+                        observation=observed(doc, ("S4U2Shared",)),
+                    ),
+                ),
+            ),
+            full_ids=True,
+        ),
+        caller=caller(),
+    )
+    assert w_wi2.status == "accepted", w_wi2.model_dump(mode="json")
+    wi2_claim_id = w_wi2.changes[0].claim
+    assert wi2_claim_id is not None
+    with inst.bind_accepted_projection(inst.accepted_coordinate()) as proj:
+        c2_art = proj.typed.source(f"Claim:{wi2_claim_id}")
+    shared_cap_digest = c2_art.backing.capture_digests[0]
+
+    w_wi1 = service_playbill_write(
+        inst,
+        request=WriteRequest(
+            because="Write WI1#s4_u2_shared citing the exact same Capture.",
+            changes=(
+                SetChange(
+                    subject=WI1,
+                    field="s4_u2_shared",
+                    value="wi1-shared",
+                    evidence=CaptureEvidence(capture=shared_cap_digest),
+                ),
+            ),
+            full_ids=True,
+        ),
+        caller=caller(),
+    )
+    assert w_wi1.status == "accepted", w_wi1.model_dump(mode="json")
+    wi1_claim_id = w_wi1.changes[0].claim
+    assert wi1_claim_id is not None
+
+    # Retire the cross-Subject neighbor Claim on WI2 so WI1#s4_u2_shared has a
+    # cross-Subject retired neighbor.
+    w_ret = service_playbill_write(
+        inst,
+        request=WriteRequest(
+            because="Retire cross-subject WI2 citation neighbor.",
+            changes=(RetireChange(target=wi2_claim_id, reason="was-wrong"),),
+            full_ids=True,
+        ),
+        caller=caller(),
+    )
+    assert w_ret.status == "accepted", w_ret.model_dump(mode="json")
+    target_coord = inst.accepted_coordinate()
+    eval_iso = (datetime.now(UTC) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _read_why(ref: str) -> tuple[dict[str, Any], int]:
+        _clear_all_cold_caches(inst)
+        st0 = inst.historical_projections.stats()
+        res, _ = service_playbill_get_with_path(
+            inst,
+            request=GetRequest(
+                ref=ref,
+                detail="why",
+                at=target_coord.git_oid,
+                evaluation_time=eval_iso,
+                full_coordinate=True,
+                full_ids=True,
+            ),
+            access=access,
+        )
+        st1 = inst.historical_projections.stats()
+        return res.model_dump(mode="json"), st1.builds_started - st0.builds_started
+
+    ret_slot, _ = _read_why(f"{WI1}#s4_u2_shared")
+    ret_subject, _ = _read_why(WI1)
+    ret_claim, _ = _read_why(wi1_claim_id)
+    assert ret_slot.get("why") is not None
+    assert ret_subject.get("why") is not None
+    # Confirm retained baseline actually carries the cross-Subject retired witness!
+    assert wi2_claim_id in str(ret_slot["why"]), ret_slot["why"]
+    assert wi2_claim_id in str(ret_claim["why"]), ret_claim["why"]
+
+    # Evict target_coord out of retention (retention=2 -> 4 writes on WI3)
+    for i in range(4):
+        w_ev = service_playbill_write(
+            inst,
+            request=WriteRequest(
+                because=f"Evict S4-U2 coordinate ({i})",
+                changes=(SetChange(subject=WI3, field="title", value=f"ev-u2-{i}"),),
+            ),
+            caller=caller(),
+        )
+        assert w_ev.status == "accepted", w_ev.model_dump(mode="json")
+    inst.evict_projection_pieces()
+    assert needs_historical_rebuild(inst, target_coord)
+
+    # Production default direct-ledger exact lookup: zero builds + exact MVCC parity!
+    ev_slot, builds_slot = _read_why(f"{WI1}#s4_u2_shared")
+    ev_subject, builds_subject = _read_why(WI1)
+    ev_claim, builds_claim = _read_why(wi1_claim_id)
+    assert builds_slot == 0
+    assert builds_subject == 0
+    assert builds_claim == 0
+    assert ev_slot == ret_slot
+    assert ev_subject == ret_subject
+    assert ev_claim == ret_claim

@@ -964,6 +964,40 @@ def scope_for_sql() -> DirectLedgerReadScope:
     )
 
 
+_LISTED_KIND_ARTIFACT_KEYS: dict[str, str] = {
+    "Trigger": "trigger",
+    "Line": "line",
+    "SubjectKind": "subject-kind",
+    "CaptureContract": "capture-contract",
+    "ProcedureMandate": "procedure-mandate",
+    "QueryDefinition": "query-definition",
+}
+
+
+def listed_kind_tree_prefixes() -> dict[str, str]:
+    """Return the canonical ledger tree folder for every compact-query ``LISTED_KINDS`` entry.
+
+    Enforces structural exhaustiveness against ``listed_kinds.LISTED_KINDS`` and
+    ``_ARTIFACT_KIND_PREFIXES`` so adding a new listed kind can never silently omit its
+    ledger folder from direct-ledger query scopes.
+    """
+    from cruxible_core.service.discovery.listed_kinds import LISTED_KINDS
+
+    listed_set: set[str] = set(LISTED_KINDS)
+    mapped_set: set[str] = set(_LISTED_KIND_ARTIFACT_KEYS)
+    if listed_set != mapped_set:
+        missing = sorted(listed_set - mapped_set)
+        extra = sorted(mapped_set - listed_set)
+        raise AssertionError(
+            "Direct-ledger listed-kind table drifted from LISTED_KINDS "
+            f"(missing={missing}, extra={extra})"
+        )
+    return {
+        kind: _ARTIFACT_KIND_PREFIXES[art_key]
+        for kind, art_key in _LISTED_KIND_ARTIFACT_KEYS.items()
+    }
+
+
 def scope_for_query(request: Any) -> DirectLedgerReadScope:
     """Compute the minimal semantic tree scope for one ``QueryRequest``."""
 
@@ -983,21 +1017,7 @@ def scope_for_query(request: Any) -> DirectLedgerReadScope:
             _ARTIFACT_KIND_PREFIXES["exhaust-promotion"],
         )
         return DirectLedgerReadScope(tree_prefixes=prefixes, label=f"query_artifact_{kind}")
-    if kind in {
-        "Trigger",
-        "Line",
-        "Source",
-        "Document",
-        "Runbook",
-        "QueryDefinition",
-        "CaptureContract",
-        "SubjectKind",
-        "Contract",
-        "Capability",
-        "ResolutionContract",
-        "Mandate",
-        "Provider",
-    }:
+    if kind in listed_kind_tree_prefixes():
         return DirectLedgerReadScope(
             tree_prefixes=_ALL_SEMANTIC_PREFIXES,
             label=f"query_listed_{kind}",
@@ -1161,8 +1181,9 @@ def scope_for_get(request: Any) -> DirectLedgerReadScope:
             allow_alias_fallback=allow_alias and not full_claim_graph,
             raw_artifact_path_candidate=raw_candidate if not full_claim_graph else None,
             include_backlinks=detail in {"summary", "backlinks", "notes"},
+            include_citation_neighbors=detail == "why" and bool(slot_field_hint),
             lazy_vocabulary=lazy_subject_vocab,
-            slot_field_hint=slot_field_hint if lazy_subject_vocab else None,
+            slot_field_hint=slot_field_hint if (lazy_subject_vocab or detail == "why") else None,
             exact_lookup=is_exact_subject,
             label=f"get_subject_{detail}",
         )
@@ -2452,7 +2473,12 @@ def _build_scoped_in_memory_handle(
             # strictly at `verified`. If any bound truncates or completeness cannot
             # be proven, fall back to a bounded ephemeral build under
             # `direct_ledger_exact` or refuse explicitly with 503.
-            if target_claim_entries and scope.include_citation_neighbors:
+            seed_claim_paths: tuple[str, ...] = (
+                tuple(entry.path for entry in target_claim_entries)
+                if target_claim_entries
+                else tuple(sorted(path for path in sources if path.startswith("claims/")))
+            )
+            if seed_claim_paths and scope.include_citation_neighbors:
                 from cruxible_client.contracts.claim_evidence_attachments import (
                     parse_claim_evidence as _parse_ce_neighbor,
                 )
@@ -2475,15 +2501,27 @@ def _build_scoped_in_memory_handle(
                         raise _NeedsCompleteCitationNeighborsError(reason)
                     guard.refuse_incomplete_citation_neighbors(reason=reason)
 
-                live_target_identities: set[str] = set()
-                target_capture_digests: set[str] = set()
-                for entry in target_claim_entries:
-                    raw = sources.get(entry.path)
+                live_seed_claims: list[Any] = []
+                for path in seed_claim_paths:
+                    raw = sources.get(path)
                     if raw is None:
                         continue
-                    parsed_c = parse_claim(raw, path=entry.path)
-                    if parsed_c.lifecycle.state != "live":
-                        continue
+                    parsed_c = parse_claim(raw, path=path)
+                    if parsed_c.lifecycle.state == "live":
+                        live_seed_claims.append(parsed_c)
+                if not target_claim_entries and scope.slot_field_hint and live_seed_claims:
+                    base_hint = scope.slot_field_hint.split("[", 1)[0].strip()
+                    narrowed = [
+                        c
+                        for c in live_seed_claims
+                        if c.statement.predicate == base_hint
+                        or c.statement.predicate.endswith(f".{base_hint}")
+                    ]
+                    if narrowed:
+                        live_seed_claims = narrowed
+                live_target_identities: set[str] = set()
+                target_capture_digests: set[str] = set()
+                for parsed_c in live_seed_claims:
                     live_target_identities.add(parsed_c.identity.qualified)
                     for ref in claim_citation_references(parsed_c):
                         target_capture_digests.add(ref.capture_digest)
@@ -3493,6 +3531,7 @@ __all__ = [
     "estimate_direct_ledger_memory_bytes",
     "format_direct_ledger_fallback_notice",
     "guard_direct_ledger_citation_envelope",
+    "listed_kind_tree_prefixes",
     "needs_historical_rebuild",
     "record_direct_ledger_citation_envelope",
     "record_direct_ledger_notice",
