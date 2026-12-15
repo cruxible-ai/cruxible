@@ -160,25 +160,31 @@ _PROOF_ENCODINGS: ValueMemo[bytes] = ValueMemo(capacity=4096)
 _PROOF_FIELDS = tuple(DependencyProofReference.model_fields)
 
 
-def _proof_wire_payload(reference: DependencyProofReference) -> dict[str, object]:
-    # Candidate/evidence models serialize nested ``DependencyProofReference``
-    # fields under the declared base schema (the six wire fields), dropping
-    # extra fields declared on Python subclasses. Ordering and deduplication
-    # must encode those exact wire fields so in-memory checks agree with the
-    # serialized record on round-trip.
-    return {field: getattr(reference, field) for field in _PROOF_FIELDS}
-
-
 def _proof_canonical_bytes(model: BaseModel) -> bytes:
     reference = cast(DependencyProofReference, model)
     if type(reference) is not DependencyProofReference:
-        return canonical_bytes(_proof_wire_payload(reference))
+        return canonical_bytes(reference.model_dump(mode="json"))
     key = tuple(getattr(reference, field) for field in _PROOF_FIELDS)
     # model_copy can bypass validation. Retain only exact strings; unusual
     # copied values still take the ordinary encoder and all its refusals.
     if not all(type(value) is str for value in key) or sum(map(len, key)) > 8192:
         return canonical_bytes(reference.model_dump(mode="json"))
     return _PROOF_ENCODINGS.derive(key, lambda: canonical_bytes(reference.model_dump(mode="json")))
+
+
+def _proof_wire_order(reference: DependencyProofReference) -> bytes:
+    """Canonical wire bytes of ``reference`` as serialized inside candidate records.
+
+    ``CandidateMemberLawEvidence`` and ``MemberLawEvaluation`` serialize nested
+    ``DependencyProofReference`` values under the declared six-field base schema,
+    dropping extra fields declared on Python subclasses. Proof-set sorting and
+    cross-member deduplication use these exact wire bytes so in-memory validation
+    agrees with JSON round-tripping while ``dependency_proof_order`` preserves full
+    subclass dumps.
+    """
+    if type(reference) is DependencyProofReference:
+        return dependency_proof_order(reference)
+    return canonical_bytes({field: getattr(reference, field) for field in _PROOF_FIELDS})
 
 
 _register_value_encoder(DependencyProofReference, _proof_canonical_bytes)
@@ -240,7 +246,7 @@ def _sorted_unique_proofs(
     )
 
     def validate() -> bool:
-        encoded = tuple(dependency_proof_order(item) for item in value)
+        encoded = tuple(_proof_wire_order(item) for item in value)
         if encoded != tuple(sorted(set(encoded))):
             raise ValueError(message)
         return True
@@ -689,7 +695,7 @@ def _verify_multi_member_binding(
         if needs_canonical_fallback:
             seen_bytes: set[bytes] = set()
             for ref in all_proofs:
-                raw_key = dependency_proof_order(ref)
+                raw_key = _proof_wire_order(ref)
                 if raw_key in seen_bytes:
                     raise ValueError(f"{label} duplicate dependency proof reference across members")
                 seen_bytes.add(raw_key)
