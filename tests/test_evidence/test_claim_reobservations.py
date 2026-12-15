@@ -605,7 +605,11 @@ def test_an_acceptance_cannot_land_between_admission_and_append(
     from tests.core_support._published_world import retire_claim
     from tests.test_integration.test_next_closed_loop import _revise_claim
 
-    instance, owner = _freshness_world(tmp_path, stale_after=_HOUR)
+    instance, owner = _freshness_world(
+        tmp_path,
+        stale_after=_HOUR,
+        revision_evidence="replace" if change == "citation_replacement" else None,
+    )
     claim = _current_claim(instance)
     digest = _pending_same_content(instance, _START + timedelta(minutes=50))
     head_before = instance.accepted_coordinate().git_oid
@@ -616,7 +620,7 @@ def test_an_acceptance_cannot_land_between_admission_and_append(
         if change == "retirement":
             retire_claim(instance, owner, claim.identity.name)
         else:
-            _revise_claim(instance, owner, timestamp="2026-08-16T20:55:00.000000Z")
+            _revise_claim(instance, owner, timestamp="2026-08-16T20:55:00.000000Z", value="done")
 
     with ThreadPoolExecutor(max_workers=1) as pool:
 

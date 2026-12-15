@@ -547,7 +547,9 @@ def _claim_uncovered(root: Path, _monkeypatch: pytest.MonkeyPatch) -> None:
     _assert_gone(instance, "claim_uncovered", _request(instance))
 
 
-def _freshness_world(root: Path, *, stale_after: int = 10_000_000):  # type: ignore[no-untyped-def]
+def _freshness_world(
+    root: Path, *, stale_after: int = 10_000_000, revision_evidence: str | None = None
+):  # type: ignore[no-untyped-def]
     instance, owner = initialize_local(root)
     source_id = "fixture.freshness"
     _seed_claim_surface(
@@ -583,6 +585,7 @@ def _freshness_world(root: Path, *, stale_after: int = 10_000_000):  # type: ign
     successor = ClaimType.model_validate(
         {
             **predecessor.model_dump(mode="json"),
+            **({"revision_evidence": revision_evidence} if revision_evidence is not None else {}),
             "evidence_freshness": ClaimEvidenceFreshness(
                 stale_after=ClaimFreshnessDuration(microseconds=stale_after)
             ).model_dump(mode="json"),
@@ -651,21 +654,36 @@ def _refresh_claim(instance, owner, *, timestamp: str) -> None:  # type: ignore[
     assert submitted.status.state == "accepted"
 
 
-def _revise_claim(instance, owner, *, timestamp: str) -> None:  # type: ignore[no-untyped-def]
-    """Restate the statement on newly observed bytes: a revision that moves accepted state."""
+def _revise_claim(instance, owner, *, timestamp: str, value: str | None = None) -> None:  # type: ignore[no-untyped-def]
+    """Restate or revise on newly observed bytes: a revision that moves accepted state."""
 
     current = _current_claim(instance)
-    body = instance.body_store().store(b"status: ready\n")
+    if value is None:
+        statement = current.statement
+        raw = b"status: ready\n"
+        span = ContentSpan(
+            content_digest=instance.body_store().store(raw).digest, start_byte=8, end_byte=14
+        )
+    else:
+        from cruxible_client.contracts.claims import LiteralClaimObject
+
+        statement = current.statement.model_copy(update={"object": LiteralClaimObject(value=value)})
+        raw = f"status: {value}\n".encode()
+        span = ContentSpan(
+            content_digest=instance.body_store().store(raw).digest,
+            start_byte=8,
+            end_byte=8 + len(value),
+        )
     proposed = service_propose_playbill_claim(
         instance,
         authoring=DirectClaimAuthoringV1(
-            statement=current.statement,
+            statement=statement,
             rationale="Recapture the still-standing statement from new bytes.",
             claim_id=current.identity.name,
             predecessor_artifact_digest=claim_artifact_digest(current).tagged,
             source_selection=DirectForeignSourceSelection(
                 logical_source_identity="fixture.freshness",
-                span=ContentSpan(content_digest=body.digest, start_byte=8, end_byte=14),
+                span=span,
             ),
         ),
         actor_id="owner",

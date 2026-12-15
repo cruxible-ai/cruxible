@@ -21,7 +21,7 @@ from cruxible_client.contracts.authoring.models import (
     WorkingSelectionObservation,
 )
 from cruxible_client.contracts.captures import render_capture_contract
-from cruxible_client.contracts.claims import parse_claim
+from cruxible_client.contracts.claims import claim_path, parse_claim
 from cruxible_core.authoring.lowering import lower_authoring
 from cruxible_core.proposals.proposals import AuthenticatedActor
 from cruxible_core.service.claims.claims import (
@@ -41,12 +41,19 @@ from tests.test_claims.test_identity_evidence_rules import (
 )
 
 
-def _observe(world: Any, text: bytes, *, revises: str | None = None) -> str:
+def _observe(
+    world: Any, text: bytes, *, revises: str | None = None, value: str | None = None
+) -> str:
     """The identity-rule world's observation, spelled with today's ``revises`` field."""
 
     digest = "sha256:" + hashlib.sha256(text).hexdigest()
+    statement = _self_source_payload().statement
+    if value is not None:
+        from cruxible_client.contracts.claims import LiteralClaimObject
+
+        statement = statement.model_copy(update={"object": LiteralClaimObject(value=value)})
     payload = ClaimAuthoringPayload(
-        statement=_self_source_payload().statement,
+        statement=statement,
         rationale="The repository snapshot says the work is ready.",
         source=WorkingSelectionObservation(
             source_id=SOURCE,
@@ -71,7 +78,15 @@ def _observe(world: Any, text: bytes, *, revises: str | None = None) -> str:
         canonical_timestamp=world.timestamp(),
     ).intent
     lowered = lower_authoring(world.instance, intent=intent, actor_id="owner")
-    path = next(p for p, _content in lowered.changed_members if p.startswith("claims/"))
+    claim_members = [p for p, _content in lowered.changed_members if p.startswith("claims/")]
+    if claim_members:
+        path = claim_members[0]
+    else:
+        assert revises is not None
+        assert any(p.startswith("claim-evidence/") for p, _content in lowered.changed_members), (
+            lowered.changed_members
+        )
+        path = claim_path(revises)
     world.accept(
         dict(lowered.proposed_tree), name=f"get-observe-{len(text)}-{0 if revises is None else 1}"
     )

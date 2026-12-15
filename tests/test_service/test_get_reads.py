@@ -1101,7 +1101,7 @@ def test_history_evidence_suggestions_read_the_cut_revision_not_the_latest(
     world = _World(tmp_path)
     world.seed(_v6_type())
     claim = _observe(world, b"status: ready")
-    _observe(world, b"status: done", revises=claim)
+    _observe(world, b"status: done", revises=claim, value="done")
     monkeypatch.setattr(
         get_module,
         "_artifact_value",

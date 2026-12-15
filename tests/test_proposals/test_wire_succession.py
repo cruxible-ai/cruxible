@@ -447,10 +447,15 @@ def test_the_manifest_root_a_new_candidate_signs_is_the_trie_over_its_own_member
         rebased=False,
         actor_id="owner",
     )
+    from cruxible_core.compiler.compiler import CURRENT_COMPILER, merkle_domains_for_compiler
+
     candidate = evaluation.candidate
     assert isinstance(candidate, CandidateRecord)
     assert candidate.candidate.candidate_manifest_root == (
-        merkle_manifest_root(semantic_projection(proposed)).tagged
+        merkle_manifest_root(
+            semantic_projection(proposed),
+            domains=merkle_domains_for_compiler(CURRENT_COMPILER),
+        ).tagged
     )
     # A `sha256:` spelling of the same 32 bytes never parses in that field.
     merkle = SemanticMerkleRoot.from_tagged(candidate.candidate.candidate_manifest_root)

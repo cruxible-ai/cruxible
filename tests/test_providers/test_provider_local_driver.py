@@ -25,7 +25,10 @@ import pytest
 
 import cruxible_core.providers.provider_local_runtime as local_runtime_module
 import cruxible_core.providers.provider_process_leases as process_lease_module
-from cruxible_client.contracts._legacy.providers import ProviderV2
+from cruxible_client.contracts._legacy.providers import (
+    ProviderRuntimeArtifactPayloadV1,
+    ProviderV2,
+)
 from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.captures import CanonicalDuration
 from cruxible_client.contracts.procedure_runtime_policy import ProcedureRuntimePolicy
@@ -251,20 +254,33 @@ def test_local_bind_reproduces_distribution_lock_materialization_and_runtime_mem
         lock_digest=_sha256_file(lock),
         materialization_digest=materialization_digest,
     )
+    from cruxible_client.contracts.providers import provider_manifest_digest
+
     base = provider_v2()
     assert base.runtime_artifact.local_env is not None
-    payload = base.runtime_artifact.model_copy(
+    manifest = base.runtime_artifact.manifest.model_copy(
         update={
-            "distribution": base.runtime_artifact.distribution.model_copy(
-                update={"sha256": _sha256_file(distribution)}
-            ),
-            "local_env": base.runtime_artifact.local_env.model_copy(
-                update={
-                    "lock_sha256": _sha256_file(lock),
-                    "materialization_digests": {"linux-cp311+engine": materialization_digest},
-                }
-            ),
+            "implementations": tuple(
+                impl.model_copy(update={"requires_extras": ("engine",)})
+                for impl in base.runtime_artifact.manifest.implementations
+            )
         }
+    )
+    payload = ProviderRuntimeArtifactPayloadV1(
+        provider_id=base.runtime_artifact.provider_id,
+        status=base.runtime_artifact.status,
+        manifest=manifest,
+        manifest_digest=provider_manifest_digest(manifest),
+        distribution=base.runtime_artifact.distribution.model_copy(
+            update={"sha256": _sha256_file(distribution)}
+        ),
+        local_env=base.runtime_artifact.local_env.model_copy(
+            update={
+                "lock_sha256": _sha256_file(lock),
+                "materialization_digests": {"linux-cp311+engine": materialization_digest},
+            }
+        ),
+        container=base.runtime_artifact.container,
     )
     from cruxible_client.contracts.artifacts import ArtifactIdentity
 

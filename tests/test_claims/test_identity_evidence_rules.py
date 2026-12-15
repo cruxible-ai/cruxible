@@ -362,13 +362,25 @@ class _World:
             actor=actor, payload=payload, canonical_timestamp=self.timestamp()
         ).intent
         lowered = lower_authoring(self.instance, intent=intent, actor_id="owner")
-        path = next(p for p, _content in lowered.changed_members if p.startswith("claims/"))
+        claim_members = [p for p, _content in lowered.changed_members if p.startswith("claims/")]
+        if claim_members:
+            path = claim_members[0]
+        else:
+            assert claim_ref is not None
+            assert any(
+                p.startswith("claim-evidence/") for p, _content in lowered.changed_members
+            ), lowered.changed_members
+            path = claim_path(claim_ref)
         self.accept(dict(lowered.proposed_tree), name=f"observe-{next(self._clock)}")
         return parse_claim(lowered.proposed_tree[path], path=path).identity.name
 
     def contract_pins(self, claim_id: str) -> list[str]:
+        from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
+        head = self.instance.accepted_coordinate()
         claim = parse_claim(self.tree()[claim_path(claim_id)], path=claim_path(claim_id))
-        return [pin.artifact_digest for pin in claim.pins if pin.role == "capture-contract"]
+        effective = claim_with_active_attachments(self.instance, head, claim)
+        return [pin.artifact_digest for pin in effective.pins if pin.role == "capture-contract"]
 
 
 @pytest.fixture
