@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 import pytest
 from click.testing import CliRunner
@@ -1122,3 +1122,158 @@ def test_migrate_and_retire_list_valued_claim_type_with_unhashable_values(
         )
     finally:
         _close_world(gen)
+
+
+def test_bug_s1_02_structural_narrowing_canonical_form_and_partial_set_replacements(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BUG-S1-02: structural_narrowing catches canonical_form additions and partial
+    set replacements on allowed_subject_kinds and permitted_roles (where successor is
+    not a strict subset of current, so `<` falsely missed stranded live Claims).
+    """
+
+    class AltItem(Subject):
+        kind: ClassVar[str] = "alt_item"
+
+    gen, _tc, cx, _http_client, _instance_id, _ws, _key = _make_world(
+        tmp_path, monkeypatch, require_independent_approval=False
+    )
+    try:
+        _seed_waivers(cx)
+        # Seed a second SubjectKind 'alt_item' and a non-lowercase note Claim on w-1.
+        with cx.tx(because="Seed alt_item kind and uppercase note") as tx_seed:
+            tx_seed.schema(AltItem)
+            tx_seed.update(Waiver, "w-1", note="UPPER-CASE-NOTE")
+        assert tx_seed.receipt is not None and tx_seed.receipt.status == "accepted"
+        cx.refresh()
+
+        # 1. canonical_form narrowing (-> ('casefold',)): MUST scan and flag UPPER-CASE-NOTE!
+        with pytest.raises(TxRefusalError) as exc_cf:
+            with cx.tx(
+                because="Add casefold canonical_form without disposition", dry_run=True
+            ) as tx_cf:
+                tx_cf.migrate_claim_type("waiver.note", policy={"canonical_form": ("casefold",)})
+        assert exc_cf.value.error_code == "cruxible.claim_type.migration_disposition_required"
+
+        with cx.tx(
+            because="Add casefold canonical_form with re_author disposition", dry_run=True
+        ) as tx_cf_ok:
+            tx_cf_ok.migrate_claim_type(
+                "waiver.note",
+                policy={"canonical_form": ("casefold",)},
+                dispositions={"UPPER-CASE-NOTE": "becomes:upper-case-note"},
+            )
+        assert tx_cf_ok.receipt is not None and tx_cf_ok.receipt.status == "would_accept"
+        assert any(
+            d.subject == "waiver/w-1" and d.disposition == "re_author"
+            for d in tx_cf_ok.receipt.affected_claims
+        )
+
+        # 2. allowed_subject_kinds partial replacement (('waiver',) -> ('alt_item',)):
+        #    same cardinality 1 -> 1 (not a strict subset `<`), yet drops 'waiver'!
+        with pytest.raises(TxRefusalError) as exc_sk:
+            with cx.tx(
+                because="Swap allowed_subject_kinds without disposition", dry_run=True
+            ) as tx_sk:
+                tx_sk.migrate_claim_type("waiver.note", allowed_subject_kinds=("alt_item",))
+        assert exc_sk.value.error_code == "cruxible.claim_type.migration_disposition_required"
+
+        with cx.tx(
+            because="Swap allowed_subject_kinds retiring stranded waiver Claims", dry_run=True
+        ) as tx_sk_ok:
+            tx_sk_ok.migrate_claim_type(
+                "waiver.note",
+                allowed_subject_kinds=("alt_item",),
+                dispositions={"*": "retire:superseded"},
+            )
+        assert tx_sk_ok.receipt is not None and tx_sk_ok.receipt.status == "would_accept"
+        assert any(
+            d.subject == "waiver/w-1" and d.disposition == "retire"
+            for d in tx_sk_ok.receipt.affected_claims
+        )
+
+        # 3. permitted_roles partial replacement (('normative',) -> ('observation',)):
+        #    drops 'normative' while adding 'observation' (not a strict subset `<`)!
+        with pytest.raises(TxRefusalError) as exc_pr:
+            with cx.tx(because="Swap permitted_roles without disposition", dry_run=True) as tx_pr:
+                tx_pr.migrate_claim_type(
+                    "waiver.note",
+                    permitted_roles=("observation",),
+                    default_role="observation",
+                )
+        assert exc_pr.value.error_code == "cruxible.claim_type.migration_disposition_required"
+
+        with cx.tx(
+            because="Swap permitted_roles retiring stranded normative Claims", dry_run=True
+        ) as tx_pr_ok:
+            tx_pr_ok.migrate_claim_type(
+                "waiver.note",
+                permitted_roles=("observation",),
+                default_role="observation",
+                dispositions={"*": "retire:superseded"},
+            )
+        assert tx_pr_ok.receipt is not None and tx_pr_ok.receipt.status == "would_accept"
+        assert any(
+            d.subject == "waiver/w-1" and d.disposition == "retire"
+            for d in tx_pr_ok.receipt.affected_claims
+        )
+    finally:
+        _close_world(gen)
+
+
+def test_item12a_vocabulary_file_affected_claims_chunks_over_256_enum_members() -> None:
+    """Item 12a: vocabulary_file._affected_claims delegates to the shared bounded 256-value
+    Claim scanner so >256 dropped enum members chunk cleanly within QueryFilterIn's cap.
+    """
+    from types import SimpleNamespace
+
+    from cruxible_client.authoring.vocabulary_file import _affected_claims
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+
+    seen_batches: list[list[str]] = []
+
+    class _FakeClient:
+        def query(self, _instance_id: str, *, request: Any) -> Any:
+            values = list(request.where[0].in_)
+            assert len(values) <= 256
+            seen_batches.append(values)
+            rows: list[dict[str, Any]] = []
+            if "m_000" in values:
+                rows.append(
+                    {"claims": {"demo.code": [{"claim": "Claim:CLM-001", "value": "m_000"}]}}
+                )
+            if "m_299" in values:
+                rows.append(
+                    {"claims": {"demo.code": [{"claim": "Claim:CLM-299", "value": "m_299"}]}}
+                )
+            return SimpleNamespace(rows=rows, truncated=False, next_cursor=None)
+
+    fake_cx = SimpleNamespace(_client=_FakeClient(), _instance_id="inst_fake")
+    coord = AcceptedCoordinate(
+        git_oid="a" * 64,
+        semantic_root="sha256:" + "b" * 64,
+        generation_root="sha256:" + "c" * 64,
+        compiler_digest="sha256:" + "d" * 64,
+    )
+    members = [f"m_{i:03d}" for i in range(300)]
+    ct = SimpleNamespace(allowed_subject_kinds=("demo",))
+    found = _affected_claims(
+        fake_cx,  # type: ignore[arg-type]
+        at=coord,
+        predicate="demo.code",
+        current=ct,  # type: ignore[arg-type]
+        members=members,
+    )
+    assert [len(b) for b in seen_batches] == [256, 44]
+    assert found == ["CLM-001", "CLM-299"]
+    assert (
+        _affected_claims(
+            fake_cx,  # type: ignore[arg-type]
+            at=coord,
+            predicate="demo.code",
+            current=ct,  # type: ignore[arg-type]
+            members=[],
+        )
+        == []
+    )

@@ -280,13 +280,14 @@ def _extract_claim_id_key(raw_key: Any) -> str | None:
     return cleaned if cleaned.startswith("CLM-") else None
 
 
-def _query_claim_ids(
+def query_live_claim_ids_for_predicate(
     cx: Cruxible,
     *,
     at: AcceptedCoordinate,
     predicate: str,
     subject_kinds: Sequence[str],
     enum_values: Sequence[str] | None = None,
+    include_nones: bool = True,
 ) -> list[str]:
     """Return sorted live Claim IDs for ``predicate`` via indexed compact query.
 
@@ -298,6 +299,8 @@ def _query_claim_ids(
     found: set[str] = set()
     if enum_values is not None:
         unique_vals = sorted(dict.fromkeys(enum_values))
+        if not unique_vals:
+            return []
         filter_batches: list[QueryFilterIn | QueryFilterExists] = [
             QueryFilterIn.model_validate(
                 {"field": predicate, "in": unique_vals[start : start + _QUERY_IN_MAX_VALUES]}
@@ -309,6 +312,7 @@ def _query_claim_ids(
         filter_batches = [QueryFilterExists(field=predicate, exists=True)]
         wanted_set = None
 
+    buckets: tuple[str, ...] = ("claims", "nones") if include_nones else ("claims",)
     for where_filter in filter_batches:
         for kind in subject_kinds:
             cursor: str | None = None
@@ -327,7 +331,7 @@ def _query_claim_ids(
                     ),
                 )
                 for row in page.rows:
-                    for bucket_key in ("claims", "nones"):
+                    for bucket_key in buckets:
                         cells = row.get(bucket_key)
                         if not isinstance(cells, Mapping):
                             continue
@@ -348,6 +352,9 @@ def _query_claim_ids(
                     break
                 cursor = page.next_cursor
     return sorted(found, key=lambda item: item.encode("ascii"))
+
+
+_query_claim_ids = query_live_claim_ids_for_predicate
 
 
 def _query_inverse_claim_ids(
@@ -962,10 +969,14 @@ def stage_claim_type_migration(
     # Determine which live Claims must be inspected without over-scanning.
     dropped_enum_members = [m for m in old_members if m not in new_members_set]
     structural_narrowing = (
-        set(successor.allowed_subject_kinds) < set(current.allowed_subject_kinds)
-        or set(successor.permitted_roles) < set(current.permitted_roles)
+        bool(set(current.allowed_subject_kinds) - set(successor.allowed_subject_kinds))
+        or bool(set(current.permitted_roles) - set(successor.permitted_roles))
         or (current.cardinality == "many" and successor.cardinality == "one")
         or (current.inverse is not None and successor.inverse != current.inverse)
+        or (
+            bool(successor.canonical_form)
+            and tuple(successor.canonical_form) != tuple(current.canonical_form or ())
+        )
         or (
             not (isinstance(current.value, EnumType) and isinstance(successor.value, EnumType))
             and current.value != successor.value

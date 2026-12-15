@@ -17,7 +17,7 @@ here runs per write or per tick.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -54,11 +54,6 @@ from cruxible_client.contracts.claim_types import (
     retired_successor,
 )
 from cruxible_client.contracts.claims import ClaimArtifact, LiteralClaimObject
-from cruxible_client.contracts.compact_query import (
-    QUERY_MAX_LIMIT,
-    QueryFilterIn,
-    QueryRequest,
-)
 from cruxible_client.contracts.errors import FormatError
 from cruxible_client.contracts.get_reads import GET_BATCH_MAX_REFS, GetBatchRequest
 from cruxible_client.contracts.identity_normalizers import NoneNormalizer
@@ -916,41 +911,21 @@ def _affected_claims(
     current: ClaimType,
     members: Sequence[str],
 ) -> list[str]:
-    """The live Claims of ``predicate`` stating one of ``members``, by an indexed query.
+    """The live Claims of ``predicate`` stating one of ``members``, by bounded indexed query.
 
-    The cost is the Claims named, never the predicate's whole population.
+    Delegates to the shared chunked scanner so >256 dropped enum members stay within
+    ``QueryFilterIn``'s wire cap and cost scales with affected Claims.
     """
+    from cruxible_client.authoring.claim_type_migrations import query_live_claim_ids_for_predicate
 
-    found: set[str] = set()
-    for kind in current.allowed_subject_kinds:
-        cursor: str | None = None
-        while True:
-            page = cx._client.query(
-                cx._instance_id,
-                request=QueryRequest(
-                    kind=kind,
-                    where=(QueryFilterIn.model_validate({"field": predicate, "in": members}),),
-                    select=(predicate,),
-                    claims=True,
-                    status=("live", "overturned", "ineligible"),
-                    limit=QUERY_MAX_LIMIT,
-                    cursor=cursor,
-                    at=at,
-                ),
-            )
-            for row in page.rows:
-                cells = row.get("claims")
-                if not isinstance(cells, Mapping):
-                    continue
-                for listed in cells.values():
-                    for item in cast(Iterable[Any], listed or ()):
-                        claim = item if isinstance(item, Mapping) else item.model_dump()
-                        if claim.get("value") in members:
-                            found.add(str(claim["claim"]).removeprefix("Claim:"))
-            if not page.truncated or page.next_cursor is None:
-                break
-            cursor = page.next_cursor
-    return sorted(found, key=lambda item: item.encode("ascii"))
+    return query_live_claim_ids_for_predicate(
+        cx,
+        at=at,
+        predicate=predicate,
+        subject_kinds=current.allowed_subject_kinds,
+        enum_values=members,
+        include_nones=False,
+    )
 
 
 def _read_claims(cx: Cruxible, at: AcceptedCoordinate, ids: Sequence[str]) -> list[ClaimArtifact]:
