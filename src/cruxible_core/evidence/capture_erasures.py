@@ -144,6 +144,31 @@ class CaptureErasureStore:
                 return
             if self.path.is_symlink():
                 raise ValueError("Capture erasure projection must be a regular file")
+            if is_previewing():
+                # Preview catches up strictly in memory so disk stays byte-for-byte untouched
+                # (no file creation, no schema DDL writes, and caught-up rows stay visible).
+                conn = sqlite3.connect(":memory:")
+                try:
+                    loaded_existing = False
+                    if self.path.is_file():
+                        disk = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True)
+                        try:
+                            if disk.execute("PRAGMA user_version").fetchone()[0] == _SCHEMA_VERSION:
+                                disk.backup(conn)
+                                loaded_existing = True
+                        finally:
+                            disk.close()
+                    if not loaded_existing:
+                        conn.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+                    conn.executescript(_SCHEMA)
+                    row = conn.execute("SELECT sequence FROM progress WHERE singleton=1").fetchone()
+                    for entry in self._read_entries(journal, 0 if row is None else row[0]):
+                        self._apply(conn, entry)
+                    yield conn
+                finally:
+                    conn.rollback()
+                    conn.close()
+                return
             conn = sqlite3.connect(self.path)
             try:
                 if conn.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
@@ -154,11 +179,9 @@ class CaptureErasureStore:
                 row = conn.execute("SELECT sequence FROM progress WHERE singleton=1").fetchone()
                 for entry in self._read_entries(journal, 0 if row is None else row[0]):
                     self._apply(conn, entry)
-                # A preview reads the caught-up projection and leaves the file as it was.
-                keep = conn.rollback if is_previewing() else conn.commit
-                keep()
+                conn.commit()
                 yield conn
-                keep()
+                conn.commit()
             finally:
                 conn.close()
 

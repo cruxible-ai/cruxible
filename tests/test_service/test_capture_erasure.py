@@ -570,3 +570,71 @@ def test_get_of_an_erased_capture_never_cited_resolves_to_its_erasure(
         card = service_playbill_get(world.instance, request=GetRequest(ref=ref), access=READ).card
         assert card.erased is not None, ref  # type: ignore[union-attr]
         assert (card.erased.by, card.erased.because) == ("owner", BECAUSE)  # type: ignore[union-attr]
+
+
+def test_item9_preview_sees_caught_up_erasure_journal_without_writing_disk(
+    world: ErasureWorld,
+) -> None:
+    """Item 9: CaptureErasureStore._locked() keeps caught-up journal rows visible during
+    previewing() without creating or modifying erasures.sqlite3 on disk (when missing,
+    behind the journal, or on an older schema version).
+    """
+    import sqlite3
+
+    from cruxible_core.storage.preview_fence import previewing
+
+    erased = _erase(world, dry_run=False, at=_erase(world).coordinate.digest)
+    assert erased.erasure is not None
+    store = CaptureErasureStore(world.instance)
+    assert store.path.is_file()
+    hex_prefix = world.capture.removeprefix("sha256:")[:12]
+
+    # Case A: SQLite cache missing on disk during preview -> sees journal rows, leaves disk clean.
+    store.path.unlink()
+    assert not store.path.exists()
+    with previewing():
+        rec_a = store.for_capture(world.capture)
+        bodies_a = store.for_bodies((world.body,))
+        prefix_a = store.captures_with_prefix(hex_prefix, limit=10)
+    assert rec_a == erased.erasure
+    assert world.body in bodies_a and bodies_a[world.body].record == erased.erasure
+    assert prefix_a == (world.capture,)
+    assert not store.path.exists()
+    assert (
+        sorted(p.name for p in store.root.iterdir() if p.name.startswith("erasures.sqlite3")) == []
+    )
+
+    # Case B: SQLite cache exists on disk BEHIND the erasure journal -> sees caught-up rows,
+    # leaves SQLite bytes untouched on disk.
+    assert store.for_capture(world.capture) == erased.erasure
+    assert store.path.is_file()
+    with sqlite3.connect(store.path) as raw_conn:
+        raw_conn.execute("DELETE FROM erasures")
+        raw_conn.execute("DELETE FROM erased_bodies")
+        raw_conn.execute("UPDATE progress SET sequence=0 WHERE singleton=1")
+        raw_conn.commit()
+    behind_bytes = store.path.read_bytes()
+    with previewing():
+        rec_b = store.for_capture(world.capture)
+        bodies_b = store.for_bodies((world.body,))
+        prefix_b = store.captures_with_prefix(hex_prefix, limit=10)
+    assert rec_b == erased.erasure
+    assert world.body in bodies_b and bodies_b[world.body].record == erased.erasure
+    assert prefix_b == (world.capture,)
+    assert store.path.read_bytes() == behind_bytes
+
+    # Case C: SQLite cache on an outdated user_version -> preview catches up in memory
+    # without upgrading or mutating the disk file.
+    with sqlite3.connect(store.path) as raw_conn:
+        raw_conn.execute("PRAGMA user_version=1")
+        raw_conn.commit()
+    old_ver_bytes = store.path.read_bytes()
+    with previewing():
+        rec_c = store.for_capture(world.capture)
+    assert rec_c == erased.erasure
+    assert store.path.read_bytes() == old_ver_bytes
+
+    # Non-preview read still catches up and persists the SQLite projection normally.
+    assert store.for_capture(world.capture) == erased.erasure
+    with sqlite3.connect(store.path) as raw_conn:
+        assert raw_conn.execute("SELECT COUNT(*) FROM erasures").fetchone()[0] == 1
