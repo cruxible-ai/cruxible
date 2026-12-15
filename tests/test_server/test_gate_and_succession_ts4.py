@@ -296,6 +296,17 @@ def test_single_tx_pipeline_succession_renews_settle_mandate_without_demotion(
             slug: str
             status: Literal["affected", "not_affected"]
 
+        class ExtraFinding(Subject):
+            kind: ClassVar[str] = "sec.extra_finding"
+            key: ClassVar[tuple[str, ...]] = ("slug",)
+            slug: str
+            note: str
+
+        with cx.tx(because="Register ExtraFinding vocabulary", accept="never") as ef_tx:
+            ef_tx.schema(ExtraFinding)
+        assert ef_tx.receipt is not None and ef_tx.receipt.proposal_id is not None
+        _approve_and_activate(cx, reviewer_key, ef_tx.receipt.proposal_id)
+
         feed_input = cx.file_input(
             "feed",
             capture_contract="sec.raw_source",
@@ -328,12 +339,6 @@ def test_single_tx_pipeline_succession_renews_settle_mandate_without_demotion(
 
         # Renewing a settle Mandate on a successor pipeline that adds a new
         # output kind/predicate must NOT silently widen scope or subject_creation.
-        class ExtraFinding(Subject):
-            kind: ClassVar[str] = "sec.extra_finding"
-            key: ClassVar[tuple[str, ...]] = ("slug",)
-            slug: str
-            note: str
-
         pipe_v4 = cx.pipeline(
             "sec.ingest",
             inputs=[feed_input],
@@ -581,8 +586,8 @@ def test_tx_stage_enforces_stale_preview_instance_binding_and_first_reg_options(
     )
     draft_a.plan()
 
-    # P2#6: first registration with mandate=/expires= but no provider=/bindings= refuses.
-    with pytest.raises(PipelineError, match="requires provider= or bindings="):
+    # P2#6: first registration with mandate=/expires= but no code=/provider=/bindings= refuses.
+    with pytest.raises(PipelineError, match="requires code=, provider=, or bindings="):
         with cx.tx(because="Reject silent drop of mandate") as bad_tx:
             bad_tx.stage(draft_a, mandate="settle", expires="P30D")
 

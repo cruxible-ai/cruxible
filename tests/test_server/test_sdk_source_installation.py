@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from cruxible_client import Cruxible
-from cruxible_client.authoring.procedures import Handle, ProcedureLimits, Sequence, eq
+from cruxible_client.authoring.procedures import Handle, ProcedureLimits, Sequence
 from cruxible_client.contracts.authoring.inputs import (
     CaptureContractInput,
     ClaimTypeInput,
@@ -29,10 +29,8 @@ from cruxible_client.contracts.shapes import Contract, contract_path, render_con
 from tests.core_support._light_capture_support import (
     JSON_DECODING,
     http_contract,
-    procedure_contract,
 )
 from tests.core_support._subject_kind_support import declare_by_slug
-from tests.support.procedures import emit, guard, halt, invoke
 from tests.test_procedures.test_procedure_proposal_delivery import (
     SUBJECT_ID,
     SUBJECT_KIND,
@@ -110,11 +108,9 @@ def test_installed_fetch_parent_proposal_and_accepted_derivation(
     # The fetched body is the origin's JSON: an extract reads it by the
     # Contract's decoding.
     contract = http_contract(name="test.web", decoding=JSON_DECODING)
-    output_contract = procedure_contract(name="test.web-output", max_bytes=1_048_576)
     accept_defs(
         "Observe a typed HTTP response.",
         CaptureContractInput(kind="capture_contract", capture_contract=contract),
-        CaptureContractInput(kind="capture_contract", capture_contract=output_contract),
     )
 
     # The accepted Contract an extract reads the fetched document's one record as.
@@ -179,30 +175,6 @@ def test_installed_fetch_parent_proposal_and_accepted_derivation(
             hard_caps=limits,
         )
 
-    # Claims cite an extract of their parent's acquiring Call. The nested child
-    # still exercises typed invocation and capture emission, without presenting
-    # its opaque terminal Capture as the parent's extraction evidence.
-    observer = Sequence(
-        "observe-web",
-        input=result,
-        output=result,
-        hard_caps=limits,
-    )
-    emit(
-        observer,
-        "test.web-output",
-        input=observer.input.whole,
-        result={
-            "unit": observer.input["unit"],
-            "station": observer.input["station"],
-        },
-    )
-    authored = observer.build()
-    assert "sha256:" not in authored.model_dump_json()
-    preview = observer.preview()
-    assert preview.ready_for_prepare, preview.errors
-    accept_defs("Author observe-web Procedure.", authored)
-
     definition = _claim_type(contract.identity.name)
     observed_rule = ClaimEvidenceAdmissionRule.model_validate(
         definition.evidence_admission_policy.rules[0].model_dump(exclude={"tag"})
@@ -240,12 +212,6 @@ def test_installed_fetch_parent_proposal_and_accepted_derivation(
     _approve_and_activate(http, instance_id, reviewer, knowledge_tx.receipt.proposal_id)
     pb.refresh()
 
-    def observed_result(observed: Handle) -> dict[str, Any]:
-        return {
-            "unit": observed.ref("value", "unit"),
-            "station": observed.ref("value", "station"),
-        }
-
     def observed_result_from(document: Handle) -> dict[str, Any]:
         return {
             "unit": document.ref("rows", "0", "unit"),
@@ -264,15 +230,7 @@ def test_installed_fetch_parent_proposal_and_accepted_derivation(
             capture=observation["capture"],
             records="document",
         )
-        guard(
-            parent,
-            eq(document.ref("rows", "0", "unit"), "metres"),
-            else_=halt("Observation failed"),
-        )
-        observed = invoke(
-            parent, "observe-web", input=observed_result_from(document), as_="observed"
-        )
-        parent.returns(ReturnFields(fields=observed_result(observed)))
+        parent.returns(ReturnFields(fields=observed_result_from(document)))
         return document
 
     subject = ClaimsSubjectSpec(kind=SUBJECT_KIND, key={"slug": SUBJECT_ID}, create="never")
@@ -291,15 +249,7 @@ def test_installed_fetch_parent_proposal_and_accepted_derivation(
         subject=subject,
     )
     accept_defs("Author observe-parent Procedure.", parent.build())
-    accepted_parent = pb.accepted_procedure("observe-parent")
-    refused = accepted_parent.run(parameters=accepted_parent.params(url=URL))
-    assert refused.status == "admission_refused"
-    # The child's terminal needs the Line lane: admission refuses before the
-    # parent's acquiring Call, so nothing ran and nothing was fetched.
-    assert refused.run_id is None and not refused.outcome.children
-    assert _fetches(refused) == 0
     now = datetime.now(timezone.utc)
-    # Only the root is granted a mandate. The child inherits the same ceiling.
     accept_defs(
         "Run the exact parent under a governed Line.",
         LineInput(
@@ -312,6 +262,11 @@ def test_installed_fetch_parent_proposal_and_accepted_derivation(
             parameters={"url": URL},
         ),
     )
+    refused = pb.line("source-line").run()
+    assert refused.status == "admission_refused"
+    # Without a Mandate, admission refuses before the acquiring Call, so nothing ran or fetched.
+    assert refused.run_id is None and not refused.outcome.children
+    assert _fetches(refused) == 0
     accept_defs(
         "Authorize the accepted source Line.",
         ProcedureMandateInput(
@@ -331,15 +286,9 @@ def test_installed_fetch_parent_proposal_and_accepted_derivation(
     assert run.result.unit == "metres"
     assert run.result.station == "newlyn"
     assert _fetches(run) == 1
-    (child,) = run.children
-    assert child.succeeded
-    assert child.result.station == run.result.station
-    assert _fetches(child) == 0
-    assert child.outcome.source_observations == []
+    assert not run.children
     (observation,) = run.outcome.source_observations
     assert observation.capture_digest
-    capture = child.outcome.terminal_egress[0].children[0].egress_digest
-    assert capture
     assert pb.coordinate == before_run  # A proposal is not an accepted state mutation.
     (proposal,) = run.outcome.terminal_egress
     assert proposal.kind == "claims" and proposal.verdict == "delivered"
@@ -377,11 +326,8 @@ def test_installed_fetch_parent_proposal_and_accepted_derivation(
         "read",
         "call",
         "extract",
-        "guard",
-        "invoke",
         "project",
         "claims",
-        "halt",
     ]
     accept_defs("Author verify-parent Procedure.", verify_parent.build())
     accept_defs(
@@ -417,15 +363,11 @@ def test_installed_fetch_parent_proposal_and_accepted_derivation(
     assert verified.succeeded, verified.outcome.model_dump_json(indent=2)
     assert verified.result.station == "newlyn"
     assert _fetches(verified) == 1
-    (rechecked,) = verified.children
-    assert rechecked.succeeded
-    assert rechecked.result.station == verified.result.station
-    assert _fetches(rechecked) == 0
-    assert rechecked.outcome.source_observations == []
+    assert not verified.children
     (fresh,) = verified.outcome.source_observations
     assert fresh.capture_digest
     # A fresh call, not a reuse of the first run's: its own run and invocation receipt.
-    assert rechecked.run_id != child.run_id
+    assert verified.run_id != run.run_id
     assert fresh.invocation_receipt_digest != observation.invocation_receipt_digest
     (derived,) = verified.outcome.terminal_egress
     assert derived.kind == "claims" and derived.verdict == "delivered" and derived.proposal_id

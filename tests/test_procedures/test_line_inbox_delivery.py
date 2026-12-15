@@ -531,7 +531,7 @@ def test_a_procedure_built_only_through_the_sdk_posts_to_the_inbox(tmp_path: Pat
     """Sequence(..., Extract, PostInbox) lowers to the same graph a Line posts from."""
 
     from cruxible_client.authoring.procedures import ProcedureLimits, Sequence, field
-    from cruxible_client.authoring.sdk import Cruxible
+    from cruxible_client.contracts.authoring.inputs import lower_authoring_input
     from cruxible_client.contracts.procedures.artifacts import parse_procedure
     from cruxible_client.contracts.shapes import contract_digest, contract_path, render_contract
     from tests.core_support._light_capture_support import file_contract as capture_contract
@@ -584,9 +584,7 @@ def test_a_procedure_built_only_through_the_sdk_posts_to_the_inbox(tmp_path: Pat
     assert preview.ready_for_prepare, preview.errors
     assert preview.terminals == ("inbox",)
     assert preview.authority == "observe"
-    plan.build()
-
-    _accept_sdk_input(instance, owner, Cruxible.procedure(object(), definition=plan).payload)
+    _accept_sdk_input(instance, owner, lower_authoring_input(plan.build()))
     tree = instance.tree_at(instance.accepted_coordinate().git_oid)
     accepted = parse_procedure(tree[procedure_path("sdk-inbox")], path=procedure_path("sdk-inbox"))
     assert accepted.definition.model_dump(mode="json", by_alias=True)["nodes"][-1] == {

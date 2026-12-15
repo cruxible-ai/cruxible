@@ -1594,7 +1594,7 @@ def test_the_authoring_path_produces_the_exact_artifact_the_run_lane_executes(
     executed above is what "the same definition gives the same digest" means.
     """
 
-    from cruxible_client.authoring.sdk import Cruxible
+    from cruxible_client.contracts.authoring.inputs import lower_authoring_input
     from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
     from cruxible_core.authoring.preflight import compute_preflight
     from cruxible_core.proposals.proposals import AuthenticatedActor
@@ -1610,7 +1610,7 @@ def test_the_authoring_path_produces_the_exact_artifact_the_run_lane_executes(
     # the digest below an identity claim rather than an echo.
     compiled = coordinator.compile(
         actor=actor,
-        payload=Cruxible.procedure(object(), definition=_sdk_procedure_input(procedure)).payload,
+        payload=lower_authoring_input(_sdk_procedure_input(procedure)),
         canonical_timestamp=ACCEPT_STAMP,
     )
 
