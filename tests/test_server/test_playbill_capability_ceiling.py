@@ -411,6 +411,9 @@ _READ_ONLY_POSTS: dict[str, str] = {
     ),
     "/api/v1/{instance_id}/next": "lists the next work for the caller",
     "/api/v1/{instance_id}/predictions/query": "lists predictions",
+    "/api/v1/{instance_id}/procedure-runs/{run_id}/replay": (
+        "re-executes a historical procedure run read-only against its pinned inputs"
+    ),
     "/api/v1/{instance_id}/procedures/{name}/readings": "reads measurement standing",
     "/api/v1/{instance_id}/projections/check": "checks projection blocks",
     "/api/v1/{instance_id}/projections/sync-backing": "reads a block's sync backing",
@@ -420,6 +423,7 @@ _READ_ONLY_POSTS: dict[str, str] = {
     "/api/v1/{instance_id}/proposals/{proposal_id}/review": "reads a proposal's review view",
     "/api/v1/{instance_id}/query": "runs a named Query",
     "/api/v1/{instance_id}/since": "reads what changed since a coordinate",
+    "/api/v1/{instance_id}/sql": "executes a bounded read-only SQL query over logical views",
 }
 
 

@@ -84,11 +84,14 @@ def _candidate_coordinate(
     repository: MemoryLedger,
     tree: dict[str, bytes],
 ) -> ProvisionalProjectionCoordinate:
+    from cruxible_core.compiler.compiler import merkle_domains_for_compiler
+
     canonical = accepted_coordinate(repository)
+    domains = merkle_domains_for_compiler(canonical.compiler)
     difference, scope = semantic_diff({}, tree)
     candidate = SemanticCandidate(
         parent_semantic_root=canonical.semantic_root,
-        candidate_manifest_root=merkle_manifest_root(tree).tagged,
+        candidate_manifest_root=merkle_manifest_root(tree, domains=domains).tagged,
         semantic_diff_digest=difference.tagged,
         scope=scope,
         timestamp=TIMESTAMP,
@@ -210,8 +213,10 @@ def test_canonical_query_ignores_candidate_projection_and_provisional_read_names
     assert view.coordinate_kind == "provisional"
     assert view.coordinate == provisional_coordinate
     assert provisional_coordinate.canonical == canonical
+    from cruxible_core.compiler.compiler import merkle_domains_for_compiler
+
     assert provisional_coordinate.candidate.candidate_manifest_root == (
-        merkle_manifest_root(tree).tagged
+        merkle_manifest_root(tree, domains=merkle_domains_for_compiler(canonical.compiler)).tagged
     )
 
     altered = {DOCUMENT_PATH: tree[DOCUMENT_PATH] + b" "}

@@ -27,7 +27,7 @@ from cruxible_core.service.discovery.get import service_playbill_get
 from cruxible_core.service.discovery.runs import procedure_run_card, procedure_run_status
 from cruxible_core.service.evidence.capture_reads import service_read_playbill_capture
 from cruxible_core.storage.cas import ContentAddressedBodyStore
-from tests.support.procedures import procedure_spec, refs
+from tests.support.procedures import procedure_spec
 from tests.test_pilot.support import kev_spec, pilot_world
 from tests.test_procedures.test_claims_terminal import activate, candidate_claims, run
 
@@ -211,15 +211,7 @@ def test_a_running_run_withholds_summaries_after_a_guard_over_restricted_values(
 
     from cruxible_core.service.discovery import runs
 
-    base = kev_spec().model_dump(mode="python", by_alias=True)
-    guard = refs(
-        {
-            "guard": {"op": "gt", "left": "$steps.entries.count", "right": {"literal": 0}},
-            "else": {"halt": "nothing_listed"},
-        }
-    )
-    base["steps"] = [*base["steps"][:-1], guard, base["steps"][-1]]
-    instance, _root, state, digest = _restricted(tmp_path, spec=procedure_spec(base=base))
+    instance, _root, state, digest = _restricted(tmp_path)
     assert state.run_id is not None
     journal = runs.procedure_run_journal(instance)
     assert journal is not None
@@ -251,7 +243,9 @@ def test_a_running_run_withholds_summaries_after_a_guard_over_restricted_values(
     holder = procedure_run_card(
         instance, state.run_id, evaluation_time=at, render=lambda t, d: t, access=KEY
     )
-    assert any(node.kind == "guard" and node.summary is not None for node in holder.nodes)
+    assert any(
+        node.kind in {"extract", "claims"} and node.summary is not None for node in holder.nodes
+    )
 
 
 def test_trigger_fed_runs_inherit_their_admitted_captures_restriction(

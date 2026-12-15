@@ -580,6 +580,7 @@ def test_the_row_reference_check_never_runs_under_a_recorded_law(
             (law.coordinate.identifier, law.coordinate.digest) if historical else None
         ),
         rechecking=False,
+        replaying_accepted=False,
     )
 
     verdict = proposals._procedure_member(context)

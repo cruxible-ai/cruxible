@@ -27,13 +27,17 @@ def test_provisional_subject_projection_is_coordinate_labeled(tmp_path: Path) ->
     )
     tree = {"subjects/project.work_item/wi-1.json": render_subject(shell)}
     repository = MemoryLedger(tmp_path / "repository", {})
+    from cruxible_core.compiler.compiler import merkle_domains_for_compiler
+
     canonical = accepted_coordinate(repository).model_copy(
         update={"compiler": current_compiler_coordinate()}
     )
     difference, scope = semantic_diff({}, tree)
     candidate = SemanticCandidate(
         parent_semantic_root=canonical.semantic_root,
-        candidate_manifest_root=merkle_manifest_root(tree).tagged,
+        candidate_manifest_root=merkle_manifest_root(
+            tree, domains=merkle_domains_for_compiler(canonical.compiler)
+        ).tagged,
         semantic_diff_digest=difference.tagged,
         scope=scope,
         timestamp="2026-08-15T12:00:00.000000Z",

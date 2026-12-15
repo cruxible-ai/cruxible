@@ -197,13 +197,34 @@ def test_export_writes_every_definition_so_it_lowers_back_to_its_digest(world) -
     assert item.fields["state"].enum == STATE
     assert item.fields["blocks"].link == "dev.item" and item.fields["blocks"].many is True
     assert parsed.kinds["dev.note"].minted is True
+    from cruxible_client.contracts.claim_types import (
+        ClaimPrecedence,
+        retired_claim_role_violations,
+    )
+
+    assert "environment_binding" not in content
     for kind, entry in parsed.kinds.items():
         for name, field in entry.fields.items():
             accepted = _accepted(cx, f"{kind}.{name}")
-            lowered = lower_entry(f"{kind}.{name}", field, None).model_copy(
+            # Applying over the accepted predecessor always reproduces the exact accepted digest.
+            lowered_over = lower_entry(f"{kind}.{name}", field, accepted).model_copy(
                 update={"lifecycle": accepted.lifecycle}
             )
-            assert claim_type_digest(lowered) == claim_type_digest(accepted), name
+            assert claim_type_digest(lowered_over) == claim_type_digest(accepted), name
+            # Applying to a fresh instance reproduces active-role ClaimTypes identically and
+            # adopts the 0.8.0 active 3-role precedence for historical genesis types.
+            lowered_fresh = lower_entry(f"{kind}.{name}", field, None).model_copy(
+                update={"lifecycle": accepted.lifecycle}
+            )
+            retired_fields = {
+                violation.partition(".")[0] for violation in retired_claim_role_violations(accepted)
+            }
+            expected_fresh = (
+                accepted.model_copy(update={"precedence": ClaimPrecedence()})
+                if retired_fields == {"precedence"}
+                else accepted
+            )
+            assert claim_type_digest(lowered_fresh) == claim_type_digest(expected_fresh), name
     # The same vocabulary writes the same bytes; an unedited file plans nothing.
     assert cx.vocabulary.export().status == "unchanged"
     plan = cx.vocabulary.plan()
