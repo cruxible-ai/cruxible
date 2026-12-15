@@ -1055,3 +1055,240 @@ def test_a_current_contradiction_with_no_policy_is_resurfaced_neutrally_in_next(
         recorded_at=RECORDED_AT + timedelta(minutes=1),
     )
     assert rows() == ()
+
+
+@pytest.mark.parametrize(
+    ("stance", "reason"),
+    [
+        ("contradict", "claim_contradicting_evidence_available"),
+        ("unsure", "claim_new_evidence_unreviewed"),
+        ("support", "claim_new_evidence_supporting"),
+    ],
+)
+def test_incremental_next_door_parity_across_attachment_citation_and_replace(
+    tmp_path: Path, stance: str, reason: str
+) -> None:
+    """Incremental next worker matches unfolded_next across attachment add and replace."""
+    from cruxible_client.contracts.artifacts import ArtifactLifecycle
+    from cruxible_client.contracts.claim_types import (
+        claim_type_digest,
+        claim_type_path,
+        parse_claim_type,
+        render_claim_type,
+    )
+    from cruxible_client.contracts.claims import LiteralClaimObject, claim_path
+    from cruxible_core.consumers.next import facts as next_facts
+    from cruxible_core.proposals.proposals import ProposalAdmissionRequest
+    from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
+    from cruxible_core.service.evidence.attachments import active_claim_evidence_attachments
+
+    (
+        instance,
+        owner,
+        _actor,
+        _first_claim_id,
+        claim_id,
+        _coordinator,
+        shared_payload,
+    ) = shared_capture_world(tmp_path)
+    coordinate = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+
+    def make_capture(payload_bytes: bytes, anchor: str):
+        source = instance.body_store().store(payload_bytes)
+        return build_working_selection_capture(
+            store=instance.body_store(),
+            actor_id="owner",
+            claim_id=claim_id,
+            rationale="Independent source observation for door parity verification.",
+            observed_at=RECORDED_AT,
+            accepted_coordinate=coordinate,
+            source_id="repo.work-items",
+            coordinate={
+                "source_byte_length": len(payload_bytes),
+                "source_content_digest": source.digest,
+            },
+            selector={"anchor": anchor, "start_byte": 0, "end_byte": len(payload_bytes)},
+            selected_content=payload_bytes,
+        )
+
+    cap_attested = make_capture(b"new attested evidence for door parity", "new attested")
+    cap_replacement = make_capture(b"replacement evidence after value change", "replacement")
+
+    service_append_claim_attestation(
+        instance,
+        request=_request(
+            instance,
+            owner,
+            claim_id,
+            tmp_path,
+            basis="new_capture",
+            stance=stance,
+            captures=(cap_attested.capture_digest,),
+        ),
+        actor_id="owner",
+        recorded_at=RECORDED_AT,
+    )
+    access = CoverageAccessProfile(
+        profile_id="attestation-door-incremental-parity",
+        permitted_access_classes=("instance", "public"),
+    )
+
+    def assert_parity(*, initialized: bool = True) -> tuple:  # type: ignore[type-arg]
+        from unittest import mock
+
+        from cruxible_core.service.discovery import next as next_module
+
+        req = NextRequest(evaluation_time=RECORDED_AT, access_profile=access)
+        if initialized:
+            with mock.patch.object(
+                next_module, "_oracle_claim_rows", side_effect=AssertionError("folded")
+            ):
+                in_memory = unfolded_next(instance, request=req)
+        else:
+            in_memory = None
+        next_facts.catch_up(instance, now=RECORDED_AT)
+        with mock.patch.object(
+            next_module, "_oracle_claim_rows", side_effect=AssertionError("folded")
+        ):
+            persisted = unfolded_next(instance, request=req)
+        with mock.patch.object(next_facts, "served_claim_rows", return_value=None):
+            cold = unfolded_next(instance, request=req)
+        persisted_dump = [item.model_dump(mode="json") for item in persisted.items]
+        cold_dump = [item.model_dump(mode="json") for item in cold.items]
+        if in_memory is not None:
+            in_mem_dump = [item.model_dump(mode="json") for item in in_memory.items]
+            assert in_mem_dump == cold_dump
+        assert persisted_dump == cold_dump
+        return tuple(item for item in persisted.items if item.reason == reason)
+
+    def submit_claim_authoring(
+        *,
+        capture_digest: str,
+        role: str,
+        timestamp: str,
+        statement: object = None,
+    ) -> None:
+        coordinator = AuthoringIntentCoordinator(
+            instance=instance,
+            store=AuthoringIntentStore(instance.root / instance.descriptor.storage.exhaust),
+        )
+        payload = ClaimAuthoringPayload(
+            statement=shared_payload.statement if statement is None else statement,  # type: ignore[arg-type]
+            rationale="Adjudicate via citation.",
+            source=ExistingCaptureCitationSource(capture_digest=capture_digest),
+            citation_role=role,  # type: ignore[arg-type]
+            revises=claim_id,
+            dependency_drafts=ClaimDependencyDrafts(),
+        )
+        actor = AuthenticatedActor(actor_id="owner")
+        intent = coordinator.create(
+            actor=actor, payload=payload, canonical_timestamp=timestamp
+        ).intent
+        submitted = coordinator.submit(intent.intent_id, actor=actor)
+        assert submitted.status.proposal_id is not None, (
+            None
+            if submitted.intent.last_preflight is None
+            else submitted.intent.last_preflight.frontier.diagnostics
+        )
+        _activate(instance, submitted)
+        instance.refresh()
+
+    # (a) Before attachment citation: door row present in both cold and incremental next.
+    assert len(assert_parity(initialized=False)) == 1
+
+    # (b) After cite("copy") via ClaimEvidenceAttachment: Claim blob unchanged, row resolved.
+    claim_before_blob = instance.blob_at(
+        instance.accepted_coordinate().git_oid, claim_path(claim_id)
+    )
+    submit_claim_authoring(
+        capture_digest=cap_attested.capture_digest,
+        role="copy",
+        timestamp="2026-08-28T15:01:00.000000Z",
+    )
+    head_after_copy = instance.accepted_coordinate()
+    assert instance.blob_at(head_after_copy.git_oid, claim_path(claim_id)) == claim_before_blob
+    assert len(active_claim_evidence_attachments(instance, head_after_copy, claim_id)) == 1
+    assert assert_parity() == ()
+
+    # (c) After cite("evidence") via ClaimEvidenceAttachment: still resolved, cold == incremental.
+    submit_claim_authoring(
+        capture_digest=cap_attested.capture_digest,
+        role="evidence",
+        timestamp="2026-08-28T15:02:00.000000Z",
+    )
+    head_after_ev = instance.accepted_coordinate()
+    assert instance.blob_at(head_after_ev.git_oid, claim_path(claim_id)) == claim_before_blob
+    assert len(active_claim_evidence_attachments(instance, head_after_ev, claim_id)) == 2
+    assert assert_parity() == ()
+
+    # (d) After switching ClaimType to revision_evidence="replace" (mechanical rederivation
+    #     carries active attachments -> still resolved!) and revising the value under replace
+    #     (retiring prior attachments and citing a different capture): active attachments
+    #     drop to (), and incremental next matches cold unfolded_next identically.
+    from cruxible_core.claims.claim_type_migrations import (
+        ClaimTypeDependentDisposition,
+        build_dependent_closure_candidate,
+        dependent_closure_inventory,
+    )
+
+    ct_path = claim_type_path(shared_payload.statement.predicate)
+    head_ct = instance.accepted_coordinate()
+    tree = dict(instance.tree_at(head_ct.git_oid))
+    ct_current = parse_claim_type(tree[ct_path], path=ct_path)
+    if ct_current.revision_evidence != "replace":
+        ct_replace = ct_current.model_copy(
+            update={
+                "revision_evidence": "replace",
+                "lifecycle": ArtifactLifecycle(
+                    state="live", predecessor_digest=claim_type_digest(ct_current).tagged
+                ),
+            }
+        )
+        changed_ct = {ct_path: render_claim_type(ct_replace)}
+        inventory = dependent_closure_inventory(
+            tree, roots=(ct_replace.identity,), fixed_paths=frozenset(changed_ct)
+        )
+        settled_ct, _ = build_dependent_closure_candidate(
+            tree=tree,
+            changed=changed_ct,
+            inventory=inventory,
+            dispositions=tuple(
+                ClaimTypeDependentDisposition(identity=item.identity, disposition="successor")
+                for item in inventory
+            ),
+        )
+        sub_ct = instance.proposal_service().submit(
+            actor=AuthenticatedActor(actor_id="owner"),
+            request=ProposalAdmissionRequest(
+                target_ref="refs/proposals/owner/set-replace-mode",
+                proposed_base_oid=head_ct.git_oid,
+            ),
+            candidate_tree={**tree, **settled_ct, **changed_ct},
+            timestamp="2026-08-28T15:02:30.000000Z",
+        )
+        assert sub_ct.candidate is not None, sub_ct.evaluation
+        service_activate_playbill_proposal(
+            instance, proposal_id=sub_ct.admission.proposal_id, activated_by="owner"
+        )
+        instance.refresh()
+        ct_current = ct_replace
+        # Mechanical ClaimType rederivation carried the live attachments -> still resolved!
+        head_rederived = instance.accepted_coordinate()
+        assert len(active_claim_evidence_attachments(instance, head_rederived, claim_id)) == 2
+        assert assert_parity() == ()
+
+    replaced_statement = shared_payload.statement.model_copy(
+        update={
+            "claim_type_digest": claim_type_digest(ct_current).tagged,
+            "object": LiteralClaimObject(value="blocked"),
+        }
+    )
+    submit_claim_authoring(
+        capture_digest=cap_replacement.capture_digest,
+        role="evidence",
+        timestamp="2026-08-28T15:03:00.000000Z",
+        statement=replaced_statement,
+    )
+    head_after_replace = instance.accepted_coordinate()
+    assert active_claim_evidence_attachments(instance, head_after_replace, claim_id) == ()
+    assert len(assert_parity()) == 1

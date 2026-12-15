@@ -81,6 +81,8 @@ from cruxible_core.storage.cas import BodyAccessContext
 from cruxible_core.storage.read_positions import PositionedBodies, positioned_read, read_body
 
 if TYPE_CHECKING:
+    import sqlite3
+
     from cruxible_core.service.evidence.evidence import ClaimVerdictReadContext
     from cruxible_core.storage.cas import ContentAddressedBodyStore
 
@@ -446,6 +448,8 @@ def materialize_playbill_claim_view(
     admission_tree: dict[str, bytes] | None = None,
     bodies: ContentAddressedBodyStore | None = None,
     claim: ClaimArtifact | None = None,
+    effective_claim: ClaimArtifact | None = None,
+    connection: sqlite3.Connection | None = None,
     claim_types: MutableMapping[str, ClaimType] | None = None,
     contracts: Mapping[str, AcceptedCaptureContract] | None = None,
     envelopes: MutableMapping[str, CaptureEnvelopeAny | None] | None = None,
@@ -454,10 +458,13 @@ def materialize_playbill_claim_view(
     """Shared single/batch admission semantics; binding and selection happen upstream."""
     if law is None:
         raise ProposalIntegrityError("accepted Claim has no reproducible Claim law evidence")
-    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
-
     parsed = _claim_from_view(public) if claim is None else claim
-    effective_claim = claim_with_active_attachments(instance, coordinate, parsed)
+    if effective_claim is None:
+        from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
+        effective_claim = claim_with_active_attachments(
+            instance, coordinate, parsed, connection=connection
+        )
     return ClaimViewRecord(
         coordinate=public.coordinate,
         envelope=public.envelope,

@@ -3481,9 +3481,40 @@ def _claim_rationale(
 ) -> str | None:
     """Why this Claim revision was proposed, whole: the shared resolver's text."""
 
+    from cruxible_core.service.evidence.attachments import active_claim_evidence_rows
+
     path = claim_path(claim_id)
-    generation = _latest_generation(instance, coordinate, path)
-    return None if generation is None else ChangeReasons(instance).rationale(generation, path)
+    qualified = claim_id if claim_id.startswith("Claim:") else f"Claim:{claim_id}"
+    with instance.bind_accepted_projection(coordinate) as projection:
+        att_rows = active_claim_evidence_rows(projection.typed.connection, (qualified,)).get(
+            qualified, ()
+        )
+    att_paths = tuple(att_path for att_path, _digest in att_rows)
+    candidates: list[tuple[int, int, str]] = []
+    with instance.accepted_history_reader(at=AcceptedCoordinate.from_internal(coordinate)) as h:
+        claim_latest = h.latest_member(path)
+        if claim_latest is not None:
+            candidates.append((claim_latest.sequence, 1, path))
+        if att_paths:
+            located = h.member_locations(att_paths)
+            for att_path in att_paths:
+                prev_digest: str | None = None
+                latest_loc: AcceptedMemberLocation | None = None
+                for loc in located.get(att_path, ()):
+                    if loc.artifact_digest is None or loc.artifact_digest == prev_digest:
+                        continue
+                    prev_digest = loc.artifact_digest
+                    latest_loc = loc
+                if latest_loc is not None:
+                    candidates.append((latest_loc.sequence, 0, att_path))
+        ordered = sorted(candidates, key=lambda item: (item[0], item[1]), reverse=True)
+        chosen = [(h.generation(seq), member_path) for seq, _rank, member_path in ordered]
+    reasons = ChangeReasons(instance)
+    for generation, member_path in chosen:
+        rationale = reasons.rationale(generation, member_path)
+        if rationale is not None:
+            return rationale
+    return None
 
 
 # -- history -------------------------------------------------------------------------
@@ -4053,6 +4084,8 @@ def _subject_events(
                     kind, request.field, accepted, ref=resolved.display, surface=request.surface
                 )
             )
+        from cruxible_core.indexes.sql_batch import select_in
+
         connection = projection.typed.connection
         rows = connection.execute(
             "SELECT identity, predicate, qualifier, lifecycle FROM claims "
@@ -4061,6 +4094,18 @@ def _subject_events(
             + " ORDER BY identity",
             (subject,) if predicate is None else (subject, predicate),
         ).fetchall()
+        claim_identities = sorted({str(row[0]) for row in rows})
+        att_rows = (
+            select_in(
+                connection,
+                "SELECT claim_identity, path FROM claim_evidence "
+                "INDEXED BY claim_evidence_by_claim "
+                "WHERE claim_identity IN ({}) ORDER BY claim_identity, path",
+                claim_identities,
+            )
+            if claim_identities
+            else []
+        )
         single = {
             name
             for name in {str(row[1]) for row in rows}
@@ -4075,16 +4120,38 @@ def _subject_events(
         )
         for identity, name, qualifier, lifecycle in rows
     }
-    located = history.member_locations(tuple(lineages))
+    att_paths_by_claim: dict[str, list[str]] = {}
+    all_att_paths: list[str] = []
+    for att_claim_id, att_path in att_rows:
+        c_path = claim_path(str(att_claim_id).removeprefix("Claim:"))
+        if c_path not in lineages:
+            continue
+        att_path_str = str(att_path)
+        att_paths_by_claim.setdefault(c_path, []).append(att_path_str)
+        all_att_paths.append(att_path_str)
+    located = history.member_locations((*lineages, *all_att_paths))
     versions = {path: _ClaimVersions(instance, history, path, located[path]) for path in lineages}
-    events = sorted(
-        (
-            (location.sequence, path, index)
-            for path, lineage in versions.items()
-            for index, location in enumerate(lineage.locations)
-        ),
-        key=lambda item: (-item[0], item[1].encode("utf-8")),
-    )
+    att_events: dict[tuple[str, int], list[tuple[str, AcceptedMemberLocation]]] = {}
+    for c_path, att_paths in att_paths_by_claim.items():
+        claim_seqs = {loc.sequence for loc in versions[c_path].locations}
+        for att_path in att_paths:
+            prev_digest: str | None = None
+            for att_loc in located.get(att_path, ()):
+                if att_loc.artifact_digest is None:
+                    continue
+                if prev_digest == att_loc.artifact_digest:
+                    continue
+                prev_digest = att_loc.artifact_digest
+                if att_loc.sequence in claim_seqs:
+                    continue
+                att_events.setdefault((c_path, att_loc.sequence), []).append((att_path, att_loc))
+    raw_events: list[tuple[int, str, int | None]] = [
+        (location.sequence, path, index)
+        for path, lineage in versions.items()
+        for index, location in enumerate(lineage.locations)
+    ]
+    raw_events.extend((sequence, c_path, None) for c_path, sequence in att_events)
+    events = sorted(raw_events, key=lambda item: (-item[0], item[1].encode("utf-8")))
     keys = [(str(sequence), path) for sequence, path, _index in events]
     snapshot = list_snapshot(keys)
     page, truncated = page_after_boundary(
@@ -4121,21 +4188,40 @@ def _subject_events(
 
     reasons.prefetch(history.generation(sequence) for sequence, _path, _index in page)
     shown = tuple(
-        _field_event(
-            instance,
-            history,
-            versions[path],
-            index,
-            field=(
-                resolved.slot_field
-                if resolved.slot_field is not None
-                else short_field_name(lineages[path][0], kind, accepted)
-            ),
-            predicate=lineages[path][0],
-            qualifier=lineages[path][1],
-            contended=index == 0 and contended(path, sequence),
-            surface=request.surface,
-            reasons=reasons,
+        (
+            _field_event(
+                instance,
+                history,
+                versions[path],
+                index,
+                field=(
+                    resolved.slot_field
+                    if resolved.slot_field is not None
+                    else short_field_name(lineages[path][0], kind, accepted)
+                ),
+                predicate=lineages[path][0],
+                qualifier=lineages[path][1],
+                contended=index == 0 and contended(path, sequence),
+                surface=request.surface,
+                reasons=reasons,
+            )
+            if index is not None
+            else _attachment_field_event(
+                instance,
+                history,
+                claim_path_value=path,
+                sequence=sequence,
+                items=att_events[(path, sequence)],
+                field=(
+                    resolved.slot_field
+                    if resolved.slot_field is not None
+                    else short_field_name(lineages[path][0], kind, accepted)
+                ),
+                predicate=lineages[path][0],
+                qualifier=lineages[path][1],
+                surface=request.surface,
+                reasons=reasons,
+            )
         )
         for sequence, path, index in page
     )
@@ -4206,6 +4292,89 @@ def _field_event(
     return GetFieldChanged(
         **common, before=summary_value(before, read_whole=whole_value_read(claim_id, before_at))
     )
+
+
+def _attachment_field_event(
+    instance: PlaybillInstance,
+    history: Any,
+    *,
+    claim_path_value: str,
+    sequence: int,
+    items: Sequence[tuple[str, AcceptedMemberLocation]],
+    field: str,
+    predicate: str,
+    qualifier: str | None,
+    surface: ReadSurface,
+    reasons: ChangeReasons,
+) -> GetFieldEvent:
+    """One Subject field event produced by a ClaimEvidenceAttachment generation."""
+
+    from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
+
+    generation = history.generation(sequence)
+    accepted, actor, approved_by = _accepted_by(instance, history, generation)
+    blobs = instance.blobs_at(
+        generation.git_oid, (claim_path_value, *(item_path for item_path, _loc in items))
+    )
+    claim_raw = blobs.get(claim_path_value)
+    if claim_raw is None:
+        raise ProjectionIntegrityError("Claim history source is unavailable")
+    claim = parse_claim(claim_raw, path=claim_path_value)
+    claim_id = claim.identity.name
+    value = _artifact_value(claim)
+    cut = summary_value(value, read_whole=whole_value_read(claim_id, generation.git_oid))
+    reason = next(
+        (
+            resolved_reason
+            for item_path, _loc in items
+            if (resolved_reason := reasons.reason(generation, item_path)) is not None
+        ),
+        None,
+    )
+    common: dict[str, Any] = {
+        "field": field,
+        "predicate": predicate,
+        "qualifier": qualifier,
+        "claim": claim_id,
+        "sequence": sequence,
+        "git_oid": generation.git_oid[:12],
+        "proposed_at": accepted,
+        "actor": actor,
+        "approved_by": approved_by,
+        "reason": reason,
+        "value": cut,
+        "next": (_render_get(surface, claim_id, "evidence", at=_generation_coordinate(generation)),)
+        if _value_was_cut(cut, surface=surface, width=GET_CLI_HISTORY_VALUE_WIDTH)
+        else (),
+    }
+    retired_any = False
+    retired_captures: set[str] = set()
+    added_captures: set[str] = set()
+    for item_path, _loc in items:
+        raw = blobs.get(item_path)
+        if raw is None:
+            continue
+        att = parse_claim_evidence(raw, path=item_path)
+        if att.lifecycle.state == "retired":
+            retired_any = True
+            retired_captures.update(cit.capture_digest for cit in att.backing.citations)
+        else:
+            added_captures.update(cit.capture_digest for cit in att.backing.citations)
+    if retired_any:
+        replaced = tuple(
+            capture_handle(d)
+            for d in sorted(
+                retired_captures - added_captures, key=lambda item: item.encode("ascii")
+            )
+        )
+        by = tuple(
+            capture_handle(d)
+            for d in sorted(
+                added_captures - retired_captures, key=lambda item: item.encode("ascii")
+            )
+        )
+        return GetFieldRebound(**common, replaced=replaced, by=by)
+    return GetFieldReobserved(**common)
 
 
 def _history_selection(request: GetRequest) -> dict[str, str]:

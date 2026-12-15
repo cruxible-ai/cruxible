@@ -1186,11 +1186,12 @@ def fields_world(tmp_path: Path) -> dict[str, Any]:
     coordinates["first"] = first.coordinate.git_oid
     changed = _written(instance, put("status", "done"), because="Shipped.")
     coordinates["changed"] = changed.coordinate.git_oid
-    _written(
+    reobserved = _written(
         instance,
         put("title", "Tidy", evidence={"kind": "self", "self": "Seen again."}),
         because="Looked again.",
     )
+    coordinates["reobserved"] = reobserved.coordinate.git_oid
     _written(
         instance,
         {"op": "add", "subject": item, "field": "governs", "value": f"{KIND}/wi-2"},
@@ -1337,6 +1338,106 @@ def test_a_claim_history_says_what_each_revision_did_and_why(
     monkeypatch.setattr(index, "rows", lambda *_args, **_kwargs: [])
     bare = _get(instance, fields_world["status"], detail="history").history
     assert bare is not None and all(item.reason is None for item in bare.revisions)
+
+
+def test_subject_history_attachment_events_narrow_pin_coordinate_and_paginate(
+    fields_world: dict[str, Any],
+) -> None:
+    """Subject history folds ClaimEvidenceAttachment events with field/at/cursor parity."""
+    from cruxible_core.service.evidence.attachments import active_claim_evidence_attachments
+
+    instance, item = fields_world["instance"], fields_world["item"]
+    head = instance.accepted_coordinate()
+    full_title_id = _get(instance, fields_world["title"], full_ids=True).ref
+    assert active_claim_evidence_attachments(instance, head, full_title_id)
+
+    # (a) Full history includes the attachment re-observation with its value and reason.
+    whole = _events(_get(instance, item, detail="history"))
+    reobs_events = [e for e in whole if e.field == "title" and e.change == "reobserved"]
+    assert len(reobs_events) == 1
+    assert reobs_events[0].value == "Tidy"
+    assert reobs_events[0].reason is not None and reobs_events[0].reason.text == "Looked again."
+    assert reobs_events[0].actor == "owner" and reobs_events[0].proposed_at
+
+    # (b) field= narrowing keeps the title attachment event and excludes unrelated fields.
+    title_only = _events(_get(instance, item, detail="history", field="title"))
+    assert [e.change for e in title_only] == ["stated", "reobserved", "stated"]
+    assert [e.value for e in title_only] == ["Contested", "Tidy", "Tidy"]
+    assert title_only[1].reason is not None and title_only[1].reason.text == "Looked again."
+
+    # (c) at= pinned coordinate BEFORE vs AFTER attachment never leaks future events.
+    before_att = _events(
+        _get(instance, item, detail="history", at=fields_world["coordinates"]["changed"])
+    )
+    assert all(not (e.field == "title" and e.change == "reobserved") for e in before_att)
+    after_att = _events(
+        _get(instance, item, detail="history", at=fields_world["coordinates"]["reobserved"])
+    )
+    after_pairs = [(e.field, e.change) for e in after_att if e.field != "slug"]
+    assert after_pairs[:2] == [("title", "reobserved"), ("status", "changed")]
+    assert sorted(after_pairs[2:]) == [("status", "stated"), ("title", "stated")]
+
+    # (d) Multi-page cursor pagination (limit=2) matches unpaged history identically.
+    for field_arg in (None, "title"):
+        expected = whole if field_arg is None else title_only
+        paged: list[Any] = []
+        cursor: str | None = None
+        first_cursor: str | None = None
+        while True:
+            page = _get(instance, item, detail="history", field=field_arg, limit=2, cursor=cursor)
+            paged.extend(_events(page))
+            if not page.truncated:
+                break
+            cursor = page.next_cursor
+            assert cursor is not None
+            if first_cursor is None:
+                first_cursor = cursor
+        assert paged == list(expected)
+        assert first_cursor is not None
+        with pytest.raises(ListCursorMismatch):
+            _get(
+                instance,
+                item,
+                detail="history",
+                field=field_arg,
+                cursor=first_cursor,
+                at=fields_world["coordinates"]["changed"],
+            )
+
+
+def test_claim_evidence_rationale_reflects_active_attachment_and_respects_pinned_coordinate(
+    fields_world: dict[str, Any],
+) -> None:
+    """Claim detail=evidence rationale uses latest active attachment <= coordinate."""
+    instance = fields_world["instance"]
+    title_claim = fields_world["title"]
+
+    at_head = _get(instance, title_claim, detail="evidence").evidence
+    assert at_head is not None and at_head.rationale == "Looked again."
+
+    at_reobs = _get(
+        instance,
+        title_claim,
+        detail="evidence",
+        at=fields_world["coordinates"]["reobserved"],
+    ).evidence
+    assert at_reobs is not None and at_reobs.rationale == "Looked again."
+
+    at_first = _get(
+        instance,
+        title_claim,
+        detail="evidence",
+        at=fields_world["coordinates"]["first"],
+    ).evidence
+    assert at_first is not None and at_first.rationale == "First pass."
+
+    at_changed = _get(
+        instance,
+        title_claim,
+        detail="evidence",
+        at=fields_world["coordinates"]["changed"],
+    ).evidence
+    assert at_changed is not None and at_changed.rationale == "First pass."
 
 
 def test_a_built_in_name_as_printed_is_gettable_and_next_prints_it(

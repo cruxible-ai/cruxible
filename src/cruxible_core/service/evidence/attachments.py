@@ -61,6 +61,65 @@ def active_claim_evidence_rows(
     return grouped
 
 
+def batch_active_claim_evidence_attachments(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    claim_identities: Sequence[str],
+    *,
+    connection: sqlite3.Connection | None = None,
+) -> dict[str, tuple[tuple[str, ClaimEvidenceAttachment], ...]]:
+    """Read and parse active live ClaimEvidenceAttachments for many Claims in one batch.
+
+    Uses ``connection`` when already bound (zero extra projection binds), fetches all
+    cache-miss attachment blobs in one ``blobs_at`` call, and caches sealed parses in
+    ``instance.parsed_claim_memo`` keyed by immutable ``(path, artifact_digest)``.
+    """
+
+    if not claim_identities:
+        return {}
+    qualified = sorted(
+        {cid if cid.startswith("Claim:") else f"Claim:{cid}" for cid in claim_identities}
+    )
+    if connection is not None:
+        grouped_rows = active_claim_evidence_rows(connection, qualified)
+    else:
+        with instance.bind_accepted_projection(coordinate) as projection:
+            grouped_rows = active_claim_evidence_rows(projection.typed.connection, qualified)
+    if not grouped_rows:
+        return {}
+    from cruxible_client.contracts.content_memo import is_sealed, seal
+
+    memo = getattr(instance, "parsed_claim_memo", None)
+    parsed_by_path: dict[str, ClaimEvidenceAttachment] = {}
+    digest_by_path: dict[str, str] = {}
+    missing_paths: list[str] = []
+    for rows in grouped_rows.values():
+        for path, artifact_digest in rows:
+            if path in digest_by_path:
+                continue
+            digest_by_path[path] = artifact_digest
+            cached = memo.get((path, artifact_digest)) if memo is not None else None
+            if isinstance(cached, ClaimEvidenceAttachment):
+                parsed_by_path[path] = cached
+            else:
+                missing_paths.append(path)
+    if missing_paths:
+        ordered_missing = tuple(sorted(missing_paths))
+        blobs = instance.blobs_at(coordinate.git_oid, ordered_missing)
+        for path in ordered_missing:
+            raw = blobs.get(path)
+            if raw is None:
+                raise ProposalIntegrityError(f"active ClaimEvidenceAttachment is absent: {path}")
+            att = parse_claim_evidence(raw, path=path)
+            if memo is not None and (is_sealed(att) or seal(att)):
+                memo.put((path, digest_by_path[path]), att, weight=len(raw) * 5 + len(path))
+            parsed_by_path[path] = att
+    return {
+        claim_id: tuple((path, parsed_by_path[path]) for path, _digest in rows)
+        for claim_id, rows in grouped_rows.items()
+    }
+
+
 def active_claim_evidence_attachments(
     instance: PlaybillInstance,
     coordinate: AcceptedProjectionCoordinate,
@@ -71,24 +130,12 @@ def active_claim_evidence_attachments(
     """Read and parse every active live ClaimEvidenceAttachment for ``claim_identity``."""
 
     qualified = claim_identity if claim_identity.startswith("Claim:") else f"Claim:{claim_identity}"
-    if connection is not None:
-        rows = active_claim_evidence_rows(connection, [qualified]).get(qualified, ())
-    else:
-        with instance.bind_accepted_projection(coordinate) as projection:
-            rows = active_claim_evidence_rows(projection.typed.connection, [qualified]).get(
-                qualified, ()
-            )
-    if not rows:
-        return ()
-    paths = tuple(path for path, _digest in rows)
-    blobs = instance.blobs_at(coordinate.git_oid, paths)
-    attachments: list[tuple[str, ClaimEvidenceAttachment]] = []
-    for path, _digest in rows:
-        raw = blobs.get(path)
-        if raw is None:
-            raise ProposalIntegrityError(f"active ClaimEvidenceAttachment is absent: {path}")
-        attachments.append((path, parse_claim_evidence(raw, path=path)))
-    return tuple(attachments)
+    return batch_active_claim_evidence_attachments(
+        instance,
+        coordinate,
+        (qualified,),
+        connection=connection,
+    ).get(qualified, ())
 
 
 def _merge_source_mappings(
@@ -431,6 +478,7 @@ __all__ = [
     "active_claim_evidence_attachments",
     "active_claim_evidence_rows",
     "batch_active_attachment_verdict_captures",
+    "batch_active_claim_evidence_attachments",
     "claim_has_capture_digest_sql",
     "claim_has_citation_association_sql",
     "claim_has_citation_id_sql",

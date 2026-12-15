@@ -3382,6 +3382,8 @@ class _AttestationLineageArtifact:
     claim: ClaimArtifact
     artifact_digest: str
     tree: Mapping[str, bytes]
+    coordinate: AcceptedProjectionCoordinate | None = None
+    effective_claim: ClaimArtifact | None = None
 
 
 def _attestation_claim_lineage(
@@ -3392,17 +3394,22 @@ def _attestation_claim_lineage(
 ) -> tuple[tuple[_AttestationLineageArtifact, ...], bool]:
     """Recover one Claim lineage at the request coordinate, oldest first."""
 
+    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
     path = claim_path(claim_identity)
     current_tree = ClaimVerdictReadContext(instance, coordinate).tree
     raw = current_tree.get(path)
     if raw is None:
         return (), True
     current = parse_claim(raw, path=path)
+    effective_current = claim_with_active_attachments(instance, coordinate, current)
     found = [
         _AttestationLineageArtifact(
             claim=current,
             artifact_digest=claim_artifact_digest(current).tagged,
             tree=current_tree,
+            coordinate=coordinate,
+            effective_claim=effective_current,
         )
     ]
     expected = current.lifecycle.predecessor_digest
@@ -3421,6 +3428,8 @@ def _attestation_claim_lineage(
                 claim=predecessor,
                 artifact_digest=expected,
                 tree=ClaimVerdictReadContext(instance, predecessor_coordinate).tree,
+                coordinate=predecessor_coordinate,
+                effective_claim=predecessor,
             )
         )
         seen.add(expected)
@@ -3465,14 +3474,47 @@ def _attestation_resolving_accounts(
                 try:
                     accounts_by_authority[authority_digest] = _claim_admission_accounts(
                         instance,
-                        claim=authority.claim,
+                        claim=authority.effective_claim or authority.claim,
                         tree=authority.tree,
                         law=law,
+                        coordinate=authority.coordinate,
                     )
                 except (CruxibleError, ValueError):
                     accounts_by_authority[authority_digest] = ()
                     incomplete = True
-        artifact_accounts[artifact.artifact_digest] = accounts_by_authority[authority_digest]
+        accounts = accounts_by_authority[authority_digest]
+        if (
+            artifact is lineage[-1]
+            and artifact.effective_claim is not None
+            and artifact.effective_claim is not artifact.claim
+            and authority_digest != artifact.artifact_digest
+        ):
+            # Mechanical ClaimType rederivation preserves the predecessor's
+            # authority accounts for inline citations while active attachments
+            # live at the current coordinate and still resolve door attestations.
+            current_law = law_by_artifact.get(
+                (path, artifact.artifact_digest)
+            ) or law_by_artifact.get((path, authority_digest))
+            if current_law is None:
+                incomplete = True
+            else:
+                try:
+                    current_accounts = _claim_admission_accounts(
+                        instance,
+                        claim=artifact.effective_claim,
+                        tree=artifact.tree,
+                        law=current_law,
+                        coordinate=artifact.coordinate,
+                    )
+                except (CruxibleError, ValueError):
+                    incomplete = True
+                else:
+                    seen_ids = {item.citation_id for item in accounts}
+                    accounts = (
+                        *accounts,
+                        *(item for item in current_accounts if item.citation_id not in seen_ids),
+                    )
+        artifact_accounts[artifact.artifact_digest] = accounts
         predecessor = artifact
     return artifact_accounts, incomplete
 
@@ -3654,7 +3696,9 @@ class _DoorFold:
             captures.update(
                 citation.capture_digest
                 for artifact in lineage[0]
-                for citation in claim_citation_references(artifact.claim)
+                for citation in claim_citation_references(
+                    artifact.effective_claim or artifact.claim
+                )
             )
         return tuple(sorted(captures))
 

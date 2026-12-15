@@ -339,17 +339,25 @@ def _columns(row: tuple[Any, ...] | None, family: str) -> tuple[Any, ...] | None
     return None if row is None else tuple(row[_FACT[column]] for column in _READS[family])
 
 
-def _subscribed_keys(state: World, before: _Snapshot) -> set[tuple[str, str]]:
+def _subscribed_keys(
+    state: World,
+    before: _Snapshot,
+    *,
+    old: dict[str, tuple[Any, ...]],
+    new: dict[str, tuple[Any, ...]],
+) -> set[tuple[str, str]]:
     """The keys the records since ``before`` reach besides facts and landings.
 
     Taken from what each family reads (design 3), never from the implementation's
     routing: a live Claim's threshold reads the examined door events and accepted
     attestation members (of every basis) of its current version and the Subject
     (or ClaimType) at each referent its statement names; a door reads every
-    new-capture door event and new-capture accepted member of its Claim. The
-    Claims, their versions and referents come from the accepted Claims at the head.
+    new-capture door event, new-capture accepted member, and ClaimEvidenceAttachment
+    change of its Claim (when the Claim has door observations). The Claims, their
+    versions and referents come from the accepted Claims at the head.
     """
 
+    from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
     from cruxible_client.contracts.claims import SubjectClaimObject
 
     instance = state.instance
@@ -386,6 +394,16 @@ def _subscribed_keys(state: World, before: _Snapshot) -> set[tuple[str, str]]:
                 keys.add((rows.DOOR, member.claim_identity.qualified))
             if of_current_version(member):
                 keys.add((rows.THRESHOLD, member.claim_identity.qualified))
+        elif path.startswith("claim-evidence/") and path.endswith(".json"):
+            content = instance.blob_at(head, path) or instance.blob_at(before.oid, path)
+            if content is not None:
+                att_claim = parse_claim_evidence(content, path=path).claim.qualified
+                was_row = old.get(att_claim)
+                now_row = new.get(att_claim)
+                if (was_row is not None and was_row[_FACT["account_captures"]] is not None) or (
+                    now_row is not None and now_row[_FACT["account_captures"]] is not None
+                ):
+                    keys.add((rows.DOOR, att_claim))
         elif path.startswith(("subjects/", "claim-types/")):
             referents.add(path)
     for identity, claim in live.items():
@@ -569,7 +587,7 @@ def _expected_keys(
         and row[_FACT["cardinality"]] != "many"
         and row[_FACT["res_slot"]] in res_slots
     }
-    keys |= _subscribed_keys(state, before)
+    keys |= _subscribed_keys(state, before, old=old, new=new)
     # Landed, erased or rewritten objects, with the Captures that consulted them.
     landings = {row.digest for row in state.instance.body_store().landings.after(before.landing)}
     consulting = {

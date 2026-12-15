@@ -1507,7 +1507,8 @@ def _try_incremental_attachment_facts(
         digest=digest,
         new_capture_attestations=new_capture_attestations,
     )
-    door_read_set = set(door_reads)
+    if door_reads:
+        return None
     inline_captures = set(claim.backing.capture_digests)
     inline_cit_ids = {ref.citation_id for ref in claim_citation_references(claim)}
 
@@ -1523,11 +1524,8 @@ def _try_incremental_attachment_facts(
         len(added_backing_list) != len(added_backing_set)
         or len(retired_backing_list) != len(retired_backing_set)
         or (added_backing_set & retired_backing_set)
-        or (
-            added_backing_set
-            & (inline_captures | door_read_set | attachment_change.existing_captures)
-        )
-        or (retired_backing_set & (inline_captures | door_read_set))
+        or (added_backing_set & (inline_captures | attachment_change.existing_captures))
+        or (retired_backing_set & inline_captures)
     ):
         return None
     added_cit_ids = [
@@ -2466,6 +2464,7 @@ def _claim_facts(
     history_reader: Any = None,
     new_capture_attestations: Mapping[str, tuple[str, ...]] | None = None,
     attachment_change: _AttachmentChange | None = None,
+    attachment_changed: bool = False,
     revision_state: _RevisionState | None = None,
     examined_door_only: bool = False,
     prev_generation: int | None = None,
@@ -2601,6 +2600,7 @@ def _claim_facts(
         stored=stored,
         digest=digest,
         new_capture_attestations=new_capture_attestations,
+        recompute_accounts=attachment_changed or attachment_change is not None,
     )
     reads.update(f"capture:{capture}" for capture in door_reads)
     errors: list[tuple[str, str]] = []
@@ -2847,13 +2847,15 @@ def _door_reads(
     stored: Mapping[str, Any] | None,
     digest: str,
     new_capture_attestations: Mapping[str, tuple[str, ...]] | None = None,
+    recompute_accounts: bool = False,
 ) -> tuple[tuple[str, ...], list[str] | None]:
     """The Captures the door reads for this Claim, and its lineage's account Captures.
 
     A Claim with new-capture observations (door events or accepted
     attestations) has its observed contents read and its lineage's admission
     accounts read from their citation envelopes. Accounts rest on immutable
-    history, so an unchanged artifact keeps the ones it found.
+    history plus active live ClaimEvidenceAttachments, so an unchanged artifact
+    without attachment changes keeps the ones it found.
     """
 
     from cruxible_core.service.discovery.next import _attestation_claim_lineage
@@ -2870,7 +2872,8 @@ def _door_reads(
     if not cited:
         return (), None
     if (
-        stored is not None
+        not recompute_accounts
+        and stored is not None
         and stored["artifact_digest"] == digest
         and stored["account_captures"] is not None
     ):
@@ -2883,7 +2886,9 @@ def _door_reads(
             {
                 citation.capture_digest
                 for artifact in lineage
-                for citation in claim_citation_references(artifact.claim)
+                for citation in claim_citation_references(
+                    artifact.effective_claim or artifact.claim
+                )
             }
         )
     return tuple(sorted(cited | set(accounts))), accounts
@@ -3063,6 +3068,8 @@ class _Delta:
     accepted_holds: dict[str, tuple[str, str] | None] = field(default_factory=dict)
     #: Claims whose ``claim_lineage`` rows changed in ``_apply_facts``.
     lineage_changed: set[str] = field(default_factory=set)
+    #: Claims with any ``claim-evidence/`` attachment added, retired, or modified in this pass.
+    attachment_claims: set[str] = field(default_factory=set)
     #: Pre-apply ``source -> {dep}`` edges from ``source_dependents`` for replaced Claims.
     old_source_dependents: dict[str, set[str]] = field(default_factory=dict)
     #: Pre-apply ``dep -> {source}`` edges from ``source_dependents`` for replaced Claims.
@@ -3601,6 +3608,8 @@ class _Touched:
     sources: set[str] = field(default_factory=set)
     #: Claims whose only trigger in this pass is live ClaimEvidenceAttachment add/retire.
     attachment_changes: dict[str, _AttachmentChange] = field(default_factory=dict)
+    #: All Claims with any ``claim-evidence/`` attachment added, retired, or modified in this pass.
+    attachment_claims: frozenset[str] = frozenset()
     #: Claims whose only trigger in this pass is their own Claim path changing.
     revision_only_claims: set[str] = field(default_factory=set)
     #: Claims whose only trigger in this pass is examined_existing door event(s).
@@ -3639,6 +3648,7 @@ def _touched(
     examined_door_claims: set[str] = set()
     att_added: dict[str, list[tuple[str, Any]]] = defaultdict(list)
     att_retired: dict[str, list[tuple[str, Any]]] = defaultdict(list)
+    att_touched: set[str] = set()
     keys: set[str] = set()
     shells: set[str] = set()
     members: set[tuple[str, str, str]] = set()
@@ -3677,11 +3687,14 @@ def _touched(
                 is_live = head_att is not None and head_att.lifecycle.state == "live"
                 if not was_live and is_live:
                     att_added[target_claim].append((path, head_att))
+                    att_touched.add(target_claim)
                     claims.add(target_claim)
                 elif was_live and not is_live:
                     att_retired[target_claim].append((path, prev_att))
+                    att_touched.add(target_claim)
                     claims.add(target_claim)
                 elif was_live and is_live and prev_raw != head_raw:
+                    att_touched.add(target_claim)
                     claims.add(target_claim)
                     full_claims.add(target_claim)
                     other_full_claims.add(target_claim)
@@ -3879,6 +3892,7 @@ def _touched(
         referents=referents,
         sources=sources,
         attachment_changes=attachment_changes,
+        attachment_claims=frozenset(att_touched),
         revision_only_claims=revision_only,
         examined_door_claims=examined_only,
         prev_evaluated_at=prev_evaluated_at,
@@ -3988,6 +4002,7 @@ def _derive(
     load: Callable[[Sequence[str]], dict[str, dict[str, Any]]],
     door: Callable[[Sequence[str]], dict[str, tuple[str, ...]]],
     attachment_changes: Mapping[str, _AttachmentChange] | None = None,
+    attachment_claims: Iterable[str] = (),
     revision_states: Mapping[str, _RevisionState] | None = None,
     examined_door_claims: Iterable[str] = (),
     prev_generation: int | None = None,
@@ -4045,6 +4060,7 @@ def _derive(
                 cid: tuple(sorted(digests)) for cid, digests in grouped_atts.items()
             }
         examined_set = frozenset(examined_door_claims)
+        attachment_claim_set = frozenset(attachment_claims)
         for claim in present:
             identity = claim.identity.qualified
             delta.before[identity] = stored.get(identity)
@@ -4061,6 +4077,7 @@ def _derive(
                 history_reader=history_reader,
                 new_capture_attestations=new_capture_attestations,
                 attachment_change=att_change,
+                attachment_changed=identity in attachment_claim_set,
                 revision_state=rev_state,
                 examined_door_only=identity in examined_set,
                 prev_generation=prev_generation,
@@ -5285,7 +5302,13 @@ def _dirty_keys(
             and (new["subject_path"] in delta.referents or new["object_path"] in delta.referents)
         ):
             keys.add((rows.THRESHOLD, identity))
-        if _moved(old, new, _DOOR_READS):
+        if _moved(old, new, _DOOR_READS) or (
+            identity in delta.attachment_claims
+            and (
+                (old is not None and old.get("account_captures") is not None)
+                or (new is not None and new.get("account_captures") is not None)
+            )
+        ):
             keys.add((rows.DOOR, identity))
         if _moved(old, new, _SOURCE_READS) or identity in delta.lineage_changed:
             source_ids.add(identity)
@@ -5816,6 +5839,7 @@ def _changes(
         load=load,
         door=_door_captures(door_rows, door_stored),
         attachment_changes=attachment_changes,
+        attachment_claims=touched.attachment_claims,
         revision_states=revision_states,
         examined_door_claims=touched.examined_door_claims,
         prev_generation=original.generation,
@@ -5829,6 +5853,7 @@ def _changes(
     delta.accepted_holds = touched.accepted_holds
     delta.referents = touched.referents
     delta.sources = touched.sources
+    delta.attachment_claims = set(touched.attachment_claims)
     if touched.shells:
         delta.subjects, delta.mandates = _shells(instance, heads.coordinate, touched.shells)
     if touched.sources:

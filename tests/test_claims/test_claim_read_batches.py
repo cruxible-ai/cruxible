@@ -356,3 +356,229 @@ def test_clean_read_batch_skips_withhold_roundtrip_and_reuses_parsed_memos(
     assert [v.model_dump(mode="json") for v in third.claims] == [
         v.model_dump(mode="json") for v in first.claims
     ]
+
+
+def test_batch_read_with_active_attachments_binds_once_and_stays_flat_across_instance_sizes(
+    tmp_path, monkeypatch
+) -> None:
+    """Two-size cost guard (N=4 vs N=40 Claims + active attachments) for a fixed 2-Claim page."""
+    import hashlib
+
+    from cruxible_client.contracts.authoring.models import (
+        SnapshotSelectionObservation,
+        SnapshotSelectionSelector,
+    )
+    from cruxible_client.contracts.sources import SnapshotSourceSpec
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.evidence.attachments import active_claim_evidence_attachments
+    from tests.core_support._write_support import KIND, caller, seed_write_surface
+    from tests.test_scale._counters import counting, trace_sqlite
+
+    def _stage_snapshot(instance, *, source_id: str, payload: bytes):
+        digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+        instance.body_store().store(payload)
+        src = {
+            "source_id": source_id,
+            "spec": SnapshotSourceSpec(body_digest=digest, byte_length=len(payload)).model_dump(
+                mode="json"
+            ),
+        }
+        obs = SnapshotSelectionObservation(
+            source_id=source_id,
+            source_content_digest=digest,
+            source_byte_length=len(payload),
+            selector=SnapshotSelectionSelector(mode="whole"),
+            selected_bytes_digest=digest,
+        )
+        ev = {
+            "kind": "snapshot",
+            "source_id": source_id,
+            "whole": True,
+            "observation": obs.model_dump(mode="json"),
+        }
+        return src, ev
+
+    def _measure_size(count: int) -> dict[str, int]:
+        root = tmp_path / f"batch-att-{count}"
+        root.mkdir(parents=True, exist_ok=True)
+        instance, _ = seed_write_surface(root)
+        src1, ev1 = _stage_snapshot(
+            instance, source_id=f"snap.init.{count}", payload=f"initial-{count}\n".encode()
+        )
+        src2, ev2 = _stage_snapshot(
+            instance, source_id=f"snap.reobs.{count}", payload=f"reobserved-{count}\n".encode()
+        )
+        subjects = [f"{KIND}/item-{i:03d}" for i in range(count)]
+        create_changes = [
+            {
+                "op": "create",
+                "label": f"i{idx}",
+                "subject_kind": KIND,
+                "key": f"item-{idx:03d}",
+            }
+            for idx in range(count)
+        ]
+        w0 = service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {"because": "Seed Subjects.", "changes": create_changes}
+            ),
+            caller=caller(),
+        )
+        assert w0.status == "accepted"
+
+        init_changes = [
+            {
+                "op": "set",
+                "subject": subj,
+                "field": "status",
+                "value": "ready",
+                "evidence": [ev1],
+            }
+            for subj in subjects
+        ]
+        w1 = service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {"because": "Seed initial Claims.", "sources": [src1], "changes": init_changes}
+            ),
+            caller=caller(),
+        )
+        assert w1.status == "accepted"
+
+        reobs_changes = [
+            {
+                "op": "set",
+                "subject": subj,
+                "field": "status",
+                "value": "ready",
+                "evidence": [ev2],
+            }
+            for subj in subjects
+        ]
+        w2 = service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {
+                    "because": "Attach second evidence to every Claim.",
+                    "sources": [src2],
+                    "changes": reobs_changes,
+                }
+            ),
+            caller=caller(),
+        )
+        assert w2.status == "accepted"
+
+        head = instance.accepted_coordinate()
+        target_paths = (
+            f"subjects/{KIND}/item-000.json",
+            f"subjects/{KIND}/item-001.json",
+        )
+        probe = service_read_claim_batch(
+            instance,
+            request=ClaimReadBatchRequest(
+                at=AcceptedCoordinate.from_internal(head).model_dump(),
+                subject_paths=target_paths,
+                predicates=(f"{KIND}.status",),
+                limit=2,
+                evaluation_time=TIME,
+            ),
+        )
+        assert len(probe.claims) == 2
+        claim_ids = tuple(view.envelope["identity"] for view in probe.claims)
+        for cid in claim_ids:
+            assert len(active_claim_evidence_attachments(instance, head, cid)) == 1
+        for view in probe.claims:
+            assert len(view.admission_accounts) == 2
+            single = service_get_playbill_claim(
+                instance, identity=view.envelope["identity"], evaluation_time=TIME
+            )
+            assert view.model_dump(mode="json") == single.model_dump(mode="json")
+
+        req = ClaimReadBatchRequest(
+            at=AcceptedCoordinate.from_internal(head).model_dump(),
+            claim_ids=claim_ids,
+            evaluation_time=TIME,
+        )
+
+        # Reopen inside trace_sqlite so SQLite connections are traced and assert
+        # real non-zero SQL statement / VM step counts on both cold-memo and warm reads.
+        from cruxible_core.runtime.instance import PlaybillInstance
+
+        with trace_sqlite(root):
+            reopened = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
+            with reopened.bind_accepted_projection(head):
+                pass
+            reopened.derived.clear()
+            binds = 0
+            orig_bind = reopened.bind_accepted_projection
+
+            def counted_bind(coord):
+                nonlocal binds
+                binds += 1
+                return orig_bind(coord)
+
+            att_blob_batches = 0
+            orig_blobs_at = reopened.blobs_at
+
+            def counted_blobs_at(oid, paths):
+                nonlocal att_blob_batches
+                if any(p.startswith("claim-evidence/") for p in paths):
+                    att_blob_batches += 1
+                return orig_blobs_at(oid, paths)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(reopened, "bind_accepted_projection", counted_bind)
+                mp.setattr(reopened, "blobs_at", counted_blobs_at)
+                with counting(root) as cold_window:
+                    cold = service_read_claim_batch(reopened, request=req)
+                cold_binds = binds
+                cold_att_batches = att_blob_batches
+                binds = 0
+                att_blob_batches = 0
+                with counting(root) as warm_window:
+                    warm = service_read_claim_batch(reopened, request=req)
+                warm_binds = binds
+                warm_att_batches = att_blob_batches
+
+        assert not cold_window.unexplained, cold_window.unexplained
+        assert not warm_window.unexplained, warm_window.unexplained
+        assert cold_window.counts["sql_statements"] > 0, cold_window.counts
+        assert cold_window.counts["sql_vm_steps"] > 0, cold_window.counts
+        assert warm_window.counts["sql_statements"] > 0, warm_window.counts
+        assert warm_window.counts["sql_vm_steps"] > 0, warm_window.counts
+        assert [v.model_dump(mode="json") for v in cold.claims] == [
+            v.model_dump(mode="json") for v in probe.claims
+        ]
+        assert [v.model_dump(mode="json") for v in warm.claims] == [
+            v.model_dump(mode="json") for v in probe.claims
+        ]
+        assert cold_binds == 1, f"expected 1 bind on cold read at N={count}, got {cold_binds}"
+        assert warm_binds == 1, f"expected 1 bind on warm read at N={count}, got {warm_binds}"
+        assert cold_att_batches == 1, f"expected 1 batched attachment read, got {cold_att_batches}"
+        assert warm_att_batches == 0, (
+            f"expected 0 attachment blob reads on warm memo, got {warm_att_batches}"
+        )
+        assert warm_window.counts["git_blob_reads"] == 0
+        return {
+            "binds": cold_binds,
+            "att_blob_batches": cold_att_batches,
+            "sql_statements": int(cold_window.counts["sql_statements"]),
+            "sql_vm_steps": int(cold_window.counts["sql_vm_steps"]),
+            "git_blob_reads": int(cold_window.counts["git_blob_reads"]),
+            "warm_sql_statements": int(warm_window.counts["sql_statements"]),
+            "warm_sql_vm_steps": int(warm_window.counts["sql_vm_steps"]),
+        }
+
+    small = _measure_size(4)
+    large = _measure_size(40)
+    assert small["binds"] == large["binds"] == 1
+    assert small["att_blob_batches"] == large["att_blob_batches"] == 1
+    assert large["git_blob_reads"] <= small["git_blob_reads"] + 2, (small, large)
+    assert large["sql_statements"] <= small["sql_statements"] + 4, (small, large)
+    assert large["sql_vm_steps"] <= int(small["sql_vm_steps"] * 1.35) + 128, (small, large)
+    assert large["warm_sql_vm_steps"] <= int(small["warm_sql_vm_steps"] * 1.35) + 128, (
+        small,
+        large,
+    )

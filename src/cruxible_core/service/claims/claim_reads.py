@@ -60,6 +60,10 @@ from cruxible_core.service.claims.claims import (
     _public_claim,
     materialize_playbill_claim_view,
 )
+from cruxible_core.service.evidence.attachments import (
+    batch_active_claim_evidence_attachments,
+    merge_claim_with_attachments,
+)
 from cruxible_core.service.evidence.body_access import (
     NO_RESTRICTED_ACCESS,
     capture_access_resolver,
@@ -443,6 +447,16 @@ def _execute_read_claim_batch(
                 missing_claim_paths.append(path)
         if missing_claim_paths:
             projection.typed.prefetch_members(tuple(missing_claim_paths))
+        attached_by_claim = (
+            batch_active_claim_evidence_attachments(
+                instance,
+                coordinate,
+                identities,
+                connection=projection.typed.connection,
+            )
+            if public_views
+            else {}
+        )
         materialized: list[tuple[ClaimArtifact, CoreClaimViewRecord]] = []
         with artifact_request():
             for public, (path, artifact_digest), cached_claim in zip(
@@ -460,6 +474,14 @@ def _execute_read_claim_batch(
                         )
                 else:
                     parsed_claim = cached_claim
+                attached = attached_by_claim.get(parsed_claim.identity.qualified, ())
+                effective_claim = (
+                    merge_claim_with_attachments(
+                        parsed_claim, tuple(att for _att_path, att in attached)
+                    )
+                    if attached
+                    else parsed_claim
+                )
                 view = materialize_playbill_claim_view(
                     instance,
                     public=public,
@@ -469,12 +491,14 @@ def _execute_read_claim_batch(
                     law=claim_history.law_evidence.get(path),
                     bodies=bodies,
                     claim=parsed_claim,
+                    effective_claim=effective_claim,
+                    connection=projection.typed.connection,
                     claim_types=parsed_claim_types,
                     contracts=parsed_contracts,
                     envelopes=parsed_envelopes,
                     superseded_contracts=superseded_contracts,
                 )
-                materialized.append((parsed_claim, view))
+                materialized.append((effective_claim, view))
         evaluation_time_str = (
             str(_EVALUATION_TIME_ADAPTER.dump_python(evaluation_time, mode="json"))
             if evaluation_time is not None
