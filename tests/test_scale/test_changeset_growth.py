@@ -1227,3 +1227,132 @@ def test_candidate_and_changeset_v4_gated_by_compiler_revision(tmp_path: Path) -
             bodies=instance.body_store(),
             sequence=1,
         )
+
+
+def test_subject_history_page_skips_retired_attachments_at_two_scales(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Enforces dev.law/per-change-cost-invariant-at-scale on Subject detail='history'
+    under retired ClaimEvidenceAttachment churn (SMALL_ROUNDS vs LARGE_ROUNDS retired
+    attachments on one Claim, constant live backing, limit=1 page).
+    """
+    from cruxible_client.contracts import claim_evidence_attachments as cea_mod
+    from cruxible_client.contracts.get_reads import GetFieldReobserved
+
+    state = tmp_path / "state"
+    measured: dict[int, dict[str, int]] = {}
+    with monkeypatch.context() as patch:
+        patch.setenv("CRUXIBLE_STATE_ROOT", str(state))
+        prefixes = _counters._prefixes  # noqa: SLF001
+        patch.setattr(_counters, "_prefixes", lambda path: (*prefixes(path), *_DESCRIPTOR_ALIASES))
+        reset_permissions()
+        reset_registry()
+        reset_runtime_credential_store()
+        get_playbill_manager().clear()
+        try:
+            with trace_sqlite(state):
+                for rounds in (SMALL_ROUNDS, LARGE_ROUNDS):
+                    world = _build_world(
+                        tmp_path / f"hist-ret-{rounds}",
+                        label=f"hist_ret_{rounds}",
+                        rounds=rounds,
+                    )
+                    # Flip replace_claim_id once under revision_evidence='replace' to retire all
+                    # `rounds` attachments, then add one fresh live attachment so live backing and
+                    # the top limit=1 event are identical at SMALL_ROUNDS and LARGE_ROUNDS.
+                    ev_flip = _file_ev(world.workspace, f"flip value after {rounds} attachments")
+                    _write(
+                        world,
+                        [
+                            {
+                                "op": "set",
+                                "subject": WI1,
+                                "field": "replace_metric",
+                                "value": "flipped",
+                                "evidence": ev_flip,
+                            }
+                        ],
+                        because="Retire accumulated attachments via value replacement.",
+                    )
+                    ev_final = _file_ev(world.workspace, f"final live attachment after {rounds}")
+                    _write(
+                        world,
+                        [
+                            {
+                                "op": "set",
+                                "subject": WI1,
+                                "field": "replace_metric",
+                                "value": "flipped",
+                                "evidence": ev_final,
+                            }
+                        ],
+                        because="Attach final live evidence after retirement.",
+                    )
+
+                    # Warm once so cold change-set record / admission parses do not skew counts.
+                    warm = service_playbill_get(
+                        world.instance,
+                        request=GetRequest(
+                            ref=WI1, detail="history", field="replace_metric", limit=1
+                        ),
+                        access=_ACCESS,
+                    )
+                    assert warm.history is not None and len(warm.history.events) == 1
+                    assert isinstance(warm.history.events[0], GetFieldReobserved)
+
+                    requested_paths = 0
+                    parse_calls = 0
+                    orig_blobs_at = world.instance.blobs_at
+                    orig_parse = cea_mod.parse_claim_evidence
+
+                    def _counting_blobs_at(
+                        git_oid: str, paths: Any, _orig: Any = orig_blobs_at
+                    ) -> Any:
+                        nonlocal requested_paths
+                        path_tuple = tuple(paths)
+                        requested_paths += len(path_tuple)
+                        return _orig(git_oid, path_tuple)
+
+                    def _counting_parse(*args: Any, _orig: Any = orig_parse, **kwargs: Any) -> Any:
+                        nonlocal parse_calls
+                        parse_calls += 1
+                        return _orig(*args, **kwargs)
+
+                    with monkeypatch.context() as mp:
+                        mp.setattr(world.instance, "blobs_at", _counting_blobs_at)
+                        mp.setattr(cea_mod, "parse_claim_evidence", _counting_parse)
+                        with counting(state) as window:
+                            res = service_playbill_get(
+                                world.instance,
+                                request=GetRequest(
+                                    ref=WI1, detail="history", field="replace_metric", limit=1
+                                ),
+                                access=_ACCESS,
+                            )
+                    assert res.history is not None and len(res.history.events) == 1
+                    assert isinstance(res.history.events[0], GetFieldReobserved)
+                    assert not window.unexplained, window.unexplained[:5]
+                    assert window.counts["sql_statements"] > 0
+                    assert window.counts["sql_vm_steps"] > 0
+                    measured[rounds] = {
+                        **{name: window.counts[name] for name in _WORK_COUNTERS},
+                        "blobs_at_paths": requested_paths,
+                        "attachment_parses": parse_calls,
+                    }
+                    world.instance._accepted_history_index.close()
+        finally:
+            get_playbill_manager().clear()
+            reset_registry()
+            reset_runtime_credential_store()
+            reset_permissions()
+
+    small = measured[SMALL_ROUNDS]
+    large = measured[LARGE_ROUNDS]
+    assert small["blobs_at_paths"] == large["blobs_at_paths"] == 3, (small, large)
+    assert small["attachment_parses"] == large["attachment_parses"] == 1, (small, large)
+    for counter in ("git_blob_reads", "claim_parses", "projection_binds"):
+        assert large[counter] <= small[counter] * _WORK_RATIO + SLACK[counter], (
+            f"subject history retired-attachment {counter}: "
+            f"SMALL({SMALL_ROUNDS})={small[counter]}, LARGE({LARGE_ROUNDS})={large[counter]}"
+        )

@@ -4096,7 +4096,7 @@ def _subject_events(
         att_rows = (
             select_in(
                 connection,
-                "SELECT claim_identity, path FROM claim_evidence "
+                "SELECT claim_identity, path, lifecycle FROM claim_evidence "
                 "INDEXED BY claim_evidence_by_claim "
                 "WHERE claim_identity IN ({}) ORDER BY claim_identity, path",
                 claim_identities,
@@ -4119,34 +4119,50 @@ def _subject_events(
         for identity, name, qualifier, lifecycle in rows
     }
     att_paths_by_claim: dict[str, list[str]] = {}
+    att_lifecycle_by_path: dict[str, str] = {}
     all_att_paths: list[str] = []
-    for att_claim_id, att_path in att_rows:
+    for att_claim_id, att_path, att_lifecycle in att_rows:
         c_path = claim_path(str(att_claim_id).removeprefix("Claim:"))
         if c_path not in lineages:
             continue
         att_path_str = str(att_path)
         att_paths_by_claim.setdefault(c_path, []).append(att_path_str)
+        att_lifecycle_by_path[att_path_str] = str(att_lifecycle)
         all_att_paths.append(att_path_str)
     located = history.member_locations((*lineages, *all_att_paths))
     versions = {path: _ClaimVersions(instance, history, path, located[path]) for path in lineages}
     att_changes_by_claim_seq: dict[tuple[str, int], list[tuple[str, AcceptedMemberLocation]]] = {}
+    att_live_intervals: dict[str, tuple[int, int | None]] = {}
     att_only_keys: list[tuple[str, int]] = []
     seen_att_only: set[tuple[str, int]] = set()
     for c_path, att_paths in att_paths_by_claim.items():
         claim_seqs = {loc.sequence for loc in versions[c_path].locations}
         for att_path in att_paths:
             prev_digest: str | None = None
+            change_seqs: list[int] = []
             for att_loc in located.get(att_path, ()):
                 if att_loc.artifact_digest is None:
                     continue
                 if prev_digest == att_loc.artifact_digest:
                     continue
                 prev_digest = att_loc.artifact_digest
+                change_seqs.append(att_loc.sequence)
                 key = (c_path, att_loc.sequence)
                 att_changes_by_claim_seq.setdefault(key, []).append((att_path, att_loc))
                 if att_loc.sequence not in claim_seqs and key not in seen_att_only:
                     seen_att_only.add(key)
                     att_only_keys.append(key)
+            lifecycle = att_lifecycle_by_path.get(att_path, "live")
+            if len(change_seqs) >= 2:
+                # ClaimEvidenceAttachment succession is immutable (live -> retired, terminal):
+                # the first digest-changing location creates it live and the second retires it.
+                att_live_intervals[att_path] = (change_seqs[0], change_seqs[1])
+            elif len(change_seqs) == 1:
+                att_live_intervals[att_path] = (
+                    (0, change_seqs[0]) if lifecycle == "retired" else (change_seqs[0], None)
+                )
+            else:
+                att_live_intervals[att_path] = (0, 0) if lifecycle == "retired" else (0, None)
     raw_events: list[tuple[int, str, int | None]] = [
         (location.sequence, path, index)
         for path, lineage in versions.items()
@@ -4209,6 +4225,7 @@ def _subject_events(
                 reasons=reasons,
                 att_paths=att_paths_by_claim.get(path, ()),
                 located=located,
+                att_live_intervals=att_live_intervals,
                 att_items=att_changes_by_claim_seq.get((path, sequence), ()),
                 backing_cache=backing_cache,
             )
@@ -4221,6 +4238,7 @@ def _subject_events(
                 items=att_changes_by_claim_seq[(path, sequence)],
                 att_paths=att_paths_by_claim.get(path, ()),
                 located=located,
+                att_live_intervals=att_live_intervals,
                 backing_cache=backing_cache,
                 field=(
                     resolved.slot_field
@@ -4257,6 +4275,7 @@ def _effective_backing_at(
     claim_path_value: str,
     att_paths: Sequence[str],
     located: Mapping[str, Sequence[AcceptedMemberLocation]],
+    att_live_intervals: Mapping[str, tuple[int, int | None]] = {},
     sequence: int,
     cache: dict[tuple[str, int], tuple[ClaimArtifact, frozenset[str], frozenset[str]]],
 ) -> tuple[ClaimArtifact, frozenset[str], frozenset[str]]:
@@ -4272,7 +4291,11 @@ def _effective_backing_at(
     present_atts = tuple(
         att_path
         for att_path in att_paths
-        if not (locs := located.get(att_path)) or locs[0].sequence <= sequence
+        if (
+            interval[0] <= sequence and (interval[1] is None or sequence < interval[1])
+            if (interval := att_live_intervals.get(att_path)) is not None
+            else (not (locs := located.get(att_path)) or locs[0].sequence <= sequence)
+        )
     )
     blobs = instance.blobs_at(generation.git_oid, (claim_path_value, *present_atts))
     claim_raw = blobs.get(claim_path_value)
@@ -4303,6 +4326,7 @@ def _effective_rebound(
     claim_path_value: str,
     att_paths: Sequence[str],
     located: Mapping[str, Sequence[AcceptedMemberLocation]],
+    att_live_intervals: Mapping[str, tuple[int, int | None]] = {},
     sequence: int,
     cache: dict[tuple[str, int], tuple[ClaimArtifact, frozenset[str], frozenset[str]]],
 ) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
@@ -4316,6 +4340,7 @@ def _effective_rebound(
         claim_path_value=claim_path_value,
         att_paths=att_paths,
         located=located,
+        att_live_intervals=att_live_intervals,
         sequence=sequence - 1,
         cache=cache,
     )
@@ -4325,6 +4350,7 @@ def _effective_rebound(
         claim_path_value=claim_path_value,
         att_paths=att_paths,
         located=located,
+        att_live_intervals=att_live_intervals,
         sequence=sequence,
         cache=cache,
     )
@@ -4352,6 +4378,7 @@ def _field_event(
     reasons: ChangeReasons,
     att_paths: Sequence[str] = (),
     located: Mapping[str, Sequence[AcceptedMemberLocation]] = {},
+    att_live_intervals: Mapping[str, tuple[int, int | None]] = {},
     att_items: Sequence[tuple[str, AcceptedMemberLocation]] = (),
     backing_cache: dict[tuple[str, int], tuple[ClaimArtifact, frozenset[str], frozenset[str]]]
     | None = None,
@@ -4402,6 +4429,7 @@ def _field_event(
                 claim_path_value=versions.path,
                 att_paths=att_paths,
                 located=located,
+                att_live_intervals=att_live_intervals,
                 sequence=location.sequence,
                 cache={} if backing_cache is None else backing_cache,
             )
@@ -4429,6 +4457,7 @@ def _attachment_field_event(
     items: Sequence[tuple[str, AcceptedMemberLocation]],
     att_paths: Sequence[str],
     located: Mapping[str, Sequence[AcceptedMemberLocation]],
+    att_live_intervals: Mapping[str, tuple[int, int | None]] = {},
     backing_cache: dict[tuple[str, int], tuple[ClaimArtifact, frozenset[str], frozenset[str]]],
     field: str,
     predicate: str,
@@ -4446,6 +4475,7 @@ def _attachment_field_event(
         claim_path_value=claim_path_value,
         att_paths=att_paths,
         located=located,
+        att_live_intervals=att_live_intervals,
         sequence=sequence,
         cache=backing_cache,
     )
@@ -4482,6 +4512,7 @@ def _attachment_field_event(
         claim_path_value=claim_path_value,
         att_paths=att_paths,
         located=located,
+        att_live_intervals=att_live_intervals,
         sequence=sequence,
         cache=backing_cache,
     )

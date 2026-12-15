@@ -2451,3 +2451,181 @@ def test_subject_field_ref_across_details_and_refusals(tmp_path: Path) -> None:
     ):
         refused = _refusal(instance, malformed)
         assert refused.error_code == "cruxible.get.ref_malformed", malformed
+
+
+def test_subject_history_page_ignores_retired_attachments_at_two_scales(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Subject detail='history' excludes retired attachments via live intervals before blobs_at.
+
+    Across 0 vs 6 vs 18 prior attach-and-retire cycles on one Claim with constant live backing
+    and limit=1, requested blob paths and parse_claim_evidence calls must stay constant.
+    """
+    from cruxible_client.contracts import claim_evidence_attachments as cea_mod
+    from cruxible_client.contracts.artifacts import ArtifactLifecycle
+    from cruxible_client.contracts.claim_evidence_attachments import (
+        claim_evidence_digest,
+        render_claim_evidence,
+    )
+    from cruxible_client.contracts.get_reads import GetFieldReobserved
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.proposals.proposals import ProposalAdmissionRequest
+    from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.evidence.attachments import active_claim_evidence_attachments
+    from tests.core_support._write_support import OWNER, caller, seed_write_surface
+    from tests.test_claims.test_claim_evidence_attachments import WI1, _stage_snapshot
+
+    metrics: dict[int, tuple[int, int, str]] = {}
+    for retired_cycles in (0, 6, 18):
+        case_dir = tmp_path / f"cycles-{retired_cycles}"
+        case_dir.mkdir(parents=True)
+        instance, _owner = seed_write_surface(case_dir)
+        src_a, ev_a = _stage_snapshot(
+            instance, source_id="snap.hist_scale_a", payload=b"inline-A\n"
+        )
+        w0 = service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {
+                    "because": "State Claim with inline A.",
+                    "sources": [src_a],
+                    "changes": [
+                        {
+                            "op": "set",
+                            "subject": WI1,
+                            "field": "status",
+                            "value": "ready",
+                            "evidence": ev_a,
+                        }
+                    ],
+                    "full_ids": True,
+                }
+            ),
+            caller=caller(),
+        )
+        assert w0.status == "accepted", w0
+        claim_id = w0.changes[0].claim
+        assert claim_id is not None
+
+        for step in range(retired_cycles):
+            src_c, ev_c = _stage_snapshot(
+                instance,
+                source_id="snap.hist_scale_a",
+                payload=f"churn-{step}\n".encode(),
+                replace=True,
+            )
+            w_att = service_playbill_write(
+                instance,
+                request=WriteRequest.model_validate(
+                    {
+                        "because": f"Attach transient evidence {step}.",
+                        "sources": [src_c],
+                        "changes": [
+                            {
+                                "op": "set",
+                                "subject": WI1,
+                                "field": "status",
+                                "value": "ready",
+                                "evidence": ev_c,
+                            }
+                        ],
+                        "full_ids": True,
+                    }
+                ),
+                caller=caller(),
+            )
+            assert w_att.status == "accepted", w_att
+            head_c = instance.accepted_coordinate()
+            live_atts = active_claim_evidence_attachments(instance, head_c, f"Claim:{claim_id}")
+            assert len(live_atts) == 1
+            att_p, att_obj = live_atts[0]
+            tree_ret = dict(instance.tree_at(head_c.git_oid))
+            tree_ret[att_p] = render_claim_evidence(
+                att_obj.model_copy(
+                    update={
+                        "lifecycle": ArtifactLifecycle(
+                            state="retired",
+                            predecessor_digest=claim_evidence_digest(att_obj).tagged,
+                        )
+                    }
+                )
+            )
+            sub_ret = instance.proposal_service().submit(
+                actor=OWNER,
+                request=ProposalAdmissionRequest(
+                    target_ref=f"refs/proposals/owner/retire-churn-{retired_cycles}-{step}",
+                    proposed_base_oid=head_c.git_oid,
+                    rationale=f"Retire transient evidence {step}.",
+                ),
+                candidate_tree=tree_ret,
+                timestamp=f"2026-12-03T12:{step // 60:02d}:{step % 60:02d}.000000Z",
+            )
+            assert sub_ret.candidate is not None, sub_ret.evaluation.diagnostics
+            service_activate_playbill_proposal(
+                instance,
+                proposal_id=sub_ret.admission.proposal_id,
+                activated_by=OWNER.actor_id,
+            )
+
+        # Final live attachment B under snap.hist_scale_b.
+        src_b, ev_b = _stage_snapshot(instance, source_id="snap.hist_scale_b", payload=b"live-B\n")
+        w_b = service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {
+                    "because": "Attach final live B.",
+                    "sources": [src_b],
+                    "changes": [
+                        {
+                            "op": "set",
+                            "subject": WI1,
+                            "field": "status",
+                            "value": "ready",
+                            "evidence": ev_b,
+                        }
+                    ],
+                    "full_ids": True,
+                }
+            ),
+            caller=caller(),
+        )
+        assert w_b.status == "accepted", w_b
+
+        requested_paths = 0
+        parse_calls = 0
+        orig_blobs_at = instance.blobs_at
+        orig_parse = cea_mod.parse_claim_evidence
+
+        def _counting_blobs_at(git_oid: str, paths: Any, _orig: Any = orig_blobs_at) -> Any:
+            nonlocal requested_paths
+            path_tuple = tuple(paths)
+            requested_paths += len(path_tuple)
+            return _orig(git_oid, path_tuple)
+
+        def _counting_parse(*args: Any, _orig: Any = orig_parse, **kwargs: Any) -> Any:
+            nonlocal parse_calls
+            parse_calls += 1
+            return _orig(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(instance, "blobs_at", _counting_blobs_at)
+            mp.setattr(cea_mod, "parse_claim_evidence", _counting_parse)
+            hist = service_playbill_get(
+                instance,
+                request=GetRequest(ref=WI1, detail="history", limit=1),
+                access=_ACCESS,
+            )
+
+        assert hist.history is not None and hist.history.kind == "subject"
+        assert len(hist.history.events) == 1
+        ev_item = hist.history.events[0]
+        assert isinstance(ev_item, GetFieldReobserved)
+        assert ev_item.reason is not None and ev_item.reason.text == "Attach final live B."
+        metrics[retired_cycles] = (requested_paths, parse_calls, ev_item.change)
+        instance._accepted_history_index.close()
+
+    assert metrics[0] == (5, 1, "reobserved"), metrics
+    assert metrics[6] == (5, 1, "reobserved"), metrics
+    assert metrics[18] == (5, 1, "reobserved"), metrics
