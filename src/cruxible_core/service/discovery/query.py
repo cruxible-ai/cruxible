@@ -742,6 +742,12 @@ class _AcceptedQueryFactsRead:
             for path in self._claim_paths:
                 if path in self._rows:
                     continue
+                if include_retired:
+                    # Full-history reads check law evidence before parsing Claim bytes,
+                    # so prefetch without parsing Claim payloads first.
+                    if prefetched_law is None or path not in prefetched_law:
+                        wanted.append(path)
+                    continue
                 claim = self._claims.get(path)
                 if claim is None:
                     claim = parse_claim(tree[path], path=path)
@@ -750,7 +756,7 @@ class _AcceptedQueryFactsRead:
                     claim.statement.predicate not in self._predicates
                 ):
                     continue
-                if (include_retired or claim.lifecycle.state == "live") and (
+                if claim.lifecycle.state == "live" and (
                     prefetched_law is None or path not in prefetched_law
                 ):
                     wanted.append(path)

@@ -175,15 +175,17 @@ def _proof_canonical_bytes(model: BaseModel) -> bytes:
 _register_value_encoder(DependencyProofReference, _proof_canonical_bytes)
 
 
-def _proof_dedup_key(
+def _proof_fast_dedup_key(
     reference: DependencyProofReference,
-) -> tuple[str, str, str, str, str, str] | bytes:
-    """Bijective deduplication key matching ``dependency_proof_order(reference)``.
+) -> tuple[str, str, str, str, str, str] | None:
+    """Fast-path deduplication key for exact ASCII ``DependencyProofReference`` records.
 
     Exact ASCII strings are already NFC and surrogate-free, so two validated
-    ``DependencyProofReference`` records with ASCII fields share canonical
-    bytes if and only if their six scalar fields match. Non-ASCII or copied
-    unusual records fall back to ``dependency_proof_order``.
+    ``DependencyProofReference`` records with exact ``str`` ASCII fields share
+    canonical bytes if and only if their six scalar fields match. Returns
+    ``None`` for any subclass, ``str`` subclass, extra-field, or non-ASCII
+    record so the caller falls back to a single canonical-bytes domain across
+    the complete proof set.
     """
     if type(reference) is DependencyProofReference and not getattr(reference, "model_extra", None):
         fields = (
@@ -196,7 +198,7 @@ def _proof_dedup_key(
         )
         if all(type(value) is str and value.isascii() for value in fields):
             return fields
-    return dependency_proof_order(reference)
+    return None
 
 
 @sealed_memo
@@ -648,7 +650,7 @@ def _verify_multi_member_binding(
         if closure_proof.tag != "playbill-closure-proof-v4":
             raise ValueError(f"{label} closure proof version disagrees with candidate version")
         scope_set = set(paths)
-        seen_proofs: set[tuple[str, str, str, str, str, str] | bytes] = set()
+        all_proofs: list[DependencyProofReference] = []
         for member, evidence in zip(members, law_evidence, strict=True):
             if (
                 not isinstance(evidence, MemberLawEvaluationV3)
@@ -664,10 +666,24 @@ def _verify_multi_member_binding(
                     raise ValueError(
                         f"{label} member dependency proof ref is not owned by {member.path}"
                     )
-                proof_key = _proof_dedup_key(ref)
-                if proof_key in seen_proofs:
+                all_proofs.append(ref)
+        seen_fast: set[tuple[str, str, str, str, str, str]] = set()
+        needs_canonical_fallback = False
+        for ref in all_proofs:
+            fast_key = _proof_fast_dedup_key(ref)
+            if fast_key is None:
+                needs_canonical_fallback = True
+                break
+            if fast_key in seen_fast:
+                raise ValueError(f"{label} duplicate dependency proof reference across members")
+            seen_fast.add(fast_key)
+        if needs_canonical_fallback:
+            seen_bytes: set[bytes] = set()
+            for ref in all_proofs:
+                raw_key = dependency_proof_order(ref)
+                if raw_key in seen_bytes:
                     raise ValueError(f"{label} duplicate dependency proof reference across members")
-                seen_proofs.add(proof_key)
+                seen_bytes.add(raw_key)
     if candidate_member_evidence_digest(members) != closure_proof.member_evidence_digest:
         raise ValueError(f"{label} closure member-evidence digest does not reproduce")
 

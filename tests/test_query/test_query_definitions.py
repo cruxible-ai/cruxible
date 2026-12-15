@@ -775,6 +775,7 @@ def test_query_definition_participates_in_dependency_closure_with_its_claim_type
     )
     assert closure.verdict == "complete"
     proofs = closure.proofs_for(QUERY_PATH)
+    assert len(proofs) == 2
     assert {(item.target_path, item.pin_role) for item in proofs} == {
         (REVIEWER_CLAIM_TYPE_PATH, "claim-type"),
         (STATUS_CLAIM_TYPE_PATH, "claim-type"),

@@ -804,7 +804,7 @@ def test_sql_blocks_virtual_tables_without_pragma_module_list() -> None:
                 execute_bounded_sql(conn, sql=forbidden)
             assert exc_info.value.error_code == "cruxible.sql.disallowed", forbidden
 
-        # Legitimate materialized, chained, and recursive CTEs still work cleanly.
+        # Legitimate materialized, chained, recursive, and quoted-keyword CTEs still work cleanly.
         _cols, rows, _trunc = execute_bounded_sql(
             conn,
             sql=(
@@ -814,5 +814,14 @@ def test_sql_blocks_virtual_tables_without_pragma_module_list() -> None:
             ),
         )
         assert rows == ({"n": 1},)
+
+        for quoted_cte_sql in (
+            'WITH "recursive" AS MATERIALIZED (SELECT 1 AS x) SELECT x FROM "recursive"',
+            "WITH [recursive] AS MATERIALIZED (SELECT 1 AS x) SELECT x FROM [recursive]",
+            "WITH `recursive` AS MATERIALIZED (SELECT 1 AS x) SELECT x FROM `recursive`",
+            'WITH RECURSIVE "recursive"(x) AS (SELECT 1) SELECT x FROM "recursive"',
+        ):
+            _cols_q, rows_q, _trunc_q = execute_bounded_sql(conn, sql=quoted_cte_sql)
+            assert rows_q == ({"x": 1},), quoted_cte_sql
     finally:
         conn.close()

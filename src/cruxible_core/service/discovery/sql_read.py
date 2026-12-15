@@ -443,7 +443,7 @@ def _tokenize_sql_for_analysis(sql: str) -> list[tuple[str, str]]:
                 buf.append(sql[i])
                 i += 1
             if buf:
-                tokens.append(("ident", "".join(buf).lower()))
+                tokens.append(("quoted_ident", "".join(buf).lower()))
             continue
         # Bracket-quoted identifier: [...]
         if ch == "[":
@@ -455,7 +455,7 @@ def _tokenize_sql_for_analysis(sql: str) -> list[tuple[str, str]]:
                 ident = sql[i + 1 : end]
                 i = end + 1
             if ident:
-                tokens.append(("ident", ident.lower()))
+                tokens.append(("quoted_ident", ident.lower()))
             continue
         # Bare SQLite identifier
         if ch.isalpha() or ch == "_" or ord(ch) >= 0x80:
@@ -473,7 +473,9 @@ def _tokenize_sql_for_analysis(sql: str) -> list[tuple[str, str]]:
 
 def _extract_sql_identifiers(sql: str) -> frozenset[str]:
     """Extract lowercase SQLite identifiers, skipping string literals and comments."""
-    return frozenset(val for kind, val in _tokenize_sql_for_analysis(sql) if kind == "ident")
+    return frozenset(
+        val for kind, val in _tokenize_sql_for_analysis(sql) if kind in ("ident", "quoted_ident")
+    )
 
 
 def _extract_declared_cte_names(sql: str) -> frozenset[str]:
@@ -507,7 +509,7 @@ def _extract_declared_cte_names(sql: str) -> frozenset[str]:
                 pos += 1
                 if pos < end and tokens[pos] == ("ident", "recursive"):
                     pos += 1
-                while pos < end and tokens[pos][0] == "ident":
+                while pos < end and tokens[pos][0] in ("ident", "quoted_ident"):
                     cte_name = tokens[pos][1]
                     pos += 1
                     if pos < end and tokens[pos] == ("punct", "("):

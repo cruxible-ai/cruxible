@@ -667,3 +667,120 @@ def test_mixed_v3_and_v4_ledger_replays_from_genesis(tmp_path: Path) -> None:
     assert history[-1].record is not None
     assert history[-1].record.tag == "playbill-changeset-v4"
     assert reopened.accepted_coordinate() == instance.accepted_coordinate()
+
+
+def test_v4_candidate_duplicate_proof_dedup_uses_single_domain_across_subclasses(
+    tmp_path: Path,
+) -> None:
+    """Subclass proofs and str-subclass proof fields cannot bypass v4 duplicate detection."""
+    from cruxible_client.contracts.candidates import (
+        CandidateRecord,
+        DependencyProofReference,
+        candidate_member_evidence_digest,
+        render_candidate_record,
+    )
+
+    class _ProofSubclass(DependencyProofReference):
+        pass
+
+    class _StrSubclass(str):
+        pass
+
+    instance, _owner = initialize_local(tmp_path)
+    base = instance.accepted_coordinate()
+    tree = instance.tree_at(base.git_oid)
+    body = instance.store_document_body(b"# Proof dedup check\n")
+    shell = DocumentShell(
+        identity="document:proof-dedup",
+        document_kind="design",
+        title="Proof dedup",
+        media_type="text/markdown",
+        body_digest=body.digest,
+        authority=DocumentAuthority(required_tier="graph_write"),
+        governance_scope=("project:playbill",),
+        lifecycle=DocumentLifecycle(revision=1),
+    )
+    evaluated = evaluate_proposal_tree(
+        base_tree=tree,
+        current_tree=tree,
+        proposed_tree={**tree, "documents/proof-dedup.json": render_document(shell)},
+        current=base,
+        bodies=instance.body_store(),
+        timestamp=TIMESTAMP,
+        rebased=False,
+        actor_id="owner",
+    )
+    assert evaluated.candidate is not None
+    valid = evaluated.candidate
+    assert valid.tag == "playbill-validated-candidate-v4"
+    assert CandidateRecord.model_validate_json(render_candidate_record(valid)) == valid
+
+    member = valid.members[0]
+    plain_ref = DependencyProofReference(
+        source_path=member.path,
+        source_artifact_digest="sha256:" + "11" * 32,
+        target_path="subjects/example.json",
+        target_artifact_digest="sha256:" + "22" * 32,
+        pin_role="subject",
+    )
+    subclass_ref = _ProofSubclass.model_construct(**plain_ref.model_dump())
+    str_sub_ref = DependencyProofReference.model_construct(
+        tag=plain_ref.tag,
+        source_path=_StrSubclass(plain_ref.source_path),
+        source_artifact_digest=plain_ref.source_artifact_digest,
+        target_path=plain_ref.target_path,
+        target_artifact_digest=plain_ref.target_artifact_digest,
+        pin_role=plain_ref.pin_role,
+    )
+
+    for dup_ref in (subclass_ref, str_sub_ref):
+        copied_member = member.model_copy(update={"dependency_proof_refs": (plain_ref, dup_ref)})
+        members = (copied_member, *valid.members[1:])
+        closure = valid.closure_proof.model_copy(
+            update={"member_evidence_digest": candidate_member_evidence_digest(members)}
+        )
+        with pytest.raises(ValueError, match="duplicate dependency proof reference across members"):
+            CandidateRecord(
+                tag=valid.tag,
+                candidate=valid.candidate,
+                candidate_digest=valid.candidate_digest,
+                required_tier=valid.required_tier,
+                approval_requirements=valid.approval_requirements,
+                activation_policy=valid.activation_policy,
+                closure_proof=closure,
+                members=members,
+                law_evidence=valid.law_evidence,
+                law_digests=valid.law_digests,
+                compiler_digest=valid.compiler_digest,
+            )
+
+    # Distinct subclass/str-subclass proofs construct and round-trip cleanly through wire JSON.
+    distinct_ref = DependencyProofReference.model_construct(
+        tag=plain_ref.tag,
+        source_path=_StrSubclass(plain_ref.source_path),
+        source_artifact_digest=plain_ref.source_artifact_digest,
+        target_path="subjects/other.json",
+        target_artifact_digest="sha256:" + "33" * 32,
+        pin_role="subject",
+    )
+    ordered = tuple(sorted((plain_ref, distinct_ref), key=lambda r: r.target_path))
+    ok_member = member.model_copy(update={"dependency_proof_refs": ordered})
+    ok_members = (ok_member, *valid.members[1:])
+    ok_closure = valid.closure_proof.model_copy(
+        update={"member_evidence_digest": candidate_member_evidence_digest(ok_members)}
+    )
+    ok_record = CandidateRecord(
+        tag=valid.tag,
+        candidate=valid.candidate,
+        candidate_digest=valid.candidate_digest,
+        required_tier=valid.required_tier,
+        approval_requirements=valid.approval_requirements,
+        activation_policy=valid.activation_policy,
+        closure_proof=ok_closure,
+        members=ok_members,
+        law_evidence=valid.law_evidence,
+        law_digests=valid.law_digests,
+        compiler_digest=valid.compiler_digest,
+    )
+    reparsed = CandidateRecord.model_validate_json(render_candidate_record(ok_record))
+    assert reparsed == ok_record
