@@ -26,7 +26,17 @@ import json
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Literal, TypedDict
+from typing import (
+    Annotated,
+    Any,
+    ClassVar,
+    Generic,
+    Literal,
+    NotRequired,
+    Required,
+    TypedDict,
+    TypeVar,
+)
 
 import pytest
 from cruxible_provider_runtime import Declined
@@ -1138,3 +1148,81 @@ def test_file_model_title_description_numeric_enums_and_neg_huge_multiple_of_par
             assert live_bad.gate_outcome.code == "file_input_validation_failed"
     finally:
         sys.modules.pop(mod_name, None)
+
+
+_T_TD = TypeVar("_T_TD")
+
+
+class _TDTotalTrueNotReq(TypedDict):
+    a: NotRequired[str]
+    b: int
+    c: Annotated[NotRequired[int], PydanticField(ge=0)]
+
+
+class _TDTotalFalseReq(TypedDict, total=False):
+    a: Required[str]
+    b: int
+
+
+class _TDInheritsOptBase(TypedDict, total=False):
+    opt_field: str
+    forced_req: Required[int]
+
+
+class _TDInheritsReqChild(_TDInheritsOptBase):
+    child_req: str
+
+
+class _TDInheritsReqBase(TypedDict):
+    req_field: int
+    forced_opt: NotRequired[str]
+
+
+class _TDInheritsOptChild(_TDInheritsReqBase, total=False):
+    child_opt: str
+
+
+class _TDGenericBox(TypedDict, Generic[_T_TD]):
+    value: _T_TD
+    extra: NotRequired[list[_T_TD]]
+
+
+class _TDGenericOuter(TypedDict, Generic[_T_TD]):
+    items: list[_TDGenericBox[_T_TD]]
+    nested: dict[str, _TDTotalTrueNotReq]
+
+
+class _TDRecursiveNode(TypedDict):
+    name: str
+    child: NotRequired[_TDRecursiveNode]
+
+
+def test_typeddict_postponed_requiredness_inheritance_generics_and_recursion_parity() -> None:
+    """TypedDict schema compilation matches Python 3.13 semantics identically on Python 3.11+."""
+    from cruxible_client.contracts._file_model_schema import compile_file_input_model_schema
+
+    s_true = compile_file_input_model_schema(_TDTotalTrueNotReq)
+    assert s_true["required"] == ["b"]
+    assert s_true["properties"]["c"] == {"minimum": 0, "type": "integer"}
+
+    s_false = compile_file_input_model_schema(_TDTotalFalseReq)
+    assert s_false["required"] == ["a"]
+
+    s_child_req = compile_file_input_model_schema(_TDInheritsReqChild)
+    assert sorted(s_child_req["required"]) == ["child_req", "forced_req"]
+
+    s_child_opt = compile_file_input_model_schema(_TDInheritsOptChild)
+    assert s_child_opt["required"] == ["req_field"]
+
+    s_gen = compile_file_input_model_schema(_TDGenericBox[int])
+    assert s_gen["required"] == ["value"]
+    assert s_gen["properties"]["value"] == {"type": "integer"}
+    assert s_gen["properties"]["extra"] == {"items": {"type": "integer"}, "type": "array"}
+
+    s_outer = compile_file_input_model_schema(_TDGenericOuter[str])
+    assert sorted(s_outer["required"]) == ["items", "nested"]
+    assert s_outer["properties"]["items"]["items"]["properties"]["value"] == {"type": "string"}
+    assert s_outer["properties"]["nested"]["additionalProperties"]["required"] == ["b"]
+
+    with pytest.raises(ValueError, match="recursive file-input model reference"):
+        compile_file_input_model_schema(_TDRecursiveNode)

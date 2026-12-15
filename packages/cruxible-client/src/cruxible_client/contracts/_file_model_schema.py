@@ -172,16 +172,38 @@ def _canonicalize_compiled_schema(node: Any) -> Any:
     return out
 
 
+def _collect_orig_base_type_vars(
+    cls: type[Any],
+    subst: dict[Any, Any],
+) -> None:
+    """Collect TypeVar substitutions from generic ``__orig_bases__``."""
+    for base in getattr(cls, "__orig_bases__", ()):
+        origin = get_origin(base)
+        args = get_args(base)
+        if origin is not None and args:
+            params = getattr(origin, "__parameters__", ())
+            for param, arg in zip(params, args, strict=False):
+                resolved = subst.get(arg, arg)
+                subst.setdefault(param, resolved)
+            if isinstance(origin, type):
+                _collect_orig_base_type_vars(origin, subst)
+
+
 def _normalize_typeddicts_for_pydantic(
     tp: Any,
     *,
-    _memo: dict[type[Any], type[Any]] | None = None,
+    label: str = "file_input",
+    _memo: dict[Any, Any] | None = None,
+    _in_progress: set[Any] | None = None,
+    _type_vars: Mapping[Any, Any] | None = None,
 ) -> Any:
     """Convert stdlib ``typing.TypedDict`` annotations to ``typing_extensions.TypedDict``.
 
     On Python < 3.12, Pydantic's ``TypeAdapter`` rejects stdlib ``typing.TypedDict``
     classes. Normalizing them recursively lets callers use standard ``from typing import
-    TypedDict`` uniformly across Python 3.11, 3.12, and 3.13.
+    TypedDict`` (including postponed ``Required``/``NotRequired`` annotations,
+    mixed-totality inheritance, and generic specializations) uniformly across
+    Python 3.11, 3.12, and 3.13.
     """
     if sys.version_info >= (3, 12):
         return tp
@@ -200,41 +222,113 @@ def _normalize_typeddicts_for_pydantic(
     ext_required: Any = _ExtRequired
     ext_typeddict: Any = _ExtTypedDict
 
-    _req_origins: set[Any] = {ext_required, ext_not_required}
-    for _mod in (sys.modules.get("typing"),):
-        if _mod is not None:
-            for _attr in ("Required", "NotRequired"):
-                _val = getattr(_mod, _attr, None)
-                if _val is not None:
-                    _req_origins.add(_val)
+    req_origins: set[Any] = {ext_required}
+    not_req_origins: set[Any] = {ext_not_required}
+    typing_mod = sys.modules.get("typing")
+    if typing_mod is not None:
+        std_req = getattr(typing_mod, "Required", None)
+        std_not_req = getattr(typing_mod, "NotRequired", None)
+        if std_req is not None:
+            req_origins.add(std_req)
+        if std_not_req is not None:
+            not_req_origins.add(std_not_req)
 
     memo = _memo if _memo is not None else {}
-    if isinstance(tp, type) and is_typeddict(tp):
-        cached = memo.get(tp)
-        if cached is not None:
+    in_progress = _in_progress if _in_progress is not None else set()
+
+    def _unwrap_requiredness(ann: Any) -> tuple[Any, bool | None]:
+        """Peel explicit Required/NotRequired (including around/inside Annotated)."""
+        orig = get_origin(ann)
+        if orig in req_origins:
+            inner_args = get_args(ann)
+            if inner_args:
+                inner, _nested = _unwrap_requiredness(inner_args[0])
+                return inner, True
+            return ann, True
+        if orig in not_req_origins:
+            inner_args = get_args(ann)
+            if inner_args:
+                inner, _nested = _unwrap_requiredness(inner_args[0])
+                return inner, False
+            return ann, False
+        if orig is Annotated:
+            ann_args = get_args(ann)
+            if ann_args:
+                inner, explicit = _unwrap_requiredness(ann_args[0])
+                if explicit is not None:
+                    return Annotated[(inner, *ann_args[1:])], explicit
+        return ann, None
+
+    def _rebuild_typeddict(td_cls: type[Any], type_args: tuple[Any, ...] = ()) -> type[Any]:
+        cache_key: Any = (td_cls, type_args)
+        if cache_key in memo:
+            cached: type[Any] = memo[cache_key]
             return cached
-        if type(tp).__module__ != "typing":
-            return tp
-        total = bool(getattr(tp, "__total__", True))
-        req_keys: frozenset[str] = frozenset(getattr(tp, "__required_keys__", ()))
-        opt_keys: frozenset[str] = frozenset(getattr(tp, "__optional_keys__", ()))
-        hints = get_type_hints(tp, include_extras=True)
-        converted_fields: dict[str, Any] = {}
-        for field_name, field_ann in hints.items():
-            inner_ann = field_ann
-            if get_origin(inner_ann) in _req_origins:
-                inner_args = get_args(inner_ann)
-                if inner_args:
-                    inner_ann = inner_args[0]
-            norm_ann = _normalize_typeddicts_for_pydantic(inner_ann, _memo=memo)
-            if total and field_name in opt_keys:
-                norm_ann = ext_not_required[norm_ann]
-            elif not total and field_name in req_keys:
-                norm_ann = ext_required[norm_ann]
-            converted_fields[field_name] = norm_ann
-        rebuilt: type[Any] = ext_typeddict(tp.__name__, converted_fields, total=total)
-        memo[tp] = rebuilt
-        return rebuilt
+        if cache_key in in_progress:
+            raise ValueError(
+                f"{label}: recursive file-input model reference {td_cls.__name__!r} "
+                "is not supported."
+            )
+        in_progress.add(cache_key)
+        try:
+            local_subst: dict[Any, Any] = dict(_type_vars) if _type_vars else {}
+            if type_args:
+                for param, arg in zip(
+                    getattr(td_cls, "__parameters__", ()), type_args, strict=False
+                ):
+                    local_subst[param] = arg
+            _collect_orig_base_type_vars(td_cls, local_subst)
+
+            total = bool(getattr(td_cls, "__total__", True))
+            req_keys: frozenset[str] = frozenset(getattr(td_cls, "__required_keys__", ()))
+            opt_keys: frozenset[str] = frozenset(getattr(td_cls, "__optional_keys__", ()))
+            hints = get_type_hints(td_cls, include_extras=True)
+            converted_fields: dict[str, Any] = {}
+            any_field_changed = False
+            for field_name, field_ann in hints.items():
+                inner_ann, explicit_req = _unwrap_requiredness(field_ann)
+                norm_ann = _normalize_typeddicts_for_pydantic(
+                    inner_ann,
+                    label=label,
+                    _memo=memo,
+                    _in_progress=in_progress,
+                    _type_vars=local_subst,
+                )
+                if explicit_req is True:
+                    final_ann = norm_ann if total else ext_required[norm_ann]
+                elif explicit_req is False:
+                    final_ann = ext_not_required[norm_ann] if total else norm_ann
+                elif total and field_name in opt_keys:
+                    final_ann = ext_not_required[norm_ann]
+                elif not total and field_name in req_keys:
+                    final_ann = ext_required[norm_ann]
+                else:
+                    final_ann = norm_ann
+                if final_ann is not field_ann:
+                    any_field_changed = True
+                converted_fields[field_name] = final_ann
+
+            if type(td_cls).__module__ != "typing" and not type_args and not any_field_changed:
+                memo[cache_key] = td_cls
+                return td_cls
+
+            rebuilt: type[Any] = ext_typeddict(td_cls.__name__, converted_fields, total=total)
+            memo[cache_key] = rebuilt
+            return rebuilt
+        finally:
+            in_progress.discard(cache_key)
+
+    if _type_vars and tp in _type_vars and _type_vars[tp] is not tp:
+        return _normalize_typeddicts_for_pydantic(
+            _type_vars[tp],
+            label=label,
+            _memo=memo,
+            _in_progress=in_progress,
+            _type_vars=_type_vars,
+        )
+
+    if isinstance(tp, type) and is_typeddict(tp):
+        return _rebuild_typeddict(tp)
 
     origin = get_origin(tp)
     if origin is None:
@@ -243,11 +337,28 @@ def _normalize_typeddicts_for_pydantic(
     if not args:
         return tp
     if origin is Annotated:
-        new_base = _normalize_typeddicts_for_pydantic(args[0], _memo=memo)
+        new_base = _normalize_typeddicts_for_pydantic(
+            args[0],
+            label=label,
+            _memo=memo,
+            _in_progress=in_progress,
+            _type_vars=_type_vars,
+        )
         if new_base is args[0]:
             return tp
         return Annotated[(new_base, *args[1:])]
-    new_args = tuple(_normalize_typeddicts_for_pydantic(a, _memo=memo) for a in args)
+    new_args = tuple(
+        _normalize_typeddicts_for_pydantic(
+            a,
+            label=label,
+            _memo=memo,
+            _in_progress=in_progress,
+            _type_vars=_type_vars,
+        )
+        for a in args
+    )
+    if isinstance(origin, type) and is_typeddict(origin):
+        return _rebuild_typeddict(origin, new_args)
     if all(new is old for new, old in zip(new_args, args, strict=True)):
         return tp
     if origin is types.UnionType or origin is Union:
@@ -264,9 +375,15 @@ def compile_file_input_model_schema(model: Any, *, label: str = "file_input") ->
         raw_schema: dict[str, Any] = dict(model)
     else:
         try:
-            normalized = _normalize_typeddicts_for_pydantic(model)
+            normalized = _normalize_typeddicts_for_pydantic(model, label=label)
             adapter: TypeAdapter[Any] = TypeAdapter(normalized)
             raw_schema = adapter.json_schema()
+        except ValueError as exc:
+            if f"{label}: recursive file-input model reference " in str(exc):
+                raise
+            raise ValueError(
+                f"{label}: model={model!r} could not be compiled to a JSON schema: {exc}"
+            ) from exc
         except Exception as exc:
             raise ValueError(
                 f"{label}: model={model!r} could not be compiled to a JSON schema: {exc}"
