@@ -1187,6 +1187,22 @@ class _TDGenericBox(TypedDict, Generic[_T_TD]):
     extra: NotRequired[list[_T_TD]]
 
 
+class _TDInheritedIntBox(_TDGenericBox[int]):
+    pass
+
+
+class _TDInheritedListBox(_TDGenericBox[list[_T_TD]], Generic[_T_TD]):
+    raw: _T_TD
+
+
+class _TDAnnotatedMetaBox(TypedDict, Generic[_T_TD]):
+    value: Annotated[_T_TD, {"note": "x"}]
+
+
+class _TDInheritedAnnotatedMetaBox(_TDAnnotatedMetaBox[int]):
+    pass
+
+
 class _TDGenericOuter(TypedDict, Generic[_T_TD]):
     items: list[_TDGenericBox[_T_TD]]
     nested: dict[str, _TDTotalTrueNotReq]
@@ -1198,8 +1214,11 @@ class _TDRecursiveNode(TypedDict):
 
 
 def test_typeddict_postponed_requiredness_inheritance_generics_and_recursion_parity() -> None:
-    """TypedDict schema compilation matches Python 3.13 semantics identically on Python 3.11+."""
-    from cruxible_client.contracts._file_model_schema import compile_file_input_model_schema
+    """TypedDict schema compilation matches identically across Python 3.11, 3.12, and 3.13."""
+    from cruxible_client.contracts._file_model_schema import (
+        compile_file_input_model_schema,
+        validate_json_against_schema,
+    )
 
     s_true = compile_file_input_model_schema(_TDTotalTrueNotReq)
     assert s_true["required"] == ["b"]
@@ -1218,6 +1237,34 @@ def test_typeddict_postponed_requiredness_inheritance_generics_and_recursion_par
     assert s_gen["required"] == ["value"]
     assert s_gen["properties"]["value"] == {"type": "integer"}
     assert s_gen["properties"]["extra"] == {"items": {"type": "integer"}, "type": "array"}
+
+    # Concrete subclass of generic TypedDict enforces inherited generic constraints
+    # across Python 3.11, 3.12, and 3.13 (rejects {"value": "wrong"}).
+    s_inherited_int = compile_file_input_model_schema(_TDInheritedIntBox)
+    assert s_inherited_int == s_gen
+    assert validate_json_against_schema({"value": 42}, s_inherited_int) == []
+    assert validate_json_against_schema({"value": "wrong"}, s_inherited_int)
+
+    # Multi-level generic inheritance reusing the same TypeVar resolves each class's scope.
+    s_list_box = compile_file_input_model_schema(_TDInheritedListBox[int])
+    assert sorted(s_list_box["required"]) == ["raw", "value"]
+    assert s_list_box["properties"]["value"] == {"items": {"type": "integer"}, "type": "array"}
+    assert s_list_box["properties"]["raw"] == {"type": "integer"}
+    assert validate_json_against_schema({"value": [1, 2], "raw": 3}, s_list_box) == []
+    assert validate_json_against_schema({"value": ["bad"], "raw": 3}, s_list_box)
+
+    # Unhashable Annotated metadata (e.g. dict) compiles cleanly inside generic fields,
+    # concrete subclasses, and generic type arguments.
+    s_meta = compile_file_input_model_schema(_TDAnnotatedMetaBox[int])
+    assert s_meta["properties"]["value"] == {"type": "integer"}
+    assert validate_json_against_schema({"value": 7}, s_meta) == []
+    assert validate_json_against_schema({"value": "wrong"}, s_meta)
+
+    s_meta_sub = compile_file_input_model_schema(_TDInheritedAnnotatedMetaBox)
+    assert s_meta_sub == s_meta
+
+    s_meta_arg = compile_file_input_model_schema(_TDGenericBox[Annotated[int, {"note": "x"}]])
+    assert s_meta_arg == s_gen
 
     s_outer = compile_file_input_model_schema(_TDGenericOuter[str])
     assert sorted(s_outer["required"]) == ["items", "nested"]

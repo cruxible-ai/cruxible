@@ -20,6 +20,7 @@ from fractions import Fraction
 from typing import (
     Annotated,
     Any,
+    TypeVar,
     Union,
     get_args,
     get_origin,
@@ -172,21 +173,73 @@ def _canonicalize_compiled_schema(node: Any) -> Any:
     return out
 
 
-def _collect_orig_base_type_vars(
+def _subst_type_expr(expr: Any, subst: Mapping[Any, Any]) -> Any:
+    """Apply one level of TypeVar substitution without hashing arbitrary metadata."""
+    if not subst:
+        return expr
+    if isinstance(expr, TypeVar):
+        return subst.get(expr, expr)
+    origin = get_origin(expr)
+    if origin is None:
+        return expr
+    args = get_args(expr)
+    if not args:
+        return expr
+    if origin is Annotated:
+        new_base = _subst_type_expr(args[0], subst)
+        if new_base is args[0]:
+            return expr
+        return Annotated[(new_base, *args[1:])]
+    new_args = tuple(_subst_type_expr(a, subst) for a in args)
+    if all(new is old for new, old in zip(new_args, args, strict=True)):
+        return expr
+    if origin is types.UnionType or origin is Union:
+        return Union[new_args]
+    try:
+        return origin[new_args[0] if len(new_args) == 1 else new_args]
+    except TypeError:
+        return expr
+
+
+def _collect_orig_base_info(
     cls: type[Any],
-    subst: dict[Any, Any],
+    current_subst: Mapping[Any, Any],
+    class_subst: dict[type[Any], dict[Any, Any]],
+    field_owner: dict[str, type[Any]],
+    *,
+    root_cls: type[Any],
 ) -> None:
-    """Collect TypeVar substitutions from generic ``__orig_bases__``."""
+    """Collect per-class TypeVar substitutions and field owners from ``__orig_bases__``.
+
+    Python ``TypedDict`` subclasses copy base annotations onto the subclass and do
+    not include base ``TypedDict`` classes in ``__mro__``. Walking ``__orig_bases__``
+    preserves both the generic bindings and which base declared each inherited field.
+    """
+    cls_anns = getattr(cls, "__annotations__", {})
     for base in getattr(cls, "__orig_bases__", ()):
         origin = get_origin(base)
+        base_cls: type[Any] | None = (
+            origin if isinstance(origin, type) else (base if isinstance(base, type) else None)
+        )
+        if base_cls is None or base_cls in (object, dict) or not is_typeddict(base_cls):
+            continue
         args = get_args(base)
+        base_subst: dict[Any, Any] = {}
         if origin is not None and args:
-            params = getattr(origin, "__parameters__", ())
+            params = getattr(base_cls, "__parameters__", ())
             for param, arg in zip(params, args, strict=False):
-                resolved = subst.get(arg, arg)
-                subst.setdefault(param, resolved)
-            if isinstance(origin, type):
-                _collect_orig_base_type_vars(origin, subst)
+                base_subst[param] = _subst_type_expr(arg, current_subst)
+        if base_cls not in class_subst:
+            class_subst[base_cls] = base_subst
+        else:
+            for param, resolved in base_subst.items():
+                class_subst[base_cls].setdefault(param, resolved)
+        base_anns = getattr(base_cls, "__annotations__", {})
+        for fname, base_raw in base_anns.items():
+            if fname in cls_anns and cls_anns[fname] == base_raw:
+                if cls is root_cls or field_owner.get(fname) is cls:
+                    field_owner[fname] = base_cls
+        _collect_orig_base_info(base_cls, base_subst, class_subst, field_owner, root_cls=root_cls)
 
 
 def _normalize_typeddicts_for_pydantic(
@@ -195,19 +248,18 @@ def _normalize_typeddicts_for_pydantic(
     label: str = "file_input",
     _memo: dict[Any, Any] | None = None,
     _in_progress: set[Any] | None = None,
+    _unhashable_in_progress: list[tuple[type[Any], tuple[Any, ...]]] | None = None,
     _type_vars: Mapping[Any, Any] | None = None,
 ) -> Any:
-    """Convert stdlib ``typing.TypedDict`` annotations to ``typing_extensions.TypedDict``.
+    """Normalize ``TypedDict`` annotations uniformly across Python 3.11, 3.12, and 3.13.
 
     On Python < 3.12, Pydantic's ``TypeAdapter`` rejects stdlib ``typing.TypedDict``
-    classes. Normalizing them recursively lets callers use standard ``from typing import
-    TypedDict`` (including postponed ``Required``/``NotRequired`` annotations,
-    mixed-totality inheritance, and generic specializations) uniformly across
-    Python 3.11, 3.12, and 3.13.
+    classes. Across Python 3.11-3.13, Pydantic also drops inherited generic
+    ``TypedDict`` bindings on concrete subclasses (``class IntBox(Base[int]): pass``).
+    Normalizing recursively preserves postponed ``Required``/``NotRequired``
+    annotations, mixed-totality inheritance, generic specializations, and
+    inherited generic constraints identically on every supported Python version.
     """
-    if sys.version_info >= (3, 12):
-        return tp
-
     from typing_extensions import (
         NotRequired as _ExtNotRequired,
     )
@@ -235,6 +287,7 @@ def _normalize_typeddicts_for_pydantic(
 
     memo = _memo if _memo is not None else {}
     in_progress = _in_progress if _in_progress is not None else set()
+    unhashable_in_progress = _unhashable_in_progress if _unhashable_in_progress is not None else []
 
     def _unwrap_requiredness(ann: Any) -> tuple[Any, bool | None]:
         """Peel explicit Required/NotRequired (including around/inside Annotated)."""
@@ -260,24 +313,39 @@ def _normalize_typeddicts_for_pydantic(
         return ann, None
 
     def _rebuild_typeddict(td_cls: type[Any], type_args: tuple[Any, ...] = ()) -> type[Any]:
-        cache_key: Any = (td_cls, type_args)
-        if cache_key in memo:
-            cached: type[Any] = memo[cache_key]
-            return cached
-        if cache_key in in_progress:
-            raise ValueError(
-                f"{label}: recursive file-input model reference {td_cls.__name__!r} "
-                "is not supported."
-            )
-        in_progress.add(cache_key)
+        raw_key: tuple[type[Any], tuple[Any, ...]] = (td_cls, type_args)
+        hashable_key: tuple[type[Any], tuple[Any, ...]] | None = raw_key
         try:
-            local_subst: dict[Any, Any] = dict(_type_vars) if _type_vars else {}
+            hash(raw_key)
+        except TypeError:
+            hashable_key = None
+        if hashable_key is not None:
+            if hashable_key in memo:
+                cached: type[Any] = memo[hashable_key]
+                return cached
+            if hashable_key in in_progress:
+                raise ValueError(
+                    f"{label}: recursive file-input model reference {td_cls.__name__!r} "
+                    "is not supported."
+                )
+            in_progress.add(hashable_key)
+        else:
+            if any(k[0] is td_cls and k[1] == type_args for k in unhashable_in_progress):
+                raise ValueError(
+                    f"{label}: recursive file-input model reference {td_cls.__name__!r} "
+                    "is not supported."
+                )
+            unhashable_in_progress.append(raw_key)
+        try:
+            own_subst: dict[Any, Any] = dict(_type_vars) if _type_vars else {}
             if type_args:
                 for param, arg in zip(
                     getattr(td_cls, "__parameters__", ()), type_args, strict=False
                 ):
-                    local_subst[param] = arg
-            _collect_orig_base_type_vars(td_cls, local_subst)
+                    own_subst[param] = arg
+            class_subst: dict[type[Any], dict[Any, Any]] = {td_cls: own_subst}
+            field_owner: dict[str, type[Any]] = {}
+            _collect_orig_base_info(td_cls, own_subst, class_subst, field_owner, root_cls=td_cls)
 
             total = bool(getattr(td_cls, "__total__", True))
             req_keys: frozenset[str] = frozenset(getattr(td_cls, "__required_keys__", ()))
@@ -286,14 +354,19 @@ def _normalize_typeddicts_for_pydantic(
             converted_fields: dict[str, Any] = {}
             any_field_changed = False
             for field_name, field_ann in hints.items():
+                owner_cls = field_owner.get(field_name, td_cls)
+                field_subst = class_subst.get(owner_cls, own_subst)
                 inner_ann, explicit_req = _unwrap_requiredness(field_ann)
                 norm_ann = _normalize_typeddicts_for_pydantic(
                     inner_ann,
                     label=label,
                     _memo=memo,
                     _in_progress=in_progress,
-                    _type_vars=local_subst,
+                    _unhashable_in_progress=unhashable_in_progress,
+                    _type_vars=field_subst,
                 )
+                if norm_ann is not inner_ann:
+                    any_field_changed = True
                 if explicit_req is True:
                     final_ann = norm_ann if total else ext_required[norm_ann]
                 elif explicit_req is False:
@@ -304,27 +377,37 @@ def _normalize_typeddicts_for_pydantic(
                     final_ann = ext_required[norm_ann]
                 else:
                     final_ann = norm_ann
-                if final_ann is not field_ann:
-                    any_field_changed = True
                 converted_fields[field_name] = final_ann
 
-            if type(td_cls).__module__ != "typing" and not type_args and not any_field_changed:
-                memo[cache_key] = td_cls
+            needs_stdlib_conversion = (
+                sys.version_info < (3, 12) and type(td_cls).__module__ == "typing"
+            )
+            if not needs_stdlib_conversion and not type_args and not any_field_changed:
+                if hashable_key is not None:
+                    memo[hashable_key] = td_cls
                 return td_cls
 
             rebuilt: type[Any] = ext_typeddict(td_cls.__name__, converted_fields, total=total)
-            memo[cache_key] = rebuilt
+            pydantic_cfg = getattr(td_cls, "__pydantic_config__", None)
+            if pydantic_cfg is not None:
+                setattr(rebuilt, "__pydantic_config__", pydantic_cfg)
+            if hashable_key is not None:
+                memo[hashable_key] = rebuilt
             return rebuilt
         finally:
-            in_progress.discard(cache_key)
+            if hashable_key is not None:
+                in_progress.discard(hashable_key)
+            else:
+                unhashable_in_progress.pop()
 
-    if _type_vars and tp in _type_vars and _type_vars[tp] is not tp:
+    if _type_vars and isinstance(tp, TypeVar) and tp in _type_vars and _type_vars[tp] is not tp:
         return _normalize_typeddicts_for_pydantic(
             _type_vars[tp],
             label=label,
             _memo=memo,
             _in_progress=in_progress,
-            _type_vars=_type_vars,
+            _unhashable_in_progress=unhashable_in_progress,
+            _type_vars=None,
         )
 
     if isinstance(tp, type) and is_typeddict(tp):
@@ -342,6 +425,7 @@ def _normalize_typeddicts_for_pydantic(
             label=label,
             _memo=memo,
             _in_progress=in_progress,
+            _unhashable_in_progress=unhashable_in_progress,
             _type_vars=_type_vars,
         )
         if new_base is args[0]:
@@ -353,6 +437,7 @@ def _normalize_typeddicts_for_pydantic(
             label=label,
             _memo=memo,
             _in_progress=in_progress,
+            _unhashable_in_progress=unhashable_in_progress,
             _type_vars=_type_vars,
         )
         for a in args
