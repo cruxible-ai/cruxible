@@ -1322,6 +1322,10 @@ class Cruxible:
     ``cx.next(expiring_within=...)`` for what needs attention.
     """
 
+    # Default unpinned state so lightweight test doubles bypassing __init__
+    # behave consistently with live Cruxible instances.
+    _pinned: bool = False
+
     def __init__(
         self,
         *,

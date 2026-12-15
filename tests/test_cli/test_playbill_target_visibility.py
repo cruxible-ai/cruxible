@@ -64,6 +64,7 @@ EXPECTED_MUTATING_COMMAND_TARGETS = {
     ("procedure", "run"): "active",
     ("procedure", "measure"): "active",
     ("procedure", "dispose"): "active",
+    ("pipeline", "stage"): "active",
     ("line", "run"): "active",
     ("runbook", "run"): "active",
     ("line", "enable"): "active",

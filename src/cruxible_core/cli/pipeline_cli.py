@@ -260,13 +260,14 @@ def run_pipeline_test(
     *,
     target: str,
     isolated: bool,
-    inputs_file: Path | None,
+    inputs_file: str | Path | None,
     from_run: str | None,
     evaluation_time: str | None,
     as_json: bool,
 ) -> None:
     """Execute ``cruxible pipeline test <target>``."""
     from cruxible_client.authoring.pipeline import PipelineError
+    from cruxible_core.cli.payloads import payload_label, read_payload_text
 
     if isolated and from_run is not None:
         _emit_cli_refusal(
@@ -286,21 +287,21 @@ def run_pipeline_test(
     pipe, _src = load_pipeline_target(target)
     fixture_inputs: dict[str, Any] | None = None
     if inputs_file is not None:
+        input_path = str(inputs_file)
+        label = payload_label(input_path)
         try:
-            loaded = json.loads(inputs_file.read_text(encoding="utf-8"))
+            loaded = json.loads(read_payload_text(input_path))
         except Exception as exc:
             _emit_cli_refusal(
                 code="cruxible.pipeline.invalid_inputs_file",
-                message=f"Could not parse JSON inputs file {inputs_file}: {exc}",
+                message=f"Could not parse JSON inputs file {label}: {exc}",
                 as_json=as_json,
             )
             return
         if not isinstance(loaded, dict):
             _emit_cli_refusal(
                 code="cruxible.pipeline.invalid_inputs_file",
-                message=(
-                    f"Inputs file {inputs_file} must contain a JSON object mapping input names."
-                ),
+                message=(f"Inputs file {label} must contain a JSON object mapping input names."),
                 as_json=as_json,
             )
             return

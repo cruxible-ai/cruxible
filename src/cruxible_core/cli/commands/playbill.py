@@ -13387,9 +13387,9 @@ def pipeline_plan_cmd(
 @click.option(
     "--inputs",
     "inputs_file",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    type=PayloadFile(),
     default=None,
-    help="JSON file mapping input names to local fixtures or overrides.",
+    help="JSON file (or - for stdin) mapping input names to local fixtures or overrides.",
 )
 @click.option(
     "--from-run",
@@ -13408,7 +13408,7 @@ def pipeline_plan_cmd(
 def pipeline_test_cmd(
     target: str,
     isolated: bool,
-    inputs_file: Path | None,
+    inputs_file: str | None,
     from_run: str | None,
     evaluation_time: str | None,
     output_json: bool,
