@@ -810,8 +810,11 @@ def _citation_drifted_changed(root: Path, _monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def _foreign_citation(instance):  # type: ignore[no-untyped-def]
+    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
     current = _current_claim(instance)
-    for citation in claim_citation_references(current):
+    effective = claim_with_active_attachments(instance, instance.accepted_coordinate(), current)
+    for citation in claim_citation_references(effective):
         envelope = parse_capture_envelope(
             instance.body_store().read(
                 citation.capture_digest,
@@ -1749,7 +1752,7 @@ def _mandate_expiring(root: Path, _monkeypatch: pytest.MonkeyPatch) -> None:
     row = _row(instance, "mandate_expiring", _request(instance))
     assert row.subject_identity == "ProcedureMandate:triage"
     assert row.repair.operation == EXPECTED_OPERATIONS["mandate_expiring"]
-    assert row.repair.command is None
+    assert row.repair.command == "cruxible write --example"
     assert datetime.fromisoformat(row.detail["expires_at"]) == lapsing.expires_at
     hidden = NextRequest(
         at=AcceptedCoordinate.from_internal(instance.accepted_coordinate()),
@@ -1820,7 +1823,7 @@ def _subject_kind_undeclared(root: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     row = _row(instance, "subject_kind_undeclared", _request(instance))
     assert row.subject_identity == "Subject:dev.legacy/old"
     assert row.repair.operation == EXPECTED_OPERATIONS["subject_kind_undeclared"]
-    assert row.repair.command is None
+    assert row.repair.command == "cruxible write --example"
 
     submitted = AuthoringIntentCoordinator.for_instance(instance).compile_and_submit(
         actor=AuthenticatedActor(actor_id="owner"),
