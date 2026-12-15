@@ -334,10 +334,23 @@ class PipelineCasStepBindingMeta(_StrictProviderModel):
     item_holds: bool = False
     is_intermediate: bool = False
     refusals: dict[str, str] = Field(default_factory=dict)
+    absorbable_refusals: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     description: str = ""
     file_input_schemas: dict[str, dict[str, Any]] = Field(
         default_factory=dict, exclude_if=lambda value: not value
     )
+
+    @model_validator(mode="after")
+    def _validate_absorbable_refusals(self) -> PipelineCasStepBindingMeta:
+        if self.absorbable_refusals:
+            if tuple(sorted(set(self.absorbable_refusals), key=str.encode)) != (
+                self.absorbable_refusals
+            ):
+                raise ValueError("absorbable_refusals must be sorted and unique")
+            unknown = sorted(set(self.absorbable_refusals) - set(self.refusals))
+            if unknown:
+                raise ValueError(f"absorbable_refusals names undeclared refusal code(s): {unknown}")
+        return self
 
 
 class PipelineCasBindingMeta(_StrictProviderModel):
@@ -355,6 +368,7 @@ class PipelineCasBindingMeta(_StrictProviderModel):
     observed_at_field: str | None = None
     item_holds: bool = False
     refusals: dict[str, str] = Field(default_factory=dict)
+    absorbable_refusals: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     description: str = ""
     steps: tuple[tuple[str, str], ...] = Field(default=(), exclude_if=lambda value: not value)
     step_bindings: tuple[PipelineCasStepBindingMeta, ...] = Field(
@@ -363,6 +377,18 @@ class PipelineCasBindingMeta(_StrictProviderModel):
     file_input_schemas: dict[str, dict[str, Any]] = Field(
         default_factory=dict, exclude_if=lambda value: not value
     )
+
+    @model_validator(mode="after")
+    def _validate_absorbable_refusals(self) -> PipelineCasBindingMeta:
+        if self.absorbable_refusals:
+            if tuple(sorted(set(self.absorbable_refusals), key=str.encode)) != (
+                self.absorbable_refusals
+            ):
+                raise ValueError("absorbable_refusals must be sorted and unique")
+            unknown = sorted(set(self.absorbable_refusals) - set(self.refusals))
+            if unknown:
+                raise ValueError(f"absorbable_refusals names undeclared refusal code(s): {unknown}")
+        return self
 
 
 class ProviderCasSourcePin(_StrictProviderModel):

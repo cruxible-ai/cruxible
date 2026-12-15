@@ -2,8 +2,8 @@
   "format": "playbill-served-surface-v1",
   "succession": {
     "ratified_by": "maintainer",
-    "register_entry": "2026-12-14:core-080-resolved-parity",
-    "surface_digest": "sha256:5139aea8555022a94aaa6de56b78a6fedcb6ed784cbcc1cb8bff150287da420d"
+    "register_entry": "2026-12-15:core-080-pr52-ci-remediation",
+    "surface_digest": "sha256:830fd3f41b62d2f20c28ed0f582c96e430dddc953d26d145b743a1b2a88b1a0c"
   },
   "surface": {
     "cli_leaves": [
@@ -2090,7 +2090,7 @@
         "method": "POST",
         "path": "/api/v1/{instance_id}/write",
         "request_model": "cruxible_client.contracts.write.WriteRequest",
-        "request_schema_digest": "sha256:4162424d6c504e2d6fbfc148752538a1c1e8af65e50fed064aad4373c3c9ef1e",
+        "request_schema_digest": "sha256:796e5e9847015b75dd97fdfa9b03004cf48e92c58c06d9f5ef60e9b385ebc909",
         "response_model": "cruxible_client.contracts.write.WriteOutcome",
         "response_schema_digest": "sha256:bc7d999f470e625619b87d0643ede249d3f9b72641d4ff8b2f75fe6b6110a2c7"
       }

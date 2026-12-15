@@ -11971,6 +11971,14 @@
             "additionalProperties": false,
             "description": "Deterministic pipeline-to-reducer binding metadata pinned by a CAS Python Provider.",
             "properties": {
+              "absorbable_refusals": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Absorbable Refusals",
+                "type": "array"
+              },
               "capture_inputs": {
                 "default": [],
                 "items": {
@@ -12117,6 +12125,14 @@
             "additionalProperties": false,
             "description": "Per-step operation binding for a composable multi-step CAS Python pipeline.",
             "properties": {
+              "absorbable_refusals": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Absorbable Refusals",
+                "type": "array"
+              },
               "capture_inputs": {
                 "default": [],
                 "items": {

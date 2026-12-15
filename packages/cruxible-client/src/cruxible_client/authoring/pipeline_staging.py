@@ -2439,9 +2439,20 @@ def build_provider_code_input(
         if resolved.step_functions and synth is not None and synth.step_specs:
             step_fn_map = dict(resolved.step_functions)
             refusal_map_all: dict[str, str] = {}
+            absorbable_all: tuple[str, ...] = ()
             if synth.plan.refusal_contract is not None:
                 for r in pipe.refusals:
                     refusal_map_all[r.code] = synth.plan.refusal_contract
+                absorbable_all = tuple(
+                    sorted(
+                        {
+                            r.code
+                            for r in pipe.refusals
+                            if r.absorbable and r.code in refusal_map_all
+                        },
+                        key=str.encode,
+                    )
+                )
             step_bindings: list[PipelineCasStepBindingMeta] = []
             for sinfo in synth.step_specs:
                 fn_n = step_fn_map[sinfo.step_name]
@@ -2466,6 +2477,7 @@ def build_provider_code_input(
                         item_holds=sinfo.item_holds,
                         is_intermediate=sinfo.is_intermediate,
                         refusals=refusal_map_all,
+                        absorbable_refusals=absorbable_all,
                         description=sinfo.description,
                         file_input_schemas=step_file_schemas,
                     )
@@ -2496,6 +2508,7 @@ def build_provider_code_input(
                     observed_at_field=first_step.observed_at_field,
                     item_holds=first_step.item_holds,
                     refusals=refusal_map_all,
+                    absorbable_refusals=absorbable_all,
                     description=pipe.description,
                     steps=resolved.step_functions,
                     step_bindings=tuple(step_bindings),
@@ -2546,9 +2559,16 @@ def build_provider_code_input(
             and synth.reducer_metadata.get("item_holds") is True
         )
         refusal_map: dict[str, str] = {}
+        absorbable_refusals: tuple[str, ...] = ()
         if synth is not None and synth.plan.refusal_contract is not None:
             for r in pipe.refusals:
                 refusal_map[r.code] = synth.plan.refusal_contract
+            absorbable_refusals = tuple(
+                sorted(
+                    {r.code for r in pipe.refusals if r.absorbable and r.code in refusal_map},
+                    key=str.encode,
+                )
+            )
 
         inline_b64 = None
         if dry_run:
@@ -2577,6 +2597,7 @@ def build_provider_code_input(
                 observed_at_field=str(obs_field) if isinstance(obs_field, str) else None,
                 item_holds=item_holds,
                 refusals=refusal_map,
+                absorbable_refusals=absorbable_refusals,
                 description=pipe.description,
                 file_input_schemas=file_schemas_by_input,
             ),

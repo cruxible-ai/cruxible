@@ -581,64 +581,119 @@ def cas_python_step_entrypoint(source_digest: str, operation_name: str) -> str:
     return f"{cas_python_module_name(source_digest)}:__cruxible_step_op_{operation_name}__"
 
 
+_ProcedureRefusalCacheEntry = tuple[
+    frozenset[str] | None,
+    dict[str, tuple[str | None, bool]],
+]
+
+
+def _load_procedure_refusal_index(
+    tree: Mapping[str, bytes],
+    proc_name: str,
+    cache: dict[str, _ProcedureRefusalCacheEntry | None],
+) -> _ProcedureRefusalCacheEntry | None:
+    """Parse and index one ``procedures/<proc_name>.json`` at most once per build."""
+
+    if proc_name in cache:
+        return cache[proc_name]
+    raw = tree.get(f"procedures/{proc_name}.json")
+    if raw is None:
+        cache[proc_name] = None
+        return None
+    try:
+        doc = json.loads(raw)
+    except Exception:
+        cache[proc_name] = None
+        return None
+    if not isinstance(doc, Mapping):
+        cache[proc_name] = None
+        return None
+    defn = doc.get("definition")
+    if not isinstance(defn, Mapping):
+        cache[proc_name] = None
+        return None
+    slots = defn.get("slots")
+    slot_caps: frozenset[str] | None = None
+    if isinstance(slots, Mapping):
+        caps: set[str] = set()
+        for slot in slots.values():
+            if not isinstance(slot, Mapping):
+                continue
+            cap_obj = slot.get("capability")
+            slot_cap_name = (
+                cap_obj.get("name")
+                if isinstance(cap_obj, Mapping)
+                else (cap_obj.split("@", 1)[0] if isinstance(cap_obj, str) else None)
+            )
+            if isinstance(slot_cap_name, str) and slot_cap_name:
+                caps.add(slot_cap_name)
+        slot_caps = frozenset(caps)
+    ann = defn.get("annotations")
+    if not isinstance(ann, Mapping):
+        cache[proc_name] = None
+        return None
+    meta = ann.get("cruxible_pipeline_v1")
+    if not isinstance(meta, Mapping):
+        cache[proc_name] = None
+        return None
+    entries = meta.get("refusals")
+    if not isinstance(entries, list):
+        cache[proc_name] = None
+        return None
+    indexed: dict[str, tuple[str | None, bool]] = {}
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        code = entry.get("code")
+        raw_absorbable = entry.get("absorbable", False)
+        raw_contract = entry.get("contract")
+        if not isinstance(code, str) or not isinstance(raw_absorbable, bool):
+            continue
+        if raw_contract is not None and not isinstance(raw_contract, str):
+            continue
+        indexed[code] = (raw_contract, raw_absorbable)
+    result: _ProcedureRefusalCacheEntry = (slot_caps, indexed)
+    cache[proc_name] = result
+    return result
+
+
 def _pipeline_absorbable_refusals(
     tree: Mapping[str, bytes],
     *,
     serves: Sequence[str],
     operation_name: str,
-) -> dict[str, bool]:
-    """Read per-code absorbable refusal flags from the matching pipeline Procedure in ``tree``."""
+    refusal_specs: Mapping[str, str],
+    cache: dict[str, _ProcedureRefusalCacheEntry | None],
+) -> frozenset[str]:
+    """Read validated absorbable refusal codes from the matching pipeline Procedure in ``tree``."""
 
+    if not refusal_specs:
+        return frozenset()
     suffix = f".{operation_name}"
     for cap_spec in serves:
         cap_base = cap_spec.split("@", 1)[0]
         if not cap_base.endswith(suffix):
             continue
         proc_name = cap_base[: -len(suffix)]
-        raw = tree.get(f"procedures/{proc_name}.json")
-        if raw is None:
+        entry = _load_procedure_refusal_index(tree, proc_name, cache)
+        if entry is None:
             continue
-        try:
-            doc = json.loads(raw)
-        except Exception:
+        slot_caps, indexed = entry
+        if slot_caps is not None and cap_base not in slot_caps:
             continue
-        if not isinstance(doc, Mapping):
-            continue
-        defn = doc.get("definition")
-        if not isinstance(defn, Mapping):
-            continue
-        slots = defn.get("slots")
-        if isinstance(slots, Mapping):
-            matched_slot = False
-            for slot in slots.values():
-                if not isinstance(slot, Mapping):
-                    continue
-                cap_obj = slot.get("capability")
-                slot_cap_name = (
-                    cap_obj.get("name")
-                    if isinstance(cap_obj, Mapping)
-                    else (cap_obj.split("@", 1)[0] if isinstance(cap_obj, str) else None)
-                )
-                if slot_cap_name == cap_base:
-                    matched_slot = True
-                    break
-            if not matched_slot:
+        absorbable: set[str] = set()
+        for code, expected_contract in refusal_specs.items():
+            matched = indexed.get(code)
+            if matched is None:
                 continue
-        ann = defn.get("annotations")
-        if not isinstance(ann, Mapping):
-            continue
-        meta = ann.get("cruxible_pipeline_v1")
-        if not isinstance(meta, Mapping):
-            continue
-        entries = meta.get("refusals")
-        if not isinstance(entries, list):
-            continue
-        return {
-            entry["code"]: bool(entry.get("absorbable", False))
-            for entry in entries
-            if isinstance(entry, Mapping) and isinstance(entry.get("code"), str)
-        }
-    return {}
+            ann_contract, flag = matched
+            if not flag:
+                continue
+            if ann_contract is not None and ann_contract != expected_contract:
+                continue
+            absorbable.add(code)
+        return frozenset(absorbable)
+    return frozenset()
 
 
 def build_cas_python_provider(
@@ -696,20 +751,38 @@ def build_cas_python_provider(
     dist_name = normalized_distribution_name(payload.provider_name)
     operations_list: list[DeclaredOperation] = []
     impls_list: list[ProviderImplementationManifest] = []
+    proc_refusal_cache: dict[str, _ProcedureRefusalCacheEntry | None] = {}
+    effective_binding = binding
 
     if binding.step_bindings:
+        effective_step_bindings = []
         for step_b in binding.step_bindings:
             step_in_ref = _pin(step_b.input_contract)
             step_out_ref = _pin(step_b.output_contract)
-            step_absorbable = _pipeline_absorbable_refusals(
+            step_annotated = _pipeline_absorbable_refusals(
                 tree,
                 serves=step_b.serves,
                 operation_name=step_b.operation_name,
+                refusal_specs=step_b.refusals,
+                cache=proc_refusal_cache,
             )
+            step_absorbable = tuple(
+                sorted(
+                    (set(step_b.absorbable_refusals) | set(step_annotated)) & set(step_b.refusals),
+                    key=str.encode,
+                )
+            )
+            step_absorbable_set = frozenset(step_absorbable)
+            if step_absorbable != step_b.absorbable_refusals:
+                effective_step_bindings.append(
+                    step_b.model_copy(update={"absorbable_refusals": step_absorbable})
+                )
+            else:
+                effective_step_bindings.append(step_b)
             step_refusals = {
                 code: OperationRefusal(
                     contract=_pin(spec),
-                    absorbable=step_absorbable.get(code, False),
+                    absorbable=code in step_absorbable_set,
                 )
                 for code, spec in sorted(step_b.refusals.items())
             }
@@ -740,18 +813,53 @@ def build_cas_python_provider(
             )
         operations_list.sort(key=lambda op: op.name.encode("utf-8"))
         impls_list.sort(key=lambda impl: impl.entrypoint.encode("utf-8"))
+        top_absorbable = tuple(
+            sorted(
+                (
+                    set(binding.absorbable_refusals)
+                    | {code for sb in effective_step_bindings for code in sb.absorbable_refusals}
+                )
+                & set(binding.refusals),
+                key=str.encode,
+            )
+        )
+        effective_steps_tuple = tuple(effective_step_bindings)
+        if (
+            effective_steps_tuple != binding.step_bindings
+            or top_absorbable != binding.absorbable_refusals
+        ):
+            effective_binding = binding.model_copy(
+                update={
+                    "step_bindings": effective_steps_tuple,
+                    "absorbable_refusals": top_absorbable,
+                }
+            )
     else:
         in_ref = _pin(binding.input_contract)
         out_ref = _pin(binding.output_contract)
-        absorbable_by_code = _pipeline_absorbable_refusals(
+        annotated_absorbable = _pipeline_absorbable_refusals(
             tree,
             serves=binding.serves,
             operation_name=binding.operation_name,
+            refusal_specs=binding.refusals,
+            cache=proc_refusal_cache,
         )
+        effective_absorbable = tuple(
+            sorted(
+                (set(binding.absorbable_refusals) | set(annotated_absorbable))
+                & set(binding.refusals),
+                key=str.encode,
+            )
+        )
+        if effective_absorbable != binding.absorbable_refusals:
+            effective_binding = binding.model_copy(
+                update={"absorbable_refusals": effective_absorbable}
+            )
+        absorbable_set = frozenset(effective_absorbable)
         refusals = {
             code: OperationRefusal(
                 contract=_pin(spec),
-                absorbable=absorbable_by_code.get(code, False),
+                absorbable=code in absorbable_set,
             )
             for code, spec in sorted(binding.refusals.items())
         }
@@ -804,7 +912,7 @@ def build_cas_python_provider(
         version=payload.version,
         filename=payload.filename,
         sha256=payload.source_digest,
-        binding=binding,
+        binding=effective_binding,
     )
     runtime_artifact = ProviderRuntimeArtifactPayload(
         provider_id=payload.provider_name,

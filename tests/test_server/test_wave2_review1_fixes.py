@@ -648,6 +648,49 @@ def test_p1_5_6_7_state_input_source_root_fidelity_and_governed_refusals(
         "hard_stop": {"contract": "sec.refusal_pipe.refusal@1", "absorbable": False},
     }
 
+    # Flag-only succession: flip absorbable flags with IDENTICAL reducer bytes and contracts.
+    # Must derive a distinct immutable provider build key (no predecessor_mismatch).
+    ref_pipe_flipped = cx.pipeline(
+        "sec.refusal_pipe",
+        inputs=cx.file_input("source", capture_contract="sec.raw_source", logical_source="f"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
+        refusals=(
+            PipelineRefusalSpec("soft_skip", absorbable=False),
+            PipelineRefusalSpec("hard_stop", absorbable=True),
+        ),
+    )
+    with cx.tx(because="Stage refusal_pipe v1b flipping absorbable flags only.") as flip_tx:
+        flip_tx.stage(
+            ref_pipe_flipped,
+            code=reducer_file,
+            fn_name="reduce",
+            parameters={"path": "feed.json"},
+        )
+    assert flip_tx.receipt is not None and flip_tx.receipt.status == "accepted", flip_tx.receipt
+    cx.refresh()
+    coord_flip = inst.accepted_coordinate()
+    with inst.bind_accepted_projection(coord_flip) as proj_flip:
+        providers_flip = []
+        for env in proj_flip.typed.envelopes(kind="provider"):
+            raw = inst.blob_at(coord_flip.git_oid, env.path)
+            if raw is None:
+                continue
+            prov = parse_provider(raw, path=env.path)
+            ops = getattr(prov, "operations", ())
+            if any("sec.refusal_pipe.reduce" in op.serves for op in ops):
+                providers_flip.append(prov)
+    v1_names = {p.identity.name for p in providers1}
+    flipped_providers = [p for p in providers_flip if p.identity.name not in v1_names]
+    assert len(flipped_providers) == 1, (providers1, providers_flip)
+    op_flip = flipped_providers[0].operations[0]
+    assert {
+        code: {"contract": r.contract.spelling, "absorbable": r.absorbable}
+        for code, r in op_flip.refusals.items()
+    } == {
+        "soft_skip": {"contract": "sec.refusal_pipe.refusal@1", "absorbable": False},
+        "hard_stop": {"contract": "sec.refusal_pipe.refusal@1", "absorbable": True},
+    }
+
     # Succeed removing all refusals -> both Procedure and Provider report empty refusals, NOT @1!
     ref_pipe_cleared = cx.pipeline(
         "sec.refusal_pipe",
@@ -682,10 +725,92 @@ def test_p1_5_6_7_state_input_source_root_fidelity_and_governed_refusals(
             if any("sec.refusal_pipe.reduce" in op.serves for op in ops):
                 providers2.append(prov)
     assert providers2
-    v1_names = {p.identity.name for p in providers1}
-    new_providers2 = [p for p in providers2 if p.identity.name not in v1_names]
-    assert new_providers2, (providers1, providers2)
+    prior_names = {p.identity.name for p in providers_flip}
+    new_providers2 = [p for p in providers2 if p.identity.name not in prior_names]
+    assert new_providers2, (providers_flip, providers2)
     assert all(prov.operations[0].refusals == {} for prov in new_providers2), new_providers2
+
+
+def test_cas_refusal_annotation_validation_and_single_parse_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Malformed refusal metadata stays non-absorbable and procedures parse once per build."""
+    import json
+
+    from cruxible_core.providers import cas_code
+
+    proc_doc = {
+        "definition": {
+            "slots": {
+                "step_a": {"capability": {"name": "demo.pipe.step_a"}},
+                "step_b": {"capability": {"name": "demo.pipe.step_b"}},
+                "step_c": {"capability": {"name": "demo.pipe.step_c"}},
+            },
+            "annotations": {
+                "cruxible_pipeline_v1": {
+                    "refusals": [
+                        {
+                            "code": "str_false",
+                            "contract": "demo.pipe.refusal@1",
+                            "absorbable": "false",
+                        },
+                        {
+                            "code": "wrong_contract",
+                            "contract": "demo.other.refusal@1",
+                            "absorbable": True,
+                        },
+                        {
+                            "code": "valid_soft",
+                            "contract": "demo.pipe.refusal@1",
+                            "absorbable": True,
+                        },
+                    ]
+                }
+            },
+        }
+    }
+    tree = {"procedures/demo.pipe.json": json.dumps(proc_doc).encode("utf-8")}
+
+    real_loads = cas_code.json.loads
+    parse_calls = 0
+
+    def counting_loads(data: bytes | str) -> Any:
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_loads(data)
+
+    monkeypatch.setattr(cas_code.json, "loads", counting_loads)
+    cache: dict[str, Any] = {}
+
+    # Empty refusals skip procedure parsing altogether.
+    assert (
+        cas_code._pipeline_absorbable_refusals(  # noqa: SLF001
+            tree,
+            serves=("demo.pipe.step_a@1",),
+            operation_name="step_a",
+            refusal_specs={},
+            cache=cache,
+        )
+        == frozenset()
+    )
+    assert parse_calls == 0
+
+    specs = {
+        "str_false": "demo.pipe.refusal@1",
+        "wrong_contract": "demo.pipe.refusal@1",
+        "valid_soft": "demo.pipe.refusal@1",
+    }
+    for op_name in ("step_a", "step_b", "step_c"):
+        got = cas_code._pipeline_absorbable_refusals(  # noqa: SLF001
+            tree,
+            serves=(f"demo.pipe.{op_name}@1",),
+            operation_name=op_name,
+            refusal_specs=specs,
+            cache=cache,
+        )
+        assert got == frozenset({"valid_soft"})
+    # Parsed exactly once across all three steps.
+    assert parse_calls == 1
 
 
 def test_p1_8_changeset_procedure_sequence_stages_directly_for_multi_fault_preview_and_prepare(
