@@ -48,6 +48,7 @@ from cruxible_client.contracts._cas_python_ast import (
     CAS_PYTHON_MAX_BYTES,
     CAS_WHEEL_MAX_BYTES,
     inspect_cas_python_dependencies,
+    inspect_cas_python_top_level_functions,
     wheel_staging_repair_hint,
 )
 from cruxible_client.contracts._file_model_schema import (
@@ -152,46 +153,6 @@ def _refuse(code: str, message: str, *, target: str, repair: str) -> RequestRefu
     )
 
 
-def _is_derive_decorator(dec: ast.expr) -> bool:
-    if isinstance(dec, ast.Call):
-        return _is_derive_decorator(dec.func)
-    if isinstance(dec, ast.Name):
-        return dec.id == "derive"
-    if isinstance(dec, ast.Attribute):
-        return dec.attr == "derive"
-    return False
-
-
-def _contains_direct_yield(func: ast.FunctionDef) -> bool:
-    """True when ``func`` directly yields (ignoring nested functions/classes)."""
-
-    def _walk(nodes: Sequence[ast.stmt]) -> bool:
-        for stmt in nodes:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                continue
-            for child in ast.iter_child_nodes(stmt):
-                if isinstance(child, (ast.Yield, ast.YieldFrom)):
-                    return True
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    continue
-                if isinstance(child, ast.stmt) and _walk([child]):
-                    return True
-                # Walk nested expressions/blocks except inner defs
-                stack = [child]
-                while stack:
-                    cur = stack.pop()
-                    if isinstance(cur, (ast.Yield, ast.YieldFrom)):
-                        return True
-                    if isinstance(
-                        cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-                    ):
-                        continue
-                    stack.extend(ast.iter_child_nodes(cur))
-        return False
-
-    return _walk(func.body)
-
-
 def validate_cas_python_source(
     content: bytes,
     *,
@@ -294,29 +255,26 @@ def validate_cas_python_source(
             repair=wheel_staging_repair_hint(),
         )
 
-    top_funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
-    for stmt in parsed.body:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            top_funcs[stmt.name] = stmt
+    top_funcs = inspect_cas_python_top_level_functions(parsed)
 
     required_names = tuple(dict.fromkeys((function_name, *step_functions)))
     for fn_name in required_names:
-        node = top_funcs.get(fn_name)
-        if node is None:
+        fn_info = top_funcs.get(fn_name)
+        if fn_info is None:
             raise _refuse(
                 "cruxible.provider.reducer_function_missing",
                 f"CAS Python source {filename!r} does not define top-level function {fn_name!r}.",
                 target=filename,
                 repair=f"Define top-level `def {fn_name}(...):` in {filename}.",
             )
-        if isinstance(node, ast.AsyncFunctionDef):
+        if fn_info.is_async:
             raise _refuse(
                 "cruxible.provider.reducer_async_disallowed",
                 f"CAS Python reducer {fn_name!r} in {filename!r} must be a synchronous function.",
                 target=filename,
                 repair=f"Change `async def {fn_name}` to synchronous `def {fn_name}`.",
             )
-        if any(_is_derive_decorator(dec) for dec in node.decorator_list):
+        if fn_info.has_derive_decorator:
             raise _refuse(
                 "cruxible.provider.reducer_already_decorated",
                 f"{filename!r} function {fn_name!r} already carries an explicit @derive decorator; "
@@ -324,7 +282,7 @@ def validate_cas_python_source(
                 target=filename,
                 repair=f"Remove @derive from {fn_name!r} or install it as a wheel package.",
             )
-        if _contains_direct_yield(node):
+        if fn_info.contains_direct_yield:
             raise _refuse(
                 "cruxible.provider.reducer_generator_disallowed",
                 f"CAS Python reducer {fn_name!r} in {filename!r} must return a value, not yield.",

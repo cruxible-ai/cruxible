@@ -1276,3 +1276,230 @@ def test_ast_validator_checks_function_annotations_and_late_type_checking_rebind
         )
         == "reduce_rows"
     )
+
+
+def test_s2_bug1_compound_statement_clause_matrix_and_trystar_orelse() -> None:
+    """S2 BUG-1: Every Python compound statement clause (including TryStar.orelse) is
+    inspected identically by both client and daemon CAS Python AST validators.
+    """
+    from cruxible_client.authoring.pipeline import PipelineError
+    from cruxible_client.authoring.pipeline_staging import validate_client_cas_python_source
+
+    def _fn(body: str, *, async_helper: bool = False) -> bytes:
+        indented = "\n".join(f"    {line}" for line in body.splitlines())
+        if async_helper:
+            return f"async def _h(x):\n{indented}\ndef reduce_rows(x):\n    return []\n".encode()
+        return f"def reduce_rows(x):\n{indented}\n    return []\n".encode()
+
+    # Statement-clause matrix: forbidden non-stdlib import in every statement body/clause.
+    stmt_cases: list[tuple[str, bytes]] = [
+        ("If.body", _fn("if x:\n    import requests")),
+        ("If.orelse", _fn("if x:\n    pass\nelse:\n    import requests")),
+        ("For.body", _fn("for _ in x:\n    import requests")),
+        ("For.orelse", _fn("for _ in x:\n    pass\nelse:\n    import requests")),
+        ("AsyncFor.body", _fn("async for _ in x:\n    import requests", async_helper=True)),
+        (
+            "AsyncFor.orelse",
+            _fn("async for _ in x:\n    pass\nelse:\n    import requests", async_helper=True),
+        ),
+        ("While.body", _fn("while False:\n    import requests")),
+        ("While.orelse", _fn("while False:\n    pass\nelse:\n    import requests")),
+        ("With.body", _fn("with x:\n    import requests")),
+        ("AsyncWith.body", _fn("async with x:\n    import requests", async_helper=True)),
+        ("Try.body", _fn("try:\n    import requests\nexcept ValueError:\n    pass")),
+        ("Try.handler", _fn("try:\n    pass\nexcept ValueError:\n    import requests")),
+        (
+            "Try.orelse",
+            _fn("try:\n    pass\nexcept ValueError:\n    pass\nelse:\n    import requests"),
+        ),
+        ("Try.finalbody", _fn("try:\n    pass\nfinally:\n    import requests")),
+        ("TryStar.body", _fn("try:\n    import requests\nexcept* ValueError:\n    pass")),
+        ("TryStar.handler", _fn("try:\n    pass\nexcept* ValueError:\n    import requests")),
+        (
+            "TryStar.orelse",
+            _fn("try:\n    pass\nexcept* ValueError:\n    pass\nelse:\n    import requests"),
+        ),
+        (
+            "TryStar.finalbody",
+            _fn("try:\n    pass\nexcept* ValueError:\n    pass\nfinally:\n    import requests"),
+        ),
+        ("Match.case", _fn("match x:\n    case _:\n        import requests")),
+    ]
+    for label, src in stmt_cases:
+        with pytest.raises(RequestRefusedError, match="non_stdlib") as daemon_exc:
+            validate_cas_python_source(
+                src,
+                expected_digest=_sha256(src),
+                filename="matrix.py",
+                function_name="reduce_rows",
+            )
+        assert daemon_exc.value.error_code == "cruxible.provider.non_stdlib_import", label
+        with pytest.raises(PipelineError, match="stdlib"):
+            validate_client_cas_python_source(
+                src, filename="matrix.py", function_name="reduce_rows"
+            )
+
+    # Expression-clause matrix + TryStar.orelse dynamic-loading escape.
+    expr_cases: list[tuple[str, bytes]] = [
+        ("If.test", _fn("if __import__('os'):\n    pass")),
+        ("For.iter", _fn("for _ in __import__('os').listdir('.'):\n    pass")),
+        ("While.test", _fn("while __import__('os') and False:\n    pass")),
+        ("With.item", _fn("with __import__('os'):\n    pass")),
+        (
+            "TryStar.handler.type",
+            _fn("try:\n    pass\nexcept* __import__('os').error:\n    pass"),
+        ),
+        (
+            "TryStar.orelse.dyn",
+            _fn("try:\n    pass\nexcept* ValueError:\n    pass\nelse:\n    __import__('os')"),
+        ),
+        ("Match.subject", _fn("match __import__('os'):\n    case _:\n        pass")),
+        ("Match.guard", _fn("match x:\n    case _ if __import__('os'):\n        pass")),
+    ]
+    for label, src in expr_cases:
+        with pytest.raises(RequestRefusedError) as daemon_exc:
+            validate_cas_python_source(
+                src,
+                expected_digest=_sha256(src),
+                filename="expr_matrix.py",
+                function_name="reduce_rows",
+            )
+        assert daemon_exc.value.error_code == "cruxible.provider.dynamic_loading_disallowed", label
+        with pytest.raises(PipelineError, match="dynamic loading"):
+            validate_client_cas_python_source(
+                src, filename="expr_matrix.py", function_name="reduce_rows"
+            )
+
+    # TryStar.orelse invalidating TYPE_CHECKING must poison subsequent guards!
+    poison_trystar = (
+        b"from typing import TYPE_CHECKING\n"
+        b"def reduce_rows(x):\n"
+        b"    try:\n"
+        b"        pass\n"
+        b"    except* ValueError:\n"
+        b"        pass\n"
+        b"    else:\n"
+        b"        TYPE_CHECKING = True\n"
+        b"    if TYPE_CHECKING:\n"
+        b"        import requests\n"
+        b"    return []\n"
+    )
+    with pytest.raises(RequestRefusedError) as daemon_exc:
+        validate_cas_python_source(
+            poison_trystar,
+            expected_digest=_sha256(poison_trystar),
+            filename="trystar_poison.py",
+            function_name="reduce_rows",
+        )
+    assert daemon_exc.value.error_code == "cruxible.provider.non_stdlib_import"
+    with pytest.raises(PipelineError, match="stdlib"):
+        validate_client_cas_python_source(
+            poison_trystar, filename="trystar_poison.py", function_name="reduce_rows"
+        )
+
+
+def test_12d_client_and_daemon_reducer_ast_parity_derive_and_async_redefs() -> None:
+    """Item 12d: Client and daemon agree on chained @derive()(), async/sync redefinitions,
+    and direct vs nested yield checks via the shared AST fact extractor.
+    """
+    from cruxible_client.authoring.pipeline import PipelineError
+    from cruxible_client.authoring.pipeline_staging import validate_client_cas_python_source
+
+    # 1. Chained @derive decorators (including @derive()() and @rt.derive()()).
+    for dec_src in (
+        b"@derive\ndef reduce_rows(x):\n    return []\n",
+        b"@derive()\ndef reduce_rows(x):\n    return []\n",
+        b"@derive()()\ndef reduce_rows(x):\n    return []\n",
+        b"@rt.derive()()\ndef reduce_rows(x):\n    return []\n",
+    ):
+        with pytest.raises(RequestRefusedError) as daemon_exc:
+            validate_cas_python_source(
+                dec_src,
+                expected_digest=_sha256(dec_src),
+                filename="dec.py",
+                function_name="reduce_rows",
+            )
+        assert daemon_exc.value.error_code == "cruxible.provider.reducer_already_decorated"
+        with pytest.raises(PipelineError, match="@derive"):
+            validate_client_cas_python_source(
+                dec_src, filename="dec.py", function_name="reduce_rows"
+            )
+
+    # 2. Last-definition-wins: async def overridden by sync def -> BOTH accept!
+    async_then_sync = (
+        b"async def reduce_rows(x):\n    return []\ndef reduce_rows(x):\n    return []\n"
+    )
+    validate_cas_python_source(
+        async_then_sync,
+        expected_digest=_sha256(async_then_sync),
+        filename="redef_sync.py",
+        function_name="reduce_rows",
+    )
+    assert (
+        validate_client_cas_python_source(
+            async_then_sync, filename="redef_sync.py", function_name="reduce_rows"
+        )
+        == "reduce_rows"
+    )
+    assert (
+        validate_client_cas_python_source(
+            async_then_sync, filename="redef_sync.py", function_name=None
+        )
+        == "reduce_rows"
+    )
+
+    # 3. Last-definition-wins: sync def overridden by async def -> BOTH reject!
+    sync_then_async = (
+        b"def reduce_rows(x):\n    return []\nasync def reduce_rows(x):\n    return []\n"
+    )
+    with pytest.raises(RequestRefusedError) as daemon_exc:
+        validate_cas_python_source(
+            sync_then_async,
+            expected_digest=_sha256(sync_then_async),
+            filename="redef_async.py",
+            function_name="reduce_rows",
+        )
+    assert daemon_exc.value.error_code == "cruxible.provider.reducer_async_disallowed"
+    with pytest.raises(PipelineError, match="async def"):
+        validate_client_cas_python_source(
+            sync_then_async, filename="redef_async.py", function_name="reduce_rows"
+        )
+    # Auto-selection with function_name=None must NOT consider the overridden async def sync!
+    with pytest.raises(PipelineError, match="could not unambiguously choose"):
+        validate_client_cas_python_source(
+            sync_then_async, filename="redef_async.py", function_name=None
+        )
+
+    # 4. Direct yield / yield from rejected on both; nested inner generator accepted on both.
+    for bad_yield in (
+        b"def reduce_rows(x):\n    yield x\n",
+        b"def reduce_rows(x):\n    yield from x\n",
+    ):
+        with pytest.raises(RequestRefusedError) as daemon_exc:
+            validate_cas_python_source(
+                bad_yield,
+                expected_digest=_sha256(bad_yield),
+                filename="gen.py",
+                function_name="reduce_rows",
+            )
+        assert daemon_exc.value.error_code == "cruxible.provider.reducer_generator_disallowed"
+        with pytest.raises(PipelineError, match="yield"):
+            validate_client_cas_python_source(
+                bad_yield, filename="gen.py", function_name="reduce_rows"
+            )
+
+    nested_gen = (
+        b"def reduce_rows(x):\n    def _items():\n        yield 1\n    return list(_items())\n"
+    )
+    validate_cas_python_source(
+        nested_gen,
+        expected_digest=_sha256(nested_gen),
+        filename="nested_gen.py",
+        function_name="reduce_rows",
+    )
+    assert (
+        validate_client_cas_python_source(
+            nested_gen, filename="nested_gen.py", function_name="reduce_rows"
+        )
+        == "reduce_rows"
+    )

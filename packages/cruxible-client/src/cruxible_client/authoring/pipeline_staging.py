@@ -39,6 +39,7 @@ from cruxible_client.contracts._cas_python_ast import (
     CAS_PYTHON_MAX_BYTES,
     CAS_WHEEL_MAX_BYTES,
     inspect_cas_python_dependencies,
+    inspect_cas_python_top_level_functions,
     wheel_staging_repair_hint,
 )
 from cruxible_client.contracts._provider_shared import (
@@ -605,28 +606,6 @@ def sha256_bytes(raw: bytes) -> str:
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
-def _contains_direct_yield(fn: ast.FunctionDef) -> bool:
-    stack: list[ast.AST] = list(fn.body)
-    while stack:
-        current = stack.pop()
-        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            continue
-        if isinstance(current, (ast.Yield, ast.YieldFrom)):
-            return True
-        stack.extend(ast.iter_child_nodes(current))
-    return False
-
-
-def _has_derive_decorator(fn: ast.FunctionDef) -> bool:
-    for dec in fn.decorator_list:
-        target = dec.func if isinstance(dec, ast.Call) else dec
-        if isinstance(target, ast.Name) and target.id == "derive":
-            return True
-        if isinstance(target, ast.Attribute) and target.attr == "derive":
-            return True
-    return False
-
-
 def validate_client_cas_python_source(
     source_bytes: bytes,
     *,
@@ -688,43 +667,38 @@ def validate_client_cas_python_source(
             f"in single-file CAS Python. {wheel_staging_repair_hint()}"
         )
 
-    top_sync: dict[str, ast.FunctionDef] = {}
-    top_async: set[str] = set()
-    for stmt in tree.body:
-        if isinstance(stmt, ast.FunctionDef):
-            top_sync[stmt.name] = stmt
-        elif isinstance(stmt, ast.AsyncFunctionDef):
-            top_async.add(stmt.name)
+    top_funcs = inspect_cas_python_top_level_functions(tree)
+    sync_names = [name for name, info in top_funcs.items() if not info.is_async]
 
     chosen_fn = function_name
     if chosen_fn is None:
-        public_sync = [name for name in top_sync if not name.startswith("_")]
+        public_sync = [name for name in sync_names if not name.startswith("_")]
         if len(public_sync) == 1:
             chosen_fn = public_sync[0]
-        elif len(top_sync) == 1:
-            chosen_fn = next(iter(top_sync))
+        elif len(sync_names) == 1:
+            chosen_fn = sync_names[0]
         else:
             raise PipelineError(
                 f"{filename!r}: could not unambiguously choose a reducer function "
-                f"(found: {', '.join(sorted(top_sync)) or 'none'}); bind fn= on the Pipeline "
+                f"(found: {', '.join(sorted(sync_names)) or 'none'}); bind fn= on the Pipeline "
                 "or pass fn='<function_name>' to tx.stage(...)."
             )
 
     required = [chosen_fn, *step_functions]
     for fn_name in dict.fromkeys(required):
-        if fn_name in top_async:
+        fn_info = top_funcs.get(fn_name)
+        if fn_info is None:
+            raise PipelineError(f"{filename!r}: top-level function {fn_name!r} was not found.")
+        if fn_info.is_async:
             raise PipelineError(
                 f"{filename!r}: reducer {fn_name!r} must be a synchronous `def`, not `async def`."
             )
-        fn_node = top_sync.get(fn_name)
-        if fn_node is None:
-            raise PipelineError(f"{filename!r}: top-level function {fn_name!r} was not found.")
-        if _has_derive_decorator(fn_node):
+        if fn_info.has_derive_decorator:
             raise PipelineError(
                 f"{filename!r}: function {fn_name!r} carries `@derive`; remove `@derive` for "
                 "single-file CAS Python staging or build a wheel and pass code=Path('...whl')."
             )
-        if _contains_direct_yield(fn_node):
+        if fn_info.contains_direct_yield:
             raise PipelineError(
                 f"{filename!r}: reducer {fn_name!r} must return rows directly, not yield."
             )

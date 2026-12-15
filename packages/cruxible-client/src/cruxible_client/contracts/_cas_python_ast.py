@@ -825,7 +825,7 @@ def inspect_cas_python_dependencies(tree: ast.Module) -> CasPythonAstCheckResult
             )
             return
 
-        if isinstance(stmt, ast.Try):
+        if isinstance(stmt, (ast.Try, ast.TryStar)):
             body_tc, body_tm = set(tc_names), set(t_mods)
             _visit_stmts(
                 stmt.body, in_type_checking=in_type_checking, tc_names=body_tc, t_mods=body_tm
@@ -890,39 +890,6 @@ def inspect_cas_python_dependencies(tree: ast.Module) -> CasPythonAstCheckResult
             t_mods.intersection_update(surviving_tm)
             return
 
-        if isinstance(stmt, ast.TryStar):
-            body_tc, body_tm = set(tc_names), set(t_mods)
-            _visit_stmts(
-                stmt.body, in_type_checking=in_type_checking, tc_names=body_tc, t_mods=body_tm
-            )
-            surviving_tc = set(body_tc)
-            surviving_tm = set(body_tm)
-            for handler in stmt.handlers:
-                if handler.type is not None:
-                    _check_expr(
-                        handler.type,
-                        in_type_checking=in_type_checking,
-                        tc_names=tc_names,
-                        t_mods=t_mods,
-                    )
-                h_tc, h_tm = set(tc_names), set(t_mods)
-                if handler.name:
-                    _invalidate((handler.name,), h_tc, h_tm)
-                _visit_stmts(
-                    handler.body, in_type_checking=in_type_checking, tc_names=h_tc, t_mods=h_tm
-                )
-                surviving_tc.intersection_update(h_tc)
-                surviving_tm.intersection_update(h_tm)
-            tc_names.intersection_update(surviving_tc)
-            t_mods.intersection_update(surviving_tm)
-            _visit_stmts(
-                stmt.finalbody,
-                in_type_checking=in_type_checking,
-                tc_names=tc_names,
-                t_mods=t_mods,
-            )
-            return
-
         # All other statements (Return, Expr, Raise, Assert, Pass, Break, Continue, Global, ...)
         for child in ast.iter_child_nodes(stmt):
             _check_expr(child, in_type_checking=in_type_checking, tc_names=tc_names, t_mods=t_mods)
@@ -933,6 +900,62 @@ def inspect_cas_python_dependencies(tree: ast.Module) -> CasPythonAstCheckResult
         non_stdlib_imports=tuple(non_stdlib),
         dynamic_loading=tuple(dynamic),
     )
+
+
+@dataclass(frozen=True)
+class CasPythonTopLevelFunction:
+    """Static AST facts for one top-level function binding in a CAS Python module."""
+
+    name: str
+    is_async: bool
+    has_derive_decorator: bool
+    contains_direct_yield: bool
+
+
+def is_derive_decorator(dec: ast.expr) -> bool:
+    """True when decorator expression resolves to ``@derive`` (including chained calls)."""
+
+    if isinstance(dec, ast.Call):
+        return is_derive_decorator(dec.func)
+    if isinstance(dec, ast.Name):
+        return dec.id == "derive"
+    if isinstance(dec, ast.Attribute):
+        return dec.attr == "derive"
+    return False
+
+
+def contains_direct_yield(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """True when ``fn`` directly yields (ignoring nested defs, classes, and lambdas)."""
+
+    stack: list[ast.AST] = list(fn.body)
+    while stack:
+        current = stack.pop()
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(current, (ast.Yield, ast.YieldFrom)):
+            return True
+        stack.extend(ast.iter_child_nodes(current))
+    return False
+
+
+def inspect_cas_python_top_level_functions(
+    tree: ast.Module,
+) -> dict[str, CasPythonTopLevelFunction]:
+    """Resolve top-level sync/async function bindings using Python last-definition-wins rules."""
+
+    top_nodes: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            top_nodes[stmt.name] = stmt
+    return {
+        name: CasPythonTopLevelFunction(
+            name=name,
+            is_async=isinstance(node, ast.AsyncFunctionDef),
+            has_derive_decorator=any(is_derive_decorator(dec) for dec in node.decorator_list),
+            contains_direct_yield=contains_direct_yield(node),
+        )
+        for name, node in top_nodes.items()
+    }
 
 
 def wheel_staging_repair_hint() -> str:
@@ -954,6 +977,10 @@ __all__ = [
     "CasPythonAstCheckResult",
     "CasPythonDependencyIssue",
     "CasPythonIssueKind",
+    "CasPythonTopLevelFunction",
+    "contains_direct_yield",
     "inspect_cas_python_dependencies",
+    "inspect_cas_python_top_level_functions",
+    "is_derive_decorator",
     "wheel_staging_repair_hint",
 ]
