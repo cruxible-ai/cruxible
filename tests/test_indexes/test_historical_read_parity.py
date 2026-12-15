@@ -4402,3 +4402,480 @@ def test_r3_why_shared_capture_neighbor_lookup_is_bounded_and_never_partial(
         assert vm_by_rows[4000] <= vm_by_rows[129] + 2500, (
             f"SQLite VM steps grew across 129 vs 4,000 rows for {link_kind_case}: {vm_by_rows}"
         )
+
+
+def test_bug_s5_01_single_vs_batched_claim_and_get_batch_restricted_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BUG-S5-01 (dev.law/bounded-historical-projection-builds): single-vs-batched parity
+    across BOTH ``POST /claims/read-batch`` AND ``POST /get-batch`` vs single ``get``
+    (plus direct ``service_get_playbill_claim``) for retained vs evicted coordinates,
+    indexed vs unindexed Captures, and privileged vs unprivileged / ``access=None`` callers.
+    Asserts ``cas_reads == 0`` on unindexed withheld reads and identical ``admission_accounts``
+    and ``withheld`` across every path.
+    """
+    import hashlib
+    from datetime import UTC, datetime, timedelta
+
+    from fastapi.testclient import TestClient
+
+    from cruxible_client.contracts.authoring.models import (
+        SnapshotSelectionObservation,
+        SnapshotSelectionSelector,
+    )
+    from cruxible_client.contracts.captures import snapshot_source_capture_contract
+    from cruxible_client.contracts.claim_reads import ClaimReadBatchRequest
+    from cruxible_client.contracts.policies import (
+        ClaimEvidenceAdmissionPolicy,
+        ClaimEvidenceAdmissionRule,
+    )
+    from cruxible_client.contracts.sources import SnapshotSourceSpec
+    from cruxible_core.indexes.projection import AcceptedCoordinate
+    from cruxible_core.runtime import playbill_api
+    from cruxible_core.runtime.direct_ledger import (
+        needs_historical_rebuild,
+        run_with_direct_ledger_fallback,
+        scope_for_claim_reads,
+    )
+    from cruxible_core.runtime.playbill_manager import get_playbill_manager
+    from cruxible_core.server.app import create_app
+    from cruxible_core.service.claims.claim_reads import service_read_claim_batch
+    from cruxible_core.service.claims.claims import service_get_playbill_claim
+    from cruxible_core.service.discovery.get import service_playbill_get_with_path
+    from cruxible_core.service.evidence import evidence as evidence_mod
+    from cruxible_core.storage.capture_envelope_index import CaptureEnvelopeIndex
+    from tests.core_support._write_support import _claim_type as write_claim_type
+
+    inst, _owner = seed_write_surface(tmp_path)
+    inst.retention = RetentionSettings(generations=2)
+
+    # 1. Contract check: run_with_direct_ledger_fallback requires explicit access=.
+    with pytest.raises(TypeError, match="access"):
+        run_with_direct_ledger_fallback(  # type: ignore[call-arg]
+            inst,
+            inst.accepted_coordinate(),
+            scope_factory=lambda: scope_for_claim_reads(),
+            operation=lambda: None,
+        )
+
+    open_cc = snapshot_source_capture_contract("snap.s5-open")
+    restricted_cc = snapshot_source_capture_contract("snap.s5-restricted").model_copy(
+        update={"body_access": "restricted"}
+    )
+    open_pred = f"{KIND}.s5_open_status"
+    restricted_pred = f"{KIND}.s5_restricted_status"
+    open_ct = write_claim_type("s5_open_status", value_type={"type": "string"}).model_copy(
+        update={
+            "evidence_admission_policy": ClaimEvidenceAdmissionPolicy(
+                rules=(
+                    ClaimEvidenceAdmissionRule(
+                        rule_id="s5-open-direct",
+                        claim_roles=("observation",),
+                        capture_contracts=(open_cc.identity.name,),
+                        admission="direct",
+                        subject_binding="exact_claim_subject",
+                    ),
+                )
+            )
+        }
+    )
+    restricted_ct = write_claim_type(
+        "s5_restricted_status", value_type={"type": "string"}
+    ).model_copy(
+        update={
+            "evidence_admission_policy": ClaimEvidenceAdmissionPolicy(
+                rules=(
+                    ClaimEvidenceAdmissionRule(
+                        rule_id="s5-restricted-direct",
+                        claim_roles=("observation",),
+                        capture_contracts=(restricted_cc.identity.name,),
+                        admission="direct",
+                        subject_binding="exact_claim_subject",
+                    ),
+                )
+            )
+        }
+    )
+    accept_tree(
+        inst,
+        {
+            claim_type_path(open_pred): render_claim_type(open_ct),
+            claim_type_path(restricted_pred): render_claim_type(restricted_ct),
+            capture_contract_path(open_cc.identity.name): render_capture_contract(open_cc),
+            capture_contract_path(restricted_cc.identity.name): render_capture_contract(
+                restricted_cc
+            ),
+        },
+        name="s5-batch-parity-vocab",
+    )
+
+    open_payload = b"OpenS5BatchPayload\n"
+    open_digest = "sha256:" + hashlib.sha256(open_payload).hexdigest()
+    restricted_payload = b"RestrictedS5BatchPayload\n"
+    restricted_digest = "sha256:" + hashlib.sha256(restricted_payload).hexdigest()
+    inst.body_store().store(open_payload)
+    inst.body_store().store(restricted_payload)
+
+    w_seed = service_playbill_write(
+        inst,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed open and restricted Claims for BUG-S5-01 parity.",
+                "sources": [
+                    {
+                        "source_id": "snap.s5-open",
+                        "spec": SnapshotSourceSpec(
+                            body_digest=open_digest, byte_length=len(open_payload)
+                        ).model_dump(mode="json"),
+                    },
+                    {
+                        "source_id": "snap.s5-restricted",
+                        "spec": SnapshotSourceSpec(
+                            body_digest=restricted_digest, byte_length=len(restricted_payload)
+                        ).model_dump(mode="json"),
+                    },
+                ],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "s5_open_status",
+                        "value": "open-ok",
+                        "evidence": {
+                            "kind": "snapshot",
+                            "source_id": "snap.s5-open",
+                            "whole": True,
+                            "observation": SnapshotSelectionObservation(
+                                source_id="snap.s5-open",
+                                source_content_digest=open_digest,
+                                source_byte_length=len(open_payload),
+                                selector=SnapshotSelectionSelector(mode="whole"),
+                                selected_bytes_digest=open_digest,
+                            ).model_dump(mode="json"),
+                        },
+                    },
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "s5_restricted_status",
+                        "value": "restricted-ok",
+                        "evidence": {
+                            "kind": "snapshot",
+                            "source_id": "snap.s5-restricted",
+                            "whole": True,
+                            "observation": SnapshotSelectionObservation(
+                                source_id="snap.s5-restricted",
+                                source_content_digest=restricted_digest,
+                                source_byte_length=len(restricted_payload),
+                                selector=SnapshotSelectionSelector(mode="whole"),
+                                selected_bytes_digest=restricted_digest,
+                            ).model_dump(mode="json"),
+                        },
+                    },
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w_seed.status == "accepted", w_seed.model_dump(mode="json")
+    open_claim_id = w_seed.changes[0].claim
+    restricted_claim_id = w_seed.changes[1].claim
+    assert open_claim_id is not None and restricted_claim_id is not None
+    target_coord = inst.accepted_coordinate()
+    eval_iso = (datetime.now(UTC) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    eval_dt = datetime.fromisoformat(eval_iso.replace("Z", "+00:00"))
+
+    unprivileged = BodyAccessContext(
+        principal_id="reader", can_read_body=True, can_read_restricted=False
+    )
+    privileged = BodyAccessContext(
+        principal_id="owner", can_read_body=True, can_read_restricted=True
+    )
+
+    def _norm_accounts(payload: dict[str, Any]) -> list[dict[str, Any]]:
+        accts = payload.get("admission_accounts") or []
+        return sorted(
+            [
+                {
+                    "contract": a.get("capture_contract_identity"),
+                    "status": a.get("status"),
+                }
+                for a in accts
+            ],
+            key=lambda x: (str(x["contract"]), str(x["status"])),
+        )
+
+    def _norm_withheld(payload: dict[str, Any]) -> dict[str, Any] | None:
+        w = payload.get("withheld")
+        if w is None:
+            return None
+        return {
+            "capture_digests": sorted(w.get("capture_digests") or ()),
+            "capture_kinds": sorted(w.get("capture_kinds") or ()),
+        }
+
+    # Wire the seeded instance into FastAPI routes for live HTTP parity checks.
+    instance_id = "inst_bug_s5_01_parity"
+    active_http_access: dict[str, BodyAccessContext] = {"value": unprivileged}
+
+    def _run_phase(phase: str, http: TestClient) -> None:
+        env_reads: list[str] = []
+        cas_reads: list[str] = []
+        orig_cm = cm_mod.capture_envelope
+        orig_ev = evidence_mod.capture_envelope
+        orig_cas = ContentAddressedBodyStore._verified_bytes
+
+        def _spy_cm(store: Any, digest: str, *args: Any, **kwargs: Any) -> Any:
+            env_reads.append(f"cm:{digest}")
+            return orig_cm(store, digest, *args, **kwargs)
+
+        def _spy_ev(store: Any, digest: str, *args: Any, **kwargs: Any) -> Any:
+            env_reads.append(f"ev:{digest}")
+            return orig_ev(store, digest, *args, **kwargs)
+
+        def _spy_cas(
+            self: ContentAddressedBodyStore, digest: str, *args: Any, **kwargs: Any
+        ) -> bytes:
+            cas_reads.append(digest)
+            return orig_cas(self, digest, *args, **kwargs)
+
+        scenarios = (
+            ("open_indexed", open_claim_id, False, False),
+            ("restricted_indexed", restricted_claim_id, False, True),
+            ("restricted_unindexed", restricted_claim_id, True, True),
+        )
+        for scen_name, cid, unindexed, is_restricted in scenarios:
+            with monkeypatch.context() as patch:
+                if unindexed:
+                    patch.setattr(CaptureEnvelopeIndex, "contracts_of", lambda _self, _digests: {})
+                patch.setattr(cm_mod, "capture_envelope", _spy_cm)
+                patch.setattr(evidence_mod, "capture_envelope", _spy_ev)
+                patch.setattr(ContentAddressedBodyStore, "_verified_bytes", _spy_cas)
+
+                for acc_label, acc in (
+                    ("privileged", privileged),
+                    ("unprivileged", unprivileged),
+                    ("none", None),
+                ):
+                    expect_withheld = is_restricted and (acc is None or not acc.can_read_restricted)
+                    expect_zero_cas = unindexed and expect_withheld
+
+                    # A. Single service_playbill_get_with_path(detail="proof")
+                    _clear_all_cold_caches(inst)
+                    env_reads.clear()
+                    cas_reads.clear()
+                    before = inst.historical_projections.stats()
+                    single_res, _ = service_playbill_get_with_path(
+                        inst,
+                        request=GetRequest(
+                            ref=cid,
+                            detail="proof",
+                            at=target_coord.git_oid,
+                            evaluation_time=eval_iso,
+                            full_coordinate=True,
+                            full_ids=True,
+                        ),
+                        access=acc,  # type: ignore[arg-type]
+                    )
+                    assert (
+                        inst.historical_projections.stats().builds_started == before.builds_started
+                    )
+                    assert isinstance(single_res.proof, dict)
+                    if expect_zero_cas:
+                        assert not cas_reads and not env_reads, (phase, scen_name, acc_label)
+                    single_accts = _norm_accounts(single_res.proof)
+                    single_withheld = _norm_withheld(single_res.proof)
+
+                    # B. Direct service_read_claim_batch
+                    _clear_all_cold_caches(inst)
+                    env_reads.clear()
+                    cas_reads.clear()
+                    before = inst.historical_projections.stats()
+                    batch_res = service_read_claim_batch(
+                        inst,
+                        request=ClaimReadBatchRequest(
+                            claim_ids=(cid,),
+                            at=target_coord.git_oid,
+                            evaluation_time=eval_dt,
+                        ),
+                        access=acc,
+                    )
+                    assert (
+                        inst.historical_projections.stats().builds_started == before.builds_started
+                    )
+                    assert len(batch_res.claims) == 1
+                    if expect_zero_cas:
+                        assert not cas_reads and not env_reads, (
+                            f"[{phase}/{scen_name}/{acc_label}] service_read_claim_batch "
+                            f"touched CAS: env={env_reads} cas={cas_reads}"
+                        )
+                    batch_top_dump = batch_res.model_dump(mode="json")
+                    batch_dump = batch_top_dump["claims"][0]
+                    assert _norm_accounts(batch_dump) == single_accts, (
+                        phase,
+                        scen_name,
+                        acc_label,
+                        batch_dump.get("admission_accounts"),
+                        single_accts,
+                    )
+                    assert _norm_withheld(batch_top_dump) == single_withheld, (
+                        phase,
+                        scen_name,
+                        acc_label,
+                        batch_top_dump.get("withheld"),
+                        single_withheld,
+                    )
+
+                    # C. Direct in-process service_get_playbill_claim (no outer scoped_body_access)
+                    _clear_all_cold_caches(inst)
+                    env_reads.clear()
+                    cas_reads.clear()
+                    before = inst.historical_projections.stats()
+                    direct_view = service_get_playbill_claim(
+                        inst,
+                        identity=cid,
+                        at=AcceptedCoordinate.from_internal(target_coord),
+                        evaluation_time=eval_dt,
+                        access=acc,
+                    )
+                    assert (
+                        inst.historical_projections.stats().builds_started == before.builds_started
+                    )
+                    if expect_zero_cas:
+                        assert not cas_reads and not env_reads, (
+                            f"[{phase}/{scen_name}/{acc_label}] service_get_playbill_claim "
+                            f"touched CAS: env={env_reads} cas={cas_reads}"
+                        )
+                    direct_dump = direct_view.model_dump(mode="json")
+                    assert _norm_accounts(direct_dump) == single_accts, (
+                        phase,
+                        scen_name,
+                        acc_label,
+                    )
+
+                    # D. Live HTTP routes: POST /get vs POST /claims/read-batch vs POST /get-batch
+                    if acc is not None:
+                        active_http_access["value"] = acc
+
+                        _clear_all_cold_caches(inst)
+                        env_reads.clear()
+                        cas_reads.clear()
+                        r_get = http.post(
+                            f"/api/v1/{instance_id}/get",
+                            json={
+                                "ref": cid,
+                                "detail": "proof",
+                                "at": target_coord.git_oid,
+                                "evaluation_time": eval_iso,
+                                "full_coordinate": True,
+                                "full_ids": True,
+                            },
+                        )
+                        assert r_get.status_code == 200, r_get.text
+                        if expect_zero_cas:
+                            assert not cas_reads and not env_reads
+                        http_get_proof = r_get.json()["proof"]
+
+                        _clear_all_cold_caches(inst)
+                        env_reads.clear()
+                        cas_reads.clear()
+                        r_cbatch = http.post(
+                            f"/api/v1/{instance_id}/claims/read-batch",
+                            json={
+                                "claim_ids": [cid],
+                                "at": target_coord.git_oid,
+                                "evaluation_time": eval_iso,
+                            },
+                        )
+                        assert r_cbatch.status_code == 200, r_cbatch.text
+                        if expect_zero_cas:
+                            assert not cas_reads and not env_reads, (
+                                f"[{phase}/{scen_name}/{acc_label}] HTTP /claims/read-batch "
+                                f"touched CAS: env={env_reads} cas={cas_reads}"
+                            )
+                        http_cbatch_top = r_cbatch.json()
+                        http_cbatch_claim = http_cbatch_top["claims"][0]
+                        assert _norm_accounts(http_cbatch_claim) == _norm_accounts(http_get_proof)
+                        assert _norm_withheld(http_cbatch_top) == _norm_withheld(http_get_proof)
+
+                        _clear_all_cold_caches(inst)
+                        env_reads.clear()
+                        cas_reads.clear()
+                        r_gbatch = http.post(
+                            f"/api/v1/{instance_id}/get-batch",
+                            json={
+                                "refs": [cid],
+                                "detail": "proof",
+                                "at": target_coord.git_oid,
+                                "evaluation_time": eval_iso,
+                            },
+                        )
+                        assert r_gbatch.status_code == 200, r_gbatch.text
+                        if expect_zero_cas:
+                            assert not cas_reads and not env_reads, (
+                                f"[{phase}/{scen_name}/{acc_label}] HTTP /get-batch "
+                                f"touched CAS: env={env_reads} cas={cas_reads}"
+                            )
+                        http_gbatch_proof = r_gbatch.json()["results"][0]["proof"]
+                        assert _norm_accounts(http_gbatch_proof) == _norm_accounts(http_get_proof)
+                        assert _norm_withheld(http_gbatch_proof) == _norm_withheld(http_get_proof)
+
+                        if is_restricted and acc.can_read_restricted:
+                            assert _norm_accounts(http_cbatch_claim) == [
+                                {
+                                    "contract": f"CaptureContract:{restricted_cc.identity.name}",
+                                    "status": "admitted",
+                                }
+                            ]
+                            assert _norm_withheld(http_cbatch_top) is None
+                        elif expect_withheld:
+                            assert _norm_withheld(http_cbatch_top) is not None
+                            if unindexed:
+                                assert _norm_accounts(http_cbatch_claim) == []
+
+    from types import SimpleNamespace
+
+    from cruxible_core.server.registry import GOVERNED_DAEMON_BACKEND, get_registry
+
+    with monkeypatch.context() as http_patch:
+        manager = get_playbill_manager()
+        registry = get_registry()
+        http_patch.setattr(manager, "get", lambda _iid: inst)
+        http_patch.setattr(
+            registry,
+            "get",
+            lambda _iid: SimpleNamespace(backend=GOVERNED_DAEMON_BACKEND),
+        )
+        http_patch.setattr(playbill_api, "check_permission", lambda *_a, **_kw: None)
+        http_patch.setattr(playbill_api, "_access", lambda *_a, **_kw: active_http_access["value"])
+        http_patch.setattr(playbill_api, "_record_consumed_paths", lambda *_a, **_kw: None)
+        with TestClient(create_app()) as http:
+            # Phase 1: Retained MVCC
+            _run_phase("retained", http)
+
+            # Evict target_coord out of retention (retention=2 -> advance 4 generations)
+            for idx in range(4):
+                w_adv = service_playbill_write(
+                    inst,
+                    request=WriteRequest.model_validate(
+                        {
+                            "because": f"Evict target coordinate ({idx})",
+                            "changes": [
+                                {
+                                    "op": "set",
+                                    "subject": WI2,
+                                    "field": "title",
+                                    "value": f"evict-{idx}",
+                                }
+                            ],
+                        }
+                    ),
+                    caller=caller(),
+                )
+                assert w_adv.status == "accepted"
+            assert needs_historical_rebuild(inst, target_coord)
+
+            # Phase 2: Evicted direct-ledger
+            _run_phase("evicted", http)

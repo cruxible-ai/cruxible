@@ -283,6 +283,7 @@ def service_read_claim_batch(
             after=after,
             access=access,
         ),
+        access=access,
     )
     return result
 
@@ -661,6 +662,8 @@ def service_read_claim_values(
             )
         return scope_for_claim_reads(subject_paths=request.subject_paths)
 
+    from cruxible_core.service.evidence.body_access import active_body_access
+
     result, _notices = run_with_direct_ledger_fallback(
         instance,
         coordinate,
@@ -668,6 +671,7 @@ def service_read_claim_values(
         operation=lambda: _execute_read_claim_values(
             instance, coordinate=coordinate, request=request
         ),
+        access=active_body_access(),
     )
     return result
 

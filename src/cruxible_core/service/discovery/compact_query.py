@@ -2734,6 +2734,8 @@ def _bare_kind_names_query(instance: PlaybillInstance, request: QueryRequest) ->
                     return False
             return kind not in load_query_vocabulary(instance, coordinate).kinds
 
+        from cruxible_core.service.evidence.body_access import active_body_access
+
         matched, _notices = run_with_direct_ledger_fallback(
             instance,
             coordinate,
@@ -2745,6 +2747,7 @@ def _bare_kind_names_query(instance: PlaybillInstance, request: QueryRequest) ->
                 label="bare_kind_query_def_check",
             ),
             operation=_check_query_def,
+            access=active_body_access(),
         )
         return matched
     with instance.bind_accepted_projection(coordinate) as projection:
@@ -2836,11 +2839,14 @@ def service_playbill_query(
             served_claims=served_claims,
         )
 
+    from cruxible_core.service.evidence.body_access import active_body_access
+
     result, notices = run_with_direct_ledger_fallback(
         instance,
         coordinate,
         scope_factory=lambda: scope_for_query(request),
         operation=_run_query,
+        access=active_body_access(),
     )
     if notices:
         merged_notes = tuple(dict.fromkeys((*result.notes, *notices)))

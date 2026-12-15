@@ -1244,11 +1244,18 @@ def service_playbill_sql(
                 envelope_overhead_bytes=shell_bytes,
             )
 
+    from cruxible_core.storage.cas import BodyAccessContext
+
     (columns, rows, truncated), notices = run_with_direct_ledger_fallback(
         instance,
         coordinate,
         scope_factory=scope_for_sql,
         operation=_run_sql,
+        access=BodyAccessContext(
+            principal_id="sql",
+            can_read_body=True,
+            can_read_restricted=can_read_restricted,
+        ),
     )
     response = SqlReadResponse(
         coordinate=public_coord,

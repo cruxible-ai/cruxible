@@ -372,6 +372,7 @@ def service_get_playbill_claim(
     identity: str,
     at: AcceptedCoordinate | None = None,
     evaluation_time: datetime | None = None,
+    access: BodyAccessContext | None = None,
 ) -> ClaimViewRecord:
     expected = "Claim:CLM-<32 lowercase hex> or CLM-<32 lowercase hex>"
     coordinate = accepted_coordinate_at(instance, at)
@@ -379,20 +380,28 @@ def service_get_playbill_claim(
         run_with_direct_ledger_fallback,
         scope_for_claim_reads,
     )
+    from cruxible_core.service.evidence.body_access import (
+        NO_RESTRICTED_ACCESS,
+        active_body_access,
+        scoped_body_access,
+    )
 
     bare_hint = identity.removeprefix("Claim:")
-    result, _notices = run_with_direct_ledger_fallback(
-        instance,
-        coordinate,
-        scope_factory=lambda: scope_for_claim_reads(claim_ids=(bare_hint,)),
-        operation=lambda: _execute_get_playbill_claim(
+    effective_access = access or active_body_access() or NO_RESTRICTED_ACCESS
+    with scoped_body_access(effective_access):
+        result, _notices = run_with_direct_ledger_fallback(
             instance,
-            identity=identity,
-            coordinate=coordinate,
-            evaluation_time=evaluation_time,
-            expected=expected,
-        ),
-    )
+            coordinate,
+            scope_factory=lambda: scope_for_claim_reads(claim_ids=(bare_hint,)),
+            operation=lambda: _execute_get_playbill_claim(
+                instance,
+                identity=identity,
+                coordinate=coordinate,
+                evaluation_time=evaluation_time,
+                expected=expected,
+            ),
+            access=effective_access,
+        )
     return result
 
 
@@ -1129,6 +1138,7 @@ def _execute_explain_playbill_claim(
         identity=identity,
         at=AcceptedCoordinate.from_internal(coordinate),
         evaluation_time=evaluated_at,
+        access=access,
     )
     view = PlaybillClaimView(
         coordinate=read.coordinate,

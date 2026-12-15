@@ -1434,6 +1434,8 @@ def service_run_playbill_query(
             )
         return definition, result
 
+    from cruxible_core.service.evidence.body_access import active_body_access
+
     (definition, result), _notices = run_with_direct_ledger_fallback(
         instance,
         coordinate,
@@ -1442,6 +1444,7 @@ def service_run_playbill_query(
             label="named_query_direct_ledger",
         ),
         operation=_run_named,
+        access=active_body_access(),
     )
     receipt = query_execution_receipt(result)
     accepted = AcceptedCoordinate.from_internal(coordinate)

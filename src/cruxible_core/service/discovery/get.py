@@ -4952,7 +4952,11 @@ def _proof(
         from cruxible_core.service.claims.claims import service_get_playbill_claim
 
         view = service_get_playbill_claim(
-            instance, identity=resolved.identity, at=at, evaluation_time=evaluation_time
+            instance,
+            identity=resolved.identity,
+            at=at,
+            evaluation_time=evaluation_time,
+            access=access,
         )
         return _withhold_claim_evidence(
             instance, coordinate, view.model_dump(mode="json"), access=access

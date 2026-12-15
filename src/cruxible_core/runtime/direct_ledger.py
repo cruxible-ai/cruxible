@@ -3406,10 +3406,14 @@ def run_with_direct_ledger_fallback(
     *,
     scope_factory: Callable[[], DirectLedgerReadScope],
     operation: Callable[[], _T],
-    access: BodyAccessContext | None = None,
+    access: BodyAccessContext | None,
 ) -> tuple[_T, tuple[str, ...]]:
     """Run ``operation`` with default exact direct-ledger routing and bounded fallback.
 
+    - Requires an explicit ``access`` argument (``None`` fails closed to
+      ``NO_RESTRICTED_ACCESS``) and binds ``scoped_body_access(effective_access)``
+      across both retained and evicted execution paths so unindexed restricted
+      Captures never diverge between retained MVCC and evicted direct-ledger reads.
     - Head, retained MVCC, and already-cached ephemeral coordinates run
       ``operation`` directly with zero fallback overhead.
     - When ``budget.prefer_direct_ledger`` is True on an evicted coordinate,
@@ -3425,8 +3429,13 @@ def run_with_direct_ledger_fallback(
     - Integrity, coordinate, access, busy, and timeout refusals are never
       swallowed.
     """
+    from cruxible_core.service.evidence.body_access import (
+        NO_RESTRICTED_ACCESS,
+        scoped_body_access,
+    )
 
-    with collect_direct_ledger_notices() as notices:
+    effective_access = access or NO_RESTRICTED_ACCESS
+    with scoped_body_access(effective_access), collect_direct_ledger_notices() as notices:
         if not needs_historical_rebuild(instance, coordinate):
             return operation(), tuple(notices)
         budget = instance.historical_projections.budget
@@ -3438,7 +3447,7 @@ def run_with_direct_ledger_fallback(
                 scope=scope,
                 fallback_reason="direct_ledger_preferred",
                 emit_notice=True,
-                access=access,
+                access=effective_access,
             ):
                 return operation(), tuple(notices)
         if budget.direct_ledger_exact_lookups and _is_eligible_exact_lookup(
@@ -3451,7 +3460,7 @@ def run_with_direct_ledger_fallback(
                     scope=scope,
                     fallback_reason="direct_ledger_exact",
                     emit_notice=False,
-                    access=access,
+                    access=effective_access,
                 ):
                     return operation(), tuple(notices)
             except (_NeedsCompleteBacklinksError, _NeedsCompleteCitationNeighborsError):
@@ -3468,7 +3477,7 @@ def run_with_direct_ledger_fallback(
                 scope=scope,
                 fallback_reason=exc.error_code,
                 emit_notice=True,
-                access=access,
+                access=effective_access,
             ):
                 return operation(), tuple(notices)
 
