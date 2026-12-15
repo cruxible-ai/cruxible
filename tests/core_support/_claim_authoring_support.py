@@ -97,6 +97,7 @@ class DirectClaimAuthoringV1(_StrictFixtureModel):
     dependency_subject_shells: tuple[SubjectShell, ...] = ()
     dependency_claim_types: tuple[ClaimType, ...] = ()
     existing_statement_handoffs: tuple[ExistingStatementHandoffV1, ...] = ()
+    replaces_citations: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -244,6 +245,7 @@ def _payload(
             else None
         ),
         "existing_claim_dispositions": _dispositions(instance, authoring),
+        "replaces_citations": authoring.replaces_citations,
     }
     if authoring.subject_shell is None and authoring.claim_type_artifact is None:
         return ClaimAuthoringPayload.model_validate(base)

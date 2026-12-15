@@ -169,6 +169,7 @@ def _write(
     changes: list[dict[str, Any]],
     *,
     because: str = "Scale-law measurement.",
+    expected_status: str = "accepted",
 ) -> WriteOutcome:
     request = WriteRequest.model_validate(
         {
@@ -179,7 +180,7 @@ def _write(
         }
     )
     outcome = service_playbill_write(world.instance, request=request, caller=world.caller)
-    assert outcome.status == "accepted", outcome.model_dump(mode="json")
+    assert outcome.status == expected_status, outcome.model_dump(mode="json")
     return outcome
 
 
@@ -685,6 +686,7 @@ def test_material_same_value_evidence_preservation_and_lifecycle(session: _Sessi
             }
         ],
         because="Exact duplicate capture restatement.",
+        expected_status="unchanged",
     )
     assert dup.changes[0].already_live is True
     assert world.instance.accepted_coordinate().git_oid == head_before_dup

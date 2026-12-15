@@ -134,7 +134,7 @@ def test_multi_citation_write_lands_all_independent_citations_end_to_end(
         evidence=[ev_anchor, ev_lines],
         because="Restated with the exact same two citations.",
     )
-    assert repeat.status == "accepted"
+    assert repeat.status == "unchanged"
     assert repeat.proposal is None
     assert repeat.changes[0].already_live is True
     assert instance.accepted_coordinate().git_oid == head_before
@@ -600,7 +600,7 @@ def test_multi_citation_reobservation_records_all_captures_and_refreshes_freshne
         evidence=[ev_spec, ev_notes],
         because="Standalone HTTP multi-citation restatement.",
     )
-    assert standalone_out.status == "accepted"
+    assert standalone_out.status == "unchanged"
     assert standalone_out.proposal is None
     assert standalone_out.changes[0].already_live is True
     assert _claim_artifact(cx, instance_id, claim_handle) == claim_before
@@ -803,7 +803,7 @@ def test_primary_recited_and_secondary_reobserved_records_only_secondary_and_ref
         evidence=[CaptureEvidence(capture=cap_spec_0), ev_notes],
         because="Recite held primary capture while reobserving secondary notes citation.",
     )
-    assert repeat.status == "accepted"
+    assert repeat.status == "unchanged"
     assert repeat.proposal is None
     assert repeat.changes[0].already_live is True
     assert instance.accepted_coordinate().git_oid == head_before

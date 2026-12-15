@@ -71,12 +71,18 @@ def _revise_meaning_preserving(instance: Any, claim_id: str, *, note: str = "v2"
                     rationale=f"Re-assert {note}.",
                     source=SelfSourceBody(content_base64=base64.b64encode(body).decode("ascii")),
                     revises=bare,
+                    replaces_citations=tuple(
+                        c.citation_id
+                        for c in old.backing.citations
+                        if c.origin == "self_source" and c.role == "copy"
+                    ),
                 ),
             ),
             rationale=f"Re-assert {note}.",
         ),
         canonical_timestamp=ts,
     )
+    old_digest = claim_artifact_digest(old).tagged
     sub = coord.submit(view.intent.intent_id, actor=actor)
     assert sub.status.proposal_id is not None
     receipt = service_activate_playbill_proposal(
@@ -84,9 +90,11 @@ def _revise_meaning_preserving(instance: Any, claim_id: str, *, note: str = "v2"
     )
     assert getattr(receipt, "status", None) == "accepted"
     new_tree = instance.tree_at(instance.accepted_coordinate().git_oid)
-    return claim_artifact_digest(
+    new_digest = claim_artifact_digest(
         parse_claim(new_tree[claim_path(bare)], path=claim_path(bare))
     ).tagged
+    assert new_digest != old_digest, "meaning-preserving revision must produce a new Claim digest"
+    return new_digest
 
 
 def _based_on_map(instance: Any, claim_id: str) -> dict[str, str]:

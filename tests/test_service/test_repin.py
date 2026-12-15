@@ -497,6 +497,21 @@ def _revise_claim_meaning_preserving(
         effective_from=effective_from if change_effective else stmt.effective_from,
         effective_until=effective_until if change_effective else stmt.effective_until,
     )
+    same_statement = (
+        new_stmt.qualifier == stmt.qualifier
+        and new_stmt.role == stmt.role
+        and new_stmt.effective_from == stmt.effective_from
+        and new_stmt.effective_until == stmt.effective_until
+    )
+    replaces = (
+        tuple(
+            c.citation_id
+            for c in old.backing.citations
+            if c.origin == "self_source" and c.role == "copy"
+        )
+        if same_statement
+        else ()
+    )
     body = f"Updated backing note: {because}".encode()
     payload = ChangeSetAuthoringPayload(
         members=(
@@ -505,12 +520,16 @@ def _revise_claim_meaning_preserving(
                 rationale=because,
                 source=SelfSourceBody(content_base64=base64.b64encode(body).decode("ascii")),
                 revises=old.identity.name,
+                replaces_citations=replaces,
             ),
         ),
         rationale=because,
     )
+    old_digest = claim_artifact_digest(old).tagged
     _commit_authoring(instance, payload)
-    return claim_artifact_digest(_read_claim(instance, claim_id)).tagged
+    new_digest = claim_artifact_digest(_read_claim(instance, claim_id)).tagged
+    assert new_digest != old_digest, "meaning-preserving revision must produce a new Claim digest"
+    return new_digest
 
 
 # ---------------------------------------------------------------------------
@@ -1208,6 +1227,11 @@ def test_rule3_cosign_independent_reviewer_approval_and_replan_if_inputs_move(
                     rationale="Re-assert v2.",
                     source=SelfSourceBody(content_base64=base64.b64encode(body1).decode("ascii")),
                     revises=up_id,
+                    replaces_citations=tuple(
+                        c.citation_id
+                        for c in old_up.backing.citations
+                        if c.origin == "self_source" and c.role == "copy"
+                    ),
                 ),
             ),
             rationale="Re-assert v2.",
@@ -1890,10 +1914,11 @@ def test_generic_authoring_refuses_crafted_inherited_backing_payloads(tmp_path: 
     )
     assert isinstance(pair_claim.statement.object, LiteralClaimObject)
 
-    # 10. Mixed changeset revising upstream's backing (preserving statement) beside an
+    # 10. Mixed changeset revising upstream outside citation-only rebind / inherited repin
+    # (preserving statement while changing its based-on pins so the Claim blob rewrites) beside an
     # InheritedBackingSource child pinning that staged upstream MUST be refused.
     u1_head = _read_claim(instance, u1)
-    rev_body = b"Unaccepted mixed-changeset upstream backing revision."
+    rev_body = b"Unaccepted mixed-changeset upstream revision."
     rev_u1 = ClaimAuthoringPayload(
         statement=AuthoringClaimStatement(
             subject=u1_head.statement.subject,
@@ -1902,9 +1927,10 @@ def test_generic_authoring_refuses_crafted_inherited_backing_payloads(tmp_path: 
             object=u1_head.statement.object,
             role=u1_head.statement.role,
         ),
-        rationale="Mixed changeset backing revision of upstream.",
+        rationale="Mixed changeset non-inherited revision of upstream.",
         source=SelfSourceBody(content_base64=base64.b64encode(rev_body).decode("ascii")),
         revises=u1,
+        based_on=(u2,),
     )
     # Preview the standalone upstream revision first to obtain its exact staged digest.
     ts_mixed = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -2181,6 +2207,11 @@ def _make_cosign_helpers(
                             content_base64=base64.b64encode(body).decode("ascii")
                         ),
                         revises=claim_id,
+                        replaces_citations=tuple(
+                            c.citation_id
+                            for c in old_claim.backing.citations
+                            if c.origin == "self_source" and c.role == "copy"
+                        ),
                     ),
                 ),
                 rationale="Meaning-preserving re-assertion.",
@@ -3114,3 +3145,47 @@ def test_finding4_missing_origin_intent_fails_closed_on_approval_activation_and_
         approve(pending_moved.proposal.proposal_id, activate=True)
     assert moved_exc.value.reason == "input_unavailable"
     assert inst.accepted_coordinate().git_oid == head_after_unrelated
+
+
+def test_w3d_additive_same_statement_evidence_leaves_based_on_pins_fresh(tmp_path: Path) -> None:
+    """W3D control: additive same-statement evidence attaches via ClaimEvidenceAttachment
+    without rewriting the upstream Claim digest, so downstream based-on pins stay fresh."""
+    instance, _keys = _repin_world(tmp_path)
+    up_sub = _create_item(instance, "upstream-additive")
+    down_sub = _create_item(instance, "down-additive")
+
+    up_id = _set_claim(instance, up_sub, "status", "active")
+    down_id = _set_claim(instance, down_sub, "note", "depends on upstream", based_on=[up_id])
+    old_up = _read_claim(instance, up_id)
+    old_digest = claim_artifact_digest(old_up).tagged
+
+    body = b"Additional corroborating self-source note without citation replacement."
+    _commit_authoring(
+        instance,
+        ChangeSetAuthoringPayload(
+            members=(
+                ClaimAuthoringPayload(
+                    statement=AuthoringClaimStatement(
+                        subject=old_up.statement.subject,
+                        predicate=old_up.statement.predicate,
+                        qualifier=old_up.statement.qualifier,
+                        object=old_up.statement.object,
+                        role=old_up.statement.role,
+                    ),
+                    rationale="Attach corroborating evidence without replacing citations.",
+                    source=SelfSourceBody(content_base64=base64.b64encode(body).decode("ascii")),
+                    revises=old_up.identity.name,
+                ),
+            ),
+            rationale="Attach corroborating evidence without replacing citations.",
+        ),
+    )
+
+    assert claim_artifact_digest(_read_claim(instance, up_id)).tagged == old_digest
+    head_before = instance.accepted_coordinate().git_oid
+    outcome = _repin(instance, targets=(down_id,))
+    assert outcome.status == "unchanged"
+    assert outcome.repinned == ()
+    assert outcome.blocked == ()
+    assert instance.accepted_coordinate().git_oid == head_before
+    assert _based_on_map(instance, down_id) == {up_id: old_digest}
