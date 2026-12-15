@@ -3446,6 +3446,80 @@ class Tx:
                 origins[f"providers/{item.provider_name}/__staged__.json"] = dict(item.attribution)
         return origins
 
+    def _with_procedure_diagnostics(self, outcome: WriteOutcome) -> WriteOutcome:
+        """Supplement a refused dry run using only the schema already in this transaction.
+
+        Daemon lowering can stop at the first fault in a Procedure. Keep that
+        refusal and its repairs intact, including the original transport outcome.
+        """
+        from pydantic import ValidationError
+
+        from cruxible_client.authoring.procedures import preview_procedure_spec
+        from cruxible_client.contracts.authoring.inputs import ProcedureInput
+        from cruxible_client.contracts.authoring.models import (
+            MAX_DIAGNOSTICS,
+            AuthoringDiagnostic,
+            DiagnosticFrontier,
+            RepairAlternative,
+        )
+
+        frontier = outcome.frontier
+        if frontier is None or not frontier.frontier_complete:
+            return outcome
+        diagnostics = {(d.stage, d.code, d.offending_element): d for d in frontier.diagnostics}
+        reported = {(d.code, d.message) for d in frontier.diagnostics}
+        complete = True
+        for member in self._definitions:
+            if not isinstance(member, ProcedureInput) or member.retire:
+                continue
+            preview = preview_procedure_spec(
+                member.spec,
+                subject_kinds=self._staged_subject_kinds,
+                claim_types=self._staged_claim_types,
+            )
+            for error in preview.errors:
+                code = f"cruxible.authoring.{error.code}"
+                if (code, error.message) in reported:
+                    continue
+                path = f"Procedure:{member.spec.procedure}"
+                if error.step:
+                    path += f".steps.{error.step}"
+                key = ("sdk_preflight", code, path)
+                if key in diagnostics:
+                    continue
+                if len(diagnostics) >= MAX_DIAGNOSTICS:
+                    complete = False
+                    break
+                repair = (
+                    "Remove the explicit key Claim from the step. Subject creation writes "
+                    "the key from subject.key."
+                    if error.code == "claims_implicit_key_duplicate"
+                    else "Correct the indicated Procedure definition and repeat the dry run."
+                )
+                diagnostics[key] = AuthoringDiagnostic(
+                    stage=key[0],
+                    code=code,
+                    offending_element=path,
+                    message=error.message,
+                    owner="writer",
+                    disposition="edit_and_retry",
+                    repairs=(RepairAlternative(kind="replace_definition", description=repair),),
+                )
+            if not complete:
+                break
+        if complete and len(diagnostics) == len(frontier.diagnostics):
+            return outcome
+        try:
+            combined = DiagnosticFrontier(
+                diagnostics=tuple(diagnostics[key] for key in sorted(diagnostics)),
+                blocked_checks=frontier.blocked_checks,
+                frontier_complete=complete,
+            )
+        except ValidationError:
+            # Supplemental messages can exceed the byte budget even below the count limit.
+            combined = frontier.model_copy(update={"frontier_complete": False})
+        return outcome.model_copy(update={"frontier": combined})
+
     def commit(self) -> TxReceipt:
         """Submit all staged definitions, value changes, and pipelines as one atomic proposal."""
         if self._closed:
@@ -3554,6 +3628,9 @@ class Tx:
         try:
             outcome = self._cx._write(request)
         except WriteRefusalError as err:
+            refused = err.outcome
+            if self._dry_run and isinstance(refused, WriteOutcome):
+                refused = self._with_procedure_diagnostics(refused)
             detail = (
                 err.outcome.refusal.message
                 if err.outcome is not None and err.outcome.refusal is not None
@@ -3566,7 +3643,7 @@ class Tx:
                 candidates=err.candidates,
                 repair_line=err.repair_line,
                 field_path=err.field_path,
-                outcome=err.outcome,
+                outcome=refused,
             ) from err
         except CruxibleError as err:
             raise TxRefusalError(

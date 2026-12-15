@@ -177,6 +177,69 @@ def _assert_readback_matches_resolved(
         assert res_sk.coordinate == coord
 
 
+def test_dry_run_merges_procedure_faults_using_the_staged_schema_in_one_write(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import patch
+
+    import pytest
+
+    from cruxible_client.authoring.procedures import Sequence, item
+    from cruxible_client.contracts.authoring.inputs import ProcedureInput
+    from cruxible_client.contracts.errors import WriteRefusalError
+    from cruxible_client.contracts.procedures.authored import ClaimsSubjectSpec, ClaimTemplateSpec
+
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+    before = _gen_seq(instance_id)
+    plan = Sequence("check.roster", slots={"source": {"capability": "workspace.file@1"}})
+    source = plan.call(
+        "load",
+        slot="source",
+        input={"relative_path": ".cruxible/config.json", "logical_source": "roster"},
+        captures={"capture": "roster.feed"},
+    )
+    rows = plan.extract("rows", capture=source["capture"], records="items")
+    plan.claims(
+        (ClaimTemplateSpec(type="maintainer.handle", value=item("key", "handle")),),
+        for_each=rows["records"],
+        subject=ClaimsSubjectSpec(
+            kind="maintainer", key={"handle": item("key", "handle")}, create="if_absent"
+        ),
+        id="record",
+    )
+    with patch.object(cx._client, "write", wraps=cx._client.write) as write:
+        with pytest.raises(TxRefusalError) as caught:
+            with cx.tx(because="Preview roster import", dry_run=True) as tx:
+                tx.schema(Maintainer)
+                tx.add_definitions(ProcedureInput(kind="procedure", spec=plan.spec()))
+        write.assert_called_once()
+
+    refusal = caught.value
+    original = refusal.__cause__
+    assert isinstance(original, WriteRefusalError)
+    assert refusal.code == original.error_code
+    assert refusal.repair == original.repair_line
+    assert refusal.outcome.refusal == original.outcome.refusal
+    server = original.outcome.frontier
+    combined = refusal.outcome.frontier
+    assert combined.blocked_checks == server.blocked_checks
+    assert combined.frontier_complete
+    assert all(d in combined.diagnostics for d in server.diagnostics)
+    codes = [d.code for d in combined.diagnostics]
+    assert codes.count("cruxible.authoring.workspace_protected_path") == 1
+    assert codes.count("cruxible.authoring.claims_implicit_key_duplicate") == 1
+    local = next(
+        d for d in combined.diagnostics if d.code.endswith("claims_implicit_key_duplicate")
+    )
+    assert local.stage == "sdk_preflight"
+    assert "record" in local.offending_element
+    assert "subject.key" in local.repairs[0].description
+    assert all(d.stage != "sdk_preflight" for d in server.diagnostics)
+    assert _gen_seq(instance_id) == before
+
+
 def test_dry_run_accepted_receipt_readback_and_policy_review_end_to_end(
     playbill_http: tuple[TestClient, str, Path],  # noqa: F811
     tmp_path: Path,

@@ -87,6 +87,7 @@ from cruxible_client.contracts._capture_decodings import (
 from cruxible_client.contracts.authoring.inputs import (
     CaptureContractInput,
     ContractInput,
+    ProcedureInput,
 )
 from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.procedures.extract import (
@@ -200,13 +201,15 @@ with Cruxible.connect() as cx:
                 ),
             )
             bad_tx.schema(WheelBadAdvisory)
-            bad_tx.add_definitions(bad_seq.build())
+            # build() validates before the transaction can see the staged key schema.
+            bad_tx.add_definitions(ProcedureInput(kind="procedure", spec=bad_seq.spec()))
         raise AssertionError("expected TxRefusalError on invalid preflight")
     except TxRefusalError as exc:
         assert exc.outcome is not None and exc.outcome.frontier is not None
-        codes = {d.code for d in exc.outcome.frontier.diagnostics}
-    assert any("workspace_protected_path" in c for c in codes), sorted(codes)
-    assert any("claims_implicit_key_duplicate" in c for c in codes), sorted(codes)
+        diagnostics = exc.outcome.frontier.diagnostics
+        codes = [d.code for d in diagnostics]
+    assert codes.count("cruxible.authoring.workspace_protected_path") == 1, diagnostics
+    assert codes.count("cruxible.authoring.claims_implicit_key_duplicate") == 1, diagnostics
 
     print(
         json.dumps(
