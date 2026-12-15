@@ -760,6 +760,15 @@ def test_cas_refusal_annotation_validation_and_single_parse_cache(
                             "absorbable": True,
                         },
                         {
+                            "code": "null_contract",
+                            "contract": None,
+                            "absorbable": True,
+                        },
+                        {
+                            "code": "absent_contract",
+                            "absorbable": True,
+                        },
+                        {
                             "code": "valid_soft",
                             "contract": "demo.pipe.refusal@1",
                             "absorbable": True,
@@ -798,6 +807,8 @@ def test_cas_refusal_annotation_validation_and_single_parse_cache(
     specs = {
         "str_false": "demo.pipe.refusal@1",
         "wrong_contract": "demo.pipe.refusal@1",
+        "null_contract": "demo.pipe.refusal@1",
+        "absent_contract": "demo.pipe.refusal@1",
         "valid_soft": "demo.pipe.refusal@1",
     }
     for op_name in ("step_a", "step_b", "step_c"):
@@ -808,9 +819,32 @@ def test_cas_refusal_annotation_validation_and_single_parse_cache(
             refusal_specs=specs,
             cache=cache,
         )
-        assert got == frozenset({"valid_soft"})
+        assert got == frozenset({"absent_contract", "valid_soft"})
     # Parsed exactly once across all three steps.
     assert parse_calls == 1
+
+    # SDK refusal authoring rejects non-boolean absorbable values (no "false" -> True coercion).
+    from cruxible_client.authoring.pipeline import (
+        PipelineError,
+        PipelineRefusalSpec,
+        _normalize_refusals,
+    )
+
+    for bad_flag in ("false", "true", 1, 0, None):
+        with pytest.raises(PipelineError, match="absorbable must be a boolean"):
+            PipelineRefusalSpec("skip", absorbable=bad_flag)  # type: ignore[arg-type]
+        with pytest.raises(PipelineError, match="absorbable must be a boolean"):
+            _normalize_refusals({"skip": {"description": "Skip", "absorbable": bad_flag}})
+    ok_specs = _normalize_refusals(
+        {
+            "hard_stop": {"description": "Stop", "absorbable": False},
+            "soft_skip": {"description": "Skip", "absorbable": True},
+        }
+    )
+    assert [(s.code, s.absorbable) for s in ok_specs] == [
+        ("hard_stop", False),
+        ("soft_skip", True),
+    ]
 
 
 def test_p1_8_changeset_procedure_sequence_stages_directly_for_multi_fault_preview_and_prepare(

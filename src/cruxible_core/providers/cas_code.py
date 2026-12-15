@@ -646,12 +646,16 @@ def _load_procedure_refusal_index(
             continue
         code = entry.get("code")
         raw_absorbable = entry.get("absorbable", False)
-        raw_contract = entry.get("contract")
         if not isinstance(code, str) or not isinstance(raw_absorbable, bool):
             continue
-        if raw_contract is not None and not isinstance(raw_contract, str):
-            continue
-        indexed[code] = (raw_contract, raw_absorbable)
+        if "contract" in entry:
+            raw_contract = entry["contract"]
+            if not isinstance(raw_contract, str):
+                continue
+            ann_contract: str | None = raw_contract
+        else:
+            ann_contract = None
+        indexed[code] = (ann_contract, raw_absorbable)
     result: _ProcedureRefusalCacheEntry = (slot_caps, indexed)
     cache[proc_name] = result
     return result

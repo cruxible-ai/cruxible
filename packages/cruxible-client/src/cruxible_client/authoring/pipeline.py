@@ -543,6 +543,10 @@ class PipelineRefusalSpec:
             raise PipelineError(
                 f"refusal code {self.code!r} must be a lowercase canonical identifier"
             )
+        if not isinstance(self.absorbable, bool):
+            raise PipelineError(
+                f"refusal {self.code!r}: absorbable must be a boolean, got {self.absorbable!r}"
+            )
 
 
 PipelineTestStatus: TypeAlias = Literal["would_write", "no_changes", "held", "refused"]
@@ -1404,12 +1408,17 @@ def _normalize_refusals(
             if isinstance(detail, str):
                 specs[code] = PipelineRefusalSpec(code=code, description=detail)
             else:
+                raw_absorbable = detail.get("absorbable", False)
+                if not isinstance(raw_absorbable, bool):
+                    raise PipelineError(
+                        f"refusal {code!r}: absorbable must be a boolean, got {raw_absorbable!r}"
+                    )
                 specs[code] = PipelineRefusalSpec(
                     code=code,
                     description=(
                         None if detail.get("description") is None else str(detail["description"])
                     ),
-                    absorbable=bool(detail.get("absorbable", False)),
+                    absorbable=raw_absorbable,
                 )
     else:
         for entry in refusals:
