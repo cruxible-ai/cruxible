@@ -196,7 +196,11 @@ def _normalize_typeddicts_for_pydantic(
         TypedDict as _ExtTypedDict,
     )
 
-    _req_origins: set[Any] = {_ExtRequired, _ExtNotRequired}
+    ext_not_required: Any = _ExtNotRequired
+    ext_required: Any = _ExtRequired
+    ext_typeddict: Any = _ExtTypedDict
+
+    _req_origins: set[Any] = {ext_required, ext_not_required}
     for _mod in (sys.modules.get("typing"),):
         if _mod is not None:
             for _attr in ("Required", "NotRequired"):
@@ -224,11 +228,11 @@ def _normalize_typeddicts_for_pydantic(
                     inner_ann = inner_args[0]
             norm_ann = _normalize_typeddicts_for_pydantic(inner_ann, _memo=memo)
             if total and field_name in opt_keys:
-                norm_ann = _ExtNotRequired[norm_ann]  # type: ignore[valid-type]
+                norm_ann = ext_not_required[norm_ann]
             elif not total and field_name in req_keys:
-                norm_ann = _ExtRequired[norm_ann]  # type: ignore[valid-type]
+                norm_ann = ext_required[norm_ann]
             converted_fields[field_name] = norm_ann
-        rebuilt: type[Any] = _ExtTypedDict(tp.__name__, converted_fields, total=total)  # type: ignore[misc]
+        rebuilt: type[Any] = ext_typeddict(tp.__name__, converted_fields, total=total)
         memo[tp] = rebuilt
         return rebuilt
 
