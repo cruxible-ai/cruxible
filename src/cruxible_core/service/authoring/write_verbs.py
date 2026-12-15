@@ -9083,6 +9083,7 @@ def _service_write(
         ),
         reference_expectations=lowered.expectations or None,
         intent_id=operation,
+        coexisting_many_members=lowered.coexisting_many_identities,
     )
     prior_proposal_id = view.intent.candidate_status.proposal_id
     # This write activates what it admits, in this request: its submission is
@@ -9908,12 +9909,15 @@ def targeted_slot_recompile_guard(
     intent: Any,
     base: AcceptedProjectionCoordinate,
     head: AcceptedProjectionCoordinate,
+    coexisting_many_members: AbstractSet[str] = frozenset(),
 ) -> tuple[str | None, tuple[str, ...]]:
     """Re-verify targeted ``many``-slot concurrency guards during proposal recompilation.
 
-    Returns ``(stale_detail, coexisting_many_member_identities)``. Uses only
-    O(1) blob reads and composite indexed lookups at ``base`` and ``head``
-    (never ``immutable_tree_at(base)`` and never scanning unrelated siblings).
+    Returns ``(stale_detail, coexisting_many_member_identities)``. Uses the
+    operational ``coexisting_many_members`` persisted on the authoring intent
+    event (never guessing ``AddChange`` vs ``SetChange`` from base-slot
+    occupancy) plus O(1) blob reads and composite indexed lookups at ``base``
+    and ``head``.
     """
     from cruxible_client.contracts.claim_types import claim_type_path, parse_claim_type
     from cruxible_client.contracts.claims import NoneClaimObject
@@ -9925,9 +9929,6 @@ def targeted_slot_recompile_guard(
         (exp.subject_path, exp.predicate, exp.qualifier)
         for exp in (intent.reference_expectations or ())
         if isinstance(exp, AuthoringSlotExpectation)
-    }
-    retired_in_set: set[str] = {
-        m.retires for m in payload.members if isinstance(m, ClaimRetirementMember)
     }
     coexisting_ids: list[str] = []
     moved = base.git_oid != head.git_oid
@@ -10044,6 +10045,9 @@ def targeted_slot_recompile_guard(
             draft_obj = member.statement.object
             if draft_obj.kind == "none":
                 continue
+            member_id = authoring_member_identity(member)
+            if member_id not in coexisting_many_members:
+                continue
             ct_path = claim_type_path(member.statement.predicate)
             raw_ct = instance.blob_at(base.git_oid, ct_path) or instance.blob_at(
                 head.git_oid, ct_path
@@ -10052,22 +10056,6 @@ def targeted_slot_recompile_guard(
                 continue
             claim_type = parse_claim_type(raw_ct, path=ct_path)
             if claim_type.cardinality != "many":
-                continue
-            disposed = {item.claim_id for item in member.existing_claim_dispositions}
-            sample_at_base = _slot_sample_claims_at(
-                instance,
-                base,
-                slot_key[0],
-                slot_key[1],
-                slot_key[2],
-                limit=len(disposed) + len(retired_in_set) + 1,
-                ordered=False,
-            )
-            has_undispositioned_at_base = any(
-                item.claim_id not in disposed and item.claim_id not in retired_in_set
-                for item in sample_at_base
-            )
-            if not has_undispositioned_at_base:
                 continue
             if moved:
                 pending_obj = (

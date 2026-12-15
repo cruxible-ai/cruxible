@@ -202,6 +202,7 @@ class AuthoringIntentCoordinator:
         reference_expectations: tuple[AuthoringExpectation, ...] | None = None,
         program_stamp: AuthoringProgramStamp | None = None,
         intent_id: str | None = None,
+        coexisting_many_members: tuple[str, ...] = (),
     ) -> AuthoringIntentView:
         """Open one authoring draft against the accepted coordinate.
 
@@ -271,13 +272,42 @@ class AuthoringIntentCoordinator:
                 "instance_id": intent.instance_id,
             },
         ).tagged
+        resolved_coexisting: tuple[str, ...] = ()
+        if coexisting_many_members:
+            raw_set = set(coexisting_many_members)
+            if isinstance(payload, ChangeSetAuthoringPayload) and isinstance(
+                intent.payload, ChangeSetAuthoringPayload
+            ):
+                # Re-map member identities after canonicalization so literal
+                # normalization cannot drift from persisted coexisting_many IDs.
+                from cruxible_client.contracts.authoring.models import authoring_member_identity
+
+                remapped = [
+                    authoring_member_identity(intent.payload.members[idx])
+                    for idx, orig_member in enumerate(payload.members)
+                    if authoring_member_identity(orig_member) in raw_set
+                    and idx < len(intent.payload.members)
+                ]
+                resolved_coexisting = tuple(
+                    sorted(set(remapped), key=lambda item: item.encode("ascii"))
+                )
+            else:
+                resolved_coexisting = tuple(sorted(raw_set, key=lambda item: item.encode("ascii")))
         self.finalize_completed()
-        stored = self.store.create(intent, operation_key=operation_key)
+        stored = self.store.create(
+            intent,
+            operation_key=operation_key,
+            coexisting_many_members=resolved_coexisting,
+        )
         if stored.intent_id != intent.intent_id and self._end_if_closed(stored):
             # The same content was authored before and its proposal was since
             # withdrawn or rejected (a crash between the close and its intent's
             # end leaves this): that intent is over, so this one starts anew.
-            stored = self.store.create(intent, operation_key=operation_key)
+            stored = self.store.create(
+                intent,
+                operation_key=operation_key,
+                coexisting_many_members=resolved_coexisting,
+            )
         if reference_expectations is not None and (
             stored.reference_expectations != reference_expectations
         ):

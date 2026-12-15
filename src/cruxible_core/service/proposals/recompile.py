@@ -188,8 +188,10 @@ def _authoring_input(
         admission.target_ref, actor_id=admission.actor_id
     )
     assert intent_id is not None
+    intent_store = AuthoringIntentCoordinator.for_instance(instance).store
     try:
-        intent = AuthoringIntentCoordinator.for_instance(instance).store.get(
+        intent = intent_store.get(intent_id, actor_id=admission.actor_id)
+        persisted_coexisting_many = intent_store.coexisting_many_members(
             intent_id, actor_id=admission.actor_id
         )
     except AuthoringIntentStoreError as exc:
@@ -199,7 +201,7 @@ def _authoring_input(
     # Keep every resolved name, minted id, timestamp and expectation. Pins have
     # their own anchor coordinates: changing the base cannot neutralize them.
     origin_base_oid = origin.evaluation.evaluated_base_oid
-    coexisting_many_ids: tuple[str, ...] = ()
+    coexisting_many_ids: tuple[str, ...] = persisted_coexisting_many
     if origin_base_oid != head.git_oid and isinstance(intent.payload, ChangeSetAuthoringPayload):
         from cruxible_core.service.authoring.write_verbs import (
             automation_definition_moved,
@@ -225,7 +227,11 @@ def _authoring_input(
                 )
         head_internal = instance.coordinate_for_oid(head.git_oid)
         stale_slot_detail, coexisting_many_ids = targeted_slot_recompile_guard(
-            instance, intent=intent, base=base_coord, head=head_internal
+            instance,
+            intent=intent,
+            base=base_coord,
+            head=head_internal,
+            coexisting_many_members=frozenset(persisted_coexisting_many),
         )
         if stale_slot_detail is not None:
             raise ProposalStale(

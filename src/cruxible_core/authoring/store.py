@@ -168,7 +168,15 @@ class AuthoringIntentEvent(_StrictStoreModel):
     program_stamp: AuthoringProgramStamp | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    coexisting_many_members: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     event_digest: str
+
+    @field_validator("coexisting_many_members")
+    @classmethod
+    def _coexisting_many_members(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if not value:
+            return ()
+        return tuple(sorted(set(value), key=lambda item: item.encode("ascii")))
 
     @field_validator("previous_event_digest", "operation_key", "event_digest")
     @classmethod
@@ -572,7 +580,11 @@ def build_authoring_intent_event(
     operation_key: str,
     intent: AuthoringIntent,
     program_stamp: AuthoringProgramStamp | None = None,
+    coexisting_many_members: tuple[str, ...] = (),
 ) -> AuthoringIntentEvent:
+    canonical_coexisting = tuple(
+        sorted(set(coexisting_many_members), key=lambda item: item.encode("ascii"))
+    )
     placeholder = AuthoringIntentEvent.model_construct(
         tag="cruxible-authoring-intent-event-v4",
         sequence=sequence,
@@ -580,6 +592,7 @@ def build_authoring_intent_event(
         operation_key=operation_key,
         intent=intent,
         program_stamp=program_stamp,
+        coexisting_many_members=canonical_coexisting,
         event_digest="sha256:" + "0" * 64,
     )
     return AuthoringIntentEvent(
@@ -588,6 +601,7 @@ def build_authoring_intent_event(
         operation_key=operation_key,
         intent=intent,
         program_stamp=program_stamp,
+        coexisting_many_members=canonical_coexisting,
         event_digest=authoring_intent_event_digest(placeholder),
     )
 
@@ -719,7 +733,13 @@ class AuthoringIntentStore:
     def mint_intent_id(self) -> str:
         return f"AIT-{self._token_factory()}"
 
-    def create(self, intent: AuthoringIntent, *, operation_key: str) -> AuthoringIntent:
+    def create(
+        self,
+        intent: AuthoringIntent,
+        *,
+        operation_key: str,
+        coexisting_many_members: tuple[str, ...] = (),
+    ) -> AuthoringIntent:
         with self._locked():
             self._recover_creating_directories()
             existing = self._active_by_fingerprint(
@@ -742,6 +762,7 @@ class AuthoringIntentStore:
                 previous_event_digest=None,
                 operation_key=operation_key,
                 intent=intent,
+                coexisting_many_members=coexisting_many_members,
             )
             _exclusive_write(events / "00000000000000000000.json", self._render_event(event))
             self._crash("after_create_event_sync")
@@ -804,6 +825,22 @@ class AuthoringIntentStore:
             if intent.actor_id != actor_id:
                 raise intent_other_actor()
             return intent.model_copy(deep=True)
+
+    def coexisting_many_members(self, intent_id: str, *, actor_id: str) -> tuple[str, ...]:
+        """Return operational coexisting ``many``-slot member IDs persisted for an intent."""
+        with self._locked():
+            intent_id = self.resolve_intent_id(intent_id)
+            directory = self.root / intent_id
+            if not directory.exists():
+                receipt = self._finished_receipt(intent_id)
+                if receipt is not None:
+                    if receipt.actor_id != actor_id:
+                        raise intent_other_actor()
+                    return ()
+            latest_event = self._validated_events(directory)[-1]
+            if latest_event.intent.actor_id != actor_id:
+                raise intent_other_actor()
+            return latest_event.coexisting_many_members
 
     @property
     def finishes_completed(self) -> bool:
@@ -978,6 +1015,7 @@ class AuthoringIntentStore:
             operation_key=operation_key,
             intent=updated,
             program_stamp=program_stamp,
+            coexisting_many_members=events[-1].coexisting_many_members,
         )
         path = directory / "events" / f"{event.sequence:020d}.json"
         _exclusive_write(path, self._render_event(event))
