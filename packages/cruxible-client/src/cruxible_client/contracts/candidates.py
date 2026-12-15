@@ -160,10 +160,19 @@ _PROOF_ENCODINGS: ValueMemo[bytes] = ValueMemo(capacity=4096)
 _PROOF_FIELDS = tuple(DependencyProofReference.model_fields)
 
 
+def _proof_wire_payload(reference: DependencyProofReference) -> dict[str, object]:
+    # Candidate/evidence models serialize nested ``DependencyProofReference``
+    # fields under the declared base schema (the six wire fields), dropping
+    # extra fields declared on Python subclasses. Ordering and deduplication
+    # must encode those exact wire fields so in-memory checks agree with the
+    # serialized record on round-trip.
+    return {field: getattr(reference, field) for field in _PROOF_FIELDS}
+
+
 def _proof_canonical_bytes(model: BaseModel) -> bytes:
     reference = cast(DependencyProofReference, model)
     if type(reference) is not DependencyProofReference:
-        return canonical_bytes(reference.model_dump(mode="json"))
+        return canonical_bytes(_proof_wire_payload(reference))
     key = tuple(getattr(reference, field) for field in _PROOF_FIELDS)
     # model_copy can bypass validation. Retain only exact strings; unusual
     # copied values still take the ordinary encoder and all its refusals.

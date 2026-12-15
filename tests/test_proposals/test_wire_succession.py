@@ -674,6 +674,7 @@ def test_v4_candidate_duplicate_proof_dedup_uses_single_domain_across_subclasses
 ) -> None:
     """Subclass proofs and str-subclass proof fields cannot bypass v4 duplicate detection."""
     from cruxible_client.contracts.candidates import (
+        CandidateMemberLawEvidence,
         CandidateRecord,
         DependencyProofReference,
         candidate_member_evidence_digest,
@@ -682,6 +683,9 @@ def test_v4_candidate_duplicate_proof_dedup_uses_single_domain_across_subclasses
 
     class _ProofSubclass(DependencyProofReference):
         pass
+
+    class _RichProofSubclass(DependencyProofReference):
+        note: str = "foo"
 
     class _StrSubclass(str):
         pass
@@ -724,6 +728,7 @@ def test_v4_candidate_duplicate_proof_dedup_uses_single_domain_across_subclasses
         pin_role="subject",
     )
     subclass_ref = _ProofSubclass.model_construct(**plain_ref.model_dump())
+    rich_dup_ref = _RichProofSubclass(**plain_ref.model_dump(), note="foo")
     str_sub_ref = DependencyProofReference.model_construct(
         tag=plain_ref.tag,
         source_path=_StrSubclass(plain_ref.source_path),
@@ -733,7 +738,14 @@ def test_v4_candidate_duplicate_proof_dedup_uses_single_domain_across_subclasses
         pin_role=plain_ref.pin_role,
     )
 
-    for dup_ref in (subclass_ref, str_sub_ref):
+    # Extra-field subclass with identical wire fields must fail both member-level
+    # and candidate-level deduplication so wire JSON can never emit duplicates.
+    with pytest.raises(ValueError, match="sorted and unique"):
+        CandidateMemberLawEvidence(
+            **{**member.model_dump(), "dependency_proof_refs": (plain_ref, rich_dup_ref)}
+        )
+
+    for dup_ref in (subclass_ref, rich_dup_ref, str_sub_ref):
         copied_member = member.model_copy(update={"dependency_proof_refs": (plain_ref, dup_ref)})
         members = (copied_member, *valid.members[1:])
         closure = valid.closure_proof.model_copy(
@@ -754,7 +766,8 @@ def test_v4_candidate_duplicate_proof_dedup_uses_single_domain_across_subclasses
                 compiler_digest=valid.compiler_digest,
             )
 
-    # Distinct subclass/str-subclass proofs construct and round-trip cleanly through wire JSON.
+    # Distinct subclass/str-subclass/extra-field-subclass proofs sort by wire fields
+    # (never flipped by extra subclass fields like "note" < "pin_role") and round-trip cleanly.
     distinct_ref = DependencyProofReference.model_construct(
         tag=plain_ref.tag,
         source_path=_StrSubclass(plain_ref.source_path),
@@ -763,8 +776,28 @@ def test_v4_candidate_duplicate_proof_dedup_uses_single_domain_across_subclasses
         target_artifact_digest="sha256:" + "33" * 32,
         pin_role="subject",
     )
-    ordered = tuple(sorted((plain_ref, distinct_ref), key=lambda r: r.target_path))
-    ok_member = member.model_copy(update={"dependency_proof_refs": ordered})
+    rich_distinct_ref = _RichProofSubclass(
+        source_path=member.path,
+        source_artifact_digest="sha256:" + "11" * 32,
+        target_path="subjects/zeta.json",
+        target_artifact_digest="sha256:" + "44" * 32,
+        pin_role="z_role",
+        note="foo",
+    )
+    with pytest.raises(ValueError, match="sorted and unique"):
+        CandidateMemberLawEvidence(
+            **{**member.model_dump(), "dependency_proof_refs": (rich_distinct_ref, plain_ref)}
+        )
+
+    ordered = tuple(
+        sorted(
+            (plain_ref, distinct_ref, rich_distinct_ref),
+            key=lambda r: (r.pin_role, r.target_path),
+        )
+    )
+    ok_member = CandidateMemberLawEvidence(
+        **{**member.model_dump(), "dependency_proof_refs": ordered}
+    )
     ok_members = (ok_member, *valid.members[1:])
     ok_closure = valid.closure_proof.model_copy(
         update={"member_evidence_digest": candidate_member_evidence_digest(ok_members)}
@@ -782,5 +815,7 @@ def test_v4_candidate_duplicate_proof_dedup_uses_single_domain_across_subclasses
         law_digests=valid.law_digests,
         compiler_digest=valid.compiler_digest,
     )
-    reparsed = CandidateRecord.model_validate_json(render_candidate_record(ok_record))
-    assert reparsed == ok_record
+    rendered = render_candidate_record(ok_record)
+    reparsed = CandidateRecord.model_validate_json(rendered)
+    assert render_candidate_record(reparsed) == rendered
+    assert reparsed.model_dump(mode="json") == ok_record.model_dump(mode="json")
