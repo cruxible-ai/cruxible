@@ -1440,6 +1440,739 @@ def test_claim_evidence_rationale_reflects_active_attachment_and_respects_pinned
     assert at_changed is not None and at_changed.rationale == "First pass."
 
 
+def test_claim_evidence_rationale_ignores_unchanged_claim_evaluation_after_attachment(
+    tmp_path: Path,
+) -> None:
+    """``_claim_rationale`` uses ``last_changed`` for both Claim and active attachments."""
+    from dataclasses import replace
+
+    from cruxible_client.contracts.claims import claim_path
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.discovery.change_reasons import ChangeReasons
+    from cruxible_core.service.discovery.get import _claim_rationale
+    from cruxible_core.service.evidence.attachments import active_claim_evidence_attachments
+    from tests.core_support._write_support import KIND, caller, seed_write_surface
+    from tests.test_claims.test_claim_evidence_attachments import WI1, _stage_snapshot
+
+    instance, _ = seed_write_surface(tmp_path)
+    src_a, ev_a = _stage_snapshot(instance, source_id="snap.rat1", payload=b"evidence A\n")
+    src_b, ev_b = _stage_snapshot(instance, source_id="snap.rat2", payload=b"evidence B\n")
+
+    w1 = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "First pass.",
+                "sources": [src_a],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "status",
+                        "value": "ready",
+                        "evidence": ev_a,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w1.status == "accepted", w1
+    claim_id = w1.changes[0].claim
+    assert claim_id is not None
+    coord_s1 = instance.accepted_coordinate()
+
+    w2 = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Looked again.",
+                "sources": [src_b],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "status",
+                        "value": "ready",
+                        "evidence": ev_b,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w2.status == "accepted", w2
+    coord_s2 = instance.accepted_coordinate()
+    atts = active_claim_evidence_attachments(instance, coord_s2, f"Claim:{claim_id}")
+    assert len(atts) == 1
+    att_path = atts[0][0]
+
+    w3 = _written(
+        instance,
+        {"op": "set", "subject": f"{KIND}/wi-2", "field": "status", "value": "done"},
+        because="Unrelated evaluation rationale.",
+    )
+    assert w3.status == "accepted", w3
+    coord_s3 = instance.accepted_coordinate()
+
+    c_path = claim_path(claim_id)
+    with instance.accepted_history_reader() as h:
+        seq_1 = h.last_changed((c_path,))[c_path]
+        seq_2 = h.last_changed((att_path,))[att_path]
+        seq_3 = h.sequence
+        assert seq_1 < seq_2 < seq_3
+
+    # Add an unchanged Claim evaluation member onto seq_3's retained ChangeSet
+    # record (no Git tree byte change on c_path, matching test_history_index.py)
+    # and resync the history index so accepted_member_locations holds seq_3 while
+    # artifact_versions stays at seq_1 (Claim) and seq_2 (attachment).
+    recovered = instance._recovered
+    assert recovered is not None
+    gen_1 = recovered.history[seq_1]
+    gen_3 = recovered.history[seq_3]
+    assert gen_1.record is not None and gen_3.record is not None
+    claim_member = next(m for m in gen_1.record.members if m.path == c_path)
+    updated_record_3 = gen_3.record.model_copy(
+        update={"members": (*gen_3.record.members, claim_member)}
+    )
+    updated_gen_3 = replace(gen_3, retained_record=updated_record_3, record_digest=None)
+    new_history = (*recovered.history[:seq_3], updated_gen_3)
+    instance._recovered = replace(recovered, history=new_history, head=updated_gen_3)
+    instance._accepted_history_index.invalidate()
+    if instance._accepted_history_index.path.exists():
+        instance._accepted_history_index.path.unlink()
+
+    with instance.accepted_history_reader() as h:
+        latest = h.latest_member(c_path)
+        assert latest is not None and latest.sequence == seq_3
+        assert ChangeReasons(instance).rationale(h.generation(seq_3), c_path) == (
+            "Unrelated evaluation rationale."
+        )
+        assert h.last_changed((c_path, att_path)) == {c_path: seq_1, att_path: seq_2}
+
+    assert _claim_rationale(instance, coord_s3, claim_id) == "Looked again."
+    assert (
+        _claim_rationale(instance, coord_s3, claim_id, active_attachment_paths=(att_path,))
+        == "Looked again."
+    )
+    assert _claim_rationale(instance, coord_s1, claim_id) == "First pass."
+    assert _claim_rationale(instance, coord_s1, claim_id, active_attachment_paths=()) == (
+        "First pass."
+    )
+
+
+def test_subject_history_attachment_retire_after_inline_fold_does_not_report_replaced(
+    tmp_path: Path,
+) -> None:
+    """Retiring a redundant attachment folded inline must not falsely report replaced captures."""
+    from cruxible_client.contracts.artifacts import ArtifactLifecycle
+    from cruxible_client.contracts.claim_evidence_attachments import (
+        claim_evidence_digest,
+        render_claim_evidence,
+    )
+    from cruxible_client.contracts.claims import (
+        claim_artifact_digest,
+        claim_path,
+        parse_claim,
+        render_claim,
+    )
+    from cruxible_client.contracts.get_reads import (
+        GetFieldRebound,
+        GetFieldReobserved,
+        GetFieldStated,
+        GetSubjectHistory,
+    )
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.proposals.proposals import ProposalAdmissionRequest
+    from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.evidence.attachments import (
+        active_claim_evidence_attachments,
+        merge_claim_with_attachments,
+    )
+    from tests.core_support._write_support import OWNER, caller, seed_write_surface
+    from tests.test_claims.test_claim_evidence_attachments import WI1, _stage_snapshot
+
+    instance, _ = seed_write_surface(tmp_path)
+    src_a, ev_a = _stage_snapshot(instance, source_id="snap.hist_a", payload=b"inline A\n")
+    src_b, ev_b = _stage_snapshot(instance, source_id="snap.hist_b", payload=b"attached B\n")
+
+    w1 = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed Claim citing A.",
+                "sources": [src_a],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "status",
+                        "value": "ready",
+                        "evidence": ev_a,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w1.status == "accepted", w1
+    claim_id = w1.changes[0].claim
+    assert claim_id is not None
+
+    w2 = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Attach B to Claim citing A.",
+                "sources": [src_b],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "status",
+                        "value": "ready",
+                        "evidence": ev_b,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w2.status == "accepted", w2
+    head_attached = instance.accepted_coordinate()
+    c_path = claim_path(claim_id)
+    claim_v1 = parse_claim(instance.blob_at(head_attached.git_oid, c_path) or b"", path=c_path)
+    atts = active_claim_evidence_attachments(instance, head_attached, claim_v1.identity.qualified)
+    assert len(atts) == 1
+    att_path, live_att = atts[0]
+
+    # Fold B inline while keeping the live attachment active.
+    folded = merge_claim_with_attachments(claim_v1, (live_att,))
+    claim_v2 = folded.model_copy(
+        update={
+            "lifecycle": ArtifactLifecycle(
+                state="live",
+                predecessor_digest=claim_artifact_digest(claim_v1).tagged,
+            )
+        }
+    )
+    tree_fold = dict(instance.tree_at(head_attached.git_oid))
+    tree_fold[c_path] = render_claim(claim_v2)
+    sub_fold = instance.proposal_service().submit(
+        actor=OWNER,
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/owner/fold-b-inline-hist",
+            proposed_base_oid=head_attached.git_oid,
+            rationale="Fold B inline.",
+        ),
+        candidate_tree=tree_fold,
+        timestamp="2026-12-03T12:06:00.000000Z",
+    )
+    assert sub_fold.candidate is not None, sub_fold.evaluation.diagnostics
+    service_activate_playbill_proposal(
+        instance, proposal_id=sub_fold.admission.proposal_id, activated_by=OWNER.actor_id
+    )
+    head_folded = instance.accepted_coordinate()
+
+    # Retire ONLY B's attachment while B remains inline on the Claim.
+    retired_att = live_att.model_copy(
+        update={
+            "lifecycle": ArtifactLifecycle(
+                state="retired",
+                predecessor_digest=claim_evidence_digest(live_att).tagged,
+            )
+        }
+    )
+    tree_retire = dict(instance.tree_at(head_folded.git_oid))
+    tree_retire[att_path] = render_claim_evidence(retired_att)
+    sub_retire = instance.proposal_service().submit(
+        actor=OWNER,
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/owner/retire-redundant-att",
+            proposed_base_oid=head_folded.git_oid,
+            rationale="Retire redundant attachment B.",
+        ),
+        candidate_tree=tree_retire,
+        timestamp="2026-12-03T12:06:01.000000Z",
+    )
+    assert sub_retire.candidate is not None, sub_retire.evaluation.diagnostics
+    service_activate_playbill_proposal(
+        instance, proposal_id=sub_retire.admission.proposal_id, activated_by=OWNER.actor_id
+    )
+
+    hist = _get(instance, WI1, detail="history", field="status").history
+    assert isinstance(hist, GetSubjectHistory)
+    assert [e.change for e in hist.events] == ["reobserved", "reobserved", "reobserved", "stated"]
+    assert isinstance(hist.events[0], GetFieldReobserved)
+    assert not any(isinstance(e, GetFieldRebound) for e in hist.events)
+    assert hist.events[0].reason is not None
+    assert getattr(hist.events[0].reason, "text", None) == "Retire redundant attachment B."
+    assert isinstance(hist.events[3], GetFieldStated)
+
+
+def test_subject_history_attachment_real_retire_and_rebind_reports_effective_delta(
+    tmp_path: Path,
+) -> None:
+    """Real attachment retirement and attachment swap report exact effective replaced/by."""
+    from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle
+    from cruxible_client.contracts.claim_evidence_attachments import (
+        ClaimEvidenceAttachment,
+        claim_evidence_digest,
+        claim_evidence_id,
+        claim_evidence_path,
+        render_claim_evidence,
+    )
+    from cruxible_client.contracts.claims import (
+        ClaimBacking,
+        build_claim_citation,
+        claim_artifact_digest,
+        claim_path,
+        claim_statement_digest,
+        parse_claim,
+    )
+    from cruxible_client.contracts.get_reads import (
+        GetFieldRebound,
+        GetFieldReobserved,
+        GetSubjectHistory,
+    )
+    from cruxible_client.contracts.write import WriteRequest, capture_handle
+    from cruxible_core.proposals.proposals import ProposalAdmissionRequest
+    from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.evidence.attachments import active_claim_evidence_attachments
+    from tests.core_support._write_support import KIND, OWNER, caller, seed_write_surface
+    from tests.test_claims.test_claim_evidence_attachments import WI1, _stage_snapshot
+
+    instance, _ = seed_write_surface(tmp_path)
+    src_a1, ev_a1 = _stage_snapshot(instance, source_id="snap.rebind_a", payload=b"evidence A v1\n")
+    src_a2, ev_a2 = _stage_snapshot(
+        instance, source_id="snap.rebind_a", payload=b"evidence A v2\n", replace=True
+    )
+    src_b1, ev_b1 = _stage_snapshot(instance, source_id="snap.rebind_b", payload=b"evidence B v1\n")
+    src_b2, ev_b2 = _stage_snapshot(
+        instance, source_id="snap.rebind_b", payload=b"evidence B v2\n", replace=True
+    )
+
+    # Seed WI1 citing snap.rebind_a v1 inline.
+    w1 = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed A v1.",
+                "sources": [src_a1],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "status",
+                        "value": "ready",
+                        "evidence": ev_a1,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w1.status == "accepted", w1
+    claim_id = w1.changes[0].claim
+    assert claim_id is not None
+
+    # Attach snap.rebind_a v2 (same CaptureContract as surviving A v1), then genuinely
+    # retire only that attachment -> effective backing drops A v2 (replaced=(A2,), by=()).
+    w2 = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Attach A v2.",
+                "sources": [src_a2],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "status",
+                        "value": "ready",
+                        "evidence": ev_a2,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w2.status == "accepted", w2
+    head2 = instance.accepted_coordinate()
+    atts_a2 = active_claim_evidence_attachments(instance, head2, f"Claim:{claim_id}")
+    assert len(atts_a2) == 1
+    att_a2_path, att_a2 = atts_a2[0]
+    cap_a2 = att_a2.backing.citations[0].capture_digest
+
+    tree_drop_a2 = dict(instance.tree_at(head2.git_oid))
+    tree_drop_a2[att_a2_path] = render_claim_evidence(
+        att_a2.model_copy(
+            update={
+                "lifecycle": ArtifactLifecycle(
+                    state="retired", predecessor_digest=claim_evidence_digest(att_a2).tagged
+                )
+            }
+        )
+    )
+    sub_drop = instance.proposal_service().submit(
+        actor=OWNER,
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/owner/drop-att-a2",
+            proposed_base_oid=head2.git_oid,
+            rationale="Drop attachment A v2.",
+        ),
+        candidate_tree=tree_drop_a2,
+        timestamp="2026-12-03T12:07:00.000000Z",
+    )
+    assert sub_drop.candidate is not None, sub_drop.evaluation.diagnostics
+    service_activate_playbill_proposal(
+        instance, proposal_id=sub_drop.admission.proposal_id, activated_by=OWNER.actor_id
+    )
+
+    # Attach snap.rebind_b v1, register snap.rebind_b v2 on WI2 (matching CaptureContract),
+    # then swap attachment B v1 -> B v2 in one attachment-only generation.
+    w3 = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Attach B v1.",
+                "sources": [src_b1],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "status",
+                        "value": "ready",
+                        "evidence": ev_b1,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w3.status == "accepted", w3
+    head3 = instance.accepted_coordinate()
+    atts_b1 = active_claim_evidence_attachments(instance, head3, f"Claim:{claim_id}")
+    assert len(atts_b1) == 1
+    att_b1_path, att_b1 = atts_b1[0]
+    cap_b1 = att_b1.backing.citations[0].capture_digest
+
+    w_b2 = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Observe B v2 on WI2.",
+                "sources": [src_b2],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/wi-2",
+                        "field": "status",
+                        "value": "done",
+                        "evidence": ev_b2,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w_b2.status == "accepted", w_b2
+    other_claim_id = w_b2.changes[0].claim
+    assert other_claim_id is not None
+    head_b2 = instance.accepted_coordinate()
+    other_claim = parse_claim(
+        instance.blob_at(head_b2.git_oid, claim_path(other_claim_id)) or b"",
+        path=claim_path(other_claim_id),
+    )
+    cap_b2 = other_claim.backing.capture_digests[0]
+    b2_pins = tuple(
+        pin
+        for pin in other_claim.pins
+        if pin.role in {"capture-contract", "provider", "procedure", "line"}
+    )
+
+    c_path = claim_path(claim_id)
+    base_claim = parse_claim(instance.blob_at(head_b2.git_oid, c_path) or b"", path=c_path)
+    base_art_digest = claim_artifact_digest(base_claim).tagged
+    base_stmt_digest = claim_statement_digest(base_claim.statement).tagged
+    cit_b2 = build_claim_citation(
+        base_claim.identity, capture_digest=cap_b2, role="evidence", origin="independent"
+    )
+    ev_b2_id = claim_evidence_id(
+        base_claim.identity,
+        claim_artifact_digest=base_art_digest,
+        claim_statement_digest=base_stmt_digest,
+        citations=(cit_b2,),
+    )
+    att_b2 = ClaimEvidenceAttachment(
+        identity=ArtifactIdentity(kind="ClaimEvidence", name=ev_b2_id),
+        claim=base_claim.identity,
+        claim_artifact_digest=base_art_digest,
+        claim_statement_digest=base_stmt_digest,
+        backing=ClaimBacking(
+            referent_context=base_claim.backing.referent_context,
+            capture_digests=(cap_b2,),
+            citations=(cit_b2,),
+        ),
+        pins=b2_pins,
+    )
+    tree_swap = dict(instance.tree_at(head_b2.git_oid))
+    tree_swap[att_b1_path] = render_claim_evidence(
+        att_b1.model_copy(
+            update={
+                "lifecycle": ArtifactLifecycle(
+                    state="retired", predecessor_digest=claim_evidence_digest(att_b1).tagged
+                )
+            }
+        )
+    )
+    tree_swap[claim_evidence_path(ev_b2_id)] = render_claim_evidence(att_b2)
+    sub_swap = instance.proposal_service().submit(
+        actor=OWNER,
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/owner/swap-att-b1-for-b2",
+            proposed_base_oid=head_b2.git_oid,
+            rationale="Swap attachment B v1 for B v2.",
+        ),
+        candidate_tree=tree_swap,
+        timestamp="2026-12-03T12:07:01.000000Z",
+    )
+    assert sub_swap.candidate is not None, sub_swap.evaluation.diagnostics
+    service_activate_playbill_proposal(
+        instance, proposal_id=sub_swap.admission.proposal_id, activated_by=OWNER.actor_id
+    )
+
+    hist = _get(instance, WI1, detail="history", field="status").history
+    assert isinstance(hist, GetSubjectHistory)
+    assert [e.change for e in hist.events] == [
+        "rebound",
+        "reobserved",
+        "rebound",
+        "reobserved",
+        "stated",
+    ]
+    swap_ev = hist.events[0]
+    assert isinstance(swap_ev, GetFieldRebound)
+    assert swap_ev.replaced == (capture_handle(cap_b1),)
+    assert swap_ev.by == (capture_handle(cap_b2),)
+    assert swap_ev.reason is not None
+    assert getattr(swap_ev.reason, "text", None) == "Swap attachment B v1 for B v2."
+    assert isinstance(hist.events[1], GetFieldReobserved)
+    drop_ev = hist.events[2]
+    assert isinstance(drop_ev, GetFieldRebound)
+    assert drop_ev.replaced == (capture_handle(cap_a2),)
+    assert drop_ev.by == ()
+    assert drop_ev.reason is not None
+    assert getattr(drop_ev.reason, "text", None) == "Drop attachment A v2."
+
+
+def test_subject_history_same_generation_claim_and_attachment_delta_is_coherent(
+    tmp_path: Path,
+) -> None:
+    """Same-generation Claim revision and attachment retirement emit one coherent event."""
+    from cruxible_client.contracts.artifacts import ArtifactLifecycle
+    from cruxible_client.contracts.claim_evidence_attachments import (
+        claim_evidence_digest,
+        render_claim_evidence,
+    )
+    from cruxible_client.contracts.claims import (
+        ClaimBacking,
+        build_claim_citation,
+        claim_artifact_digest,
+        claim_path,
+        merge_claim_citations,
+        parse_claim,
+        render_claim,
+    )
+    from cruxible_client.contracts.get_reads import GetFieldRebound, GetSubjectHistory
+    from cruxible_client.contracts.write import WriteRequest, capture_handle
+    from cruxible_core.proposals.proposals import ProposalAdmissionRequest
+    from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.evidence.attachments import (
+        _merge_artifact_pins,
+        active_claim_evidence_attachments,
+    )
+    from tests.core_support._write_support import KIND, OWNER, caller, seed_write_surface
+    from tests.test_claims.test_claim_evidence_attachments import WI1, _stage_snapshot
+
+    instance, _ = seed_write_surface(tmp_path)
+    src_a, ev_a = _stage_snapshot(instance, source_id="snap.same_a", payload=b"same-gen A\n")
+    src_b1, ev_b1 = _stage_snapshot(instance, source_id="snap.same_b", payload=b"same-gen B v1\n")
+    src_b2, ev_b2 = _stage_snapshot(
+        instance, source_id="snap.same_b", payload=b"same-gen B v2\n", replace=True
+    )
+
+    w1 = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed A.",
+                "sources": [src_a],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "status",
+                        "value": "ready",
+                        "evidence": ev_a,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w1.status == "accepted", w1
+    claim_id = w1.changes[0].claim
+    assert claim_id is not None
+
+    w2 = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Attach B v1.",
+                "sources": [src_b1],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": WI1,
+                        "field": "status",
+                        "value": "ready",
+                        "evidence": ev_b1,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w2.status == "accepted", w2
+
+    w_b2 = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Observe B v2 on WI2.",
+                "sources": [src_b2],
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/wi-2",
+                        "field": "status",
+                        "value": "done",
+                        "evidence": ev_b2,
+                    }
+                ],
+                "full_ids": True,
+            }
+        ),
+        caller=caller(),
+    )
+    assert w_b2.status == "accepted", w_b2
+    other_claim_id = w_b2.changes[0].claim
+    assert other_claim_id is not None
+
+    head2 = instance.accepted_coordinate()
+    other_claim = parse_claim(
+        instance.blob_at(head2.git_oid, claim_path(other_claim_id)) or b"",
+        path=claim_path(other_claim_id),
+    )
+    cap_b2 = other_claim.backing.capture_digests[0]
+    b2_pins = tuple(
+        pin
+        for pin in other_claim.pins
+        if pin.role in {"capture-contract", "provider", "procedure", "line"}
+    )
+
+    c_path = claim_path(claim_id)
+    claim_v1 = parse_claim(instance.blob_at(head2.git_oid, c_path) or b"", path=c_path)
+    atts_b1 = active_claim_evidence_attachments(instance, head2, claim_v1.identity.qualified)
+    assert len(atts_b1) == 1
+    att_b1_path, att_b1 = atts_b1[0]
+    cap_b1 = att_b1.backing.citations[0].capture_digest
+
+    # In ONE generation: keep A inline and add B v2 inline (inline-only sees {A} -> {A, B2}
+    # and would falsely look like reobserved) while retiring attachment B v1 (effective
+    # backing drops B v1 and adds B v2 -> must emit one GetFieldRebound(replaced=(B1,), by=(B2,))).
+    cit_b2 = build_claim_citation(
+        claim_v1.identity, capture_digest=cap_b2, role="evidence", origin="independent"
+    )
+    claim_v2 = claim_v1.model_copy(
+        update={
+            "lifecycle": ArtifactLifecycle(
+                state="live",
+                predecessor_digest=claim_artifact_digest(claim_v1).tagged,
+            ),
+            "backing": ClaimBacking(
+                procedure_evidence=claim_v1.backing.procedure_evidence,
+                referent_context=claim_v1.backing.referent_context,
+                capture_digests=tuple(
+                    sorted(
+                        {*claim_v1.backing.capture_digests, cap_b2},
+                        key=lambda item: item.encode("ascii"),
+                    )
+                ),
+                citations=merge_claim_citations(claim_v1.backing.citations, (cit_b2,)),
+                attestation_digests=claim_v1.backing.attestation_digests,
+                input_claim_digests=claim_v1.backing.input_claim_digests,
+                reducer_digest=claim_v1.backing.reducer_digest,
+                source_mappings=claim_v1.backing.source_mappings,
+            ),
+            "pins": _merge_artifact_pins((claim_v1.pins, b2_pins)),
+        }
+    )
+    retired_att_b1 = att_b1.model_copy(
+        update={
+            "lifecycle": ArtifactLifecycle(
+                state="retired",
+                predecessor_digest=claim_evidence_digest(att_b1).tagged,
+            )
+        }
+    )
+    tree_combined = dict(instance.tree_at(head2.git_oid))
+    tree_combined[c_path] = render_claim(claim_v2)
+    tree_combined[att_b1_path] = render_claim_evidence(retired_att_b1)
+    sub_combined = instance.proposal_service().submit(
+        actor=OWNER,
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/owner/same-gen-claim-and-att",
+            proposed_base_oid=head2.git_oid,
+            rationale="Add B v2 inline and retire attachment B v1 together.",
+        ),
+        candidate_tree=tree_combined,
+        timestamp="2026-12-03T12:08:00.000000Z",
+    )
+    assert sub_combined.candidate is not None, sub_combined.evaluation.diagnostics
+    service_activate_playbill_proposal(
+        instance, proposal_id=sub_combined.admission.proposal_id, activated_by=OWNER.actor_id
+    )
+
+    hist = _get(instance, WI1, detail="history", field="status").history
+    assert isinstance(hist, GetSubjectHistory)
+    assert [e.change for e in hist.events] == ["rebound", "reobserved", "stated"]
+    combined_ev = hist.events[0]
+    assert isinstance(combined_ev, GetFieldRebound)
+    assert combined_ev.replaced == (capture_handle(cap_b1),)
+    assert combined_ev.by == (capture_handle(cap_b2),)
+    assert combined_ev.reason is not None
+    assert (
+        getattr(combined_ev.reason, "text", None)
+        == "Add B v2 inline and retire attachment B v1 together."
+    )
+
+
 def test_a_built_in_name_as_printed_is_gettable_and_next_prints_it(
     world: dict[str, Any],
 ) -> None:

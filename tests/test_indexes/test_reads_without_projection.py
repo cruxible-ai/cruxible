@@ -193,6 +193,125 @@ def test_narrow_point_read_serves_evicted_claim_without_projection_build(
     assert direct_short.coordinate == projected.coordinate
 
 
+def test_evicted_claim_evidence_rationale_with_and_without_attachment_builds_no_projection(
+    tmp_path: Path,
+) -> None:
+    """Evicted ``detail=evidence`` rationale matches projected oracle with 0 projection builds."""
+
+    from cruxible_core.service.evidence.attachments import active_claim_evidence_attachments
+
+    instance, _owner = seed_write_surface(tmp_path)
+    instance.retention = RetentionSettings(generations=2)
+    open_contract = foreign_source_capture_contract(SOURCE).model_copy(
+        update={"body_access": "open"}
+    )
+    accept_tree(
+        instance,
+        {
+            capture_contract_path(open_contract.identity.name): render_capture_contract(
+                open_contract
+            )
+        },
+        name="open-source",
+    )
+    w1 = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            because="First inline rationale.",
+            changes=(
+                SetChange(
+                    subject=WI1,
+                    field="title",
+                    value="evicted-attached-title",
+                    evidence=SectionEvidence(
+                        file=SOURCE,
+                        section=("Reason",),
+                        observation=observed(b"# Reason\nInitial passage\n", ("Reason",)),
+                    ),
+                ),
+            ),
+            full_ids=True,
+        ),
+        caller=caller(),
+    )
+    assert w1.status == "accepted", w1
+    claim_id = w1.changes[0].claim
+    assert claim_id is not None
+    evicted_inline = instance.accepted_coordinate()
+    assert active_claim_evidence_attachments(instance, evicted_inline, f"Claim:{claim_id}") == ()
+
+    w2 = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            because="Attached follow-up rationale.",
+            changes=(
+                SetChange(
+                    subject=WI1,
+                    field="title",
+                    value="evicted-attached-title",
+                    evidence=SectionEvidence(
+                        file=SOURCE,
+                        section=("Update",),
+                        observation=observed(b"# Update\nFollow-up passage\n", ("Update",)),
+                    ),
+                ),
+            ),
+            full_ids=True,
+        ),
+        caller=caller(),
+    )
+    assert w2.status == "accepted", w2
+    evicted_attached = instance.accepted_coordinate()
+    assert (
+        len(active_claim_evidence_attachments(instance, evicted_attached, f"Claim:{claim_id}")) == 1
+    )
+
+    for step in range(4):
+        _write(instance, _set(f"{KIND}/wi-2", "title", f"evict-push-{step}"))
+    instance.evict_projection_pieces()
+    assert not instance.has_retained_projection(evicted_inline)
+    assert not instance.has_retained_projection(evicted_attached)
+
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+    for coord, expected_rationale in (
+        (evicted_inline, "First inline rationale."),
+        (evicted_attached, "Attached follow-up rationale."),
+    ):
+        oracle_mgr = HistoricalProjectionCoordinator(
+            budget=HistoricalProjectionBudget(cache_max_bytes=0)
+        )
+        instance.set_historical_projection_coordinator(oracle_mgr)
+        with instance.bind_accepted_projection(coord):
+            projected = service_playbill_get(
+                instance,
+                request=GetRequest(ref=claim_id, detail="evidence", at=coord.git_oid),
+                access=access,
+            )
+        assert oracle_mgr.stats().builds_started == 1
+        assert isinstance(projected.evidence, GetEvidence)
+        assert projected.evidence.rationale == expected_rationale
+
+        direct_mgr = HistoricalProjectionCoordinator(
+            budget=HistoricalProjectionBudget(cache_max_bytes=0)
+        )
+        instance.set_historical_projection_coordinator(direct_mgr)
+        before_files = sorted(p.name for p in _projections(instance).iterdir())
+        direct = service_playbill_get(
+            instance,
+            request=GetRequest(ref=claim_id, detail="evidence", at=coord.git_oid),
+            access=access,
+        )
+        assert direct_mgr.stats().builds_started == 0
+        assert direct_mgr.stats().direct_ledger_reads == 1
+        assert sorted(p.name for p in _projections(instance).iterdir()) == before_files
+        assert list(_projections(instance).glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
+        assert isinstance(direct.evidence, GetEvidence)
+        assert direct.evidence.rationale == expected_rationale
+        assert direct.model_dump(mode="json", exclude={"evaluation_time"}) == projected.model_dump(
+            mode="json", exclude={"evaluation_time"}
+        )
+
+
 def test_general_direct_ledger_parity_for_get_query_pagination_and_claim_reads(
     tmp_path: Path,
 ) -> None:

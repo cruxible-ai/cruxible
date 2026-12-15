@@ -709,6 +709,205 @@ def test_facts_stored_before_typing_maps_were_followed_rebuild_once_after_an_upg
         assert connection.execute("SELECT v FROM format").fetchone() == (facts.FORMAT,)
 
 
+def test_facts_stored_at_format_35_with_stale_attachment_door_row_rebuild_on_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A persisted format-35 state with an unresolved attachment-cited door row
+    cannot be served as current after door resolution began folding active
+    ``ClaimEvidenceAttachment``s: reads fall back to cold fold until the worker
+    rebuilds once with no new writes, after which persisted and cold match."""
+
+    from cruxible_client.contracts.authoring.models import (
+        ClaimAuthoringPayload,
+        ClaimDependencyDrafts,
+        ExistingCaptureCitationSource,
+    )
+    from cruxible_client.contracts.captures import build_working_selection_capture
+    from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
+    from cruxible_core.authoring.store import AuthoringIntentStore
+    from cruxible_core.coverage.contracts import CoverageAccessProfile
+    from cruxible_core.indexes.projection import AcceptedCoordinate
+    from cruxible_core.proposals.proposals import AuthenticatedActor
+    from cruxible_core.service.discovery import next as next_module
+    from cruxible_core.service.discovery.next import NextRequest
+    from cruxible_core.service.evidence.attachments import active_claim_evidence_attachments
+    from cruxible_core.service.evidence.claim_attestations import service_append_claim_attestation
+    from tests.core_support._next_support import unfolded_next
+    from tests.test_authoring.test_authoring_existing_capture import _activate, shared_capture_world
+    from tests.test_claims.test_claim_attestation_service import RECORDED_AT, _request
+
+    (
+        instance,
+        owner,
+        _actor,
+        _first_claim_id,
+        claim_id,
+        _coordinator,
+        shared_payload,
+    ) = shared_capture_world(tmp_path)
+    coordinate = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+    payload_bytes = b"attested evidence resolved via attachment"
+    source = instance.body_store().store(payload_bytes)
+    cap_attested = build_working_selection_capture(
+        store=instance.body_store(),
+        actor_id="owner",
+        claim_id=claim_id,
+        rationale="Independent observation for format-35 upgrade test.",
+        observed_at=RECORDED_AT,
+        accepted_coordinate=coordinate,
+        source_id="repo.work-items",
+        coordinate={
+            "source_byte_length": len(payload_bytes),
+            "source_content_digest": source.digest,
+        },
+        selector={"anchor": "attested evidence", "start_byte": 0, "end_byte": len(payload_bytes)},
+        selected_content=payload_bytes,
+    )
+    service_append_claim_attestation(
+        instance,
+        request=_request(
+            instance,
+            owner,
+            claim_id,
+            tmp_path,
+            basis="new_capture",
+            stance="contradict",
+            captures=(cap_attested.capture_digest,),
+        ),
+        actor_id="owner",
+        recorded_at=RECORDED_AT,
+    )
+    coordinator = AuthoringIntentCoordinator(
+        instance=instance,
+        store=AuthoringIntentStore(instance.root / instance.descriptor.storage.exhaust),
+    )
+    actor = AuthenticatedActor(actor_id="owner")
+    intent = coordinator.create(
+        actor=actor,
+        payload=ClaimAuthoringPayload(
+            statement=shared_payload.statement,
+            rationale="Cite attested capture via attachment.",
+            source=ExistingCaptureCitationSource(capture_digest=cap_attested.capture_digest),
+            citation_role="copy",
+            revises=claim_id,
+            dependency_drafts=ClaimDependencyDrafts(),
+        ),
+        canonical_timestamp="2026-08-28T15:01:00.000000Z",
+    ).intent
+    submitted = coordinator.submit(intent.intent_id, actor=actor)
+    assert submitted.status.proposal_id is not None
+    _activate(instance, submitted)
+    instance.refresh()
+    head = instance.accepted_coordinate()
+    assert len(active_claim_evidence_attachments(instance, head, claim_id)) == 1
+
+    access = CoverageAccessProfile(
+        profile_id="format-35-upgrade-parity",
+        permitted_access_classes=("instance", "public"),
+    )
+    req = NextRequest(evaluation_time=RECORDED_AT, access_profile=access)
+
+    # Simulate a format-35 worker caught up at the post-attachment heads without
+    # folding active attachments into door lineage accounts.
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            "cruxible_core.service.evidence.attachments.claim_with_active_attachments",
+            lambda _inst, _coord, claim, **_kw: claim,
+        )
+        _catch_up(instance, RECORDED_AT)
+
+    path = facts._STATE.path(instance)
+    with sqlite3.connect(path) as connection:
+        stale_door_rows = [
+            str(row[0])
+            for row in connection.execute(
+                "SELECT row_json FROM claim_rows WHERE family='door'"
+            ).fetchall()
+        ]
+        cursors = connection.execute("SELECT * FROM cursors").fetchall()
+    assert any("claim_contradicting_evidence_available" in row for row in stale_door_rows)
+
+    # Rewrite the persisted state under the format-35 schema version at the exact
+    # same cursors and stale unresolved door row.
+    current = path.with_suffix(".current")
+    path.rename(current)
+    prior = sqlite3.connect(path)
+    prior.executescript(
+        facts._SCHEMA.replace(f"v={facts.FORMAT}", "v=35").replace(
+            f"VALUES ({facts.FORMAT})", "VALUES (35)"
+        )
+    )
+    prior.execute("ATTACH DATABASE ? AS cur", (str(current),))
+    for (table,) in prior.execute(
+        "SELECT name FROM cur.sqlite_master WHERE type='table' AND name!='format'"
+    ).fetchall():
+        prior.execute(f"DELETE FROM main.{table}")
+        prior.execute(f"INSERT INTO main.{table} SELECT * FROM cur.{table}")
+    prior.commit()
+    prior.execute("DETACH DATABASE cur")
+    prior.close()
+    current.unlink()
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT v FROM format").fetchone() == (35,)
+        assert connection.execute("SELECT * FROM cursors").fetchall() == cursors
+        assert any(
+            "claim_contradicting_evidence_available" in str(row[0])
+            for row in connection.execute(
+                "SELECT row_json FROM claim_rows WHERE family='door'"
+            ).fetchall()
+        )
+
+    # Before catch-up rebuilds, served_claim_rows refuses format-35 state and
+    # reads fall back to cold fold (resolving the attachment-cited door row).
+    assert (
+        facts.served_claim_rows(
+            instance,
+            coordinate=head,
+            door_head=None,
+            evaluation_time=RECORDED_AT,
+            expiring_within=req.expiring_within,
+        )
+        is None
+    )
+    with patch.object(facts, "served_claim_rows", return_value=None):
+        cold = unfolded_next(instance, request=req)
+    assert [
+        item for item in cold.items if item.reason == "claim_contradicting_evidence_available"
+    ] == []
+    fallback = unfolded_next(instance, request=req)
+    assert [item.model_dump(mode="json") for item in fallback.items] == [
+        item.model_dump(mode="json") for item in cold.items
+    ]
+
+    # The worker rebuilds cleanly on upgrade with zero new writes and serves the
+    # resolved door state directly at facts.FORMAT.
+    _catch_up(instance, RECORDED_AT)
+    _assert_rebuilt(instance, RECORDED_AT)
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT v FROM format").fetchone() == (facts.FORMAT,)
+        assert not any(
+            "claim_contradicting_evidence_available" in str(row[0])
+            for row in connection.execute(
+                "SELECT row_json FROM claim_rows WHERE family='door'"
+            ).fetchall()
+        )
+    assert (
+        facts.served_claim_rows(
+            instance,
+            coordinate=head,
+            door_head=None,
+            evaluation_time=RECORDED_AT,
+            expiring_within=req.expiring_within,
+        )
+        is not None
+    )
+    with patch.object(next_module, "_oracle_claim_rows", side_effect=AssertionError("folded")):
+        served = unfolded_next(instance, request=req)
+    assert [item.model_dump(mode="json") for item in served.items] == [
+        item.model_dump(mode="json") for item in cold.items
+    ]
+
+
 def test_a_journal_tail_lost_in_place_and_regrown_before_a_pass_rebuilds_the_facts(
     tmp_path: Path,
 ) -> None:

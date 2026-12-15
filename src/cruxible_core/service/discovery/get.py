@@ -3477,37 +3477,35 @@ def _claim_evidence(
 
 
 def _claim_rationale(
-    instance: PlaybillInstance, coordinate: AcceptedProjectionCoordinate, claim_id: str
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    claim_id: str,
+    *,
+    active_attachment_paths: Sequence[str] | None = None,
 ) -> str | None:
     """Why this Claim revision was proposed, whole: the shared resolver's text."""
 
     from cruxible_core.service.evidence.attachments import active_claim_evidence_rows
 
     path = claim_path(claim_id)
-    qualified = claim_id if claim_id.startswith("Claim:") else f"Claim:{claim_id}"
-    with instance.bind_accepted_projection(coordinate) as projection:
-        att_rows = active_claim_evidence_rows(projection.typed.connection, (qualified,)).get(
-            qualified, ()
-        )
-    att_paths = tuple(att_path for att_path, _digest in att_rows)
-    candidates: list[tuple[int, int, str]] = []
+    if active_attachment_paths is None:
+        qualified = claim_id if claim_id.startswith("Claim:") else f"Claim:{claim_id}"
+        with instance.bind_accepted_projection(coordinate) as projection:
+            att_rows = active_claim_evidence_rows(projection.typed.connection, (qualified,)).get(
+                qualified, ()
+            )
+        att_paths: tuple[str, ...] = tuple(att_path for att_path, _digest in att_rows)
+    else:
+        att_paths = tuple(active_attachment_paths)
     with instance.accepted_history_reader(at=AcceptedCoordinate.from_internal(coordinate)) as h:
-        claim_latest = h.latest_member(path)
-        if claim_latest is not None:
-            candidates.append((claim_latest.sequence, 1, path))
-        if att_paths:
-            located = h.member_locations(att_paths)
-            for att_path in att_paths:
-                prev_digest: str | None = None
-                latest_loc: AcceptedMemberLocation | None = None
-                for loc in located.get(att_path, ()):
-                    if loc.artifact_digest is None or loc.artifact_digest == prev_digest:
-                        continue
-                    prev_digest = loc.artifact_digest
-                    latest_loc = loc
-                if latest_loc is not None:
-                    candidates.append((latest_loc.sequence, 0, att_path))
-        ordered = sorted(candidates, key=lambda item: (item[0], item[1]), reverse=True)
+        changed = h.last_changed((path, *att_paths))
+        candidates: list[tuple[int, int, str]] = []
+        if (claim_seq := changed.get(path)) is not None:
+            candidates.append((claim_seq, 1, path))
+        for att_path in att_paths:
+            if (att_seq := changed.get(att_path)) is not None:
+                candidates.append((att_seq, 0, att_path))
+        ordered = sorted(candidates, key=lambda item: (-item[0], -item[1], item[2]))
         chosen = [(h.generation(seq), member_path) for seq, _rank, member_path in ordered]
     reasons = ChangeReasons(instance)
     for generation, member_path in chosen:
@@ -4131,7 +4129,9 @@ def _subject_events(
         all_att_paths.append(att_path_str)
     located = history.member_locations((*lineages, *all_att_paths))
     versions = {path: _ClaimVersions(instance, history, path, located[path]) for path in lineages}
-    att_events: dict[tuple[str, int], list[tuple[str, AcceptedMemberLocation]]] = {}
+    att_changes_by_claim_seq: dict[tuple[str, int], list[tuple[str, AcceptedMemberLocation]]] = {}
+    att_only_keys: list[tuple[str, int]] = []
+    seen_att_only: set[tuple[str, int]] = set()
     for c_path, att_paths in att_paths_by_claim.items():
         claim_seqs = {loc.sequence for loc in versions[c_path].locations}
         for att_path in att_paths:
@@ -4142,15 +4142,17 @@ def _subject_events(
                 if prev_digest == att_loc.artifact_digest:
                     continue
                 prev_digest = att_loc.artifact_digest
-                if att_loc.sequence in claim_seqs:
-                    continue
-                att_events.setdefault((c_path, att_loc.sequence), []).append((att_path, att_loc))
+                key = (c_path, att_loc.sequence)
+                att_changes_by_claim_seq.setdefault(key, []).append((att_path, att_loc))
+                if att_loc.sequence not in claim_seqs and key not in seen_att_only:
+                    seen_att_only.add(key)
+                    att_only_keys.append(key)
     raw_events: list[tuple[int, str, int | None]] = [
         (location.sequence, path, index)
         for path, lineage in versions.items()
         for index, location in enumerate(lineage.locations)
     ]
-    raw_events.extend((sequence, c_path, None) for c_path, sequence in att_events)
+    raw_events.extend((sequence, c_path, None) for c_path, sequence in att_only_keys)
     events = sorted(raw_events, key=lambda item: (-item[0], item[1].encode("utf-8")))
     keys = [(str(sequence), path) for sequence, path, _index in events]
     snapshot = list_snapshot(keys)
@@ -4187,6 +4189,7 @@ def _subject_events(
         )
 
     reasons.prefetch(history.generation(sequence) for sequence, _path, _index in page)
+    backing_cache: dict[tuple[str, int], tuple[ClaimArtifact, frozenset[str], frozenset[str]]] = {}
     shown = tuple(
         (
             _field_event(
@@ -4204,6 +4207,10 @@ def _subject_events(
                 contended=index == 0 and contended(path, sequence),
                 surface=request.surface,
                 reasons=reasons,
+                att_paths=att_paths_by_claim.get(path, ()),
+                located=located,
+                att_items=att_changes_by_claim_seq.get((path, sequence), ()),
+                backing_cache=backing_cache,
             )
             if index is not None
             else _attachment_field_event(
@@ -4211,7 +4218,10 @@ def _subject_events(
                 history,
                 claim_path_value=path,
                 sequence=sequence,
-                items=att_events[(path, sequence)],
+                items=att_changes_by_claim_seq[(path, sequence)],
+                att_paths=att_paths_by_claim.get(path, ()),
+                located=located,
+                backing_cache=backing_cache,
                 field=(
                     resolved.slot_field
                     if resolved.slot_field is not None
@@ -4240,6 +4250,94 @@ def _subject_events(
     return GetSubjectHistory(revisions=shell, events=shown), truncated, next_cursor
 
 
+def _effective_backing_at(
+    instance: PlaybillInstance,
+    history: Any,
+    *,
+    claim_path_value: str,
+    att_paths: Sequence[str],
+    located: Mapping[str, Sequence[AcceptedMemberLocation]],
+    sequence: int,
+    cache: dict[tuple[str, int], tuple[ClaimArtifact, frozenset[str], frozenset[str]]],
+) -> tuple[ClaimArtifact, frozenset[str], frozenset[str]]:
+    """Return ``(claim, effective_citation_ids, effective_capture_digests)`` at ``sequence``."""
+
+    key = (claim_path_value, sequence)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
+
+    generation = history.generation(sequence)
+    present_atts = tuple(
+        att_path
+        for att_path in att_paths
+        if not (locs := located.get(att_path)) or locs[0].sequence <= sequence
+    )
+    blobs = instance.blobs_at(generation.git_oid, (claim_path_value, *present_atts))
+    claim_raw = blobs.get(claim_path_value)
+    if claim_raw is None:
+        raise ProjectionIntegrityError("Claim history source is unavailable")
+    claim = parse_claim(claim_raw, path=claim_path_value)
+    citation_ids: set[str] = {item.citation_id for item in claim.backing.citations}
+    capture_digests: set[str] = {item.capture_digest for item in claim.backing.citations}
+    for att_path in present_atts:
+        raw = blobs.get(att_path)
+        if raw is None:
+            continue
+        att = parse_claim_evidence(raw, path=att_path)
+        if att.lifecycle.state != "live":
+            continue
+        for cit in att.backing.citations:
+            citation_ids.add(cit.citation_id)
+            capture_digests.add(cit.capture_digest)
+    result = (claim, frozenset(citation_ids), frozenset(capture_digests))
+    cache[key] = result
+    return result
+
+
+def _effective_rebound(
+    instance: PlaybillInstance,
+    history: Any,
+    *,
+    claim_path_value: str,
+    att_paths: Sequence[str],
+    located: Mapping[str, Sequence[AcceptedMemberLocation]],
+    sequence: int,
+    cache: dict[tuple[str, int], tuple[ClaimArtifact, frozenset[str], frozenset[str]]],
+) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    """Compare effective backing (inline + live attachments) at ``sequence - 1`` vs ``sequence``."""
+
+    if sequence <= 0:
+        return None
+    _before_claim, before_cids, before_caps = _effective_backing_at(
+        instance,
+        history,
+        claim_path_value=claim_path_value,
+        att_paths=att_paths,
+        located=located,
+        sequence=sequence - 1,
+        cache=cache,
+    )
+    _after_claim, after_cids, after_caps = _effective_backing_at(
+        instance,
+        history,
+        claim_path_value=claim_path_value,
+        att_paths=att_paths,
+        located=located,
+        sequence=sequence,
+        cache=cache,
+    )
+    if before_cids <= after_cids:
+        return None
+    replaced = sorted(before_caps - after_caps, key=lambda item: item.encode("ascii"))
+    added = sorted(after_caps - before_caps, key=lambda item: item.encode("ascii"))
+    return (
+        tuple(capture_handle(item) for item in replaced),
+        tuple(capture_handle(item) for item in added),
+    )
+
+
 def _field_event(
     instance: PlaybillInstance,
     history: Any,
@@ -4252,6 +4350,11 @@ def _field_event(
     contended: bool,
     surface: ReadSurface,
     reasons: ChangeReasons,
+    att_paths: Sequence[str] = (),
+    located: Mapping[str, Sequence[AcceptedMemberLocation]] = {},
+    att_items: Sequence[tuple[str, AcceptedMemberLocation]] = (),
+    backing_cache: dict[tuple[str, int], tuple[ClaimArtifact, frozenset[str], frozenset[str]]]
+    | None = None,
 ) -> GetFieldEvent:
     location = versions.locations[index]
     generation = history.generation(location.sequence)
@@ -4260,6 +4363,16 @@ def _field_event(
     claim_id = claim.identity.name
     value = _artifact_value(claim)
     cut = summary_value(value, read_whole=whole_value_read(claim_id, generation.git_oid))
+    reason = reasons.reason(generation, versions.path)
+    if reason is None and att_items:
+        reason = next(
+            (
+                resolved_reason
+                for item_path, _loc in att_items
+                if (resolved_reason := reasons.reason(generation, item_path)) is not None
+            ),
+            None,
+        )
     common: dict[str, Any] = {
         "field": field,
         "predicate": predicate,
@@ -4270,7 +4383,7 @@ def _field_event(
         "proposed_at": accepted,
         "actor": actor,
         "approved_by": approved_by,
-        "reason": reasons.reason(generation, versions.path),
+        "reason": reason,
         "value": cut,
         "next": (_render_get(surface, claim_id, "evidence", at=_generation_coordinate(generation)),)
         if _value_was_cut(cut, surface=surface, width=GET_CLI_HISTORY_VALUE_WIDTH)
@@ -4281,11 +4394,24 @@ def _field_event(
         return GetFieldRetired(**common, retirement=retirement)
     if change == "stated":
         return GetFieldStated(**common, contended=contended)
-    if change == "reobserved":
+    if change in ("reobserved", "rebound"):
+        rebound = (
+            _effective_rebound(
+                instance,
+                history,
+                claim_path_value=versions.path,
+                att_paths=att_paths,
+                located=located,
+                sequence=location.sequence,
+                cache={} if backing_cache is None else backing_cache,
+            )
+            if att_paths
+            else versions.rebound(index)
+        )
+        if rebound is not None:
+            replaced, by = rebound
+            return GetFieldRebound(**common, replaced=replaced, by=by)
         return GetFieldReobserved(**common)
-    if change == "rebound":
-        replaced, by = versions.rebound(index) or ((), ())
-        return GetFieldRebound(**common, replaced=replaced, by=by)
     earlier = versions.claim(index - 1)
     before = _artifact_value(earlier)
     before_at = history.generation(versions.locations[index - 1].sequence).git_oid
@@ -4301,6 +4427,9 @@ def _attachment_field_event(
     claim_path_value: str,
     sequence: int,
     items: Sequence[tuple[str, AcceptedMemberLocation]],
+    att_paths: Sequence[str],
+    located: Mapping[str, Sequence[AcceptedMemberLocation]],
+    backing_cache: dict[tuple[str, int], tuple[ClaimArtifact, frozenset[str], frozenset[str]]],
     field: str,
     predicate: str,
     qualifier: str | None,
@@ -4309,17 +4438,17 @@ def _attachment_field_event(
 ) -> GetFieldEvent:
     """One Subject field event produced by a ClaimEvidenceAttachment generation."""
 
-    from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
-
     generation = history.generation(sequence)
     accepted, actor, approved_by = _accepted_by(instance, history, generation)
-    blobs = instance.blobs_at(
-        generation.git_oid, (claim_path_value, *(item_path for item_path, _loc in items))
+    claim, _after_cids, _after_caps = _effective_backing_at(
+        instance,
+        history,
+        claim_path_value=claim_path_value,
+        att_paths=att_paths,
+        located=located,
+        sequence=sequence,
+        cache=backing_cache,
     )
-    claim_raw = blobs.get(claim_path_value)
-    if claim_raw is None:
-        raise ProjectionIntegrityError("Claim history source is unavailable")
-    claim = parse_claim(claim_raw, path=claim_path_value)
     claim_id = claim.identity.name
     value = _artifact_value(claim)
     cut = summary_value(value, read_whole=whole_value_read(claim_id, generation.git_oid))
@@ -4347,32 +4476,17 @@ def _attachment_field_event(
         if _value_was_cut(cut, surface=surface, width=GET_CLI_HISTORY_VALUE_WIDTH)
         else (),
     }
-    retired_any = False
-    retired_captures: set[str] = set()
-    added_captures: set[str] = set()
-    for item_path, _loc in items:
-        raw = blobs.get(item_path)
-        if raw is None:
-            continue
-        att = parse_claim_evidence(raw, path=item_path)
-        if att.lifecycle.state == "retired":
-            retired_any = True
-            retired_captures.update(cit.capture_digest for cit in att.backing.citations)
-        else:
-            added_captures.update(cit.capture_digest for cit in att.backing.citations)
-    if retired_any:
-        replaced = tuple(
-            capture_handle(d)
-            for d in sorted(
-                retired_captures - added_captures, key=lambda item: item.encode("ascii")
-            )
-        )
-        by = tuple(
-            capture_handle(d)
-            for d in sorted(
-                added_captures - retired_captures, key=lambda item: item.encode("ascii")
-            )
-        )
+    rebound = _effective_rebound(
+        instance,
+        history,
+        claim_path_value=claim_path_value,
+        att_paths=att_paths,
+        located=located,
+        sequence=sequence,
+        cache=backing_cache,
+    )
+    if rebound is not None:
+        replaced, by = rebound
         return GetFieldRebound(**common, replaced=replaced, by=by)
     return GetFieldReobserved(**common)
 

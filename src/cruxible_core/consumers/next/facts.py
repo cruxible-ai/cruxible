@@ -150,7 +150,10 @@ if TYPE_CHECKING:
 #: ``source_dependents`` for O(1) revision/door lineage tracking, and
 #: ``door_events_unsure_holds`` + ``accepted_unsure_holds`` for hold-scoped
 #: ``_served_holds`` discovery under unrelated attestations.
-FORMAT = 35
+#: 36: ``account_captures`` and door resolution fold active live
+#: ``ClaimEvidenceAttachment`` backing alongside inline Claim citations, so
+#: states built at 35 rebuild once to clear stale attachment-resolved door rows.
+FORMAT = 36
 #: (<TEXT>, <CLAIM_ID>), and a due dispatch names its Line. A state built at 15 stores
 #: rows with the old commands and ids, so it must rebuild once. (15: subject-end entries
 #: per (end, pair) key; live key-object index.)
