@@ -1435,6 +1435,55 @@ class HistoryReader:
                 found.add((str(target_key), str(source_path)))
         return tuple(sorted(found))
 
+    def post_sequence_claim_members_bounded(
+        self,
+        *,
+        after_sequence: int,
+        up_to_sequence: int | None = None,
+        limit: int,
+    ) -> tuple[tuple[tuple[str, str | None], ...], tuple[tuple[str, str | None], ...], bool]:
+        """Bounded scan of ``claim`` and ``claim-evidence`` members touched in ``(after, up_to]``.
+
+        Reads at most ``limit + 1`` rows from ``accepted_member_locations`` via
+        ``PRIMARY KEY(sequence, member_ordinal)`` so non-claim generations never
+        cause unbounded scans. Returns ``(claim_members, attachment_members, truncated)``
+        where each member entry is ``(member_path, artifact_identity)``.
+        """
+        high = self.sequence if up_to_sequence is None else int(up_to_sequence)
+        low = int(after_sequence)
+        if not 0 <= low <= high <= self.sequence:
+            raise FormatError("generation is outside requested accepted history")
+        if low == high:
+            return (), (), False
+        cap = max(1, int(limit))
+        rows = self._connection.execute(
+            "SELECT member_path, artifact_kind, artifact_identity "
+            "FROM accepted_member_locations "
+            "WHERE sequence>? AND sequence<=? "
+            "ORDER BY sequence, member_ordinal LIMIT ?",
+            (low, high, cap + 1),
+        ).fetchall()
+        if len(rows) > cap:
+            return (), (), True
+        claims: dict[str, str | None] = {}
+        attachments: dict[str, str | None] = {}
+        for member_path, artifact_kind, artifact_identity in rows:
+            path_str = str(member_path)
+            ident_str = None if artifact_identity is None else str(artifact_identity)
+            if artifact_kind == "claim":
+                if path_str not in claims or (claims[path_str] is None and ident_str is not None):
+                    claims[path_str] = ident_str
+            elif artifact_kind == "claim-evidence":
+                if path_str not in attachments or (
+                    attachments[path_str] is None and ident_str is not None
+                ):
+                    attachments[path_str] = ident_str
+        return (
+            tuple(sorted(claims.items())),
+            tuple(sorted(attachments.items())),
+            False,
+        )
+
 
 ArtifactLinkRow = tuple[str, str, str]
 EnvelopeLoader = Callable[[int, Callable[[str, str], int]], Sequence[ArtifactEnvelopeRow]]

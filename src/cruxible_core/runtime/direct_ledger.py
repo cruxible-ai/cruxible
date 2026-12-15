@@ -135,6 +135,16 @@ class _NeedsCompleteBacklinksError(Exception):
     """Internal signal when a file has too many captures for bounded exact backlink resolution."""
 
 
+class _NeedsCompleteCitationNeighborsError(Exception):
+    """Internal signal when citation-neighbor discovery exceeds bounded caps or lacks HEAD proof."""
+
+
+#: Strict bounds on citation-neighbor fan-out and scanned rows for `why` / explain reads.
+_CITATION_NEIGHBOR_PATH_CAP = 64
+_CITATION_NEIGHBOR_ROW_CAP = 128
+_POST_AT_MUTATION_ROW_CAP = 256
+
+
 def estimate_direct_ledger_memory_bytes(
     *,
     scanned_bytes: int,
@@ -814,6 +824,19 @@ class DirectLedgerBudgetGuard:
             detail=(
                 f"bounded section-capture lookup truncated at {observed_captures} captures "
                 f"(cap {limit_captures}); cannot guarantee complete changed_since_cited drift"
+            ),
+        )
+
+    def refuse_incomplete_citation_neighbors(self, *, reason: str) -> None:
+        """Refuse when bounded citation-neighbor discovery cannot guarantee complete relations."""
+        observed = max(self._estimate(), self._budget.max_retained_citation_bytes + 1)
+        self._refuse(
+            observed_bytes=observed,
+            limit_bytes=self._budget.max_retained_citation_bytes,
+            limit_kind="max_retained_citation_bytes",
+            detail=(
+                f"bounded citation-neighbor discovery incomplete ({reason}); "
+                "cannot guarantee complete historical retirement_context"
             ),
         )
 
@@ -2263,45 +2286,36 @@ def _build_scoped_in_memory_handle(
                         if p.startswith("claims/") and p not in sources
                     )
                     if cand_paths:
-                        if scope.include_citation_neighbors:
-                            # `why` / explain reads need cross-predicate same-Subject
-                            # Claims so `same_version_span` / `exact_external` retirement
-                            # context matches retained MVCC.
-                            _fetch_extra_paths(
-                                cand_paths,
-                                detail=f"{scope.label} subject citation neighbors",
+                        cand_entries = [
+                            e
+                            for e in ledger.list_tree_with_sizes(
+                                verified.git_oid, paths=tuple(cand_paths)
                             )
-                        else:
-                            cand_entries = [
-                                e
-                                for e in ledger.list_tree_with_sizes(
-                                    verified.git_oid, paths=tuple(cand_paths)
-                                )
-                                if e.path not in sources
-                            ]
-                            for start in range(0, len(cand_entries), _DIRECT_LEDGER_BLOB_BATCH):
-                                batch = cand_entries[start : start + _DIRECT_LEDGER_BLOB_BATCH]
-                                batch_bytes = sum(max(0, e.size or 0) for e in batch)
-                                guard.check_transient_bytes(
-                                    batch_bytes * _TREE_MEMORY_AMPLIFICATION,
-                                    detail=f"{scope.label} slot contender scan",
-                                )
-                                blobs = ledger.read_blobs(tuple(e.oid for e in batch))
-                                for e in batch:
-                                    c_raw = blobs.get(e.oid)
-                                    if c_raw is None:
-                                        continue
-                                    cand = parse_claim(c_raw, path=e.path)
-                                    if (
-                                        cand.statement.subject.artifact_path,
-                                        cand.statement.predicate,
-                                    ) in target_slots:
-                                        guard.charge_tree_bytes(
-                                            len(c_raw),
-                                            claim_count=1,
-                                            detail=f"{scope.label} slot contender",
-                                        )
-                                        sources[e.path] = c_raw
+                            if e.path not in sources
+                        ]
+                        for start in range(0, len(cand_entries), _DIRECT_LEDGER_BLOB_BATCH):
+                            batch = cand_entries[start : start + _DIRECT_LEDGER_BLOB_BATCH]
+                            batch_bytes = sum(max(0, e.size or 0) for e in batch)
+                            guard.check_transient_bytes(
+                                batch_bytes * _TREE_MEMORY_AMPLIFICATION,
+                                detail=f"{scope.label} slot contender scan",
+                            )
+                            blobs = ledger.read_blobs(tuple(e.oid for e in batch))
+                            for e in batch:
+                                c_raw = blobs.get(e.oid)
+                                if c_raw is None:
+                                    continue
+                                cand = parse_claim(c_raw, path=e.path)
+                                if (
+                                    cand.statement.subject.artifact_path,
+                                    cand.statement.predicate,
+                                ) in target_slots:
+                                    guard.charge_tree_bytes(
+                                        len(c_raw),
+                                        claim_count=1,
+                                        detail=f"{scope.label} slot contender",
+                                    )
+                                    sources[e.path] = c_raw
             if target_claim_entries and scope.include_dependents_hint:
                 for entry in target_claim_entries:
                     raw = sources.get(entry.path)
@@ -2431,40 +2445,87 @@ def _build_scoped_in_memory_handle(
                         detail=f"{scope.label} claim attestations and evidence attachments",
                     )
 
-            # Follow-up 4a: For `why` / explain reads, pull Claims (and owning Claims of
-            # live attachments) that share any Capture cited by the target Claim(s),
-            # including cross-Subject retired/live Claims, so `capture` retirement context
-            # matches retained MVCC without widening other detail modes.
+            # Follow-up 4a: For `why` / explain reads, discover retired citation
+            # neighbors across all three retirement-context relation kinds
+            # (`capture`, `exact_external`, `same_version_span`) — both same-Subject
+            # and cross-Subject — under strict bounds, verifying every candidate
+            # strictly at `verified`. If any bound truncates or completeness cannot
+            # be proven, fall back to a bounded ephemeral build under
+            # `direct_ledger_exact` or refuse explicitly with 503.
             if target_claim_entries and scope.include_citation_neighbors:
                 from cruxible_client.contracts.claim_evidence_attachments import (
                     parse_claim_evidence as _parse_ce_neighbor,
                 )
+                from cruxible_client.contracts.source_references import ExternalSourceReference
+                from cruxible_core.evidence.citation_relations import (
+                    _same_version_span_key,
+                    external_source_relation_subject,
+                )
+                from cruxible_core.indexes.sql_batch import select_in
+                from cruxible_core.service.discovery.get import _SERVICE_ACCESS
+                from cruxible_core.service.evidence.body_access import (
+                    NO_RESTRICTED_ACCESS,
+                    CaptureAccessResolver,
+                )
+                from cruxible_core.storage.capture_metadata import capture_envelope
+                from cruxible_core.storage.read_positions import body_present
 
-                target_identities: set[str] = set()
+                def _require_complete_citation_neighbors(reason: str) -> None:
+                    if fallback_reason == "direct_ledger_exact":
+                        raise _NeedsCompleteCitationNeighborsError(reason)
+                    guard.refuse_incomplete_citation_neighbors(reason=reason)
+
+                live_target_identities: set[str] = set()
                 target_capture_digests: set[str] = set()
                 for entry in target_claim_entries:
                     raw = sources.get(entry.path)
                     if raw is None:
                         continue
                     parsed_c = parse_claim(raw, path=entry.path)
-                    target_identities.add(parsed_c.identity.qualified)
+                    if parsed_c.lifecycle.state != "live":
+                        continue
+                    live_target_identities.add(parsed_c.identity.qualified)
                     for ref in claim_citation_references(parsed_c):
                         target_capture_digests.add(ref.capture_digest)
-                for path, raw in list(sources.items()):
-                    if not path.startswith("claim-evidence/"):
-                        continue
-                    ce_obj = _parse_ce_neighbor(raw, path=path)
-                    if (
-                        ce_obj.lifecycle.state == "live"
-                        and ce_obj.claim.qualified in target_identities
-                    ):
-                        for cit in ce_obj.backing.citations:
-                            target_capture_digests.add(cit.capture_digest)
+                if live_target_identities:
+                    for path, raw in list(sources.items()):
+                        if not path.startswith("claim-evidence/"):
+                            continue
+                        ce_obj = _parse_ce_neighbor(raw, path=path)
+                        if (
+                            ce_obj.lifecycle.state == "live"
+                            and ce_obj.claim.qualified in live_target_identities
+                        ):
+                            for cit in ce_obj.backing.citations:
+                                target_capture_digests.add(cit.capture_digest)
+
                 if target_capture_digests:
-                    shared_cap_paths = history.linked_paths(
+                    neighbor_claim_ids: set[str] = set()
+                    neighbor_subjects: set[str] = set()
+
+                    def _collect_claim_subjects(parsed_n: Any) -> None:
+                        neighbor_subjects.add(parsed_n.statement.subject.artifact_path)
+                        n_obj = parsed_n.statement.object
+                        if isinstance(n_obj, SubjectClaimObject):
+                            neighbor_subjects.add(n_obj.address.artifact_path)
+                        else:
+                            n_obj_of = getattr(n_obj, "of", None)
+                            if isinstance(n_obj_of, SubjectClaimObject):
+                                neighbor_subjects.add(n_obj_of.address.artifact_path)
+
+                    # Part A: Bounded `capture` neighbor lookup via artifact_links.
+                    shared_cap_paths, shared_truncated = history.linked_paths_bounded(
                         target_keys=target_capture_digests,
                         link_kinds=("claim_capture", "claim_evidence_capture"),
+                        limit=_CITATION_NEIGHBOR_PATH_CAP,
+                        max_rows=_CITATION_NEIGHBOR_ROW_CAP,
                     )
+                    if shared_truncated:
+                        _require_complete_citation_neighbors(
+                            f"shared-capture lookup exceeded cap "
+                            f"({_CITATION_NEIGHBOR_PATH_CAP} paths / "
+                            f"{_CITATION_NEIGHBOR_ROW_CAP} rows)"
+                        )
                     newly_fetched = _fetch_extra_paths(
                         shared_cap_paths,
                         detail=f"{scope.label} shared-capture citation neighbors",
@@ -2482,35 +2543,326 @@ def _build_scoped_in_memory_handle(
                                 detail=f"{scope.label} shared-capture attachment owners",
                             )
                         )
-                    new_claim_ids: set[str] = set()
-                    new_subjects: set[str] = set()
                     for n_path, n_raw in newly_fetched.items():
                         if not n_path.startswith("claims/"):
                             continue
                         parsed_n = parse_claim(n_raw, path=n_path)
-                        new_claim_ids.add(parsed_n.identity.qualified)
-                        new_subjects.add(parsed_n.statement.subject.artifact_path)
-                        n_obj = parsed_n.statement.object
-                        if isinstance(n_obj, SubjectClaimObject):
-                            new_subjects.add(n_obj.address.artifact_path)
-                        else:
-                            n_obj_of = getattr(n_obj, "of", None)
-                            if isinstance(n_obj_of, SubjectClaimObject):
-                                new_subjects.add(n_obj_of.address.artifact_path)
-                    if new_subjects:
-                        _fetch_extra_paths(
-                            new_subjects,
-                            detail=f"{scope.label} shared-capture neighbor subjects",
+                        neighbor_claim_ids.add(parsed_n.identity.qualified)
+                        _collect_claim_subjects(parsed_n)
+
+                    # Part B: Bounded `exact_external` and `same_version_span`
+                    # discovery (same-Subject and cross-Subject) seeded from HEAD's
+                    # `citation_group_members` plus a bounded post-`at` delta of
+                    # `(claim, claim-evidence)` mutations, then verified at `verified`.
+                    head_coord = instance.accepted_coordinate()
+                    if not instance.has_retained_projection(head_coord):
+                        _require_complete_citation_neighbors(
+                            "head retained projection is unavailable; cannot prove "
+                            "complete external/span retirement relations"
                         )
-                    if new_claim_ids and want_attachments:
-                        neighbor_atts = history.linked_paths(
-                            target_keys=new_claim_ids,
+                    ext_candidate_claims: set[str] = set()
+                    with instance.bind_accepted_projection(head_coord) as head_proj:
+                        head_conn = head_proj.typed.connection
+                        # Claim retirement is terminal and accepted Claims are never
+                        # deleted, so zero retired Claims at HEAD proves zero retired
+                        # Claims existed at `verified` in O(1).
+                        has_retired_at_head = (
+                            head_conn.execute(
+                                "SELECT 1 FROM claims WHERE lifecycle = 'retired' LIMIT 1"
+                            ).fetchone()
+                            is not None
+                        )
+                        if has_retired_at_head:
+                            target_ext_groups: set[tuple[str, str]] = set()
+                            sorted_target_caps = sorted(target_capture_digests)
+                            head_cap_rows = list(
+                                select_in(
+                                    head_conn,
+                                    "SELECT c.capture_digest, s.kind "
+                                    "FROM captures c "
+                                    "JOIN source_references s "
+                                    "ON s.source_ref_key = c.source_ref_key "
+                                    "WHERE c.capture_digest IN ({})",
+                                    sorted_target_caps,
+                                )
+                            )
+                            head_cap_kind = {str(row[0]): str(row[1]) for row in head_cap_rows}
+                            unresolved_target_caps: list[str] = []
+                            for cap_dig in sorted_target_caps:
+                                src_kind = head_cap_kind.get(cap_dig)
+                                if src_kind is None:
+                                    unresolved_target_caps.append(cap_dig)
+                                    continue
+                                if src_kind != "external":
+                                    continue
+                                sample_use = head_conn.execute(
+                                    "SELECT owner_key, use_key FROM citation_uses "
+                                    "WHERE capture_digest = ? AND owner_kind = 'Claim' LIMIT 1",
+                                    (cap_dig,),
+                                ).fetchone()
+                                if sample_use is None:
+                                    unresolved_target_caps.append(cap_dig)
+                                    continue
+                                for g_kind, g_key in head_conn.execute(
+                                    "SELECT group_kind, group_key "
+                                    "FROM citation_group_members "
+                                    "WHERE claim_identity = ? AND citation_id = ?",
+                                    (sample_use[0], sample_use[1]),
+                                ):
+                                    if g_kind in ("exact_external", "same_version_span"):
+                                        target_ext_groups.add((str(g_kind), str(g_key)))
+
+                            if unresolved_target_caps:
+                                effective_access = (
+                                    NO_RESTRICTED_ACCESS if access is None else access
+                                )
+                                withheld_unresolved: set[str] = set()
+                                if not effective_access.can_read_restricted:
+                                    withheld_map, _ = CaptureAccessResolver(
+                                        instance, verified, projection=head_proj
+                                    ).withheld(unresolved_target_caps, effective_access)
+                                    withheld_unresolved = set(withheld_map)
+                                disk_bodies = instance._disk_body_store()
+                                for cap_dig in unresolved_target_caps:
+                                    if body_present(disk_bodies, cap_dig) is False:
+                                        continue
+                                    if cap_dig in withheld_unresolved:
+                                        _require_complete_citation_neighbors(
+                                            f"restricted target Capture {cap_dig[:19]} is absent "
+                                            "from HEAD; cannot resolve external/span groups "
+                                            "without reading restricted CAS bytes"
+                                        )
+                                    guard.before_citation_envelope(cap_dig, disk_bodies)
+                                    try:
+                                        env = capture_envelope(
+                                            disk_bodies, cap_dig, access=_SERVICE_ACCESS
+                                        )
+                                    except CasError:
+                                        continue
+                                    cap_size = _stat_cas_size(cap_dig, disk_bodies)
+                                    if cap_size is not None:
+                                        guard.record_retained_citation_envelope(cap_dig, cap_size)
+                                    if isinstance(env.source, ExternalSourceReference):
+                                        target_ext_groups.add(
+                                            (
+                                                "exact_external",
+                                                external_source_relation_subject(env.source),
+                                            )
+                                        )
+                                        span = _same_version_span_key(
+                                            {"source": env.source.model_dump(mode="json")}
+                                        )
+                                        if span is not None:
+                                            target_ext_groups.add(("same_version_span", span[0]))
+
+                            if target_ext_groups:
+                                # Seed 1: Bounded scan of HEAD's citation_group_members
+                                # for target groups (capped on raw rows scanned so large
+                                # live-heavy groups never cause O(N) SQLite scans).
+                                scanned_group_rows = 0
+                                raw_group_claims: set[str] = set()
+                                for g_kind, g_key in sorted(target_ext_groups):
+                                    remaining_rows = (
+                                        _CITATION_NEIGHBOR_ROW_CAP - scanned_group_rows + 1
+                                    )
+                                    rows = head_conn.execute(
+                                        "SELECT claim_identity "
+                                        "FROM citation_group_members "
+                                        "WHERE group_kind = ? AND group_key = ? "
+                                        "LIMIT ?",
+                                        (g_kind, g_key, remaining_rows),
+                                    ).fetchall()
+                                    scanned_group_rows += len(rows)
+                                    if scanned_group_rows > _CITATION_NEIGHBOR_ROW_CAP:
+                                        _require_complete_citation_neighbors(
+                                            f"HEAD citation group ({g_kind}) exceeded bounded "
+                                            f"row cap ({_CITATION_NEIGHBOR_ROW_CAP} rows)"
+                                        )
+                                    for (cid,) in rows:
+                                        raw_group_claims.add(str(cid))
+                                if raw_group_claims:
+                                    for (cid,) in select_in(
+                                        head_conn,
+                                        "SELECT identity FROM claims "
+                                        "WHERE lifecycle = 'retired' AND identity IN ({})",
+                                        sorted(raw_group_claims),
+                                    ):
+                                        ext_candidate_claims.add(str(cid))
+
+                                # Seed 2: Bounded post-`at` mutation delta proving
+                                # completeness against any Claim or attachment mutated,
+                                # retired, or removed between `verified` and `head_coord`.
+                                at_seq = history.sequence
+                                if head_coord != verified:
+                                    with instance.accepted_history_reader(
+                                        at=AcceptedCoordinate.from_internal(head_coord)
+                                    ) as head_history:
+                                        head_seq = head_history.sequence
+                                        if head_seq > at_seq:
+                                            (
+                                                mutated_claims,
+                                                mutated_atts,
+                                                delta_truncated,
+                                            ) = head_history.post_sequence_claim_members_bounded(
+                                                after_sequence=at_seq,
+                                                up_to_sequence=head_seq,
+                                                limit=_POST_AT_MUTATION_ROW_CAP,
+                                            )
+                                            if delta_truncated:
+                                                _require_complete_citation_neighbors(
+                                                    "post-coordinate member delta exceeded "
+                                                    f"bounded cap ({_POST_AT_MUTATION_ROW_CAP} "
+                                                    "member rows)"
+                                                )
+                                            if mutated_claims:
+                                                claim_ids_mut = sorted(
+                                                    {
+                                                        ident
+                                                        or (
+                                                            "Claim:"
+                                                            + path.rsplit("/", 1)[-1].removesuffix(
+                                                                ".json"
+                                                            )
+                                                        )
+                                                        for path, ident in mutated_claims
+                                                    }
+                                                )
+                                                head_lifecycles = {
+                                                    str(row[0]): str(row[1])
+                                                    for row in select_in(
+                                                        head_conn,
+                                                        "SELECT identity, lifecycle FROM claims "
+                                                        "WHERE identity IN ({})",
+                                                        claim_ids_mut,
+                                                    )
+                                                }
+                                                for cid in claim_ids_mut:
+                                                    if head_lifecycles.get(cid) != "live":
+                                                        ext_candidate_claims.add(cid)
+                                            if mutated_atts:
+                                                att_by_id = {
+                                                    (
+                                                        ident
+                                                        or (
+                                                            "ClaimEvidence:"
+                                                            + path.rsplit("/", 1)[-1].removesuffix(
+                                                                ".json"
+                                                            )
+                                                        )
+                                                    ): path
+                                                    for path, ident in mutated_atts
+                                                }
+                                                att_rows = {
+                                                    str(row[0]): (
+                                                        str(row[1]),
+                                                        None if row[2] is None else str(row[2]),
+                                                    )
+                                                    for row in select_in(
+                                                        head_conn,
+                                                        "SELECT ce.identity, ce.claim_identity, "
+                                                        "c.lifecycle "
+                                                        "FROM claim_evidence ce "
+                                                        "LEFT JOIN claims c "
+                                                        "ON c.identity = ce.claim_identity "
+                                                        "WHERE ce.identity IN ({})",
+                                                        sorted(att_by_id),
+                                                    )
+                                                }
+                                                missing_att_paths: list[str] = []
+                                                for eid, att_path in sorted(att_by_id.items()):
+                                                    found_att = att_rows.get(eid)
+                                                    if found_att is None:
+                                                        missing_att_paths.append(att_path)
+                                                    elif found_att[1] != "live":
+                                                        ext_candidate_claims.add(found_att[0])
+                                                if missing_att_paths:
+                                                    hist_att_entries = ledger.list_tree_with_sizes(
+                                                        verified.git_oid,
+                                                        paths=tuple(missing_att_paths),
+                                                    )
+                                                    if hist_att_entries:
+                                                        att_blobs = ledger.read_blobs(
+                                                            tuple(e.oid for e in hist_att_entries)
+                                                        )
+                                                        for e in hist_att_entries:
+                                                            a_raw = att_blobs.get(e.oid)
+                                                            if a_raw is None:
+                                                                continue
+                                                            att_obj = _parse_ce_neighbor(
+                                                                a_raw, path=e.path
+                                                            )
+                                                            ext_candidate_claims.add(
+                                                                att_obj.claim.qualified
+                                                            )
+
+                    ext_candidate_claims.difference_update(live_target_identities)
+                    if len(ext_candidate_claims) > _CITATION_NEIGHBOR_PATH_CAP:
+                        _require_complete_citation_neighbors(
+                            f"external/span candidate set exceeded cap "
+                            f"({len(ext_candidate_claims)} > {_CITATION_NEIGHBOR_PATH_CAP})"
+                        )
+                    new_ext_paths = sorted(
+                        {
+                            claim_path(cid.removeprefix("Claim:"))
+                            for cid in ext_candidate_claims
+                            if claim_path(cid.removeprefix("Claim:")) not in sources
+                        }
+                    )
+                    if new_ext_paths:
+                        ext_entries = [
+                            e
+                            for e in ledger.list_tree_with_sizes(
+                                verified.git_oid, paths=tuple(new_ext_paths)
+                            )
+                            if e.path not in sources
+                        ]
+                        for start in range(0, len(ext_entries), _DIRECT_LEDGER_BLOB_BATCH):
+                            batch = ext_entries[start : start + _DIRECT_LEDGER_BLOB_BATCH]
+                            batch_bytes = sum(max(0, e.size or 0) for e in batch)
+                            guard.check_transient_bytes(
+                                batch_bytes * _TREE_MEMORY_AMPLIFICATION,
+                                detail=f"{scope.label} external/span candidate verification",
+                            )
+                            blobs = ledger.read_blobs(tuple(e.oid for e in batch))
+                            for e in batch:
+                                c_raw = blobs.get(e.oid)
+                                if c_raw is None:
+                                    continue
+                                cand = parse_claim(c_raw, path=e.path)
+                                if cand.lifecycle.state != "retired":
+                                    continue
+                                guard.charge_tree_bytes(
+                                    len(c_raw),
+                                    claim_count=1,
+                                    detail=f"{scope.label} external/span retired neighbor",
+                                )
+                                sources[e.path] = c_raw
+                                neighbor_claim_ids.add(cand.identity.qualified)
+                                _collect_claim_subjects(cand)
+
+                    if neighbor_subjects:
+                        _fetch_extra_paths(
+                            neighbor_subjects,
+                            detail=f"{scope.label} citation neighbor subjects",
+                        )
+                    if neighbor_claim_ids and want_attachments:
+                        neighbor_atts, att_truncated = history.linked_paths_bounded(
+                            target_keys=neighbor_claim_ids,
                             link_kinds=("claim_evidence_claim",),
+                            limit=_CITATION_NEIGHBOR_PATH_CAP,
+                            max_rows=_CITATION_NEIGHBOR_ROW_CAP,
                         )
-                        _fetch_extra_paths(
-                            neighbor_atts,
-                            detail=f"{scope.label} shared-capture neighbor attachments",
-                        )
+                        if att_truncated:
+                            _require_complete_citation_neighbors(
+                                f"citation neighbor attachment lookup exceeded cap "
+                                f"({_CITATION_NEIGHBOR_PATH_CAP} paths / "
+                                f"{_CITATION_NEIGHBOR_ROW_CAP} rows)"
+                            )
+                        if neighbor_atts:
+                            _fetch_extra_paths(
+                                neighbor_atts,
+                                detail=f"{scope.label} citation neighbor attachments",
+                            )
 
             # Follow-up 4b: When ``scope.lazy_vocabulary`` is enabled, fetch ONLY the
             # exact ClaimTypes (plus short-name collision probes), SubjectKinds, and
@@ -3102,7 +3454,7 @@ def run_with_direct_ledger_fallback(
                     access=access,
                 ):
                     return operation(), tuple(notices)
-            except _NeedsCompleteBacklinksError:
+            except (_NeedsCompleteBacklinksError, _NeedsCompleteCitationNeighborsError):
                 pass
         try:
             return operation(), tuple(notices)
