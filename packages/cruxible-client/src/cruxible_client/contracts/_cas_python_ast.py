@@ -925,12 +925,26 @@ def is_derive_decorator(dec: ast.expr) -> bool:
 
 
 def contains_direct_yield(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """True when ``fn`` directly yields (ignoring nested defs, classes, and lambdas)."""
+    """True when ``fn`` directly yields (including enclosing-scope headers of nested defs)."""
 
     stack: list[ast.AST] = list(fn.body)
     while stack:
         current = stack.pop()
-        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            # Nested def headers (decorators, defaults, annotations) evaluate in the enclosing
+            # scope, so a yield there makes ``fn`` a generator; the nested body does not.
+            stack.extend(current.decorator_list)
+            stack.append(current.args)
+            if current.returns is not None:
+                stack.append(current.returns)
+            continue
+        if isinstance(current, ast.ClassDef):
+            stack.extend(current.decorator_list)
+            stack.extend(current.bases)
+            stack.extend(current.keywords)
+            continue
+        if isinstance(current, ast.Lambda):
+            stack.append(current.args)
             continue
         if isinstance(current, (ast.Yield, ast.YieldFrom)):
             return True

@@ -71,16 +71,26 @@ def _inline_json_schema_refs(
         target = defs.get(def_name)
         if target is None:
             raise ValueError(f"{label}: unresolved JSON schema $ref {ref!r}.")
-        merged = {k: v for k, v in node.items() if k != "$ref"}
+        merged = {k: v for k, v in node.items() if k not in ("$ref", "$defs")}
         inlined = _inline_json_schema_refs(
             deepcopy(target), defs, seen=seen | {def_name}, label=label
         )
-        if isinstance(inlined, dict) and merged:
+        if merged:
             extra = {
-                k: _inline_json_schema_refs(v, defs, seen=seen, label=label)
+                str(k): _inline_json_schema_refs(v, defs, seen=seen, label=label)
                 for k, v in merged.items()
             }
-            inlined.update(extra)
+            inlined_has_union = isinstance(inlined, Mapping) and (
+                "oneOf" in inlined or "anyOf" in inlined
+            )
+            extra_constraints = {
+                k: v
+                for k, v in extra.items()
+                if k not in _IGNORED_SCHEMA_METADATA_KEYS
+                and not (k == "discriminator" and inlined_has_union)
+            }
+            if extra_constraints:
+                return {"allOf": [inlined, extra_constraints]}
         return inlined
     out: dict[str, Any] = {}
     for key, val in node.items():

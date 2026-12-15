@@ -1182,9 +1182,9 @@ def cached_schema_stub(
         recorded_has_types = state.get("has_types")
         recorded_types_digest = state.get("types_digest")
         if recorded_has_types is True:
-            if not types_path.is_file():
+            if not types_path.is_file() or not isinstance(recorded_types_digest, str):
                 types_ok = False
-            elif isinstance(recorded_types_digest, str):
+            else:
                 try:
                     actual_types_digest = (
                         "sha256:" + hashlib.sha256(types_path.read_bytes()).hexdigest()
@@ -1194,13 +1194,14 @@ def cached_schema_stub(
                 else:
                     types_ok = actual_types_digest == recorded_types_digest
         elif recorded_has_types is None and stub_path.is_file():
-            # Legacy state.json without has_types: check whether schema.py imports schema_types.
+            # Legacy state.json without has_types/types_digest: if schema.py references
+            # schema_types, require one fresh render so types_digest is recorded and verified.
             try:
                 stub_text = stub_path.read_text(encoding="utf-8")
             except OSError:
                 types_ok = False
             else:
-                if f"{SCHEMA_STUB_MODULE}_types" in stub_text and not types_path.is_file():
+                if f"{SCHEMA_STUB_MODULE}_types" in stub_text:
                     types_ok = False
     usable = (
         state is not None
@@ -1219,9 +1220,9 @@ def cached_schema_stub(
     types_digest: str | None
     if usable and state is not None and state.get("fingerprint") == fingerprint:
         status = "revalidated"
-        has_types = bool(state.get("has_types")) if "has_types" in state else types_path.is_file()
+        has_types = bool(state.get("has_types")) if "has_types" in state else False
         raw_td = state.get("types_digest")
-        types_digest = raw_td if isinstance(raw_td, str) else None
+        types_digest = raw_td if has_types and isinstance(raw_td, str) else None
     else:
         rendered = (
             render(client, instance_id)

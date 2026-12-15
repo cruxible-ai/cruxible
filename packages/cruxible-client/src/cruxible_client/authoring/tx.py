@@ -816,6 +816,40 @@ class Tx:
                 field_path="because",
             )
 
+    def _restore_mutation_snapshot(
+        self,
+        start_len: int,
+        *,
+        docs_len: int | None = None,
+        minted_len: int | None = None,
+        active_labels_snapshot: set[str] | None = None,
+        created_snapshot: dict[tuple[str, str], str] | None = None,
+        created_key_snapshot: dict[tuple[str, str, type[Any], Any], str] | None = None,
+        existing_label_snapshot: dict[str, str] | None = None,
+        freshly_snapshot: set[tuple[str, str]] | None = None,
+        pending_snapshot: dict[str, CreatedSubject] | None = None,
+        label_counter: int | None = None,
+    ) -> None:
+        del self._changes[start_len:]
+        if docs_len is not None:
+            del self._docs[docs_len:]
+        if minted_len is not None:
+            del self._minted_ref_objects[minted_len:]
+        if active_labels_snapshot is not None:
+            self._active_labels = active_labels_snapshot
+        if created_snapshot is not None:
+            self._created_labels = created_snapshot
+        if created_key_snapshot is not None:
+            self._created_key_labels = created_key_snapshot
+        if existing_label_snapshot is not None:
+            self._existing_label_targets = existing_label_snapshot
+        if freshly_snapshot is not None:
+            self._freshly_created = freshly_snapshot
+        if pending_snapshot is not None:
+            self._pending_refs = pending_snapshot
+        if label_counter is not None:
+            self._label_counter = label_counter
+
     def _ensure_claim_because_for_new_changes(
         self,
         start_len: int,
@@ -834,25 +868,18 @@ class Tx:
             try:
                 self._ensure_claim_because()
             except TxRefusalError:
-                del self._changes[start_len:]
-                if docs_len is not None:
-                    del self._docs[docs_len:]
-                if minted_len is not None:
-                    del self._minted_ref_objects[minted_len:]
-                if active_labels_snapshot is not None:
-                    self._active_labels = active_labels_snapshot
-                if created_snapshot is not None:
-                    self._created_labels = created_snapshot
-                if created_key_snapshot is not None:
-                    self._created_key_labels = created_key_snapshot
-                if existing_label_snapshot is not None:
-                    self._existing_label_targets = existing_label_snapshot
-                if freshly_snapshot is not None:
-                    self._freshly_created = freshly_snapshot
-                if pending_snapshot is not None:
-                    self._pending_refs = pending_snapshot
-                if label_counter is not None:
-                    self._label_counter = label_counter
+                self._restore_mutation_snapshot(
+                    start_len,
+                    docs_len=docs_len,
+                    minted_len=minted_len,
+                    active_labels_snapshot=active_labels_snapshot,
+                    created_snapshot=created_snapshot,
+                    created_key_snapshot=created_key_snapshot,
+                    existing_label_snapshot=existing_label_snapshot,
+                    freshly_snapshot=freshly_snapshot,
+                    pending_snapshot=pending_snapshot,
+                    label_counter=label_counter,
+                )
                 raise
 
     def _next_label(self, prefix: str) -> str:
@@ -878,6 +905,8 @@ class Tx:
                 raise self._cx._pinned_conflict_error("head", source="request")
             expected, _ = self._cx._resolve_read_selector(self._at, source="request")
             return expected
+        if self._default_at and self._reconcile_head_at is not None:
+            return self._reconcile_head_at
         if self._at is not None and self._at != "head":
             return _resolve_read_at(self._cx, self._at)
         if self._staged_pipelines:
@@ -1006,6 +1035,11 @@ class Tx:
         return resolve_evidence_arg(cite_arg, workspace=self._cx._workspace_root)
 
     def _reconcile_read_at(self) -> AcceptedCoordinate | str | None:
+        # Once schema reads have pinned a generation (e.g. tx.schema() or tx.put()),
+        # every reconciliation read honors that same coordinate so one transaction
+        # never mixes schema from generation A with claims from generation B.
+        if self._schema_base_coordinate is not None:
+            return self._schema_base_coordinate
         if self._cx._pinned:
             if self._at == "head":
                 raise self._cx._pinned_conflict_error("head", source="request")
@@ -1015,6 +1049,8 @@ class Tx:
         explicit_pin = not unpinned and not self._default_at
         if explicit_pin:
             return _resolve_read_at(self._cx, self._at)
+        if self._staged_pipelines:
+            return self._staged_pipelines[0][1]
         if unpinned:
             return self._observed_clear_at or self._reconcile_head_at
         return self._reconcile_head_at
@@ -1024,7 +1060,7 @@ class Tx:
             return
         unpinned = self._at is None or self._at == "head"
         explicit_pin = not unpinned and not self._default_at
-        if not explicit_pin:
+        if not explicit_pin and self._schema_base_coordinate is None:
             self._reconcile_head_at = coord
 
     def _existing_claims(self, kind: str, sid: str) -> list[ClaimView]:
@@ -1036,6 +1072,10 @@ class Tx:
         if kind in self._declared_kinds and self._accepted_kinds.get(kind) is None:
             return []
         read_at = self._reconcile_read_at()
+        if isinstance(read_at, str) and len(read_at) < 40:
+            read_at = _resolve_full_coordinate_for_prefix(
+                self._cx, read_at, sample_ref=f"{kind}/{sid}"
+            )
         try:
             claims_map, fetched_coord = _fetch_live_claims_for_subjects(
                 self._cx, (path,), at=read_at
@@ -1747,191 +1787,221 @@ class Tx:
         label_counter = self._label_counter
         if not isinstance(record, Subject):
             raise TypeError(f"tx.put() expects a Subject instance, got {type(record).__name__}")
-        model = type(record)
-        kind = model.subject_kind()
-        fields = model.subject_fields()
-        for fname in fields:
-            _assert_refs_owned_in_value(getattr(record, fname), owner_tx_id=self._tx_id)
-        key_infos = model.key_fields()
-        kind_info = self._kind_info(kind)
-        is_minted = model.minted or (kind_info is not None and kind_info.rule == "minted")
-        evidence = self._resolve_evidence(cite)
-        pins = _normalize_based_on(
-            based_on,
-            pending_refs=self._pending_refs,
-            created_labels=self._created_labels,
-            active_labels=self._active_labels,
-            owner_tx_id=self._tx_id,
-        )
+        try:
+            model = type(record)
+            kind = model.subject_kind()
+            fields = model.subject_fields()
+            for fname in fields:
+                _assert_refs_owned_in_value(getattr(record, fname), owner_tx_id=self._tx_id)
+            key_infos = model.key_fields()
+            kind_info = self._kind_info(kind)
+            is_minted = model.minted or (kind_info is not None and kind_info.rule == "minted")
+            evidence = self._resolve_evidence(cite)
+            pins = _normalize_based_on(
+                based_on,
+                pending_refs=self._pending_refs,
+                created_labels=self._created_labels,
+                active_labels=self._active_labels,
+                owner_tx_id=self._tx_id,
+            )
 
-        target: SubjectTarget
-        returned_ref: Ref[S]
-        resolved_sid: str | None = record.id or None
-        default_key: str | int | bool | None = None
-        if not key_infos and not is_minted:
-            authored_key = record.key
-            if isinstance(authored_key, (bool, int)):
-                default_key = authored_key
-            elif isinstance(authored_key, str) and authored_key:
-                default_key = authored_key
-        existing_sid: str | None = None
-        skip_key_preds: set[str] = set()
+            target: SubjectTarget
+            returned_ref: Ref[S]
+            resolved_sid: str | None = record.id or None
+            default_key: str | int | bool | None = None
+            if not key_infos and not is_minted:
+                authored_key = record.key
+                if isinstance(authored_key, (bool, int)):
+                    default_key = authored_key
+                elif isinstance(authored_key, str) and authored_key:
+                    default_key = authored_key
+            existing_sid: str | None = None
+            skip_key_preds: set[str] = set()
 
-        if key_infos:
-            label = self._next_label(f"{kind}_{record.id or 'key'}")
-            key_parts = tuple(
-                CreateKeyPart(
-                    predicate=kf.predicate,
-                    value=self._wire_value(kf, getattr(record, kf.name)),
+            if key_infos:
+                label = self._next_label(f"{kind}_{record.id or 'key'}")
+                key_parts = tuple(
+                    CreateKeyPart(
+                        predicate=kf.predicate,
+                        value=self._wire_value(kf, getattr(record, kf.name)),
+                    )
+                    for kf in key_infos
                 )
-                for kf in key_infos
-            )
-            existing_sid = self._resolve_existing_subject_id(kind, None, key_parts)
-            self._changes.append(
-                CreateChange(
-                    subject_kind=kind,
-                    label=label,
-                    key=key_parts,
-                )
-            )
-            created_target = CreatedSubject(created=label)
-            target = created_target
-            skip_key_preds = {kf.predicate for kf in key_infos}
-            if existing_sid is not None:
-                self._created_labels[(kind, existing_sid)] = label
-                self._existing_label_targets[label] = f"{kind}/{existing_sid}"
-                returned_ref = Ref(
-                    model, existing_sid, target=created_target, owner_tx_id=self._tx_id
-                )
-                self._minted_ref_objects.append((label, returned_ref))
-            else:
-                self._pending_refs[label] = created_target
-                returned_ref = Ref(
-                    model, label, pending_key=label, target=created_target, owner_tx_id=self._tx_id
-                )
-                self._minted_ref_objects.append((label, returned_ref))
-        elif is_minted and resolved_sid is not None:
-            existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, ())
-            target = f"{kind}/{resolved_sid}"
-            returned_ref = Ref(model, resolved_sid)
-        elif not is_minted and (default_key is not None or resolved_sid is not None):
-            key_value: str | int | bool = (
-                default_key if default_key is not None else str(resolved_sid)
-            )
-            if (
-                kind_info is not None
-                and kind_info.rule == "keys"
-                and len(kind_info.keys) == 1
-                and kind_info.keys[0] != f"{kind}.id"
-            ):
-                key_pred = kind_info.keys[0]
-            else:
-                key_pred = f"{kind}.id"
-            single_key = (CreateKeyPart(predicate=key_pred, value=key_value),)
-            existing_sid = self._resolve_existing_subject_id(kind, None, single_key)
-            key_cache_id = (kind, key_pred, type(key_value), key_value)
-            if key_cache_id in self._created_key_labels:
-                label = self._created_key_labels[key_cache_id]
-                created_target = CreatedSubject(created=label)
-            else:
-                label = self._next_label(f"{kind}_{key_value}")
+                existing_sid = self._resolve_existing_subject_id(kind, None, key_parts)
                 self._changes.append(
                     CreateChange(
                         subject_kind=kind,
                         label=label,
-                        key=single_key,
+                        key=key_parts,
                     )
                 )
                 created_target = CreatedSubject(created=label)
-                self._created_key_labels[key_cache_id] = label
+                target = created_target
+                skip_key_preds = {kf.predicate for kf in key_infos}
                 if existing_sid is not None:
                     self._created_labels[(kind, existing_sid)] = label
                     self._existing_label_targets[label] = f"{kind}/{existing_sid}"
-                else:
-                    is_newly_declared = (
-                        kind in self._declared_kinds and self._accepted_kinds.get(kind) is None
+                    returned_ref = Ref(
+                        model, existing_sid, target=created_target, owner_tx_id=self._tx_id
                     )
-                    if (
-                        isinstance(key_value, str)
-                        and (kind, key_value) not in self._created_labels
-                        and (is_newly_declared or not self._existing_claims(kind, key_value))
-                    ):
-                        self._created_labels[(kind, key_value)] = label
-                        self._freshly_created.add((kind, key_value))
+                    self._minted_ref_objects.append((label, returned_ref))
+                else:
                     self._pending_refs[label] = created_target
-            target = created_target
-            skip_key_preds.add(key_pred)
-            if existing_sid is not None:
-                returned_ref = Ref(
-                    model, existing_sid, target=created_target, owner_tx_id=self._tx_id
+                    returned_ref = Ref(
+                        model,
+                        label,
+                        pending_key=label,
+                        target=created_target,
+                        owner_tx_id=self._tx_id,
+                    )
+                    self._minted_ref_objects.append((label, returned_ref))
+            elif is_minted and resolved_sid is not None:
+                existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, ())
+                target = f"{kind}/{resolved_sid}"
+                returned_ref = Ref(model, resolved_sid)
+            elif not is_minted and (default_key is not None or resolved_sid is not None):
+                key_value: str | int | bool = (
+                    default_key if default_key is not None else str(resolved_sid)
                 )
+                if (
+                    kind_info is not None
+                    and kind_info.rule == "keys"
+                    and len(kind_info.keys) == 1
+                    and kind_info.keys[0] != f"{kind}.id"
+                ):
+                    key_pred = kind_info.keys[0]
+                else:
+                    key_pred = f"{kind}.id"
+                single_key = (CreateKeyPart(predicate=key_pred, value=key_value),)
+                existing_sid = self._resolve_existing_subject_id(kind, None, single_key)
+                key_cache_id = (kind, key_pred, type(key_value), key_value)
+                if key_cache_id in self._created_key_labels:
+                    label = self._created_key_labels[key_cache_id]
+                    created_target = CreatedSubject(created=label)
+                else:
+                    label = self._next_label(f"{kind}_{key_value}")
+                    self._changes.append(
+                        CreateChange(
+                            subject_kind=kind,
+                            label=label,
+                            key=single_key,
+                        )
+                    )
+                    created_target = CreatedSubject(created=label)
+                    self._created_key_labels[key_cache_id] = label
+                    if existing_sid is not None:
+                        self._created_labels[(kind, existing_sid)] = label
+                        self._existing_label_targets[label] = f"{kind}/{existing_sid}"
+                    else:
+                        is_newly_declared = (
+                            kind in self._declared_kinds and self._accepted_kinds.get(kind) is None
+                        )
+                        if (
+                            isinstance(key_value, str)
+                            and (kind, key_value) not in self._created_labels
+                            and (is_newly_declared or not self._existing_claims(kind, key_value))
+                        ):
+                            self._created_labels[(kind, key_value)] = label
+                            self._freshly_created.add((kind, key_value))
+                        self._pending_refs[label] = created_target
+                target = created_target
+                skip_key_preds.add(key_pred)
+                if existing_sid is not None:
+                    returned_ref = Ref(
+                        model, existing_sid, target=created_target, owner_tx_id=self._tx_id
+                    )
+                else:
+                    returned_ref = Ref(
+                        model,
+                        label,
+                        pending_key=label,
+                        target=created_target,
+                        owner_tx_id=self._tx_id,
+                    )
+                self._minted_ref_objects.append((label, returned_ref))
             else:
+                label = self._next_label(kind)
+                self._changes.append(CreateChange(subject_kind=kind, label=label))
+                created_target = CreatedSubject(created=label)
+                self._pending_refs[label] = created_target
+                target = created_target
                 returned_ref = Ref(
-                    model, label, pending_key=label, target=created_target, owner_tx_id=self._tx_id
+                    model,
+                    label,
+                    pending_key=label,
+                    target=created_target,
+                    owner_tx_id=self._tx_id,
                 )
-            self._minted_ref_objects.append((label, returned_ref))
-        else:
-            label = self._next_label(kind)
-            self._changes.append(CreateChange(subject_kind=kind, label=label))
-            created_target = CreatedSubject(created=label)
-            self._pending_refs[label] = created_target
-            target = created_target
-            returned_ref = Ref(
-                model, label, pending_key=label, target=created_target, owner_tx_id=self._tx_id
-            )
-            self._minted_ref_objects.append((label, returned_ref))
+                self._minted_ref_objects.append((label, returned_ref))
 
-        reconcile_sid = existing_sid
-        for name, info in fields.items():
-            if info.predicate in skip_key_preds:
-                continue
-            val = getattr(record, name)
-            raw_role = role if role is not None else info.spec.effective_role
-            effective_role: WriteRole | None = None if raw_role == "derivation" else raw_role
-            if info.cardinality == "many":
-                self._emit_many_field(
-                    target=target,
-                    kind=kind,
-                    sid=reconcile_sid,
-                    info=info,
-                    items=list(val) if val else [],
-                    evidence=evidence,
-                    based_on=pins,
-                    role=effective_role,
-                    sync_removals=True,
+            reconcile_sid = existing_sid
+            for name, info in fields.items():
+                if info.predicate in skip_key_preds:
+                    continue
+                val = getattr(record, name)
+                raw_role = role if role is not None else info.spec.effective_role
+                effective_role: WriteRole | None = None if raw_role == "derivation" else raw_role
+                if info.cardinality == "many":
+                    self._emit_many_field(
+                        target=target,
+                        kind=kind,
+                        sid=reconcile_sid,
+                        info=info,
+                        items=list(val) if val else [],
+                        evidence=evidence,
+                        based_on=pins,
+                        role=effective_role,
+                        sync_removals=True,
+                    )
+                    continue
+                if val is None:
+                    if (
+                        reconcile_sid is not None
+                        and (kind, reconcile_sid) not in self._freshly_created
+                    ):
+                        for view in self._existing_claims(kind, reconcile_sid):
+                            if view.predicate == info.predicate:
+                                self._changes.append(
+                                    RetireChange(target=view.claim, reason="was-rescinded")
+                                )
+                    continue
+                self._changes.append(
+                    SetChange(
+                        subject=target,
+                        field=info.predicate,
+                        value=self._wire_value(info, val),
+                        evidence=evidence,
+                        based_on=pins,
+                        role=effective_role,
+                    )
                 )
-                continue
-            if val is None:
-                if reconcile_sid is not None and (kind, reconcile_sid) not in self._freshly_created:
-                    for view in self._existing_claims(kind, reconcile_sid):
-                        if view.predicate == info.predicate:
-                            self._changes.append(
-                                RetireChange(target=view.claim, reason="was-rescinded")
-                            )
-                continue
-            self._changes.append(
-                SetChange(
-                    subject=target,
-                    field=info.predicate,
-                    value=self._wire_value(info, val),
-                    evidence=evidence,
-                    based_on=pins,
-                    role=effective_role,
-                )
+            self._ensure_claim_because_for_new_changes(
+                start_len,
+                docs_len=docs_len,
+                minted_len=minted_len,
+                active_labels_snapshot=active_labels_snapshot,
+                created_snapshot=created_snapshot,
+                created_key_snapshot=created_key_snapshot,
+                existing_label_snapshot=existing_label_snapshot,
+                freshly_snapshot=freshly_snapshot,
+                pending_snapshot=pending_snapshot,
+                label_counter=label_counter,
             )
-        self._ensure_claim_because_for_new_changes(
-            start_len,
-            docs_len=docs_len,
-            minted_len=minted_len,
-            active_labels_snapshot=active_labels_snapshot,
-            created_snapshot=created_snapshot,
-            created_key_snapshot=created_key_snapshot,
-            existing_label_snapshot=existing_label_snapshot,
-            freshly_snapshot=freshly_snapshot,
-            pending_snapshot=pending_snapshot,
-            label_counter=label_counter,
-        )
-        return returned_ref
+            return returned_ref
+        except BaseException:
+            self._restore_mutation_snapshot(
+                start_len,
+                docs_len=docs_len,
+                minted_len=minted_len,
+                active_labels_snapshot=active_labels_snapshot,
+                created_snapshot=created_snapshot,
+                created_key_snapshot=created_key_snapshot,
+                existing_label_snapshot=existing_label_snapshot,
+                freshly_snapshot=freshly_snapshot,
+                pending_snapshot=pending_snapshot,
+                label_counter=label_counter,
+            )
+            raise
 
     if TYPE_CHECKING:
 
@@ -2113,14 +2183,7 @@ class Tx:
                 needs_target_resolution = True
 
         unpinned = self._at is None or self._at == "head"
-        explicit_pin = not unpinned and not self._default_at
-        pin_at: AcceptedCoordinate | str | None
-        if explicit_pin:
-            pin_at = self._at
-        elif unpinned:
-            pin_at = self._observed_clear_at
-        else:
-            pin_at = self._reconcile_head_at
+        pin_at = self._reconcile_read_at()
         refs_to_resolve: list[tuple[str, str]] = []
         if needs_target_resolution and raw_sid is not None:
             refs_to_resolve.append((kind, raw_sid))
@@ -2149,13 +2212,7 @@ class Tx:
             resolved_map, _missing_set, resolved_coord = self._resolve_subject_refs_at(
                 refs_to_resolve, at=pin_at
             )
-            if (
-                not explicit_pin
-                and not unpinned
-                and self._reconcile_head_at is None
-                and resolved_coord is not None
-            ):
-                self._reconcile_head_at = resolved_coord
+            self._record_reconcile_coordinate(resolved_coord)
             if needs_target_resolution and raw_sid is not None:
                 resolved_target_sid = resolved_map.get((kind, raw_sid))
                 if resolved_target_sid is not None:
@@ -2229,97 +2286,102 @@ class Tx:
                 existing_views = claims_map.get(path, [])
                 if fetched_coord is not None:
                     slot_coord = fetched_coord
-                    if not explicit_pin and not unpinned and self._reconcile_head_at is None:
-                        self._reconcile_head_at = fetched_coord
+                    self._record_reconcile_coordinate(fetched_coord)
 
-        evidence = self._resolve_evidence(cite)
-        pins = _normalize_based_on(
-            based_on,
-            pending_refs=self._pending_refs,
-            created_labels=self._created_labels,
-            active_labels=self._active_labels,
-            owner_tx_id=self._tx_id,
-        )
+        try:
+            evidence = self._resolve_evidence(cite)
+            pins = _normalize_based_on(
+                based_on,
+                pending_refs=self._pending_refs,
+                created_labels=self._created_labels,
+                active_labels=self._active_labels,
+                owner_tx_id=self._tx_id,
+            )
 
-        already_retired = (
-            {ch.target for ch in self._changes if isinstance(ch, RetireChange)}
-            if clear_predicates
-            else set()
-        )
-        for info, coerced in coerced_fields.values():
-            raw_role = role if role is not None else info.spec.effective_role
-            effective_role: WriteRole | None = None if raw_role == "derivation" else raw_role
-            if info.cardinality == "many":
-                self._emit_many_field(
-                    target=target,
-                    kind=kind,
-                    sid=sid if target_exists else None,
-                    info=info,
-                    items=list(coerced) if coerced else [],
-                    evidence=evidence,
-                    based_on=pins,
-                    role=effective_role,
-                    sync_removals=target_exists,
-                    resolved_refs=resolved_ref_targets or None,
-                    existing_views=existing_views if target_exists else None,
-                )
-            elif coerced is None:
-                if sid is not None and (kind, sid) not in self._freshly_created:
-                    has_pending_set = any(
-                        isinstance(ch, SetChange)
-                        and ch.subject == target
-                        and ch.field == info.predicate
-                        for ch in self._changes
-                    )
-                    has_live_claim = (
-                        not target_exists
-                        or fetch_failed
-                        or has_pending_set
-                        or any(
-                            view.predicate == info.predicate and view.qualifier is None
-                            for view in existing_views
-                        )
-                    )
-                    if has_live_claim:
-                        retire_target = f"{kind}/{sid}#{info.predicate}"
-                        if retire_target not in already_retired:
-                            self._changes.append(
-                                RetireChange(target=retire_target, reason="was-rescinded")
-                            )
-                            already_retired.add(retire_target)
-            else:
-                self._changes.append(
-                    SetChange(
-                        subject=target,
-                        field=info.predicate,
-                        value=self._wire_value(info, coerced),
+            already_retired = (
+                {ch.target for ch in self._changes if isinstance(ch, RetireChange)}
+                if clear_predicates
+                else set()
+            )
+            for info, coerced in coerced_fields.values():
+                raw_role = role if role is not None else info.spec.effective_role
+                effective_role: WriteRole | None = None if raw_role == "derivation" else raw_role
+                if info.cardinality == "many":
+                    self._emit_many_field(
+                        target=target,
+                        kind=kind,
+                        sid=sid if target_exists else None,
+                        info=info,
+                        items=list(coerced) if coerced else [],
                         evidence=evidence,
                         based_on=pins,
                         role=effective_role,
-                        keep_citations=keep_citations,
+                        sync_removals=target_exists,
+                        resolved_refs=resolved_ref_targets or None,
+                        existing_views=existing_views if target_exists else None,
                     )
+                elif coerced is None:
+                    if sid is not None and (kind, sid) not in self._freshly_created:
+                        has_pending_set = any(
+                            isinstance(ch, SetChange)
+                            and ch.subject == target
+                            and ch.field == info.predicate
+                            for ch in self._changes
+                        )
+                        has_live_claim = (
+                            not target_exists
+                            or fetch_failed
+                            or has_pending_set
+                            or any(
+                                view.predicate == info.predicate and view.qualifier is None
+                                for view in existing_views
+                            )
+                        )
+                        if has_live_claim:
+                            retire_target = f"{kind}/{sid}#{info.predicate}"
+                            if retire_target not in already_retired:
+                                self._changes.append(
+                                    RetireChange(target=retire_target, reason="was-rescinded")
+                                )
+                                already_retired.add(retire_target)
+                else:
+                    self._changes.append(
+                        SetChange(
+                            subject=target,
+                            field=info.predicate,
+                            value=self._wire_value(info, coerced),
+                            evidence=evidence,
+                            based_on=pins,
+                            role=effective_role,
+                            keep_citations=keep_citations,
+                        )
+                    )
+            if (
+                not target_exists
+                and sid is not None
+                and (kind, sid) not in self._freshly_created
+                and len(self._changes) == start_len
+            ):
+                raise TxRefusalError(
+                    "cruxible.write.subject_not_found",
+                    f"Subject {kind}/{sid} does not exist.",
+                    field_path="subject",
                 )
-        if (
-            not target_exists
-            and sid is not None
-            and (kind, sid) not in self._freshly_created
-            and len(self._changes) == start_len
-        ):
-            del self._docs[docs_len:]
-            self._active_labels = active_labels_snapshot
-            raise TxRefusalError(
-                "cruxible.write.subject_not_found",
-                f"Subject {kind}/{sid} does not exist.",
-                field_path="subject",
+            self._ensure_claim_because_for_new_changes(
+                start_len,
+                docs_len=docs_len,
+                active_labels_snapshot=active_labels_snapshot,
             )
-        self._ensure_claim_because_for_new_changes(
-            start_len,
-            docs_len=docs_len,
-            active_labels_snapshot=active_labels_snapshot,
-        )
-        if unpinned and self._observed_clear_at is None and slot_coord is not None:
-            self._observed_clear_at = slot_coord
-        return out_ref
+            if unpinned and self._observed_clear_at is None and slot_coord is not None:
+                self._observed_clear_at = slot_coord
+            return out_ref
+        except BaseException:
+            self._restore_mutation_snapshot(
+                start_len,
+                docs_len=docs_len,
+                active_labels_snapshot=active_labels_snapshot,
+            )
+            raise
 
     if TYPE_CHECKING:
 
@@ -3667,6 +3729,9 @@ class Tx:
                         ),
                         repair_line="Refresh and rebuild the transaction at the current head.",
                     )
+
+        if self._reconcile_head_at is not None and (request_at is None or request_at == "head"):
+            request_at = self._reconcile_head_at
 
         if request_at == "head":
             request_at = None

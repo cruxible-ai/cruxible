@@ -1497,3 +1497,104 @@ def test_item12e_tx_commit_after_aborted_with_block_raises_typed_refusal(
     r2 = ok_tx.commit()
     assert r1 is r2
     assert r1.status == "unchanged"
+
+
+def test_r1_tx_put_failure_rolls_back_all_staged_state_atomically(
+    two_gen_world: _TwoGenWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Astra R1 #2: a mid-put refusal (e.g. during collection reconciliation) must restore
+    all staged changes, labels, docs, and pending refs so a subsequent commit cannot submit
+    partial mutations.
+    """
+    from cruxible_client.authoring.tx import TxRefusalError
+    from cruxible_client.contracts.errors import ReadRefusalError
+
+    w = two_gen_world
+    tx = w.cx.tx(because="Atomic rollback check on put failure", at=w.coord_a, dry_run=True)
+
+    def _deny_claim_batch(*_a: Any, **_kw: Any) -> Any:
+        raise ReadRefusalError("cruxible.read.permission_denied", "forbidden during reconcile")
+
+    monkeypatch.setattr(w.cx._client, "read_claim_batch", _deny_claim_batch)
+    with pytest.raises(TxRefusalError) as exc_info:
+        tx.put(Advisory(id="adv-1", status="clear", summary="partial", tags=["auth"]))
+    assert exc_info.value.error_code == "cruxible.read.permission_denied"
+    assert tx._changes == []
+    assert tx._docs == []
+    assert tx._minted_ref_objects == []
+    assert tx._active_labels == set()
+    assert tx._created_labels == {}
+    assert tx._created_key_labels == {}
+    assert tx._existing_label_targets == {}
+    assert tx._freshly_created == set()
+    assert tx._pending_refs == {}
+    assert tx._label_counter == 0
+
+    receipt = tx.commit()
+    assert receipt.status == "unchanged"
+
+
+def test_r1_default_tx_reconciles_single_generation_after_head_moves(
+    two_gen_world: _TwoGenWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Astra R1 #3: default cx.tx() (no explicit at=) on a client last at gen A while head
+    moved to gen B must read schema, subject query, and existing claims strictly at gen A
+    (matching the optimistic write coordinate A) instead of mixing gen A schema with gen B claims.
+    """
+    from cruxible_client.contracts.write import RetireChange
+
+    w = two_gen_world
+    stale_cx = Cruxible._from_client(
+        w.cx._client,
+        instance_id=w.cx._instance_id,
+        workspace=w.workspace,
+    )
+    # Simulate stale_cx having last observed gen A while daemon head is already at gen B.
+    stale_cx._coordinate = w.coord_a
+
+    seen_get_batch_at: list[Any] = []
+    seen_query_at: list[Any] = []
+    seen_claim_batch_at: list[Any] = []
+
+    orig_get_batch = stale_cx._client.get_batch
+    orig_query = stale_cx._client.query
+    orig_claim_batch = stale_cx._client.read_claim_batch
+
+    def _spy_get_batch(instance_id: str, *, request: Any, **kw: Any) -> Any:
+        seen_get_batch_at.append(request.at)
+        return orig_get_batch(instance_id, request=request, **kw)
+
+    def _spy_query(instance_id: str, *, request: Any, **kw: Any) -> Any:
+        seen_query_at.append(request.at)
+        return orig_query(instance_id, request=request, **kw)
+
+    def _spy_claim_batch(instance_id: str, *, request: Any, **kw: Any) -> Any:
+        seen_claim_batch_at.append(request.at)
+        return orig_claim_batch(instance_id, request=request, **kw)
+
+    monkeypatch.setattr(stale_cx._client, "get_batch", _spy_get_batch)
+    monkeypatch.setattr(stale_cx._client, "query", _spy_query)
+    monkeypatch.setattr(stale_cx._client, "read_claim_batch", _spy_claim_batch)
+
+    tx = stale_cx.tx(because="Default tx after head moved A -> B", dry_run=True)
+    # Waiver/adv-1 had reviewers=[maint-a, maint-b] at gen A, and only [maint-a] at gen B.
+    tx.put(
+        Waiver(
+            id="adv-1",
+            status="active",
+            reviewers=[ref(Maintainer, "maint-a")],
+        )
+    )
+    assert seen_get_batch_at and all(
+        getattr(at, "git_oid", at) == w.coord_a.git_oid for at in seen_get_batch_at
+    ), seen_get_batch_at
+    assert seen_query_at and all(
+        getattr(at, "git_oid", at) == w.coord_a.git_oid for at in seen_query_at
+    ), seen_query_at
+    assert seen_claim_batch_at and all(
+        getattr(at, "git_oid", at) == w.coord_a.git_oid for at in seen_claim_batch_at
+    ), seen_claim_batch_at
+    # Reconciling at gen A must see maint-b and stage its retirement (gen B only had maint-a).
+    assert any(isinstance(ch, RetireChange) for ch in tx._changes)

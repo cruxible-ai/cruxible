@@ -1470,10 +1470,34 @@ def test_12d_client_and_daemon_reducer_ast_parity_derive_and_async_redefs() -> N
             sync_then_async, filename="redef_async.py", function_name=None
         )
 
-    # 4. Direct yield / yield from rejected on both; nested inner generator accepted on both.
+    # 4. Direct yield / yield from (including enclosing-scope headers of nested defs, classes,
+    #    and lambdas — Astra R1 #8) rejected on both; nested inner generator bodies accepted.
     for bad_yield in (
         b"def reduce_rows(x):\n    yield x\n",
         b"def reduce_rows(x):\n    yield from x\n",
+        b"def reduce_rows(x):\n    def helper(arg=(yield x)):\n        return arg\n    return []\n",
+        (
+            b"def reduce_rows(x):\n    def helper(*, arg=(yield x)):\n"
+            b"        return arg\n    return []\n"
+        ),
+        (
+            b"def reduce_rows(x):\n    @(yield x)\n    def helper():\n"
+            b"        return 1\n    return []\n"
+        ),
+        b"def reduce_rows(x):\n    def helper() -> (yield x):\n        return 1\n    return []\n",
+        (
+            b"def reduce_rows(x):\n    def helper(arg: (yield x)):\n"
+            b"        return arg\n    return []\n"
+        ),
+        (
+            b"def reduce_rows(x):\n    async def helper(arg=(yield x)):\n"
+            b"        return arg\n    return []\n"
+        ),
+        b"def reduce_rows(x):\n    class C((yield x)):\n        pass\n    return []\n",
+        b"def reduce_rows(x):\n    class C(metaclass=(yield x)):\n        pass\n    return []\n",
+        b"def reduce_rows(x):\n    @(yield x)\n    class C:\n        pass\n    return []\n",
+        b"def reduce_rows(x):\n    fn = lambda a=(yield x): a\n    return [fn]\n",
+        b"def reduce_rows(x):\n    fn = lambda *, a=(yield x): a\n    return [fn]\n",
     ):
         with pytest.raises(RequestRefusedError) as daemon_exc:
             validate_cas_python_source(
@@ -1488,18 +1512,19 @@ def test_12d_client_and_daemon_reducer_ast_parity_derive_and_async_redefs() -> N
                 bad_yield, filename="gen.py", function_name="reduce_rows"
             )
 
-    nested_gen = (
-        b"def reduce_rows(x):\n    def _items():\n        yield 1\n    return list(_items())\n"
-    )
-    validate_cas_python_source(
-        nested_gen,
-        expected_digest=_sha256(nested_gen),
-        filename="nested_gen.py",
-        function_name="reduce_rows",
-    )
-    assert (
-        validate_client_cas_python_source(
-            nested_gen, filename="nested_gen.py", function_name="reduce_rows"
+    for ok_nested in (
+        b"def reduce_rows(x):\n    def _items():\n        yield 1\n    return list(_items())\n",
+        b"def reduce_rows(x):\n    fn = lambda: (yield 1)\n    return list(fn())\n",
+    ):
+        validate_cas_python_source(
+            ok_nested,
+            expected_digest=_sha256(ok_nested),
+            filename="nested_gen.py",
+            function_name="reduce_rows",
         )
-        == "reduce_rows"
-    )
+        assert (
+            validate_client_cas_python_source(
+                ok_nested, filename="nested_gen.py", function_name="reduce_rows"
+            )
+            == "reduce_rows"
+        )

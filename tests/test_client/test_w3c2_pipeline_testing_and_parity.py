@@ -1452,3 +1452,47 @@ def test_s2_bug2_bug3_allof_anyof_oneof_siblings_fail_fast_and_single_source_shi
     _assert_parity(disc_schema, {"item": {"kind": "a", "count": 3}}, expect_valid=True)
     _assert_parity(disc_schema, {"item": {"kind": "b", "name": "ok"}}, expect_valid=True)
     _assert_parity(disc_schema, {"item": {"kind": "a", "name": "wrong"}}, expect_valid=False)
+
+    # 8. Astra R1 #6: $ref with sibling constraints composes conjunctively (never overwrites
+    #    stricter target constraints), and root $ref alongside $defs compiles cleanly.
+    ref_sibling_schema = compile_file_input_model_schema(
+        {
+            "$defs": {"AtLeastTen": {"type": "integer", "minimum": 10}},
+            "type": "object",
+            "properties": {"n": {"$ref": "#/$defs/AtLeastTen", "minimum": 1, "maximum": 20}},
+            "required": ["n"],
+        },
+        label="ref_sibling",
+    )
+    _assert_parity(ref_sibling_schema, {"n": 10}, expect_valid=True)
+    _assert_parity(ref_sibling_schema, {"n": 20}, expect_valid=True)
+    _assert_parity(ref_sibling_schema, {"n": 2}, expect_valid=False)
+    _assert_parity(ref_sibling_schema, {"n": 25}, expect_valid=False)
+
+    root_ref_schema = compile_file_input_model_schema(
+        {
+            "$defs": {
+                "Item": {
+                    "type": "object",
+                    "properties": {"x": {"type": "integer", "minimum": 10}},
+                    "required": ["x"],
+                }
+            },
+            "$ref": "#/$defs/Item",
+        },
+        label="root_ref",
+    )
+    _assert_parity(root_ref_schema, {"x": 12}, expect_valid=True)
+    _assert_parity(root_ref_schema, {"x": 5}, expect_valid=False)
+
+    root_ref_with_sibling = compile_file_input_model_schema(
+        {
+            "$defs": {"Num": {"type": "integer", "minimum": 10}},
+            "$ref": "#/$defs/Num",
+            "maximum": 15,
+        },
+        label="root_ref_sibling",
+    )
+    _assert_parity(root_ref_with_sibling, 12, expect_valid=True)
+    _assert_parity(root_ref_with_sibling, 5, expect_valid=False)
+    _assert_parity(root_ref_with_sibling, 20, expect_valid=False)

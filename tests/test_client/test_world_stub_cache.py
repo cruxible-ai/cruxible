@@ -293,3 +293,37 @@ def test_bug_s1_01_cached_stub_pins_head_coordinate_and_verifies_companion_schem
     assert repaired_legacy.status == "rendered"
     assert render_calls == 4
     assert types_path.is_file()
+
+    # Astra R1 #9: legacy state.json (no has_types/types_digest) with schema_types.py PRESENT
+    # and a moved head MUST render once to record types_digest (never revalidate with
+    # has_types=True, types_digest=None and permanently disable corruption detection).
+    legacy_present = json.loads(_state_path(first.path).read_text(encoding="utf-8"))
+    legacy_present.pop("has_types", None)
+    legacy_present.pop("types_digest", None)
+    _state_path(first.path).write_text(json.dumps(legacy_present), encoding="utf-8")
+    client.git_oid = "b" * 40
+    upgraded_legacy = cached_schema_stub(client, "inst_a", transport="unix:///s")  # type: ignore[arg-type]
+    assert upgraded_legacy.status == "rendered"
+    assert render_calls == 5
+    recorded = json.loads(_state_path(first.path).read_text(encoding="utf-8"))
+    assert recorded["has_types"] is True
+    assert isinstance(recorded["types_digest"], str) and recorded["types_digest"].startswith(
+        "sha256:"
+    )
+
+    # Subsequent corruption of schema_types.py MUST be caught!
+    types_path.write_text("# tampered after legacy upgrade\n", encoding="utf-8")
+    repaired_after_upgrade = cached_schema_stub(client, "inst_a", transport="unix:///s")  # type: ignore[arg-type]
+    assert repaired_after_upgrade.status == "rendered"
+    assert render_calls == 6
+    assert types_path.read_text(encoding="utf-8") == "class RowPatch: ...\n"
+
+    # A state.json with has_types=True and types_digest=None MUST also force re-render!
+    null_digest_state = json.loads(_state_path(first.path).read_text(encoding="utf-8"))
+    null_digest_state["types_digest"] = None
+    _state_path(first.path).write_text(json.dumps(null_digest_state), encoding="utf-8")
+    repaired_null = cached_schema_stub(client, "inst_a", transport="unix:///s")  # type: ignore[arg-type]
+    assert repaired_null.status == "rendered"
+    assert render_calls == 7
+    recorded_null = json.loads(_state_path(first.path).read_text(encoding="utf-8"))
+    assert isinstance(recorded_null["types_digest"], str)
