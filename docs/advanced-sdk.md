@@ -354,13 +354,18 @@ A vocabulary is SubjectKinds (how Subjects of a kind are named) and ClaimTypes
 form's defaults, so it admits its writer's own words (`because`) as evidence:
 
 ```python
-from typing import Literal
-from cruxible_client import Subject, key, set_of
+from typing import Annotated, Literal
+from cruxible_client import Field, Ref, Subject
 
-class Part(Subject, kind="shop.part", description="A stocked part."):
-    sku: str = key(description="The stock code; the key.", min_len=1, max_len=32)
+class Part(Subject):
+    """A stocked part."""
+
+    kind = "shop.part"
+    sku: Annotated[
+        str, Field(key=True, description="The stock code; the key.", min_len=1, max_len=32)
+    ]
     status: Literal["in_stock", "discontinued"]
-    replaces: set_of["Part"]
+    replaces: list[Ref["Part"]] = []
 
 with cx.tx(because="The parts vocabulary.") as tx:
     tx.schema(Part)

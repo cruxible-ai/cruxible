@@ -62,7 +62,6 @@ from cruxible_client.contracts.query.grammar import (
 from cruxible_client.contracts.sources import WorkspaceSourceSpec
 from cruxible_client.contracts.triggers import CadenceSchedule
 from cruxible_client.transport.http import CruxibleClient
-from cruxible_core.cli.provider_publish import _resolve_pipeline_binding
 from cruxible_core.runtime.playbill_manager import get_playbill_manager
 
 
@@ -582,8 +581,14 @@ def test_p1_5_6_7_state_input_source_root_fidelity_and_governed_refusals(
     assert fetch_step["input"]["workspace"] == "external_feeds"
     assert fetch_step["input"]["relative_path"] == "feed.json"
 
-    # P1 #7: Governed refusal Contract ref & per-code absorbable survive publish resolution,
-    # and removing refusals clears binding.refusals instead of resurrecting historical contracts.
+    # P1 #7: Governed refusal Contract ref & per-code absorbable survive single-proposal
+    # staging onto both the Procedure annotation and the Provider operation manifest, and
+    # removing refusals clears both instead of resurrecting historical contracts.
+    reducer_file = tmp_path / "refusal_pipe_reducer.py"
+    reducer_file.write_text(
+        "def reduce(source):\n    return {'records': []}\n",
+        encoding="utf-8",
+    )
     ref_pipe = cx.pipeline(
         "sec.refusal_pipe",
         inputs=cx.file_input("source", capture_contract="sec.raw_source", logical_source="f"),
@@ -594,17 +599,56 @@ def test_p1_5_6_7_state_input_source_root_fidelity_and_governed_refusals(
         ),
     )
     with cx.tx(because="Stage refusal_pipe v1.") as ref_tx:
-        ref_tx.stage(ref_pipe)
+        ref_tx.stage(
+            ref_pipe,
+            code=reducer_file,
+            fn_name="reduce",
+            parameters={"path": "feed.json"},
+        )
     assert ref_tx.receipt is not None and ref_tx.receipt.status == "accepted", ref_tx.receipt
     cx.refresh()
 
-    binding1 = _resolve_pipeline_binding(cx._client, instance_id, "sec.refusal_pipe")
-    assert binding1.refusals == {
+    import json
+
+    from cruxible_client.contracts.providers import parse_provider
+
+    inst = get_playbill_manager().get(instance_id)
+    coord1 = inst.accepted_coordinate()
+    proc1_raw = inst.blob_at(coord1.git_oid, "procedures/sec.refusal_pipe.json")
+    assert proc1_raw is not None
+    proc1_doc = json.loads(proc1_raw)
+    meta1 = proc1_doc["definition"]["annotations"]["cruxible_pipeline_v1"]
+    assert {
+        entry["code"]: {
+            "contract": entry["contract"],
+            "absorbable": entry["absorbable"],
+        }
+        for entry in meta1["refusals"]
+    } == {
+        "soft_skip": {"contract": "sec.refusal_pipe.refusal@1", "absorbable": True},
+        "hard_stop": {"contract": "sec.refusal_pipe.refusal@1", "absorbable": False},
+    }
+    with inst.bind_accepted_projection(coord1) as proj1:
+        providers1 = []
+        for env in proj1.typed.envelopes(kind="provider"):
+            raw = inst.blob_at(coord1.git_oid, env.path)
+            if raw is None:
+                continue
+            prov = parse_provider(raw, path=env.path)
+            ops = getattr(prov, "operations", ())
+            if any("sec.refusal_pipe.reduce" in op.serves for op in ops):
+                providers1.append(prov)
+    assert len(providers1) == 1, providers1
+    op1 = providers1[0].operations[0]
+    assert {
+        code: {"contract": r.contract.spelling, "absorbable": r.absorbable}
+        for code, r in op1.refusals.items()
+    } == {
         "soft_skip": {"contract": "sec.refusal_pipe.refusal@1", "absorbable": True},
         "hard_stop": {"contract": "sec.refusal_pipe.refusal@1", "absorbable": False},
     }
 
-    # Succeed removing all refusals -> binding must report empty refusals, NOT @1!
+    # Succeed removing all refusals -> both Procedure and Provider report empty refusals, NOT @1!
     ref_pipe_cleared = cx.pipeline(
         "sec.refusal_pipe",
         inputs=cx.file_input("source", capture_contract="sec.raw_source", logical_source="f2"),
@@ -612,11 +656,36 @@ def test_p1_5_6_7_state_input_source_root_fidelity_and_governed_refusals(
         refusals=(),
     )
     with cx.tx(because="Stage refusal_pipe v2 clearing refusals.") as clr_tx:
-        clr_tx.stage(ref_pipe_cleared)
+        clr_tx.stage(
+            ref_pipe_cleared,
+            code=reducer_file,
+            fn_name="reduce",
+            parameters={"path": "feed.json"},
+        )
     assert clr_tx.receipt is not None and clr_tx.receipt.status == "accepted", clr_tx.receipt
     cx.refresh()
-    binding2 = _resolve_pipeline_binding(cx._client, instance_id, "sec.refusal_pipe")
-    assert binding2.refusals == {}
+    coord2 = inst.accepted_coordinate()
+    proc2_raw = inst.blob_at(coord2.git_oid, "procedures/sec.refusal_pipe.json")
+    assert proc2_raw is not None
+    proc2_doc = json.loads(proc2_raw)
+    meta2 = proc2_doc["definition"]["annotations"]["cruxible_pipeline_v1"]
+    assert meta2["refusals"] == []
+    assert meta2["refusal_contract"] is None
+    with inst.bind_accepted_projection(coord2) as proj2:
+        providers2 = []
+        for env in proj2.typed.envelopes(kind="provider"):
+            raw = inst.blob_at(coord2.git_oid, env.path)
+            if raw is None:
+                continue
+            prov = parse_provider(raw, path=env.path)
+            ops = getattr(prov, "operations", ())
+            if any("sec.refusal_pipe.reduce" in op.serves for op in ops):
+                providers2.append(prov)
+    assert providers2
+    v1_names = {p.identity.name for p in providers1}
+    new_providers2 = [p for p in providers2 if p.identity.name not in v1_names]
+    assert new_providers2, (providers1, providers2)
+    assert all(prov.operations[0].refusals == {} for prov in new_providers2), new_providers2
 
 
 def test_p1_8_changeset_procedure_sequence_stages_directly_for_multi_fault_preview_and_prepare(

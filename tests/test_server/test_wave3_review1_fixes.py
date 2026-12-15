@@ -111,7 +111,7 @@ from tests.test_server.test_provider_publish import (  # noqa: F401 (fixtures)
     offline_installer_http,
     offline_wheelhouse,
 )
-from tests.test_server.test_source_bridge_f64 import _publish_offline, _setup_world
+from tests.test_server.test_source_bridge_f64 import _setup_world
 
 
 def _sys_actor(instance: Any, *, now: datetime | None = None) -> GovernedActorContext:
@@ -439,11 +439,9 @@ def test_fix3_4_5_6_source_input_identity_direct_rules_snapshot_freshness_and_wo
         rationale="Author remote-a pipeline.",
     )
     with cx.tx(because="Author remote-a pipeline.", accept="never") as r_tx:
-        r_tx.stage(remote_pipe)
+        r_tx.stage(remote_pipe, code=reducer_file, fn_name="reduce")
     assert r_tx.receipt is not None and r_tx.receipt.proposal_id is not None
     _approve_and_activate(http, instance_id, reviewer, r_tx.receipt.proposal_id)
-    cx.refresh()
-    _publish_offline(remote_pipe, reducer_file, offline_wheelhouse, http, instance_id, reviewer)
     cx.refresh()
 
     snap_pipe = cx.pipeline(
@@ -459,11 +457,9 @@ def test_fix3_4_5_6_source_input_identity_direct_rules_snapshot_freshness_and_wo
         rationale="Author snap-a pipeline.",
     )
     with cx.tx(because="Author snap-a pipeline.", accept="never") as s_tx:
-        s_tx.stage(snap_pipe)
+        s_tx.stage(snap_pipe, code=reducer_file, fn_name="reduce")
     assert s_tx.receipt is not None and s_tx.receipt.proposal_id is not None
     _approve_and_activate(http, instance_id, reviewer, s_tx.receipt.proposal_id)
-    cx.refresh()
-    _publish_offline(snap_pipe, reducer_file, offline_wheelhouse, http, instance_id, reviewer)
     cx.refresh()
 
     ws_pipe = cx.pipeline(
@@ -478,11 +474,9 @@ def test_fix3_4_5_6_source_input_identity_direct_rules_snapshot_freshness_and_wo
         rationale="Author ws-a pipeline.",
     )
     with cx.tx(because="Author ws-a pipeline.", accept="never") as w_tx:
-        w_tx.stage(ws_pipe)
+        w_tx.stage(ws_pipe, code=reducer_file, fn_name="reduce")
     assert w_tx.receipt is not None and w_tx.receipt.proposal_id is not None
     _approve_and_activate(http, instance_id, reviewer, w_tx.receipt.proposal_id)
-    cx.refresh()
-    _publish_offline(ws_pipe, reducer_file, offline_wheelhouse, http, instance_id, reviewer)
     cx.refresh()
 
     direct_pipe = cx.pipeline(
@@ -497,11 +491,9 @@ def test_fix3_4_5_6_source_input_identity_direct_rules_snapshot_freshness_and_wo
         rationale="Author direct source_input pipeline with max_age and origins.",
     )
     with cx.tx(because="Author direct source_input pipeline.", accept="never") as d_tx:
-        d_tx.stage(direct_pipe)
+        d_tx.stage(direct_pipe, code=reducer_file, fn_name="reduce")
     assert d_tx.receipt is not None and d_tx.receipt.proposal_id is not None
     _approve_and_activate(http, instance_id, reviewer, d_tx.receipt.proposal_id)
-    cx.refresh()
-    _publish_offline(direct_pipe, reducer_file, offline_wheelhouse, http, instance_id, reviewer)
     cx.refresh()
 
     # --- Finding #3: Trigger-bound source_input verifies bound source_id & snapshot commitment ---
@@ -1512,14 +1504,12 @@ def test_recheck2_items_5_and_6_snapshot_forged_observed_at_and_legacy_workspace
         outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         rationale="Author workspace pipeline with explicit workspace selector.",
     )
-    with cx.tx(because="Author workspace pipeline.", accept="never") as ws_tx:
-        ws_tx.stage(pipe)
-    assert ws_tx.receipt is not None and ws_tx.receipt.proposal_id is not None
-    _approve_and_activate(http, instance_id, reviewer, ws_tx.receipt.proposal_id)
-    cx.refresh()
     reducer_file = tmp_path / "leg_reducer.py"
     reducer_file.write_text("def reduce(feed):\n    return {'records': []}\n", encoding="utf-8")
-    _publish_offline(pipe, reducer_file, offline_wheelhouse, http, instance_id, reviewer)
+    with cx.tx(because="Author workspace pipeline.", accept="never") as ws_tx:
+        ws_tx.stage(pipe, code=reducer_file, fn_name="reduce")
+    assert ws_tx.receipt is not None and ws_tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, ws_tx.receipt.proposal_id)
     cx.refresh()
 
     # Revise ONLY the governed root from "default" to "second" (keeping path="feeds/leg.json").

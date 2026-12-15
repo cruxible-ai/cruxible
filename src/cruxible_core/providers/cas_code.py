@@ -24,6 +24,7 @@ import difflib
 import hashlib
 import importlib.metadata
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -580,6 +581,66 @@ def cas_python_step_entrypoint(source_digest: str, operation_name: str) -> str:
     return f"{cas_python_module_name(source_digest)}:__cruxible_step_op_{operation_name}__"
 
 
+def _pipeline_absorbable_refusals(
+    tree: Mapping[str, bytes],
+    *,
+    serves: Sequence[str],
+    operation_name: str,
+) -> dict[str, bool]:
+    """Read per-code absorbable refusal flags from the matching pipeline Procedure in ``tree``."""
+
+    suffix = f".{operation_name}"
+    for cap_spec in serves:
+        cap_base = cap_spec.split("@", 1)[0]
+        if not cap_base.endswith(suffix):
+            continue
+        proc_name = cap_base[: -len(suffix)]
+        raw = tree.get(f"procedures/{proc_name}.json")
+        if raw is None:
+            continue
+        try:
+            doc = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(doc, Mapping):
+            continue
+        defn = doc.get("definition")
+        if not isinstance(defn, Mapping):
+            continue
+        slots = defn.get("slots")
+        if isinstance(slots, Mapping):
+            matched_slot = False
+            for slot in slots.values():
+                if not isinstance(slot, Mapping):
+                    continue
+                cap_obj = slot.get("capability")
+                slot_cap_name = (
+                    cap_obj.get("name")
+                    if isinstance(cap_obj, Mapping)
+                    else (cap_obj.split("@", 1)[0] if isinstance(cap_obj, str) else None)
+                )
+                if slot_cap_name == cap_base:
+                    matched_slot = True
+                    break
+            if not matched_slot:
+                continue
+        ann = defn.get("annotations")
+        if not isinstance(ann, Mapping):
+            continue
+        meta = ann.get("cruxible_pipeline_v1")
+        if not isinstance(meta, Mapping):
+            continue
+        entries = meta.get("refusals")
+        if not isinstance(entries, list):
+            continue
+        return {
+            entry["code"]: bool(entry.get("absorbable", False))
+            for entry in entries
+            if isinstance(entry, Mapping) and isinstance(entry.get("code"), str)
+        }
+    return {}
+
+
 def build_cas_python_provider(
     payload: ProviderCodeAuthoringPayload,
     *,
@@ -640,8 +701,16 @@ def build_cas_python_provider(
         for step_b in binding.step_bindings:
             step_in_ref = _pin(step_b.input_contract)
             step_out_ref = _pin(step_b.output_contract)
+            step_absorbable = _pipeline_absorbable_refusals(
+                tree,
+                serves=step_b.serves,
+                operation_name=step_b.operation_name,
+            )
             step_refusals = {
-                code: OperationRefusal(contract=_pin(spec))
+                code: OperationRefusal(
+                    contract=_pin(spec),
+                    absorbable=step_absorbable.get(code, False),
+                )
                 for code, spec in sorted(step_b.refusals.items())
             }
             step_ep = cas_python_step_entrypoint(payload.source_digest, step_b.operation_name)
@@ -674,8 +743,16 @@ def build_cas_python_provider(
     else:
         in_ref = _pin(binding.input_contract)
         out_ref = _pin(binding.output_contract)
+        absorbable_by_code = _pipeline_absorbable_refusals(
+            tree,
+            serves=binding.serves,
+            operation_name=binding.operation_name,
+        )
         refusals = {
-            code: OperationRefusal(contract=_pin(spec))
+            code: OperationRefusal(
+                contract=_pin(spec),
+                absorbable=absorbable_by_code.get(code, False),
+            )
             for code, spec in sorted(binding.refusals.items())
         }
         entrypoint = cas_python_entrypoint(payload.source_digest)
