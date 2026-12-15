@@ -1999,3 +1999,442 @@ def test_replay_zero_state_root_writes_dirty_markers_leases_and_divergent_shim_c
         assert _snapshot_tree(state_root) == snap_before
     finally:
         sys.modules.pop(mod_name, None)
+
+
+def test_s6_u1_replay_binds_layout_extract_outputs_and_preserves_plain_string_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S6-U1 (6b + 6d): Replay binds LayoutExtractNode outcomes into ``replay_node_outputs``
+    matching live ``execution.py`` so downstream CallNodes succeed with exact parity (6b),
+    and ``_dereference_replay_input`` only coerces declared capture / capture-list contract
+    fields so plain string or list<string> inputs equal to a Capture digest stay strings (6d).
+    """
+    import hashlib
+
+    from cruxible_client import CruxibleClient
+    from cruxible_client.contracts._provider_shared import PipelineCasBindingMeta
+    from cruxible_client.contracts.artifacts import ArtifactIdentity
+    from cruxible_client.contracts.authoring.inputs import (
+        CapabilityInput,
+        ContractInput,
+        ProcedureInput,
+        ProviderCodeInput,
+        SourceInput,
+    )
+    from cruxible_client.contracts.procedures.artifacts import ProcedureArtifact, parse_procedure
+    from cruxible_client.contracts.procedures.decompile import decompile_procedure
+    from cruxible_client.contracts.procedures.graph import compute_procedure_definition_digest
+    from cruxible_client.contracts.procedures.models import (
+        CallNode,
+        LayoutExtractNode,
+        ProjectNode,
+    )
+    from cruxible_client.contracts.sources import RemoteSourceSpec
+    from tests.support.procedures import (
+        boundary_contract,
+        contract_resolver,
+        named,
+        procedure_definition,
+        procedure_hard_caps,
+    )
+    from tests.support.procedures import contract_pin as boundary_pin
+
+    def _decompile_input(definition: Any, *, contracts: tuple[Any, ...]) -> ProcedureInput:
+        artifact = ProcedureArtifact(
+            identity=ArtifactIdentity(kind="Procedure", name=definition.name),
+            definition=definition,
+            definition_digest=compute_procedure_definition_digest(definition).tagged,
+            activation_policy="drain",
+        )
+        spec = decompile_procedure(artifact, contracts=contract_resolver(*contracts))
+        return ProcedureInput(kind="procedure", spec=spec)
+
+    instance_id, workspace, owner = _setup_world(
+        tmp_path, monkeypatch, instance_name="inst_s6_u1_6b_6d"
+    )
+    mod_pos_name = "w3c2_s6_u1_pos_mod"
+    mod_rules_name = "w3c2_s6_u1_rules_mod"
+    try:
+        with TestClient(create_app()) as http_client:
+            init_resp = http_client.post(
+                f"/api/v1/{instance_id}/init",
+                json={
+                    "require_independent_approval": False,
+                    "principals": [owner.principal.model_dump(mode="json")],
+                },
+            )
+            assert init_resp.status_code == 200, init_resp.text
+
+            manager = get_playbill_manager()
+            operator = manager.provider_runtime_operator()
+            monkeypatch.setattr(
+                operator,
+                "config",
+                operator.config.model_copy(
+                    update={"workspace_allowed_roots": (str(workspace.resolve()),)}
+                ),
+            )
+
+            transport = CruxibleClient(base_url="http://testserver")
+            transport._client._client = http_client  # type: ignore[attr-defined]
+            cx = _make_sdk(http_client, instance_id, workspace)
+            with cx.tx(because="Seed S6-U1 schemas and PolicyRule") as tx:
+                tx.schema(PolicyRule, ScoreReport)
+                tx.put(PolicyRule(slug="default", threshold=50))
+            assert tx.receipt is not None and tx.receipt.status == "accepted"
+            cx.refresh()
+
+            (workspace / "metrics.json").write_text(
+                json.dumps({"service": "api", "score": 60}), encoding="utf-8"
+            )
+
+            pos_src = tmp_path / "s6_pos.py"
+            pos_src.write_text(
+                "def score_it(metrics, rules):\n"
+                "    d = metrics.json()\n"
+                "    th = min(int(r['threshold']) for r in rules)\n"
+                "    st = 'pass' if int(d['score']) >= th else 'fail'\n"
+                "    return [{'slug': d['service'], 'status': st, 'note': f'th={th}'}]\n",
+                encoding="utf-8",
+            )
+            m_pos = _load_module(pos_src, mod_pos_name)
+            pipe_pos = Pipeline(
+                "s6.pos",
+                inputs={"metrics": Read.file("metrics.json"), "rules": Read(PolicyRule)},
+                output=Emit(ScoreReport),
+                fn=m_pos.score_it,
+            )
+
+            rules_src = tmp_path / "s6_rules.py"
+            rules_src.write_text(
+                "def emit_rules(metrics):\n"
+                "    d = metrics.json()\n"
+                "    return [{'slug': 'default', 'threshold': int(d['score']) - 10}]\n",
+                encoding="utf-8",
+            )
+            m_rules = _load_module(rules_src, mod_rules_name)
+            pipe_rules = Pipeline(
+                "s6.rules_gen",
+                inputs={"metrics": Read.file("metrics.json")},
+                output=Emit(PolicyRule),
+                fn=m_rules.emit_rules,
+            )
+
+            for pipe_obj, code_arg, fn_arg, line_name in (
+                (pipe_pos, None, None, "s6.pos"),
+                (pipe_rules, rules_src, "emit_rules", "s6.rules_gen"),
+            ):
+                with cx.tx(because=f"Stage {line_name}") as tx_s:
+                    kwargs: dict[str, Any] = {
+                        "line_name": line_name,
+                        "mandate": "settle",
+                        "valid_from": datetime.now(UTC) - timedelta(minutes=1),
+                        "expires": "P30D",
+                    }
+                    if code_arg is not None:
+                        kwargs["code"] = code_arg
+                        kwargs["fn_name"] = fn_arg
+                    tx_s.stage(pipe_obj, **kwargs)
+                assert tx_s.receipt is not None and tx_s.receipt.status == "accepted"
+                cx.refresh()
+
+            inst = manager.get(instance_id)
+            head_oid = transport.head(instance_id).coordinate.git_oid
+            tree = inst.tree_at(head_oid)
+            pos_proc = parse_procedure(
+                tree["procedures/s6.pos.json"], path="procedures/s6.pos.json"
+            )
+            rules_proc = parse_procedure(
+                tree["procedures/s6.rules_gen.json"], path="procedures/s6.rules_gen.json"
+            )
+            fetch_node = next(
+                n
+                for n in pos_proc.definition.nodes
+                if isinstance(n, CallNode) and n.slot == "read_file"
+            )
+            derive_pos_node = next(
+                n
+                for n in pos_proc.definition.nodes
+                if isinstance(n, CallNode) and n.slot != "read_file"
+            )
+            derive_rules_node = next(
+                n
+                for n in rules_proc.definition.nodes
+                if isinstance(n, CallNode) and n.slot != "read_file"
+            )
+            extract_rules_node = next(
+                n for n in rules_proc.definition.nodes if isinstance(n, LayoutExtractNode)
+            )
+
+            # 6b: LayoutExtractNode -> downstream CallNode consuming $steps.ext_rules.rows
+            consume_src = (
+                "def score_from_ext(metrics, rules):\n"
+                "    d = metrics.json()\n"
+                "    th = min(int(r['threshold']) for r in rules)\n"
+                "    st = 'pass' if int(d['score']) >= th else 'fail'\n"
+                "    return [{'slug': d['service'], 'status': st, 'note': f'ext_th={th}'}]\n"
+            ).encode("utf-8")
+            consume_digest = f"sha256:{hashlib.sha256(consume_src).hexdigest()}"
+            transport.store_body(instance_id, consume_src)
+
+            in_6b = boundary_contract("s6.proc_extract_downstream.input")
+            out_6b = boundary_contract(
+                "s6.proc_extract_downstream.output", {"reduced": "capture<s6.pos.derived>"}
+            )
+            proc_6b_def = procedure_definition(
+                name="s6.proc_extract_downstream",
+                description="LayoutExtractNode feeding downstream CallNode",
+                contract_in=named(boundary_pin("contract-in", in_6b)),
+                contract_out=named(boundary_pin("contract-out", out_6b)),
+                slots={
+                    "read_file": pos_proc.definition.slots["read_file"],
+                    "derive_rules": rules_proc.definition.slots[derive_rules_node.slot],
+                    "derive_score": {"capability": {"name": "s6.consume_ext.op", "version": 1}},
+                },
+                nodes=(
+                    fetch_node.model_copy(
+                        update={
+                            "node_id": "fetch_metrics",
+                            "as_": "fetch_metrics",
+                            "next": "derive_rules",
+                        }
+                    ),
+                    derive_rules_node.model_copy(
+                        update={
+                            "node_id": "derive_rules",
+                            "slot": "derive_rules",
+                            "as_": "derive_rules",
+                            "input": {"metrics": "$steps.fetch_metrics.capture"},
+                            "next": "ext_rules",
+                        }
+                    ),
+                    extract_rules_node.model_copy(
+                        update={
+                            "node_id": "ext_rules",
+                            "capture": "$steps.derive_rules.reduced",
+                            "as_": "ext_rules",
+                            "next": "derive_score",
+                        }
+                    ),
+                    derive_pos_node.model_copy(
+                        update={
+                            "node_id": "derive_score",
+                            "slot": "derive_score",
+                            "as_": "derive_score",
+                            "input": {
+                                "metrics": "$steps.fetch_metrics.capture",
+                                "rules": "$steps.ext_rules.rows",
+                            },
+                            "next": "done",
+                        }
+                    ),
+                    ProjectNode(
+                        node_id="done",
+                        fields={"reduced": "$steps.derive_score.reduced"},
+                        as_="done",
+                    ),
+                ),
+                returns="done",
+                hard_caps=procedure_hard_caps(preset="source"),
+            )
+
+            with cx.tx(because="Author 6b downstream extract Procedure") as tx_6b:
+                tx_6b.add_definitions(
+                    ContractInput(
+                        kind="contract",
+                        name="s6.consume_ext.in",
+                        version=1,
+                        fields={
+                            "metrics": "capture<metrics.raw>",
+                            "rules": "list<s6.rules_gen.policy_rule.row@1>{max_items: 100}",
+                        },
+                    ),
+                    CapabilityInput(
+                        kind="capability",
+                        name="s6.consume_ext.op",
+                        version=1,
+                        description="Consume extracted rows from LayoutExtractNode",
+                        effect="pure",
+                        in_="s6.consume_ext.in@1",
+                        out="s6.pos.out@1",
+                    ),
+                    ProviderCodeInput(
+                        kind="provider_code",
+                        provider_name="s6.consume_ext.provider",
+                        artifact_kind="cas_python",
+                        source_digest=consume_digest,
+                        filename="score_from_ext.py",
+                        version="1.0.0",
+                        pipeline_binding=PipelineCasBindingMeta(
+                            function_name="score_from_ext",
+                            operation_name="reduce",
+                            serves=("s6.consume_ext.op",),
+                            input_contract="s6.consume_ext.in@1",
+                            output_contract="s6.pos.out@1",
+                            out_capture_field="reduced",
+                            record_sets=("score_report",),
+                            capture_inputs=("metrics",),
+                        ),
+                    ),
+                    _decompile_input(proc_6b_def, contracts=(in_6b, out_6b)),
+                )
+            assert tx_6b.receipt is not None and tx_6b.receipt.status == "accepted"
+            cx.refresh()
+
+            eval_ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+            run_6b = transport.run_procedure(
+                instance_id,
+                "s6.proc_extract_downstream",
+                input={},
+                evaluation_time=eval_ts,
+            )
+            assert run_6b.status == "succeeded", run_6b
+            rep_6b = cx.replay(run_6b.run_id)
+            assert rep_6b.matched is True, rep_6b
+            assert rep_6b.replayed == rep_6b.recorded
+            assert rep_6b.replayed_refusal is None
+
+            # 6d: plain string & list<string> params equal to an admitted Capture digest stay plain!
+            deref_src = (
+                "def check_label(feed, label, tags):\n"
+                "    d = feed.json()\n"
+                "    tag_types = ','.join(type(t).__name__ for t in tags)\n"
+                "    note = f'label={type(label).__name__};tags={tag_types}'\n"
+                "    return [{'slug': d['slug'], 'status': 'pass', 'note': note}]\n"
+            ).encode("utf-8")
+            deref_digest = f"sha256:{hashlib.sha256(deref_src).hexdigest()}"
+            transport.store_body(instance_id, deref_src)
+
+            deref_proc_in = boundary_contract(
+                "s6.proc_deref.input",
+                {
+                    "incoming": "capture<metrics.raw>",
+                    "label": "string",
+                    "tags": "list<string>{max_items: 10}",
+                },
+            )
+            deref_proc_out = boundary_contract(
+                "s6.proc_deref.output", {"reduced": "capture<s6.pos.derived>"}
+            )
+            proc_6d_def = procedure_definition(
+                name="s6.proc_deref",
+                description="Pass Capture alongside plain string and list<string> params",
+                contract_in=named(boundary_pin("contract-in", deref_proc_in)),
+                contract_out=named(boundary_pin("contract-out", deref_proc_out)),
+                slots={"deref": {"capability": {"name": "s6.deref.op", "version": 1}}},
+                nodes=(
+                    CallNode(
+                        node_id="derive_deref",
+                        slot="deref",
+                        input={
+                            "feed": "$input.incoming",
+                            "label": "$input.label",
+                            "tags": "$input.tags",
+                        },
+                        captures=dict(derive_pos_node.captures),
+                        as_="derive_deref",
+                        next="done",
+                    ),
+                    ProjectNode(
+                        node_id="done",
+                        fields={"reduced": "$steps.derive_deref.reduced"},
+                        as_="done",
+                    ),
+                ),
+                returns="done",
+                hard_caps=procedure_hard_caps(preset="source"),
+            )
+
+            with cx.tx(because="Author 6d Source, deref Capability, Provider, Procedure") as tx_6d:
+                tx_6d.add_definitions(
+                    SourceInput(
+                        kind="source",
+                        source_id="s6-feed-src",
+                        spec=RemoteSourceSpec(uri="https://example.invalid/s6-feed"),
+                    ),
+                    ContractInput(
+                        kind="contract",
+                        name="s6.deref.in",
+                        version=1,
+                        fields={
+                            "feed": "capture<metrics.raw>",
+                            "label": "string",
+                            "tags": "list<string>{max_items: 10}",
+                        },
+                    ),
+                    CapabilityInput(
+                        kind="capability",
+                        name="s6.deref.op",
+                        version=1,
+                        description="Verify string and list<string> params stay plain strings",
+                        effect="pure",
+                        in_="s6.deref.in@1",
+                        out="s6.pos.out@1",
+                    ),
+                    ProviderCodeInput(
+                        kind="provider_code",
+                        provider_name="s6.deref.provider",
+                        artifact_kind="cas_python",
+                        source_digest=deref_digest,
+                        filename="check_label.py",
+                        version="1.0.0",
+                        pipeline_binding=PipelineCasBindingMeta(
+                            function_name="check_label",
+                            operation_name="reduce",
+                            serves=("s6.deref.op",),
+                            input_contract="s6.deref.in@1",
+                            output_contract="s6.pos.out@1",
+                            out_capture_field="reduced",
+                            record_sets=("score_report",),
+                            capture_inputs=("feed",),
+                        ),
+                    ),
+                    _decompile_input(proc_6d_def, contracts=(deref_proc_in, deref_proc_out)),
+                )
+            assert tx_6d.receipt is not None and tx_6d.receipt.status == "accepted"
+            cx.refresh()
+
+            admitted = cx.admit_source_capture(
+                "s6-feed-src",
+                capture_contract="metrics.raw",
+                content=json.dumps({"slug": "api"}),
+            )
+            eval_ts_6d = (
+                (datetime.now(UTC) + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+            )
+            # Collision case: plain string AND list<string> hold the exact admitted Capture digest!
+            run_6d_collision = transport.run_procedure(
+                instance_id,
+                "s6.proc_deref",
+                input={
+                    "incoming": admitted.capture_digest,
+                    "label": admitted.capture_digest,
+                    "tags": [admitted.capture_digest],
+                },
+                evaluation_time=eval_ts_6d,
+            )
+            assert run_6d_collision.status == "succeeded", run_6d_collision
+            rep_6d_collision = cx.replay(run_6d_collision.run_id)
+            assert rep_6d_collision.matched is True, rep_6d_collision
+            assert rep_6d_collision.replayed == rep_6d_collision.recorded
+            assert "label=str;tags=str" in json.dumps(rep_6d_collision.replayed)
+
+            # Ordinary string control.
+            run_6d_ctrl = transport.run_procedure(
+                instance_id,
+                "s6.proc_deref",
+                input={
+                    "incoming": admitted.capture_digest,
+                    "label": "ordinary-label",
+                    "tags": ["ordinary-tag"],
+                },
+                evaluation_time=eval_ts_6d,
+            )
+            assert run_6d_ctrl.status == "succeeded", run_6d_ctrl
+            rep_6d_ctrl = cx.replay(run_6d_ctrl.run_id)
+            assert rep_6d_ctrl.matched is True, rep_6d_ctrl
+            assert rep_6d_ctrl.replayed == rep_6d_ctrl.recorded
+    finally:
+        sys.modules.pop(mod_pos_name, None)
+        sys.modules.pop(mod_rules_name, None)

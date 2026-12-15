@@ -91,6 +91,7 @@ from cruxible_core.procedures.execution import (
     ProcedureRunAdmission,
     StateTapMaterialV2,
     StateTapMaterialV3,
+    _capture_input_fields,
     _effective_max_items,
     _resolve_template,
     parse_admission_payload,
@@ -1138,37 +1139,42 @@ def _load_historical_run_bundle(
 def _dereference_replay_input(
     payload: Mapping[str, Any],
     *,
+    capture_slots: Mapping[str, tuple[str, bool]],
     historical_captures: Mapping[str, _VerifiedHistoricalCapture],
     in_memory_derived: Mapping[str, bytes],
     evaluation_time: Any,
 ) -> dict[str, Any]:
-    """Replace Capture digest references in a Derive node's input dict with Provider wire dicts."""
-    resolved: dict[str, Any] = {}
-    for key, val in payload.items():
-        if isinstance(val, str) and val in historical_captures:
+    """Replace declared Capture input fields in a Derive node's input dict with Provider wire dicts.
+
+    Mirrors live ``execution.py`` (``_capture_input_fields``): only fields whose
+    declared input Contract type is ``capture<...>`` or ``list<capture<...>>``
+    are coerced to Capture wire dicts; plain string or string-list fields are
+    preserved verbatim even if their value matches a run Capture digest.
+    """
+    resolved: dict[str, Any] = dict(payload)
+    for key, (_kind, listed) in capture_slots.items():
+        val = payload.get(key)
+        if val is None:
+            continue
+        if listed:
+            if not isinstance(val, list):
+                continue
+            resolved[key] = [
+                _capture_to_provider_wire(historical_captures[item])
+                if isinstance(item, str) and item in historical_captures
+                else _in_memory_derived_wire(
+                    in_memory_derived[item], evaluation_time=evaluation_time
+                )
+                if isinstance(item, str) and item in in_memory_derived
+                else item
+                for item in val
+            ]
+        elif isinstance(val, str) and val in historical_captures:
             resolved[key] = _capture_to_provider_wire(historical_captures[val])
         elif isinstance(val, str) and val in in_memory_derived:
             resolved[key] = _in_memory_derived_wire(
                 in_memory_derived[val], evaluation_time=evaluation_time
             )
-        elif (
-            isinstance(val, list)
-            and val
-            and all(
-                isinstance(item, str) and (item in historical_captures or item in in_memory_derived)
-                for item in val
-            )
-        ):
-            resolved[key] = [
-                _capture_to_provider_wire(historical_captures[item])
-                if item in historical_captures
-                else _in_memory_derived_wire(
-                    in_memory_derived[item], evaluation_time=evaluation_time
-                )
-                for item in val
-            ]
-        else:
-            resolved[key] = val
     return resolved
 
 
@@ -1349,8 +1355,11 @@ def _replay_playbill_procedure_run_readonly(
                 raise _unavailable_material_error(
                     run_id, f"resolved input for node {node.node_id!r} is not an object."
                 )
+            in_contract = closure_lookup(occ.contracts)(occ.operation.in_)
+            capture_slots = {} if in_contract is None else _capture_input_fields(in_contract)
             provider_input = _dereference_replay_input(
                 raw_input,
+                capture_slots=capture_slots,
                 historical_captures=bundle.historical_captures,
                 in_memory_derived=in_memory_derived,
                 evaluation_time=admission.occurrence_evaluation_time,
@@ -1647,7 +1656,9 @@ def _replay_playbill_procedure_run_readonly(
                 if list_failed:
                     break
                 try:
-                    merge_outcomes(list_outcomes, duplicates=spec.duplicates, keyed=bool(spec.key))
+                    merged_outcome, _merged_sources = merge_outcomes(
+                        list_outcomes, duplicates=spec.duplicates, keyed=bool(spec.key)
+                    )
                 except ExtractRefused as exc:
                     replayed_refusal = ProcedureRunReplayRefusal(
                         code=str(exc.code),
@@ -1656,10 +1667,11 @@ def _replay_playbill_procedure_run_readonly(
                         details=normalize_canonical(exc.details or {}),
                     )
                     break
+                replay_node_outputs[node.as_] = normalize_canonical(merged_outcome.value())
             elif isinstance(cap_val, str):
                 raw_body, cc = _resolve_extract_capture_and_contract(node, cap_val)
                 try:
-                    run_extract(
+                    single_outcome = run_extract(
                         spec,
                         capture_digest=cap_val,
                         content=raw_body,
@@ -1677,6 +1689,7 @@ def _replay_playbill_procedure_run_readonly(
                         details=normalize_canonical(exc.details or {}),
                     )
                     break
+                replay_node_outputs[node.as_] = normalize_canonical(single_outcome.value())
             else:
                 replayed_refusal = ProcedureRunReplayRefusal(
                     code="runtime_reference_unresolved",
