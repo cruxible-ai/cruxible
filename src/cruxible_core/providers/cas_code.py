@@ -2061,30 +2061,18 @@ def _line_bound_predecessors(
             cand_line = parse_line_spec(cand_raw, path=line_path)
         except Exception:
             continue
-        base_builds_by_provider: dict[str, set[str]] = {}
-        for existing_binding in base_line.bindings.values():
-            base_target = existing_binding.build.target.name
-            base_prov, sep, base_bk = base_target.partition("/")
-            if sep and base_bk:
-                base_builds_by_provider.setdefault(base_prov, set()).add(base_target)
-
         for slot, cand_binding in cand_line.bindings.items():
+            prior_binding = base_line.bindings.get(slot)
+            if prior_binding is None:
+                continue
             cand_target = cand_binding.build.target.name
             cand_prov, sep, cand_bk = cand_target.partition("/")
             if not sep or not cand_bk:
                 continue
-            prior_binding = base_line.bindings.get(slot)
-            if prior_binding is not None:
-                base_target = prior_binding.build.target.name
-                base_prov, b_sep, base_bk = base_target.partition("/")
-                if b_sep and base_prov == cand_prov and base_bk != cand_bk:
-                    by_new_build.setdefault((cand_prov, cand_bk), set()).add(base_target)
-            else:
-                prior_same_prov = {
-                    t for t in base_builds_by_provider.get(cand_prov, ()) if t != cand_target
-                }
-                if prior_same_prov:
-                    by_new_build.setdefault((cand_prov, cand_bk), set()).update(prior_same_prov)
+            base_target = prior_binding.build.target.name
+            base_prov, b_sep, base_bk = base_target.partition("/")
+            if b_sep and base_prov == cand_prov and base_bk != cand_bk:
+                by_new_build.setdefault((cand_prov, cand_bk), set()).add(base_target)
     return by_new_build
 
 

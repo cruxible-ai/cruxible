@@ -160,6 +160,10 @@ def _assert_pipeline_readback_matches(
         )
         assert res_line.coordinate == coord
 
+    if target_line_name is not None:
+        assert target_line_name in readback_lines, (
+            f"Expected target Line:{target_line_name} in resolved.lines ({sorted(readback_lines)})"
+        )
     checked_line_name = (
         target_line_name
         if target_line_name is not None
@@ -167,7 +171,7 @@ def _assert_pipeline_readback_matches(
     )
     checked_line_bindings = (
         {b.build.target.qualified for b in readback_lines[checked_line_name].bindings.values()}
-        if checked_line_name is not None and checked_line_name in readback_lines
+        if checked_line_name is not None
         else None
     )
 
@@ -2762,6 +2766,245 @@ def test_r2_finding5_targeted_mandate_retirement_preserves_sibling_grant_and_ori
         )
         _assert_pipeline_readback_matches(
             cx, coord1, init_tx.receipt.resolved, target_line_name="w3c.f5_ml_a"
+        )
+    finally:
+        gen.close()
+
+
+def test_r3_added_slot_does_not_fabricate_predecessor_ambiguity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 #3 (3a): adding a new slot alongside a retained binding never fabricates ambiguity."""
+    from cruxible_client.contracts.authoring.inputs import LineInput, ProviderCodeInput
+    from cruxible_client.contracts.procedures.line_specs import (
+        line_spec_path,
+        render_line_spec,
+    )
+    from cruxible_core.providers.cas_code import _line_bound_predecessors
+
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer = next(gen)
+    try:
+        cx = _make_sdk(test_client, instance_id, tmp_path / "ws")
+        with cx.tx(because="Seed Ticket schema and feed contract for R3") as seed:
+            seed.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="w3c.feed",
+                        shape="http_response",
+                        grade="observed",
+                    ),
+                )
+            )
+            seed.schema(Ticket)
+
+        classify_file = tmp_path / "classify.py"
+        other_file = tmp_path / "other.py"
+
+        def _make_pipe(path: Path, tag: str, status: str) -> Pipeline:
+            path.write_text(
+                "def classify(feed) -> list[dict[str, str]]:\n"
+                f'    return [{{"id": "t1", "status": "{status}"}}]\n',
+                encoding="utf-8",
+            )
+            fn = _load_fn(path, "classify", f"_w3c_r3_{tag}")
+            return Pipeline(
+                "w3c.r3_slot",
+                inputs={
+                    "feed": cx.file_input(
+                        "feed",
+                        capture_contract="w3c.feed",
+                        logical_source="w3c.feed",
+                    )
+                },
+                output=Emit(Ticket, fields=("status",), role="observation"),
+                fn=fn,
+                description="Added-slot predecessor probe pipeline.",
+            )
+
+        # 1. Both ml_a and ml_b start on v1 (classify.py returning "open").
+        pipe_v1 = _make_pipe(classify_file, "v1", "open")
+        with cx.tx(because="Install ml_a and ml_b on v1") as tx_v1:
+            tx_v1.stage(
+                pipe_v1, line_name="w3c.r3_ml_a", parameters={"path": "a.json"}, expires="30d"
+            )
+            tx_v1.stage(
+                pipe_v1, line_name="w3c.r3_ml_b", parameters={"path": "b.json"}, expires="30d"
+            )
+        assert tx_v1.receipt is not None and tx_v1.receipt.accepted_coordinate is not None
+        coord_v1 = tx_v1.receipt.accepted_coordinate
+        v1_build = tx_v1.receipt.resolved.providers["w3c.r3_slot.provider"].artifact
+        assert v1_build is not None
+
+        # Missing explicit target_line_name MUST fail readback check (R3 minor assertion).
+        with pytest.raises(AssertionError, match="w3c.r3_missing"):
+            _assert_pipeline_readback_matches(
+                cx, coord_v1, tx_v1.receipt.resolved, target_line_name="w3c.r3_missing"
+            )
+
+        # 2. Revise ml_a to v2 (classify.py returning "closed"). Global head is now v2.
+        pipe_v2 = _make_pipe(classify_file, "v2", "closed")
+        with cx.tx(because="Revise ml_a to v2") as tx_v2:
+            tx_v2.stage(pipe_v2, line_name="w3c.r3_ml_a")
+        assert tx_v2.receipt is not None and tx_v2.receipt.accepted_coordinate is not None
+        coord_v2 = tx_v2.receipt.accepted_coordinate
+        v2_build = tx_v2.receipt.resolved.providers["w3c.r3_slot.provider"].artifact
+        assert v2_build is not None and v2_build.build_key != v1_build.build_key
+
+        # 3. Build v3 (other.py with IDENTICAL source bytes to v2, distinct build_key)
+        #    and submit a real proposal adding an "audit" slot on both Lines:
+        #      ml_a: reduce=v2 (retained!), audit=v3 (added)
+        #      ml_b: reduce=v3 (replaced v1->v3!), audit=v3 (added)
+        #    Only ml_b.reduce was replaced, so predecessor MUST be v1 ("open" -> "closed"),
+        #    NOT global head v2 ("closed" -> "closed" identical bytes).
+        from cruxible_client.authoring.pipeline import _synth_to_inputs
+        from cruxible_client.authoring.pipeline_staging import (
+            build_provider_code_input,
+            resolve_pipeline_code,
+        )
+
+        other_file.write_text(classify_file.read_text(encoding="utf-8"), encoding="utf-8")
+        assert other_file.read_bytes() == classify_file.read_bytes()
+        fn_v3 = _load_fn(other_file, "classify", "_w3c_r3_v3")
+        pipe_v3_two_slot = Pipeline(
+            "w3c.r3_slot",
+            inputs={
+                "feed": cx.file_input(
+                    "feed",
+                    capture_contract="w3c.feed",
+                    logical_source="w3c.feed",
+                )
+            },
+            output=Emit(Ticket, fields=("status",), role="observation"),
+            fn=fn_v3,
+            description="Added-slot predecessor probe pipeline.",
+        )
+        bound_v3 = pipe_v3_two_slot._resolve_for_staging(cx)  # noqa: SLF001
+        synth_v3 = _synth_to_inputs(bound_v3, strict_drift=True)
+        resolved_code_v3 = resolve_pipeline_code(bound_v3, code=None)
+        prov_inp_v3 = build_provider_code_input(
+            cx, resolved_code_v3, compiled_defs=synth_v3, pipe=bound_v3, dry_run=False
+        )
+        assert isinstance(prov_inp_v3, ProviderCodeInput)
+        assert prov_inp_v3.filename == "other.py"
+        assert prov_inp_v3.source_digest == v2_build.source_digest
+
+        # Stage v3 in a real proposal alongside ml_a (reduce=v2 retained, audit=v3 added)
+        # and ml_b (reduce=v3 replacing v1, audit=v3 added).
+        proc_def = next(d for d in synth_v3 if d.kind == "procedure")
+        proc_spec = proc_def.spec
+        assert proc_spec is not None and "reduce" in proc_spec.slots
+        audit_slot = proc_spec.slots["reduce"]
+        reduce_step = next(s for s in proc_spec.steps if getattr(s, "slot", None) == "reduce")
+        audit_step = reduce_step.model_copy(
+            update={"slot": "audit", "id": "audit", "call": "audit"}
+        )
+        proc_two_slot = proc_def.model_copy(
+            update={
+                "spec": proc_spec.model_copy(
+                    update={
+                        "slots": {**proc_spec.slots, "audit": audit_slot},
+                        "steps": (
+                            proc_spec.steps[0],
+                            reduce_step,
+                            audit_step,
+                            *proc_spec.steps[2:],
+                        ),
+                    }
+                )
+            }
+        )
+        v2_ref = f"{v2_build.identity.name}#reduce"
+        v3_sym = "w3c.r3_slot.provider#reduce"
+        line_a_inp = LineInput(
+            kind="line",
+            name="w3c.r3_ml_a",
+            procedure_name="w3c.r3_slot",
+            bindings={"reduce": v2_ref, "audit": v3_sym},
+            parameters={"path": "a.json"},
+            max_authority="propose",
+        )
+        line_b_inp = LineInput(
+            kind="line",
+            name="w3c.r3_ml_b",
+            procedure_name="w3c.r3_slot",
+            bindings={"reduce": v3_sym, "audit": v3_sym},
+            parameters={"path": "b.json"},
+            max_authority="propose",
+        )
+        with cx.tx(
+            because="Add audit slot on ml_a/ml_b while replacing ml_b.reduce v1->v3", accept="never"
+        ) as prop_tx:
+            prop_tx.add_definitions(proc_two_slot, prov_inp_v3, line_a_inp, line_b_inp)
+        assert prop_tx.receipt is not None and prop_tx.receipt.proposal_id is not None
+        pid = prop_tx.receipt.proposal_id
+
+        # Detailed review, cold summary, AND warm summary must ALL pick v1 ("open" -> "closed").
+        detailed = cx.proposal(pid).review()
+        cold_summary = cx._client.review_proposal(cx._instance_id, pid, detail=False)  # noqa: SLF001
+        warm_summary = cx._client.review_proposal(cx._instance_id, pid, detail=False)  # noqa: SLF001
+
+        prov_view = detailed.resolved.providers["w3c.r3_slot.provider"]
+        assert prov_view.action == "revised"
+        assert prov_view.build_key is not None and prov_view.build_key != v2_build.build_key
+        assert [(d.field, d.before, d.after) for d in prov_view.policy_deltas] == [
+            ("source_digest", v1_build.source_digest, v2_build.source_digest)
+        ]
+        for summary_res in (cold_summary, warm_summary):
+            assert len(summary_res.code_diffs) == 1
+            cd = summary_res.code_diffs[0]
+            assert cd.predecessor_source_digest == v1_build.source_digest
+            assert cd.source_digest == v2_build.source_digest
+            assert cd.diff is not None
+            assert '"open"' in cd.diff and '"closed"' in cd.diff
+            assert "(identical source bytes)" not in cd.diff
+
+        # 4. Direct O(slots) bound probe: 80 retained bindings + 80 newly added slots
+        #    with zero displaced slots must infer ZERO predecessor pairs (no quadratic pairs).
+        inst = get_playbill_manager().get(instance_id)
+        path_a = line_spec_path("w3c.r3_ml_a")
+        raw_a = inst.blob_at(coord_v2.git_oid, path_a)
+        assert raw_a is not None
+        spec_a = LineSpec.model_validate(json.loads(raw_a))
+        base_pin = spec_a.bindings["reduce"]
+        many_base_bindings = {
+            f"keep_{i}": base_pin.model_copy(
+                update={
+                    "build": base_pin.build.model_copy(
+                        update={
+                            "target": base_pin.build.target.model_copy(
+                                update={"name": f"w3c.r3_slot.provider/keep{i:04d}"}
+                            )
+                        }
+                    )
+                }
+            )
+            for i in range(80)
+        }
+        many_cand_bindings = dict(many_base_bindings)
+        for i in range(80):
+            many_cand_bindings[f"add_{i}"] = base_pin.model_copy(
+                update={
+                    "build": base_pin.build.model_copy(
+                        update={
+                            "target": base_pin.build.target.model_copy(
+                                update={"name": f"w3c.r3_slot.provider/new{i:04d}"}
+                            )
+                        }
+                    )
+                }
+            )
+        base_many = render_line_spec(spec_a.model_copy(update={"bindings": many_base_bindings}))
+        cand_many = render_line_spec(spec_a.model_copy(update={"bindings": many_cand_bindings}))
+        assert (
+            _line_bound_predecessors(
+                (path_a,),
+                {path_a: base_many},
+                {path_a: cand_many},
+            )
+            == {}
         )
     finally:
         gen.close()
