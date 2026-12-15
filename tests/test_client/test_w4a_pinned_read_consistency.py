@@ -22,7 +22,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1231,7 +1231,6 @@ def test_r2_pinned_source_fail_closed_modern_document_and_vocab_export_baseline(
     fabricate historical Source cards, and non-forced pinned vocabulary export refuses foreign
     baselines without reading them."""
     from types import SimpleNamespace
-    from typing import Any
 
     from cruxible_client.authoring.source_file import (
         SourceFileError,
@@ -1346,3 +1345,155 @@ def test_r2_pinned_source_fail_closed_modern_document_and_vocab_export_baseline(
     assert all(getattr(seen, "git_oid", seen) == w.coord_a.git_oid for seen in orient_ats), (
         orient_ats
     )
+
+
+def test_item10_tx_reconcile_reads_pin_coordinate_and_fail_loud(
+    two_gen_world: _TwoGenWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 10: Tx._existing_claims and Tx._resolve_existing_subject_id pin to the Tx read
+    coordinate and fail loud on unexpected ReadRefusalError / CruxibleError instead of
+    silently caching [] or returning None.
+    """
+    from cruxible_client.authoring.tx import TxRefusalError
+    from cruxible_client.contracts.errors import CruxibleError, ReadRefusalError
+    from cruxible_client.contracts.write import CreateKeyPart
+
+    w = two_gen_world
+
+    # 1. Explicit at=coord_a pins BOTH _existing_claims and _resolve_existing_subject_id to coord_a!
+    batch_ats: list[Any] = []
+    real_batch = w.cx._client.read_claim_batch
+
+    def _spy_batch(instance_id: str, *, request: Any) -> Any:
+        batch_ats.append(request.at)
+        return real_batch(instance_id, request=request)
+
+    query_ats: list[Any] = []
+    real_query = w.cx.query
+
+    def _spy_query(*args: Any, **kwargs: Any) -> Any:
+        query_ats.append(kwargs.get("at"))
+        return real_query(*args, **kwargs)
+
+    monkeypatch.setattr(w.cx._client, "read_claim_batch", _spy_batch)
+    monkeypatch.setattr(w.cx, "query", _spy_query)
+
+    tx_a = w.cx.tx(because="Pinned reconciliation at coord_a", at=w.coord_a, dry_run=True)
+    claims_a = tx_a._existing_claims("w4a.advisory", "adv-1")
+    status_vals = [c.value for c in claims_a if c.predicate.endswith(".status")]
+    assert status_vals == ["affected"]  # coord_a value, NOT coord_b ("resolved")
+    assert batch_ats and getattr(batch_ats[-1], "git_oid", batch_ats[-1]) == w.coord_a.git_oid
+
+    # adv-4 only exists at coord_b; querying at coord_a must NOT find it!
+    sid_adv4 = tx_a._resolve_existing_subject_id(
+        "w4a.advisory",
+        None,
+        (CreateKeyPart(predicate="w4a.advisory.id", value="adv-4"),),
+    )
+    assert sid_adv4 is None
+    assert query_ats and getattr(query_ats[-1], "git_oid", query_ats[-1]) == w.coord_a.git_oid
+
+    sid_adv1 = tx_a._resolve_existing_subject_id(
+        "w4a.advisory",
+        None,
+        (CreateKeyPart(predicate="w4a.advisory.id", value="adv-1"),),
+    )
+    assert sid_adv1 == "adv-1"
+
+    # 2. Unexpected ReadRefusalError / CruxibleError MUST fail loud and NEVER poison cache with []!
+    tx_err = w.cx.tx(because="Error propagation check", at=w.coord_a, dry_run=True)
+
+    def _deny_batch(*_a: Any, **_kw: Any) -> Any:
+        raise ReadRefusalError("cruxible.read.permission_denied", "forbidden")
+
+    monkeypatch.setattr(w.cx._client, "read_claim_batch", _deny_batch)
+    with pytest.raises(TxRefusalError) as exc_deny:
+        tx_err._existing_claims("w4a.advisory", "adv-1")
+    assert exc_deny.value.error_code == "cruxible.read.permission_denied"
+    assert "subjects/w4a.advisory/adv-1.json" not in tx_err._existing_claims_cache
+
+    def _boom_batch(*_a: Any, **_kw: Any) -> Any:
+        raise CruxibleError("transport down")
+
+    monkeypatch.setattr(w.cx._client, "read_claim_batch", _boom_batch)
+    with pytest.raises(CruxibleError, match="transport down"):
+        tx_err._existing_claims("w4a.advisory", "adv-1")
+    assert "subjects/w4a.advisory/adv-1.json" not in tx_err._existing_claims_cache
+
+    def _deny_query(*_a: Any, **_kw: Any) -> Any:
+        raise ReadRefusalError("cruxible.read.permission_denied", "forbidden")
+
+    monkeypatch.setattr(w.cx, "query", _deny_query)
+    with pytest.raises(TxRefusalError) as exc_qdeny:
+        tx_err._resolve_existing_subject_id(
+            "w4a.advisory", None, (CreateKeyPart(predicate="w4a.advisory.id", value="adv-1"),)
+        )
+    assert exc_qdeny.value.error_code == "cruxible.read.permission_denied"
+
+    def _boom_query(*_a: Any, **_kw: Any) -> Any:
+        raise CruxibleError("query transport down")
+
+    monkeypatch.setattr(w.cx, "query", _boom_query)
+    with pytest.raises(CruxibleError, match="query transport down"):
+        tx_err._resolve_existing_subject_id(
+            "w4a.advisory", None, (CreateKeyPart(predicate="w4a.advisory.id", value="adv-1"),)
+        )
+
+    # 3. Genuine unknown_kind refusal still resolves cleanly to None (new kind / absent subject).
+    def _unknown_kind_query(*_a: Any, **_kw: Any) -> Any:
+        raise ReadRefusalError("cruxible.query.unknown_kind", "unknown kind")
+
+    monkeypatch.setattr(w.cx, "query", _unknown_kind_query)
+    assert (
+        tx_err._resolve_existing_subject_id(
+            "w4a.nonexistent",
+            None,
+            (CreateKeyPart(predicate="w4a.nonexistent.id", value="x"),),
+        )
+        is None
+    )
+
+
+def test_item12e_tx_commit_after_aborted_with_block_raises_typed_refusal(
+    two_gen_world: _TwoGenWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 12e: Calling tx.commit() after an aborted `with cx.tx(...)` block or failed commit
+    raises a clean typed TxRefusalError instead of a bare AssertionError.
+    """
+    from cruxible_client.authoring.tx import TxRefusalError
+    from cruxible_client.contracts.errors import CruxibleError
+
+    w = two_gen_world
+
+    # 1. Aborted `with cx.tx(...)` block -> subsequent tx.commit() raises typed TxRefusalError.
+    aborted_tx: Any = None
+    with pytest.raises(ValueError, match="user abort"):
+        with w.cx.tx(because="Aborted block", dry_run=True) as tx:
+            aborted_tx = tx
+            raise ValueError("user abort")
+    assert aborted_tx is not None
+    with pytest.raises(TxRefusalError) as exc_aborted:
+        aborted_tx.commit()
+    assert exc_aborted.value.error_code == "cruxible.tx.aborted"
+    assert exc_aborted.value.repair_line
+
+    # 2. Failed commit -> subsequent tx.commit() raises typed TxRefusalError (never AssertionError).
+    failed_tx = w.cx.tx(because="Failing write", dry_run=True)
+    failed_tx.update(Advisory, "adv-1", status="clear")
+    monkeypatch.setattr(
+        w.cx, "_write", lambda _req: (_ for _ in ()).throw(CruxibleError("write boom"))
+    )
+    with pytest.raises(TxRefusalError):
+        failed_tx.commit()
+    with pytest.raises(TxRefusalError) as exc_closed:
+        failed_tx.commit()
+    assert exc_closed.value.error_code == "cruxible.tx.already_closed"
+
+    # 3. Succeeded commit remains idempotent on repeat tx.commit().
+    ok_tx = w.cx.tx(because="Empty unchanged commit", dry_run=True)
+    r1 = ok_tx.commit()
+    r2 = ok_tx.commit()
+    assert r1 is r2
+    assert r1.status == "unchanged"

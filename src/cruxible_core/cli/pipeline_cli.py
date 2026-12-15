@@ -403,24 +403,11 @@ def run_pipeline_stage(
     parsed_bindings = _parse_kv_pairs(bindings, flag="--binding") if bindings else None
     rationale = because or f"Stage pipeline {pipe.name}"
 
+    stage_plans: list[Any] = []
     try:
-        # Compute non-mutating operation preview ('create' vs 'revise') before staging.
-        plan = pipe.plan(
-            cx,
-            line_name=line_name,
-            mandate=cast(Literal["propose", "settle", "none"] | None, mandate),
-            expires=expires,
-            expires_at=expires_at,
-            valid_from=valid_from,
-            renew_mandate=renew_mandate,
-            replace_mandate=replace_mandate,
-            mandate_name=mandate_name,
-            code=code,
-            bindings=parsed_bindings,
-            cli_target=target,
-        )
         # Keep review, approval, activation, and Line enablement strictly separate:
         # accept="never" submits a governed proposal (or dry-run preview) with enable=False.
+        # Compute operation/grant/artifact summary from the exact same compilation pass as stage.
         with cx.tx(because=rationale, accept="never", dry_run=dry_run) as tx:
             tx.stage(
                 pipe,
@@ -438,12 +425,14 @@ def run_pipeline_stage(
                 expect_new=expect_new,
                 expect_existing=expect_existing,
                 _cli_target=target,
+                _stage_plan_out=stage_plans,
             )
     except (PipelineError, TxRefusalError) as exc:
         code_str = getattr(exc, "error_code", None) or "cruxible.pipeline.stage_refused"
         _emit_cli_refusal(code=str(code_str), message=str(exc), as_json=as_json)
         return
 
+    plan = stage_plans[-1]
     receipt = tx.receipt
     payload: dict[str, Any] = {
         "pipeline": pipe.name,

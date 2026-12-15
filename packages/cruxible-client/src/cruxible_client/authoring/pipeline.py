@@ -6121,6 +6121,7 @@ def compile_pipeline_definitions(
     _resolved_pipe_out: list[Pipeline] | None = None,
     _resolved_code_out: list[ResolvedPipelineCode] | None = None,
     _resolved_out: list[Any] | None = None,
+    _stage_plan_out: list[PipelinePlan] | None = None,
 ) -> tuple[str, tuple[WriteDefinitionInput, ...]]:
     """Compile a new pipeline registration or atomic single-tx pipeline succession."""
     if not isinstance(pipe, Pipeline):
@@ -6303,7 +6304,7 @@ def compile_pipeline_definitions(
     def _emit_grant_preview(
         final_defs: Sequence[WriteDefinitionInput],
     ) -> LineGrantPreview | None:
-        if _grant_preview_out is None and _resolved_out is None:
+        if _grant_preview_out is None and _resolved_out is None and _stage_plan_out is None:
             return None
         preview = build_line_grant_preview(
             cx,
@@ -6328,12 +6329,11 @@ def compile_pipeline_definitions(
         *,
         grant_preview: LineGrantPreview | None,
     ) -> None:
-        if _resolved_out is None:
-            return
-        from cruxible_client.authoring.resolved_output import resolved_from_pipeline_staging
+        resolved_val: Any = None
+        if _resolved_out is not None or _stage_plan_out is not None:
+            from cruxible_client.authoring.resolved_output import resolved_from_pipeline_staging
 
-        _resolved_out.append(
-            resolved_from_pipeline_staging(
+            resolved_val = resolved_from_pipeline_staging(
                 cx,
                 pipe=pipe,
                 compiled_defs=final_defs,
@@ -6353,7 +6353,23 @@ def compile_pipeline_definitions(
                 base_coordinate=pipe.coordinate,
                 now=_shared_clock_now(),
             )
-        )
+        if _resolved_out is not None:
+            _resolved_out.append(resolved_val)
+        if _stage_plan_out is not None:
+            base_plan = (
+                pipe._last_synth.plan
+                if pipe._last_synth is not None
+                else pipe._synthesize(pending_definitions=eff_pending, strict_drift=True).plan
+            )
+            op_kind: Literal["create", "revise"] = "revise" if exists else "create"
+            _stage_plan_out.append(
+                replace(
+                    base_plan,
+                    grant=grant_preview,
+                    resolved=resolved_val,
+                    operation_kind=op_kind,
+                )
+            )
 
     if code is not None:
         _attach_code_member(
@@ -6400,6 +6416,10 @@ def compile_pipeline_definitions(
             coordinate=pipe.coordinate,
             carry_lines=carry_lines,
             renew_mandate=renew_settle,
+            pending_definitions=eff_pending,
+            procedure_spec=(
+                pipe._last_synth.procedure_sequence.spec() if pipe._last_synth is not None else None
+            ),
         )
         if closure.affected_lines:
             affected_names = [line_summary.name for line_summary in closure.affected_lines]

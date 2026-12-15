@@ -764,6 +764,7 @@ class Tx:
         self._affected_claims: list[AffectedClaimDisposition] = []
         self._existing_claims_cache: dict[str, list[ClaimView]] = {}
         self._closed = False
+        self._aborted = False
         self.receipt: TxReceipt | None = None
 
     def __enter__(self) -> Tx:
@@ -783,6 +784,7 @@ class Tx:
         try:
             if exc_type is not None:
                 self._closed = True
+                self._aborted = True
                 return False
             self.commit()
             return False
@@ -1003,17 +1005,57 @@ class Tx:
             return resolve_evidence_arg(items, workspace=self._cx._workspace_root)
         return resolve_evidence_arg(cite_arg, workspace=self._cx._workspace_root)
 
+    def _reconcile_read_at(self) -> AcceptedCoordinate | str | None:
+        if self._cx._pinned:
+            if self._at == "head":
+                raise self._cx._pinned_conflict_error("head", source="request")
+            expected, _ = self._cx._resolve_read_selector(self._at, source="request")
+            return expected
+        unpinned = self._at is None or self._at == "head"
+        explicit_pin = not unpinned and not self._default_at
+        if explicit_pin:
+            return _resolve_read_at(self._cx, self._at)
+        if unpinned:
+            return self._observed_clear_at or self._reconcile_head_at
+        return self._reconcile_head_at
+
+    def _record_reconcile_coordinate(self, coord: AcceptedCoordinate | None) -> None:
+        if coord is None or self._reconcile_head_at is not None or self._cx._pinned:
+            return
+        unpinned = self._at is None or self._at == "head"
+        explicit_pin = not unpinned and not self._default_at
+        if not explicit_pin:
+            self._reconcile_head_at = coord
+
     def _existing_claims(self, kind: str, sid: str) -> list[ClaimView]:
         path = f"subjects/{kind}/{sid}.json"
         if path in self._existing_claims_cache:
             return self._existing_claims_cache[path]
         if (kind, sid) in self._freshly_created:
             return []
-        try:
-            claims_map, _coord = _fetch_live_claims_for_subjects(self._cx, (path,))
-        except (ReadRefusalError, CruxibleError):
-            self._existing_claims_cache[path] = []
+        if kind in self._declared_kinds and self._accepted_kinds.get(kind) is None:
             return []
+        read_at = self._reconcile_read_at()
+        try:
+            claims_map, fetched_coord = _fetch_live_claims_for_subjects(
+                self._cx, (path,), at=read_at
+            )
+        except ReadRefusalError as err:
+            if err.error_code in {
+                "cruxible.read.ref_not_found",
+                "cruxible.write.subject_not_found",
+                "cruxible.query.unknown_kind",
+            }:
+                self._existing_claims_cache[path] = []
+                return []
+            raise TxRefusalError(
+                err.error_code,
+                str(err),
+                candidates=err.candidates,
+                repair_line=err.repair_line,
+                field_path="subject",
+            ) from err
+        self._record_reconcile_coordinate(fetched_coord)
         rows = claims_map.get(path, [])
         self._existing_claims_cache[path] = rows
         return rows
@@ -1096,10 +1138,25 @@ class Tx:
                         return None
                     val = existing_ref
                 filters.append({"field": kp.predicate, "eq": val})
+            read_at = self._reconcile_read_at()
             try:
-                result = self._cx.query(kind, where=filters, limit=2)
-            except (ReadRefusalError, CruxibleError):
-                return None
+                result = self._cx.query(kind, where=filters, limit=2, at=read_at)
+            except ReadRefusalError as err:
+                if err.error_code in {
+                    "cruxible.query.unknown_kind",
+                    "cruxible.query.unknown_field",
+                    "cruxible.query.unknown_member",
+                    "cruxible.query.unknown_ref",
+                }:
+                    return None
+                raise TxRefusalError(
+                    err.error_code,
+                    str(err),
+                    candidates=err.candidates,
+                    repair_line=err.repair_line,
+                    field_path="subject",
+                ) from err
+            self._record_reconcile_coordinate(result.page.receipt.coordinate)
             matched: list[str] = []
             for row in result.rows:
                 raw_sid = row.get("subject_id") or row.get("subject") or row.get("id")
@@ -2959,6 +3016,7 @@ class Tx:
         expect_new: bool = False,
         expect_existing: bool = False,
         _cli_target: str | None = None,
+        _stage_plan_out: list[Any] | None = None,
     ) -> Tx:
         """Stage a ``Pipeline`` for registration or single-tx succession inside this tx.
 
@@ -3029,6 +3087,7 @@ class Tx:
             _grant_preview_out=self._grant_previews,
             _resolved_pipe_out=resolved_pipes,
             _resolved_out=staged_resolved_out,
+            _stage_plan_out=_stage_plan_out,
         )
         effective_pipe = resolved_pipes[-1] if resolved_pipes else pipeline
         if enable:
@@ -3523,7 +3582,6 @@ class Tx:
     def commit(self) -> TxReceipt:
         """Submit all staged definitions, value changes, and pipelines as one atomic proposal."""
         if self._closed:
-            assert self.receipt is not None
             return self._receipt_or_raise()
         self._closed = True
         if not self._definitions and not self._changes and not self._docs and not self._sources:
@@ -3758,7 +3816,19 @@ class Tx:
 
     def _receipt_or_raise(self) -> TxReceipt:
         if self.receipt is None:
-            raise RuntimeError("transaction aborted without committing")
+            if self._aborted:
+                raise TxRefusalError(
+                    "cruxible.tx.aborted",
+                    "Transaction was aborted before commit and cannot be committed.",
+                    repair_line=(
+                        "Open a new cx.tx(...) transaction instead of reusing an aborted one."
+                    ),
+                )
+            raise TxRefusalError(
+                "cruxible.tx.already_closed",
+                "Transaction is already closed without a receipt and cannot be committed again.",
+                repair_line="Open a new cx.tx(...) transaction instead of reusing a closed one.",
+            )
         return self.receipt
 
     def _resolve_minted_refs(self, outcome: WriteOutcome) -> None:

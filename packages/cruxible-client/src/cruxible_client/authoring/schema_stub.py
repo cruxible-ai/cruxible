@@ -1177,6 +1177,31 @@ def cached_schema_stub(
     git_oid = head.coordinate.git_oid
     state = _read_cache_state(state_path)
     digest = _stub_digest(stub_path) if state is not None else None
+    types_ok = True
+    if state is not None and digest is not None:
+        recorded_has_types = state.get("has_types")
+        recorded_types_digest = state.get("types_digest")
+        if recorded_has_types is True:
+            if not types_path.is_file():
+                types_ok = False
+            elif isinstance(recorded_types_digest, str):
+                try:
+                    actual_types_digest = (
+                        "sha256:" + hashlib.sha256(types_path.read_bytes()).hexdigest()
+                    )
+                except OSError:
+                    types_ok = False
+                else:
+                    types_ok = actual_types_digest == recorded_types_digest
+        elif recorded_has_types is None and stub_path.is_file():
+            # Legacy state.json without has_types: check whether schema.py imports schema_types.
+            try:
+                stub_text = stub_path.read_text(encoding="utf-8")
+            except OSError:
+                types_ok = False
+            else:
+                if f"{SCHEMA_STUB_MODULE}_types" in stub_text and not types_path.is_file():
+                    types_ok = False
     usable = (
         state is not None
         and state.get("instance") == instance_id
@@ -1184,26 +1209,39 @@ def cached_schema_stub(
         and state.get("renderer") == renderer
         and digest is not None
         and state.get("vocabulary_digest") == digest
+        and types_ok
     )
     if usable and state is not None and state.get("git_oid") == git_oid:
         return CachedSchemaStub(instance_id, stub_path, "reused", digest)
     fingerprint = vocabulary_fingerprint(client, instance_id, at=head.coordinate)
     status: StubCacheStatus
+    has_types: bool
+    types_digest: str | None
     if usable and state is not None and state.get("fingerprint") == fingerprint:
         status = "revalidated"
+        has_types = bool(state.get("has_types")) if "has_types" in state else types_path.is_file()
+        raw_td = state.get("types_digest")
+        types_digest = raw_td if isinstance(raw_td, str) else None
     else:
         rendered = (
             render(client, instance_id)
             if render is not None
-            else render_schema_stub_for(client, instance_id, workspace=Path.cwd())
+            else render_schema_stub_for(
+                client, instance_id, workspace=Path.cwd(), at=head.coordinate
+            )
         )
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         _write_atomic(stub_path, rendered)
         types_text = getattr(rendered, "types_text", None)
         if isinstance(types_text, str):
             _write_atomic(types_path, types_text)
-        elif types_path.exists():
-            types_path.unlink()
+            has_types = True
+            types_digest = "sha256:" + hashlib.sha256(types_text.encode("utf-8")).hexdigest()
+        else:
+            if types_path.exists():
+                types_path.unlink()
+            has_types = False
+            types_digest = None
         digest = schema_vocabulary_digest(rendered)
         status = "rendered"
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1218,6 +1256,8 @@ def cached_schema_stub(
                 "git_oid": git_oid,
                 "fingerprint": fingerprint,
                 "vocabulary_digest": digest,
+                "has_types": has_types,
+                "types_digest": types_digest,
             },
             indent=2,
             sort_keys=True,

@@ -421,3 +421,137 @@ def test_pipeline_cli_end_to_end_equivalence_plan_stage_expectations_from_run_an
         # 11. `cruxible pipeline replay` on unknown run_id exits non-zero!
         bad_rep = runner.invoke(cli, ["pipeline", "replay", "RUN-nonexistent", "--json"])
         assert bad_rep.exit_code != 0
+
+
+def test_s2_bug4_pipeline_stage_single_compile_pass_without_pipe_plan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S2 BUG-4 (7a-ii): `cruxible pipeline stage` computes operation, grant, and artifact lists
+    directly from the single `tx.stage(...)` compilation pass — never calling `pipe.plan(...)`
+    a second time.
+    """
+    from cruxible_client.authoring import pipeline as pipeline_mod
+
+    state = tmp_path / "server-state-bug4"
+    monkeypatch.setenv("CRUXIBLE_STATE_ROOT", str(state))
+    monkeypatch.delenv("CRUXIBLE_SERVER_AUTH", raising=False)
+    monkeypatch.delenv("CRUXIBLE_SERVER_TOKEN", raising=False)
+    monkeypatch.delenv("CRUXIBLE_PRINCIPAL_KEY", raising=False)
+    monkeypatch.delenv("CRUXIBLE_PRINCIPAL_ID", raising=False)
+    reset_permissions()
+    reset_registry()
+    reset_runtime_credential_store()
+    get_playbill_manager().clear()
+
+    registered = get_registry().create_governed_instance_with_id("inst_w3c2e_bug4")
+    instance_id = registered.record.instance_id
+    managed = Path(registered.record.location)
+    owner = generate_client_principal_key(
+        tmp_path / "owner-custody-bug4",
+        principal_id="operator",
+        kind="ordinary",
+        forbidden_roots=(managed, state),
+    )
+    workspace = tmp_path / "ws_bug4"
+    workspace.mkdir(parents=True, exist_ok=True)
+    host_api.attach_workspace(instance_id, str(workspace))
+
+    with TestClient(create_app()) as http_client:
+        init_resp = http_client.post(
+            f"/api/v1/{instance_id}/init",
+            json={
+                "require_independent_approval": False,
+                "principals": [owner.principal.model_dump(mode="json")],
+            },
+        )
+        assert init_resp.status_code == 200, init_resp.text
+
+        transport = CruxibleClient(base_url="http://testserver")
+        transport._client._client = http_client  # type: ignore[attr-defined]  # noqa: SLF001
+        cx = Cruxible._from_client(transport, instance_id=instance_id, workspace=workspace)  # noqa: SLF001
+        with cx.tx(because="Seed ReleaseStatus for BUG-4") as tx:
+            tx.schema(ReleaseStatus)
+        assert tx.receipt is not None and tx.receipt.status == "accepted"
+        cx.refresh()
+
+        monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: transport)
+        monkeypatch.setattr(
+            "cruxible_core.cli.commands._common._require_instance_id", lambda: instance_id
+        )
+        monkeypatch.setattr(
+            "cruxible_core.cli.commands._common._root_ctx_obj",
+            lambda: {"workspace": str(workspace), "instance_id": instance_id},
+        )
+        runner = CliRunner()
+
+        (workspace / "release.json").write_text(
+            json.dumps({"slug": "svc-bug4", "ok": True}), encoding="utf-8"
+        )
+        reducer_file = workspace / "bug4_reducer.py"
+        reducer_file.write_text(
+            "def reduce(feed):\n"
+            "    data = feed.json()\n"
+            "    return [{'slug': data['slug'], 'state': 'ready', 'note': 'bug4'}]\n",
+            encoding="utf-8",
+        )
+        pipe_file = workspace / "bug4_gate.py"
+        pipe_file.write_text(
+            "from cruxible_client import Emit, Pipeline, Read\n"
+            "from bug4_reducer import reduce\n\n"
+            "gate = Pipeline(\n"
+            "    'w3c2e.bug4_gate',\n"
+            "    inputs={'feed': Read.file('release.json')},\n"
+            "    output=Emit('w3c2e.release_status'),\n"
+            "    fn=reduce,\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        target = f"{pipe_file}:gate"
+
+        plan_calls = 0
+        compile_calls = 0
+        orig_plan = pipeline_mod.Pipeline.plan
+        orig_compile = pipeline_mod.compile_pipeline_definitions
+
+        def _spy_plan(self: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal plan_calls
+            plan_calls += 1
+            return orig_plan(self, *args, **kwargs)
+
+        def _spy_compile(*args: Any, **kwargs: Any) -> Any:
+            nonlocal compile_calls
+            compile_calls += 1
+            return orig_compile(*args, **kwargs)
+
+        monkeypatch.setattr(pipeline_mod.Pipeline, "plan", _spy_plan)
+        monkeypatch.setattr(pipeline_mod, "compile_pipeline_definitions", _spy_compile)
+
+        res = runner.invoke(
+            cli,
+            [
+                "pipeline",
+                "stage",
+                target,
+                "--expect-new",
+                "--mandate",
+                "settle",
+                "--expires",
+                "P30D",
+                "--because",
+                "Single-pass stage dry run",
+                "--dry-run",
+                "--json",
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        data = _parse_json_output(res.output)
+        assert plan_calls == 0, f"Expected zero Pipeline.plan calls, saw {plan_calls}"
+        assert compile_calls == 1, (
+            f"Expected single compile_pipeline_definitions pass, saw {compile_calls}"
+        )
+        assert data["operation"] == "create"
+        assert data["dry_run"] is True
+        assert data["grant"] is not None
+        assert data["grant"]["mandate"] == "settle"
+        assert data["created_artifacts"]

@@ -1379,3 +1379,81 @@ def test_mro_base_swap_class_attr_override_add_remove_and_unevaluable_defaults_r
         for m in loaded_mods:
             sys.modules.pop(m, None)
         gen.close()
+
+
+def test_s2_bug5_pipeline_revision_adds_read_new_model_with_tx_schema_in_same_tx(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S2 BUG-5 (7b-ii): Revising an existing pipeline to add ``Read(NewModel)`` alongside
+    ``tx.schema(NewModel)`` in the same transaction succeeds because ``_extract_new_slot_caps``
+    reuses the compiled spec / ``pending_definitions`` instead of re-synthesizing blindly.
+    """
+    from cruxible_client import Emit, Pipeline, Read, Subject
+
+    class Bug5Rule(Subject):
+        kind: ClassVar[str] = "demo.bug5_rule"
+        code: Annotated[str, Field(key=True, description="Rule code")]
+        limit: Annotated[int, Field(role="normative", description="Threshold")]
+
+    gen = _fresh_playbill_http(tmp_path / "server", monkeypatch, require_independent_approval=False)
+    test_client, instance_id, _reviewer_key = next(gen)
+    workspace = tmp_path / "ws_bug5"
+    workspace.mkdir(parents=True, exist_ok=True)
+    cx = _make_sdk(test_client, instance_id, workspace)
+    loaded_mods: list[str] = []
+    try:
+        with cx.tx(because="Seed TicketV2 for BUG-5") as tx_init:
+            tx_init.schema(TicketV2)
+        assert tx_init.receipt is not None and tx_init.receipt.status == "accepted"
+        cx.refresh()
+
+        (workspace / "feed.json").write_text('{"id": "t-1", "score": 5}', encoding="utf-8")
+
+        v1_file = tmp_path / "bug5_v1.py"
+        v1_file.write_text(
+            "def reduce_v1(feed):\n"
+            "    d = feed.json()\n"
+            "    return [{'id': d['id'], 'status': 'open'}]\n",
+            encoding="utf-8",
+        )
+        loaded_mods.append("_w3c_bug5_v1")
+        fn_v1 = _load_fn_from_file(v1_file, "reduce_v1", "_w3c_bug5_v1")
+        pipe_v1 = Pipeline(
+            "demo.bug5_rev",
+            inputs={"feed": Read.file("feed.json")},
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+            fn=fn_v1,
+        )
+        with cx.tx(because="Stage initial v1 pipeline") as tx_v1:
+            tx_v1.stage(pipe_v1, line_name="demo.bug5_rev", expires="7d")
+        assert tx_v1.receipt is not None and tx_v1.receipt.status == "accepted"
+        cx.refresh()
+
+        # Revise the existing pipeline to add Read(Bug5Rule) AND declare Bug5Rule in the SAME tx!
+        v2_file = tmp_path / "bug5_v2.py"
+        v2_file.write_text(
+            "def reduce_v2(feed, rules):\n"
+            "    d = feed.json()\n"
+            "    hit = any(int(r['limit']) <= int(d['score']) for r in rules)\n"
+            "    return [{'id': d['id'], 'status': 'closed' if hit else 'open'}]\n",
+            encoding="utf-8",
+        )
+        loaded_mods.append("_w3c_bug5_v2")
+        fn_v2 = _load_fn_from_file(v2_file, "reduce_v2", "_w3c_bug5_v2")
+        pipe_v2 = Pipeline(
+            "demo.bug5_rev",
+            inputs={"feed": Read.file("feed.json"), "rules": Read(Bug5Rule)},
+            output=Emit(TicketV2, fields=("status",), role="observation"),
+            fn=fn_v2,
+        )
+        with cx.tx(
+            because="Revise pipeline adding Read(Bug5Rule) with tx.schema(Bug5Rule)"
+        ) as tx_v2:
+            tx_v2.schema(Bug5Rule)
+            tx_v2.stage(pipe_v2, line_name="demo.bug5_rev", expect_existing=True, expires="7d")
+        assert tx_v2.receipt is not None and tx_v2.receipt.status == "accepted"
+    finally:
+        for m in loaded_mods:
+            sys.modules.pop(m, None)
+        gen.close()

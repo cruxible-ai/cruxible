@@ -40,6 +40,7 @@ from cruxible_client.contracts.projection import AcceptedCoordinate
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.sdk import Cruxible
+    from cruxible_client.contracts.write import WriteDefinitionInput
 
 
 def _head_coordinate(cx: Cruxible) -> AcceptedCoordinate:
@@ -315,11 +316,17 @@ def _extract_new_slot_caps(
     procedure: Pipeline | ProcedureSequence | ProcedureInput | ProcedureSpec,
     *,
     cache: dict[str, Any] | None = None,
+    pending_definitions: Sequence[WriteDefinitionInput] = (),
+    procedure_spec: ProcedureSpec | None = None,
 ) -> dict[str, str]:
     from cruxible_client.contracts.procedures.authored import InvokeStep
 
-    if isinstance(procedure, Pipeline):
-        spec = procedure._synthesize().procedure_sequence.spec()
+    if procedure_spec is not None:
+        spec = procedure_spec
+    elif isinstance(procedure, Pipeline):
+        spec = procedure._synthesize(
+            pending_definitions=pending_definitions
+        ).procedure_sequence.spec()
     elif isinstance(procedure, ProcedureSequence):
         spec = procedure.spec()
     elif isinstance(procedure, ProcedureSpec):
@@ -379,6 +386,8 @@ def _compute_succession_closure(
     coordinate: AcceptedCoordinate,
     carry_lines: bool = True,
     renew_mandate: bool = False,
+    pending_definitions: Sequence[WriteDefinitionInput] = (),
+    procedure_spec: ProcedureSpec | None = None,
 ) -> _SuccessionClosure:
     """Compute the Line/Mandate/Trigger closure affected by succeeding ``name``."""
 
@@ -414,7 +423,14 @@ def _compute_succession_closure(
             cache=child_cache,
         )
 
-    new_slot_caps = _extract_new_slot_caps(cx, coordinate, procedure, cache=child_cache)
+    new_slot_caps = _extract_new_slot_caps(
+        cx,
+        coordinate,
+        procedure,
+        cache=child_cache,
+        pending_definitions=pending_definitions,
+        procedure_spec=procedure_spec,
+    )
 
     # Indexed query (default live predicate matches partial index lines_by_procedure).
     line_rows = _query_rows(
