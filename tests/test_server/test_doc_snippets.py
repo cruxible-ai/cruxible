@@ -436,23 +436,19 @@ NOT_RUN: dict[tuple[str, int], str] = {
         "plain pipeline reducer: it imports `decline` from `cruxible-provider-runtime`, "
         "which runs inside the provider harness"
     ),
-    ("lines-and-automation.md", 123): (
-        "declarative cx.pipeline(...) example: imports the generated `schema` stub and "
-        "`supplier_reducer` module from the preceding step"
+    ("lines-and-automation.md", 125): (
+        "declarative cx.pipeline(...) + tx.stage(...) example: imports the generated "
+        "`schema` stub and `supplier_reducer` module from the preceding step"
     ),
-    ("lines-and-automation.md", 178): (
-        "declarative pipe.bind_line(...) example: requires the accepted pipeline, generated "
-        "`schema` stub, and published provider build from the preceding steps"
-    ),
-    ("lines-and-automation.md", 374): (
+    ("lines-and-automation.md", 364): (
         "the Procedure's shape: its slot, CaptureContract and row Contract are not accepted "
         "in the page world"
     ),
-    ("lines-and-automation.md", 1067): (
+    ("lines-and-automation.md", 1057): (
         "a single-file provider: it imports `cruxible-provider-runtime`, which the "
         "test environment does not pin, and runs only inside the provider harness"
     ),
-    ("cli-reference.md", 5056): (
+    ("cli-reference.md", 5068): (
         "a script `cruxible python --check` type-checks: it imports the generated "
         "`schema` stub, which exists only on the checker's path"
     ),

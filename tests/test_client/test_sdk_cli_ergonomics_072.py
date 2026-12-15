@@ -172,9 +172,7 @@ def test_ref_slash_hints_cover_all_misuse_shapes() -> None:
     ):
         Ref("decision", "decision/d04")
 
-    with pytest.raises(
-        ValueError, match=r"subject_id must not contain '/'.*Ref\('smoke.item', 'i1'\)"
-    ):
+    with pytest.raises(ValueError, match=r"subject_id must not contain '/'.*Ref\(_Item, 'i1'\)"):
         ref(_Item, "smoke.item/i1")
 
     with pytest.raises(ValueError, match=r"subject_id must not contain '/'.*Ref\('other/d04'\)"):

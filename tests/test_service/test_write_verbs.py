@@ -2411,7 +2411,7 @@ def test_a_subject_with_claims_retires_only_when_asked(instance: PlaybillInstanc
     assert refused.code == "cruxible.write.subject_has_claims"
     assert f"title = 'Tidy' [{title}]" in refused.message
     assert refused.candidates == (title,)
-    assert refused.repair is not None and "with_claims=true" in refused.repair
+    assert refused.repair is not None and '"with_claims": true' in refused.repair
 
     outcome = _write(instance, {"op": "retire", "target": WI1, "with_claims": True})
     assert outcome.status == "accepted", outcome

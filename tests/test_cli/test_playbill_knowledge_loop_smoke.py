@@ -14,6 +14,7 @@ service, and no fixture writes accepted state on the test's behalf.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -50,7 +51,6 @@ from cruxible_core.runtime.permissions import reset_permissions
 from cruxible_core.runtime.playbill_manager import get_playbill_manager
 from cruxible_core.server.app import create_app
 from cruxible_core.server.registry import reset_registry
-from tests.core_support._claim_type_support import claim_type_input_from_artifact
 from tests.core_support._knowledge_loop_support import (
     PREDICATE,
     QUERY_NAME,
@@ -81,9 +81,7 @@ class _Cli:
         return result
 
     def json(self, *args: str) -> Any:
-        # Authoring commands already emit JSON unconditionally.
-        extra = () if args[:1] == ("authoring",) else ("--json",)
-        return json.loads(self.run(*args, *extra).stdout)
+        return json.loads(self.run(*args, "--json").stdout)
 
     def accept(self, proposal_id: str) -> dict[str, Any]:
         """Activate the admitted candidate, exactly as an operator does."""
@@ -120,23 +118,66 @@ def _write(path: Path, payload: Any) -> str:
 
 
 def _proposal_id(inspection: dict[str, Any]) -> str:
-    if inspection.get("tag") == "playbill-claim-type-input-proposal-result-v1":
-        inspection = inspection["proposal"]
-    return str(inspection["proposal"]["admission"]["proposal_id"])
+    return str(inspection["proposal"]["proposal_id"])
+
+
+def _write_claim_type(
+    cruxible: _Cli,
+    path: Path,
+    claim_type: Any,
+    *,
+    because: str = "Seed ClaimType vocabulary.",
+    no_accept: bool = False,
+) -> dict[str, Any]:
+    from cruxible_client.contracts.authoring.inputs import ClaimTypeInput
+    from cruxible_client.contracts.captures import (
+        COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT,
+        DIRECT_SELF_ASSERTED_CAPTURE_CONTRACT,
+    )
+
+    direct_name = DIRECT_SELF_ASSERTED_CAPTURE_CONTRACT.identity.name
+    coord_identity = COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT.identity
+    rules = tuple(
+        rule.model_copy(
+            update={
+                "capture_contracts": tuple(
+                    c.model_copy(update={"target": coord_identity})
+                    if getattr(getattr(c, "target", None), "name", c) == direct_name
+                    else c
+                    for c in rule.capture_contracts
+                )
+            }
+        )
+        for rule in claim_type.evidence_admission_policy.rules
+    )
+    normalized = claim_type.model_copy(
+        update={
+            "evidence_admission_policy": claim_type.evidence_admission_policy.model_copy(
+                update={"rules": rules}
+            )
+        }
+    )
+    entry = ClaimTypeInput(kind="claim_type", claim_type=normalized).model_dump(mode="json")
+    args = ["write", _write(path, {"because": because, "definitions": [entry]})]
+    if no_accept:
+        args.append("--no-accept")
+    return cruxible.json(*args)
 
 
 def _author_and_accept(
     cruxible: _Cli,
     path: Path,
     payload: dict[str, Any],
+    *,
+    because: str = "Author definitions through the CLI.",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    members = list(payload["members"]) if payload.get("kind") == "change_set" else [payload]
     submitted = cruxible.json(
-        "authoring",
-        "submit",
-        _write(path, payload),
+        "write",
+        _write(path, {"because": because, "definitions": members}),
         "--no-accept",
     )
-    accepted = cruxible.accept(str(submitted["status"]["proposal_id"]))
+    accepted = cruxible.accept(_proposal_id(submitted))
     return submitted, accepted
 
 
@@ -405,16 +446,14 @@ def test_cli_custody_uses_the_git_workspace_across_working_directories(
         "--reviewer-key-dir",
         str(custody),
     )
-    proposed = cruxible.json(
-        "claim-type",
-        "propose",
-        "--input",
-        _write(tmp_path / "claim-type-custody.json", claim_type_input_from_artifact(_claim_type())),
-        "--name",
-        "custody-workspace",
-        # Left for the reviewer: under self-approval the operator's propose would
+    proposed = _write_claim_type(
+        cruxible,
+        tmp_path / "claim-type-custody.json",
+        _claim_type(),
+        because="Seed custody workspace ClaimType.",
+        # Left for the reviewer: under self-approval the operator's write would
         # land it, and an accepted proposal refuses another approval.
-        "--no-accept",
+        no_accept=True,
     )
 
     monkeypatch.chdir(approval_directory)
@@ -538,19 +577,14 @@ def test_cli_drives_the_whole_knowledge_loop_on_a_served_instance(
             )
         }
     )
-    proposed = cruxible.json(
-        "claim-type",
-        "propose",
-        "--input",
-        _write(
-            tmp_path / "claim-type.json",
-            claim_type_input_from_artifact(claim_type, source_ids=(CLAIM_SOURCE_ID,)),
-        ),
-        "--name",
-        "seed-claim-type",
+    proposed = _write_claim_type(
+        cruxible,
+        tmp_path / "claim-type.json",
+        claim_type,
+        because="Seed work-item status ClaimType.",
     )
-    # The propose lands it: policy and this caller allow it (one landing rule).
-    assert proposed["proposal"]["outcome"]["status"] == "landed", proposed
+    # The write lands it: policy and this caller allow it (one landing rule).
+    assert proposed["status"] == "accepted", proposed
 
     # 3. Seed one Subject through the durable authoring coordinator.
     _author_and_accept(
@@ -582,46 +616,37 @@ def test_cli_drives_the_whole_knowledge_loop_on_a_served_instance(
                 tmp_path / "subject-wi-43-input.json",
                 create_by_slug_input(SUBJECT_KIND, "wi-43").model_dump(mode="json"),  # type: ignore[attr-defined]
             )
-        payload_file = _write(
-            tmp_path / f"claim-{subject_id}.json",
-            _claim_authoring(subject_id, value).model_dump(mode="json"),
-        )
-        bound = cruxible.json(
-            "authoring",
-            "bind",
+        set_args = (
+            "set",
+            f"{SUBJECT_KIND}/{subject_id}",
+            "status",
+            value,
+            "--role",
+            "observation",
+            "--because",
+            f"The reviewed status of {subject_id} is {value}.",
             "--workspace-root",
             str(tmp_path),
-            "--file",
-            str(source_file),
-            "--anchor",
-            f"status: {value}",
-            "--payload-file",
-            payload_file,
+            "--evidence-file",
+            f"claim-status.md#status: {value}",
         )
-        intent_id = str(bound["certificate"]["intent_id"])
         if subject_id == "wi-42":
-            brief = cruxible.run(
-                "authoring",
-                "submit",
-                "--intent-id",
-                intent_id,
-                "--brief",
-            ).stdout
-            assert "outcome: accepted" in brief
-            assert "coordinate: " in brief
-            assert "proposal: " in brief
-            intent = cruxible.json("authoring", "get", intent_id)["intent"]
-            claim_identities.append(f"Claim:{intent['semantic_identity']}")
+            brief = cruxible.run(*set_args).stdout
+            assert "accepted" in brief
+            match = re.search(r"CLM-[0-9a-f]+", brief)
+            assert match is not None, brief
+            proof = cruxible.json("get", match.group(0), "--detail", "proof-full", "--inline")[
+                "proof"
+            ]
+            claim_identities.append(str(proof["envelope"]["identity"]))
         else:
-            submitted = cruxible.json(
-                "authoring",
-                "submit",
-                "--intent-id",
-                intent_id,
-                "--no-accept",
-            )
-            claim_identities.append(f"Claim:{submitted['intent']['semantic_identity']}")
-            cruxible.accept(str(submitted["status"]["proposal_id"]))
+            submitted = cruxible.json(*set_args, "--no-accept")
+            cruxible.accept(_proposal_id(submitted))
+            claim_handle = str(submitted["changes"][0]["claim"])
+            proof = cruxible.json("get", claim_handle, "--detail", "proof-full", "--inline")[
+                "proof"
+            ]
+            claim_identities.append(str(proof["envelope"]["identity"]))
 
     # 5. Publish the named entrypoint that reads them.
     _submitted_query, accepted = _author_and_accept(

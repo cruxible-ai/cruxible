@@ -866,7 +866,7 @@ def test_the_sdk_repair_for_an_uncreated_pair_names_tx_put_raw(
     assert refusal.code == "cruxible.write.subject_not_found"
     assert refusal.repair.startswith(
         'Create it in this transaction: new = tx.put_raw("sec.app_exposure", '
-        'key={"occurrence": <value>, "vulnerability": <value>})'
+        'create_key={"occurrence": <value>, "vulnerability": <value>})'
     ), refusal.repair
     assert occurrence  # the ends exist; only the pair is missing
     # The wire surfaces keep the change they take.
