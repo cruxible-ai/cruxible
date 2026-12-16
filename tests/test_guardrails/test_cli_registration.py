@@ -119,7 +119,8 @@ def test_every_command_registered_on_a_group_is_in_the_lazy_cli_map() -> None:
     # `source` (governed source registry) adds one.
     # 0.8.0 W2A retired `authoring` and `capture-contract` groups (-2).
     # 0.8.0 W3C-2 added the 4-verb `pipeline` group (+1).
-    assert len(groups) == 34, f"expected 34 Cruxible/host groups, found {len(groups)}"
+    # 0.8.0 W4C added the 4-verb `lease` group (+1).
+    assert len(groups) == 35, f"expected 35 Cruxible/host groups, found {len(groups)}"
 
     problems: list[str] = []
     for group, origin in groups:
@@ -166,8 +167,9 @@ def test_every_command_defined_in_the_commands_package_is_reachable() -> None:
     # 0.8.0 W2A retired the 8 `authoring *` commands, `capture-contract propose`,
     # and `claim-type propose` (-10). 0.8.0 W4A-3 added `sql` (+1).
     # 0.8.0 W3C-2 added `pipeline plan|test|stage|replay` (+4).
-    assert len(leaf_claims) == 132, (
-        f"expected 132 Cruxible/host leaf commands, found {len(leaf_claims)}"
+    # 0.8.0 W4C added `lease claim|renew|release|policy` (+4) and `source landings` (+1).
+    assert len(leaf_claims) == 137, (
+        f"expected 137 Cruxible/host leaf commands, found {len(leaf_claims)}"
     )
 
     reachable = set(leaf_claims)

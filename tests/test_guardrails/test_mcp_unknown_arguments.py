@@ -36,7 +36,7 @@ def monkeypatch_module():  # type: ignore[no-untyped-def]
 
 def test_every_tool_argument_model_forbids_extra_arguments(server) -> None:  # type: ignore[no-untyped-def]
     tools = server._tool_manager.list_tools()
-    assert len(tools) == 16
+    assert len(tools) == 20
     open_models = sorted(
         tool.name
         for tool in tools

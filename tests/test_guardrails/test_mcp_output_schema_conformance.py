@@ -55,13 +55,20 @@ def test_no_output_schema_root_is_a_union(tool_schemas: dict[str, dict]) -> None
     )
 
 
-def test_every_output_schema_is_published_for_all_16_tools(
+def test_every_output_schema_is_published_for_all_20_tools(
     tool_schemas: dict[str, dict],
 ) -> None:
     """Every registered MCP tool is covered by the object-rooted schema check."""
 
-    assert len(tool_schemas) == 16
+    assert len(tool_schemas) == 20
     assert "cruxible_floor_export" not in tool_schemas
-    assert {"cruxible_orient", "cruxible_query", "cruxible_sql", "cruxible_write"} <= set(
-        tool_schemas
-    )
+    assert {
+        "cruxible_orient",
+        "cruxible_query",
+        "cruxible_sql",
+        "cruxible_write",
+        "cruxible_next_claim",
+        "cruxible_next_renew",
+        "cruxible_next_release",
+        "cruxible_source_capture_landings",
+    } <= set(tool_schemas)

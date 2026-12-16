@@ -3,7 +3,7 @@
   "succession": {
     "ratified_by": "maintainer",
     "register_entry": "2026-12-16:core-080-w4c-ergonomics-leases-and-review",
-    "surface_digest": "sha256:a689616b9d57ef6d61ad07e8979e8109cffe32d678bf5b2a34dfbd1348a535cb"
+    "surface_digest": "sha256:da61b30371a7c24d3b2627db32af2532b149f2f8d7ad61cd32701d4c98e97dbf"
   },
   "surface": {
     "cli_leaves": [
@@ -381,6 +381,35 @@
       },
       {
         "client_operations": [
+          "next_claim"
+        ],
+        "command": "lease claim",
+        "delegate": "cruxible_core.cli.commands.playbill.lease_claim"
+      },
+      {
+        "client_operations": [
+          "get_work_lease_policy",
+          "set_work_lease_policy"
+        ],
+        "command": "lease policy",
+        "delegate": "cruxible_core.cli.commands.playbill.lease_policy"
+      },
+      {
+        "client_operations": [
+          "next_release"
+        ],
+        "command": "lease release",
+        "delegate": "cruxible_core.cli.commands.playbill.lease_release"
+      },
+      {
+        "client_operations": [
+          "next_renew"
+        ],
+        "command": "lease renew",
+        "delegate": "cruxible_core.cli.commands.playbill.lease_renew"
+      },
+      {
+        "client_operations": [
           "publish_ledger"
         ],
         "command": "ledger publish",
@@ -453,6 +482,13 @@
         ],
         "command": "link",
         "delegate": "cruxible_core.cli.commands.playbill.link"
+      },
+      {
+        "client_operations": [
+          "query"
+        ],
+        "command": "list",
+        "delegate": "cruxible_core.cli.commands.playbill.query_group"
       },
       {
         "client_operations": [],
@@ -828,6 +864,13 @@
       },
       {
         "client_operations": [
+          "source_capture_landings"
+        ],
+        "command": "source landings",
+        "delegate": "cruxible_core.cli.commands.source_commands.source_landings"
+      },
+      {
+        "client_operations": [
           "list_sources"
         ],
         "command": "source list",
@@ -856,6 +899,13 @@
         ],
         "command": "sql",
         "delegate": "cruxible_core.cli.commands.playbill.sql"
+      },
+      {
+        "client_operations": [
+          "orient"
+        ],
+        "command": "status",
+        "delegate": "cruxible_core.cli.commands.playbill.orient"
       },
       {
         "client_operations": [],
