@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import shutil
-import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,21 +15,6 @@ from cruxible_core.runtime.playbill_manager import PlaybillInstanceManager
 from cruxible_core.runtime.provider_runtime import ProviderRuntimeOperator
 
 DEAD_PID = 99_999_991
-REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-
-
-@pytest.fixture()
-def short_root(request: pytest.FixtureRequest) -> Path:
-    root = Path(tempfile.mkdtemp(prefix=".b2-r6-boundary-", dir=REPOSITORY_ROOT))
-
-    def remove() -> None:
-        shutil.rmtree(root, ignore_errors=True)
-        if os.path.lexists(root):
-            time.sleep(0.05)
-            shutil.rmtree(root, ignore_errors=True)
-
-    request.addfinalizer(remove)
-    return root
 
 
 def _plant_record(operator: ProviderRuntimeOperator, invocation_id: str) -> Path:
@@ -89,12 +71,12 @@ def _operator_with_failing_instance_load(
     ],
 )
 def test_operator_public_entries_contain_every_instance_load_exception(
-    short_root: Path,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     failure: Exception,
 ) -> None:
     manager, operator, record_path = _operator_with_failing_instance_load(
-        short_root / "startup", monkeypatch, failure
+        tmp_path / "startup", monkeypatch, failure
     )
     result = manager.recover_provider_runtime()
     assert result.completion_invocation_ids == ("sha256:" + "6" * 64,)
@@ -106,7 +88,7 @@ def test_operator_public_entries_contain_every_instance_load_exception(
     assert operator._next_rearm_after > time.monotonic()
 
     manager, operator, record_path = _operator_with_failing_instance_load(
-        short_root / "recover", monkeypatch, failure
+        tmp_path / "recover", monkeypatch, failure
     )
     result = operator.recover_all_with_bound_fold()
     assert result.completion_invocation_ids == ("sha256:" + "6" * 64,)
@@ -118,7 +100,7 @@ def test_operator_public_entries_contain_every_instance_load_exception(
     assert record_path.exists()
 
     manager, operator, record_path = _operator_with_failing_instance_load(
-        short_root / "begin", monkeypatch, failure
+        tmp_path / "begin", monkeypatch, failure
     )
     operator.mark_unavailable(
         "provider_process_group_survived_recovery",
@@ -133,7 +115,7 @@ def test_operator_public_entries_contain_every_instance_load_exception(
     assert operator.lane_status()[1] == "provider_runtime_recovery_failed"
 
     manager, operator, record_path = _operator_with_failing_instance_load(
-        short_root / "invoker", monkeypatch, failure
+        tmp_path / "invoker", monkeypatch, failure
     )
     operator.mark_unavailable(
         "provider_process_group_survived_recovery",
