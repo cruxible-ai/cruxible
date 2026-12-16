@@ -88,6 +88,8 @@ def _verify_cold_replay(instance: PlaybillInstance, tmp_path: Path) -> None:
             "*-wal",
             "*-shm",
             "pack-*.keep",
+            "tmp_pack_*",
+            "tmp_idx_*",
             "*.lock",
         ),
     )
