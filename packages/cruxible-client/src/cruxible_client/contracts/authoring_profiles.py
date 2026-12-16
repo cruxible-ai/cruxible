@@ -4,29 +4,19 @@ from __future__ import annotations
 
 from typing import Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
-from cruxible_client.contracts.artifacts import (
-    ArtifactIdentity,
-    ArtifactLifecycle,
-    ArtifactPin,
-)
+from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.canonical import (
     Sha256Value,
     normalize_canonical,
     typed_digest,
 )
-from cruxible_client.contracts.claim_type_structure import ClaimTypeStructure
 from cruxible_client.contracts.claim_types import ClaimType, claim_type_digest, render_claim_type
 from cruxible_client.contracts.errors import FormatError
 from cruxible_client.contracts.policies import (
     CAPTURE_CONTRACT_REF_ROLE,
-    AttestationRequirement,
     CaptureContractAdmission,
-    ClaimAdmissionPolicy,
-    ClaimEvidenceAdmissionPolicy,
-    ClaimEvidenceAdmissionRule,
-    ClaimResolutionPolicy,
 )
 from cruxible_client.contracts.public_names import stored_contract_name
 
@@ -137,32 +127,6 @@ CLAIM_TYPE_AUTHORING_PROFILES: tuple[ClaimTypeProfileDefinition, ...] = (
 )
 
 
-class ClaimTypeProfileInput(_StrictProfileModel):
-    tag: Literal["playbill-claim-type-profile-input-v1"] = "playbill-claim-type-profile-input-v1"
-    profile_id: str
-    profile_digest: str
-    authoring_source_digest: str
-    compiler_digest: str
-    structure: ClaimTypeStructure
-    pins: tuple[ArtifactPin, ...] = ()
-    parameters: dict[str, object] = Field(default_factory=dict)
-    overrides: dict[str, object] = Field(default_factory=dict)
-
-    @field_validator("profile_digest", "authoring_source_digest", "compiler_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
-
-    @field_validator("parameters", "overrides")
-    @classmethod
-    def _canonical_object(cls, value: dict[str, object]) -> dict[str, object]:
-        normalized = normalize_canonical(value)
-        if not isinstance(normalized, dict):  # pragma: no cover - field type proves this
-            raise ValueError("profile values must be canonical objects")
-        return {str(key): item for key, item in normalized.items()}
-
-
 class ClaimTypeExpansionEvidence(_StrictProfileModel):
     tag: Literal["playbill-claim-type-expansion-evidence-v1"] = (
         "playbill-claim-type-expansion-evidence-v1"
@@ -209,14 +173,6 @@ class ClaimTypeExpansionEvidence(_StrictProfileModel):
         return self
 
 
-class ClaimTypeExpansionResult(_StrictProfileModel):
-    tag: Literal["playbill-claim-type-expansion-result-v1"] = (
-        "playbill-claim-type-expansion-result-v1"
-    )
-    claim_type: ClaimType
-    evidence: ClaimTypeExpansionEvidence
-
-
 def _definitions() -> dict[str, ClaimTypeProfileDefinition]:
     return {item.profile_id: item for item in CLAIM_TYPE_AUTHORING_PROFILES}
 
@@ -237,130 +193,6 @@ def _contract_ref(parameters: dict[str, object], key: str) -> CaptureContractAdm
             f"profile parameter {key!r} must name a CaptureContract"
         ) from exc
     return CaptureContractAdmission(role=CAPTURE_CONTRACT_REF_ROLE, target=target)
-
-
-def _attestation(parameters: dict[str, object]) -> AttestationRequirement:
-    value = parameters.get("attestation_requirement", "none")
-    if value not in {"none", "verified_provider", "verified_principal", "any_verified"}:
-        raise AuthoringProfileError("attestation_requirement is unknown")
-    return cast(AttestationRequirement, value)
-
-
-def _profile_policies(
-    profile_id: str,
-    structure: ClaimTypeStructure,
-    parameters: dict[str, object],
-    overrides: dict[str, object],
-) -> tuple[ClaimEvidenceAdmissionPolicy, ClaimAdmissionPolicy, ClaimResolutionPolicy]:
-    evidence = ClaimEvidenceAdmissionPolicy()
-    admission = ClaimAdmissionPolicy()
-    if profile_id in {
-        "append-only-source-observation-v2",
-        "source-backed-scientific-result-v2",
-    }:
-        if structure.cardinality != "many":
-            raise AuthoringProfileError("observation profiles require cardinality='many'")
-        evidence = ClaimEvidenceAdmissionPolicy(
-            rules=(
-                ClaimEvidenceAdmissionRule(
-                    rule_id="source-observation",
-                    claim_roles=("observation",),
-                    capture_contracts=(_contract_ref(parameters, "capture_contract"),),
-                    admission="direct",
-                    subject_binding="contract_source_mapping",
-                    attestation_requirement=_attestation(parameters),
-                ),
-            )
-        )
-    elif profile_id == "replay-verifiable-derivation-v3":
-        evidence = ClaimEvidenceAdmissionPolicy(
-            rules=(
-                ClaimEvidenceAdmissionRule(
-                    rule_id="replay-verifiable-derivation",
-                    claim_roles=("derivation",),
-                    capture_contracts=(_contract_ref(parameters, "capture_contract"),),
-                    admission="derivational",
-                    subject_binding="contract_source_mapping",
-                    attestation_requirement=_attestation(parameters),
-                ),
-            )
-        )
-    conflict_result = overrides.get("conflict_result", "unresolved")
-    require_current = overrides.get("require_current", True)
-    if conflict_result not in {"unresolved", "refuse"} or not isinstance(require_current, bool):
-        raise AuthoringProfileError("profile override value is invalid")
-    resolution = ClaimResolutionPolicy(
-        cardinality=structure.cardinality,
-        eligible_verdicts=("supported",),
-        require_current=require_current,
-        selector="all" if structure.cardinality == "many" else "only_contender",
-        conflict_result=cast(Literal["unresolved", "refuse"], conflict_result),
-    )
-    return evidence, admission, resolution
-
-
-def expand_claim_type_profile(request: ClaimTypeProfileInput) -> ClaimTypeExpansionResult:
-    """Expand compact authoring input into the only bytes candidate law will see."""
-
-    definition = _definitions().get(request.profile_id)
-    if definition is None:
-        raise AuthoringProfileError(f"unknown ClaimType authoring profile: {request.profile_id}")
-    if request.profile_digest != definition.profile_digest:
-        raise AuthoringProfileError("authoring profile digest is stale or forged")
-    supplied = set(request.parameters)
-    required = set(definition.required_parameters)
-    allowed = required | set(definition.optional_parameters)
-    if required - supplied:
-        raise AuthoringProfileError("authoring profile is missing required parameters")
-    if supplied - allowed:
-        raise AuthoringProfileError("authoring profile parameter is outside its closed schema")
-    if set(request.overrides) - set(definition.allowed_overrides):
-        raise AuthoringProfileError("authoring profile override is outside its closed schema")
-    evidence, admission, resolution = _profile_policies(
-        request.profile_id,
-        request.structure,
-        request.parameters,
-        request.overrides,
-    )
-    structure = request.structure
-    claim_type = ClaimType(
-        identity=ArtifactIdentity(kind="ClaimType", name=structure.predicate),
-        predicate=structure.predicate,
-        allowed_subject_kinds=structure.allowed_subject_kinds,
-        value=structure.value,
-        cardinality=structure.cardinality,
-        permitted_roles=structure.permitted_roles,
-        referent_sensitivity=structure.referent_sensitivity,
-        evidence_admission_policy=evidence,
-        admission_policy=admission,
-        resolution_policy=resolution,
-        pins=request.pins,
-        lifecycle=ArtifactLifecycle(),
-        evidence_requirement="self",
-        revision_evidence="replace",
-    )
-    rendered = render_claim_type(claim_type)
-    return ClaimTypeExpansionResult(
-        claim_type=claim_type,
-        evidence=ClaimTypeExpansionEvidence(
-            profile_id=definition.profile_id,
-            profile_digest=definition.profile_digest,
-            authoring_source_digest=request.authoring_source_digest,
-            compiler_digest=request.compiler_digest,
-            overrides=request.overrides,
-            overrides_digest=typed_digest(
-                Sha256Value,
-                "playbill-claim-type-profile-overrides-v1",
-                request.overrides,
-            ).tagged,
-            expanded_output_digest=typed_digest(
-                Sha256Value,
-                "playbill-claim-type-profile-output-v1",
-                {"canonical_bytes_hex": rendered.hex()},
-            ).tagged,
-            expanded_artifact_digest=claim_type_digest(claim_type).tagged,
-        ),
-    )
 
 
 def verify_claim_type_expansion_evidence(
@@ -412,9 +244,6 @@ __all__ = [
     "CLAIM_TYPE_AUTHORING_PROFILES",
     "ClaimTypeProfileId",
     "ClaimTypeExpansionEvidence",
-    "ClaimTypeExpansionResult",
     "ClaimTypeProfileDefinition",
-    "ClaimTypeProfileInput",
-    "expand_claim_type_profile",
     "verify_claim_type_expansion_evidence",
 ]

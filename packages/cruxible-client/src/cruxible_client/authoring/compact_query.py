@@ -10,17 +10,14 @@
 from __future__ import annotations
 
 import json
-import keyword
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 from pydantic import BaseModel
 
-from cruxible_client.authoring.sdk_types import SdkError
 from cruxible_client.contracts._read_limits import WHERE_SYNTAX as WHERE_SYNTAX
 from cruxible_client.contracts.compact_query import (
-    QUERY_FILTER_OPERATORS,
     QueryColumn,
     QueryFilter,
     QueryResultRecord,
@@ -28,18 +25,6 @@ from cruxible_client.contracts.compact_query import (
 )
 from cruxible_client.contracts.public_names import public_name
 from cruxible_client.contracts.read_values import ShownObject, TruncatedText
-
-
-class QueryNameError(SdkError):
-    """A query names a field, operator or value the accepted vocabulary does not hold."""
-
-    code = "cruxible.sdk.query_name_refused"
-
-    def __init__(self, message: str, *, nearest: Sequence[str] = ()) -> None:
-        self.nearest = tuple(nearest)
-        hint = f"; nearest: {', '.join(self.nearest)}" if self.nearest else ""
-        super().__init__(f"{message}{hint}")
-
 
 # -- the answer page --------------------------------------------------------------
 
@@ -342,45 +327,6 @@ def parse_where(expression: str) -> QueryFilter:
     )
 
 
-# -- the typed World sugar ----------------------------------------------------------
-
-_SUFFIXES = tuple(operator for operator in QUERY_FILTER_OPERATORS if operator != "eq")
-_ORDERED = frozenset({"integer", "number", "string"})
-#: The generation a Subject (its shell or any Claim about it) last changed in:
-#: a reserved field the daemon serves for where, select and order_by.
-LAST_CHANGED_FIELD = "last_changed"
-_LAST_CHANGED_OPERATORS = ("eq", "ne", "lt", "lte", "gt", "gte", "in")
-
-
-def keyword_name(field: str) -> str | None:
-    """The ``where()`` keyword a field leaf is spelled as, or None if none can be.
-
-    A leaf that is ``self``, a Python keyword, carries the operator separator
-    ``__``, or already ends in ``_`` takes one trailing underscore: ``self_``,
-    ``class_``, ``status__ne_``. Every other identifier is its own keyword. The
-    escaped names are exactly those ending in ``_``, so the rule is injective,
-    and no keyword, bare or operator-suffixed, reads as another field's.
-    """
-
-    if not field.isidentifier():
-        return None
-    if field == "self" or keyword.iskeyword(field) or "__" in field or field.endswith("_"):
-        return field + "_"
-    return field
-
-
-def keyword_field(key: str) -> tuple[str, str]:
-    """Split one ``where()`` keyword into the field it names and its operator."""
-
-    name, operator = key, "eq"
-    head, _, suffix = key.rpartition("__")
-    if head and suffix in _SUFFIXES:
-        name, operator = head, suffix
-    if name.endswith("_") and keyword_name(name[:-1]) == name:
-        name = name[:-1]
-    return name, operator
-
-
 def filters_from_mappings(where: Sequence[QueryFilter | Mapping[str, Any]]) -> tuple[Any, ...]:
     """Normalize SDK ``where`` items (typed filters or plain mappings) for a request."""
 
@@ -391,13 +337,9 @@ def filters_from_mappings(where: Sequence[QueryFilter | Mapping[str, Any]]) -> t
 
 
 __all__ = [
-    "LAST_CHANGED_FIELD",
-    "QueryNameError",
     "QueryResult",
     "WHERE_SYNTAX",
     "filters_from_mappings",
-    "keyword_field",
-    "keyword_name",
     "parse_where",
     "render_query_table",
 ]

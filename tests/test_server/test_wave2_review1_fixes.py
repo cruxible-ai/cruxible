@@ -411,8 +411,15 @@ def test_p1_3_and_4_closure_paginates_beyond_50_and_uses_triggers_by_target_inde
         coordinate=cx.coordinate,
         carry_lines=True,
     )
-    assert len(succ_closure.affected_triggers) == 51
-    assert len(succ_closure.affected_lines[0].triggers) == 51
+    assert [line.name for line in succ_closure.affected_lines] == ["sec.many.line"]
+    # P1 #3: _query_rows still paginates past 50 Triggers cleanly.
+    all_trigs = _query_rows(
+        cx,
+        "Trigger",
+        where={"target_kind": "line", "target": "Line:sec.many.line"},
+        select=("name", "schedule"),
+    )
+    assert len(all_trigs) == 51
 
     # P1 #3: _query_rows refuses when server reports a capped page.
     fake_page = SimpleNamespace(

@@ -222,7 +222,6 @@ class AffectedLineSummary:
     action: Literal["carried", "not_carried"]
     authority: Literal["observe", "propose", "settle"]
     enabled: bool
-    triggers: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -241,16 +240,6 @@ class AffectedMandateSummary:
     state: str
 
 
-@dataclass(frozen=True)
-class AffectedTriggerSummary:
-    """One live Trigger aimed at an affected Line."""
-
-    name: str
-    line: str
-    schedule: str
-    enablement_reset: bool
-
-
 @dataclass
 class _SuccessionClosure:
     coordinate: AcceptedCoordinate
@@ -261,7 +250,6 @@ class _SuccessionClosure:
     line_specs: dict[str, LineSpec]
     affected_mandates: tuple[AffectedMandateSummary, ...]
     mandate_specs: dict[str, ProcedureMandate]
-    affected_triggers: tuple[AffectedTriggerSummary, ...]
 
 
 def _resolve_definition_slot_caps(
@@ -443,7 +431,6 @@ def _compute_succession_closure(
     line_specs: dict[str, LineSpec] = {}
     affected_mandates: list[AffectedMandateSummary] = []
     mandate_specs: dict[str, ProcedureMandate] = {}
-    affected_triggers: list[AffectedTriggerSummary] = []
 
     for row in sorted(line_rows, key=lambda r: str(r.get("name", ""))):
         line_name = str(row["name"]).removeprefix("Line:")
@@ -461,27 +448,6 @@ def _compute_succession_closure(
         line_specs[line_name] = spec
         enabled = bool(row.get("enabled", False))
 
-        # Indexed query: (target_kind, target) + default live predicate matches
-        # triggers_by_target(target_kind, target, identity) WHERE lifecycle='live'.
-        trig_rows = _query_rows(
-            reader,
-            "Trigger",
-            where={"target_kind": "line", "target": f"Line:{line_name}"},
-            select=("name", "schedule"),
-        )
-        trig_names: list[str] = []
-        for t_row in sorted(trig_rows, key=lambda r: str(r.get("name", ""))):
-            t_name = str(t_row["name"]).removeprefix("Trigger:")
-            trig_names.append(t_name)
-            affected_triggers.append(
-                AffectedTriggerSummary(
-                    name=t_name,
-                    line=line_name,
-                    schedule=str(t_row.get("schedule", "")),
-                    enablement_reset=bool(enabled and carry_lines),
-                )
-            )
-
         affected_lines.append(
             AffectedLineSummary(
                 name=line_name,
@@ -489,7 +455,6 @@ def _compute_succession_closure(
                 action="carried" if carry_lines else "not_carried",
                 authority=spec.max_authority,
                 enabled=enabled,
-                triggers=tuple(trig_names),
             )
         )
 
@@ -562,7 +527,6 @@ def _compute_succession_closure(
         line_specs=line_specs,
         affected_mandates=tuple(affected_mandates),
         mandate_specs=mandate_specs,
-        affected_triggers=tuple(affected_triggers),
     )
 
 

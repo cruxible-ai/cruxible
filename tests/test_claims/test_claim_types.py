@@ -16,11 +16,10 @@ from cruxible_client.contracts.artifacts import (
 from cruxible_client.contracts.authoring_profiles import (
     CLAIM_TYPE_AUTHORING_PROFILES,
     AuthoringProfileError,
-    ClaimTypeProfileInput,
-    expand_claim_type_profile,
+    ClaimTypeExpansionEvidence,
     verify_claim_type_expansion_evidence,
 )
-from cruxible_client.contracts.canonical import canonical_bytes
+from cruxible_client.contracts.canonical import Sha256Value, canonical_bytes, typed_digest
 from cruxible_client.contracts.claim_types import (
     AcceptedClaimType,
     ClaimAttestationConsequencePolicy,
@@ -470,95 +469,57 @@ def test_a_horizon_proposal_uses_the_frozen_refusal_code(tmp_path: Path) -> None
     )
 
 
-def test_compact_ordinary_profile_and_expert_input_expand_to_identical_bytes() -> None:
-
-    direct = literal_claim_type().model_copy(
-        update={
-            "evidence_admission_policy": ClaimEvidenceAdmissionPolicy(),
-            "evidence_requirement": "self",
-            "revision_evidence": "replace",
-        }
+def _profile_evidence(
+    direct: ClaimType,
+    *,
+    profile_id: str,
+    authoring_source_digest: str,
+    compiler_digest: str,
+) -> ClaimTypeExpansionEvidence:
+    profile = next(item for item in CLAIM_TYPE_AUTHORING_PROFILES if item.profile_id == profile_id)
+    rendered = render_claim_type(direct)
+    return ClaimTypeExpansionEvidence(
+        profile_id=profile.profile_id,
+        profile_digest=profile.profile_digest,
+        authoring_source_digest=authoring_source_digest,
+        compiler_digest=compiler_digest,
+        overrides={},
+        overrides_digest=typed_digest(
+            Sha256Value, "playbill-claim-type-profile-overrides-v1", {}
+        ).tagged,
+        expanded_output_digest=typed_digest(
+            Sha256Value,
+            "playbill-claim-type-profile-output-v1",
+            {"canonical_bytes_hex": rendered.hex()},
+        ).tagged,
+        expanded_artifact_digest=claim_type_digest(direct).tagged,
     )
-    profile = next(
-        item
-        for item in CLAIM_TYPE_AUTHORING_PROFILES
-        if item.profile_id == "ordinary-project-fact-v2"
-    )
-    expanded = expand_claim_type_profile(
-        ClaimTypeProfileInput(
-            profile_id=profile.profile_id,
-            profile_digest=profile.profile_digest,
-            authoring_source_digest="sha256:" + "61" * 32,
-            compiler_digest="sha256:" + "62" * 32,
-            structure=direct.structure,
-        )
-    )
-
-    assert render_claim_type(expanded.claim_type) == render_claim_type(direct)
-    assert expanded.evidence.expanded_artifact_digest == claim_type_digest(direct).tagged
-    assert expanded.evidence.profile_digest == profile.profile_digest
-    assert expanded.evidence.authoring_source_digest == "sha256:" + "61" * 32
-    assert expanded.evidence.compiler_digest == "sha256:" + "62" * 32
-
-
-def test_profile_expansion_refuses_unknown_retired_authority_and_open_overrides() -> None:
-    direct = literal_claim_type()
-    profile = next(
-        item
-        for item in CLAIM_TYPE_AUTHORING_PROFILES
-        if item.profile_id == "ordinary-project-fact-v2"
-    )
-    values = {
-        "profile_id": profile.profile_id,
-        "profile_digest": profile.profile_digest,
-        "authoring_source_digest": "sha256:" + "63" * 32,
-        "compiler_digest": "sha256:" + "64" * 32,
-        "structure": direct.structure,
-    }
-    with pytest.raises(AuthoringProfileError, match="unknown"):
-        expand_claim_type_profile(
-            ClaimTypeProfileInput(**{**values, "profile_id": "invented-profile-v1"})
-        )
-    with pytest.raises(ValidationError, match="authority_parameters"):
-        ClaimTypeProfileInput(**{**values, "authority_parameters": None})
-    with pytest.raises(AuthoringProfileError, match="override"):
-        expand_claim_type_profile(
-            ClaimTypeProfileInput(
-                **values,
-                overrides={"selector": "authority_rule"},
-            )
-        )
 
 
 def test_profile_evidence_refuses_forged_expansion_or_override_digest() -> None:
     direct = literal_claim_type()
-    profile = next(
-        item
-        for item in CLAIM_TYPE_AUTHORING_PROFILES
-        if item.profile_id == "ordinary-project-fact-v2"
+    evidence = _profile_evidence(
+        direct,
+        profile_id="ordinary-project-fact-v2",
+        authoring_source_digest="sha256:" + "65" * 32,
+        compiler_digest="sha256:" + "66" * 32,
     )
-    expansion = expand_claim_type_profile(
-        ClaimTypeProfileInput(
-            profile_id=profile.profile_id,
-            profile_digest=profile.profile_digest,
-            authoring_source_digest="sha256:" + "65" * 32,
-            compiler_digest="sha256:" + "66" * 32,
-            structure=direct.structure,
-        )
+    verify_claim_type_expansion_evidence(
+        evidence,
+        claim_type=direct,
+        compiler_digest=evidence.compiler_digest,
     )
-    forged_output = expansion.evidence.model_copy(
-        update={"expanded_output_digest": "sha256:" + "00" * 32}
-    )
+    forged_output = evidence.model_copy(update={"expanded_output_digest": "sha256:" + "00" * 32})
     with pytest.raises(AuthoringProfileError, match="output digest"):
         verify_claim_type_expansion_evidence(
             forged_output,
             claim_type=direct,
-            compiler_digest=expansion.evidence.compiler_digest,
+            compiler_digest=evidence.compiler_digest,
         )
     with pytest.raises(ValidationError, match="overrides digest"):
-        expansion.evidence.__class__.model_validate(
+        ClaimTypeExpansionEvidence.model_validate(
             {
-                **expansion.evidence.model_dump(mode="json"),
+                **evidence.model_dump(mode="json"),
                 "overrides": {"conflict_result": "refuse"},
             }
         )
@@ -575,41 +536,6 @@ def test_profile_seed_list_is_exact_and_digest_pinned() -> None:
     assert all(item.profile_digest.startswith("sha256:") for item in CLAIM_TYPE_AUTHORING_PROFILES)
 
 
-def test_derivation_profile_removes_producer_input_but_verifies_frozen_expansions() -> None:
-    profile = next(
-        item
-        for item in CLAIM_TYPE_AUTHORING_PROFILES
-        if item.profile_id == "replay-verifiable-derivation-v3"
-    )
-    request = ClaimTypeProfileInput(
-        profile_id=profile.profile_id,
-        profile_digest=profile.profile_digest,
-        authoring_source_digest="sha256:" + "65" * 32,
-        compiler_digest="sha256:" + "66" * 32,
-        structure=literal_claim_type().structure.model_copy(
-            update={"permitted_roles": ("derivation",)}
-        ),
-        parameters={
-            "capture_contract": "repo.replace-me",
-        },
-    )
-    expanded = expand_claim_type_profile(request)
-    assert expanded.claim_type.artifact_format == "cruxible-claim-type-v11"
-    rule = expanded.claim_type.evidence_admission_policy.rules[0]
-    assert "allowed_reducer_digests" not in rule.model_dump()
-    assert [item.target.qualified for item in rule.capture_contracts] == [
-        "CaptureContract:repo.replace-me"
-    ]
-    with pytest.raises(AuthoringProfileError, match="closed schema"):
-        expand_claim_type_profile(
-            request.model_copy(
-                update={
-                    "parameters": {**request.parameters, "reducer_digest": "sha256:" + "bb" * 32}
-                }
-            )
-        )
-
-
 def test_profile_evidence_and_complete_expansion_are_visible_in_atomic_review(
     tmp_path: Path,
 ) -> None:
@@ -622,19 +548,11 @@ def test_profile_evidence_and_complete_expansion_are_visible_in_atomic_review(
             "revision_evidence": "replace",
         }
     )
-    profile = next(
-        item
-        for item in CLAIM_TYPE_AUTHORING_PROFILES
-        if item.profile_id == "ordinary-project-fact-v2"
-    )
-    expansion = expand_claim_type_profile(
-        ClaimTypeProfileInput(
-            profile_id=profile.profile_id,
-            profile_digest=profile.profile_digest,
-            authoring_source_digest="sha256:" + "71" * 32,
-            compiler_digest=current_compiler_coordinate().rule_digest,
-            structure=direct.structure,
-        )
+    evidence = _profile_evidence(
+        direct,
+        profile_id="ordinary-project-fact-v2",
+        authoring_source_digest="sha256:" + "71" * 32,
+        compiler_digest=current_compiler_coordinate().rule_digest,
     )
     base = instance.accepted_coordinate()
     path = claim_type_path(direct.predicate)
@@ -643,7 +561,7 @@ def test_profile_evidence_and_complete_expansion_are_visible_in_atomic_review(
         request=ProposalAdmissionRequest(
             target_ref="refs/proposals/owner/profile-review",
             proposed_base_oid=base.git_oid,
-            claim_type_expansions=(expansion.evidence,),
+            claim_type_expansions=(evidence,),
         ),
         candidate_tree={**instance.tree_at(base.git_oid), path: render_claim_type(direct)},
         timestamp="2026-08-16T17:00:00.000000Z",
@@ -662,7 +580,7 @@ def test_profile_evidence_and_complete_expansion_are_visible_in_atomic_review(
     }
     result = review.candidate.law_evidence[0].result
     assert result["expanded_claim_type"] == direct.model_dump(mode="json")
-    assert result["authoring_expansion"] == expansion.evidence.model_dump(mode="json")
+    assert result["authoring_expansion"] == evidence.model_dump(mode="json")
     assert review.members[0].closure_role == "authored"
 
 

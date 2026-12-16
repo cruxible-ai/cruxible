@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from keyword import iskeyword
 from pathlib import Path
 
 import pytest
@@ -12,8 +11,6 @@ from cruxible_client import Cruxible
 from cruxible_client import contracts as api
 from cruxible_client.authoring.compact_query import (
     QueryResult,
-    keyword_field,
-    keyword_name,
     parse_where,
 )
 from cruxible_client.contracts.compact_query import QueryRequest
@@ -132,17 +129,6 @@ def test_query_follows_backwards_from_a_tuple_a_mapping_or_the_model(
     ]
     with pytest.raises(ValueError, match="direction"):
         playbill.query("dev.roadmap_item", follow=[("x", "y", "sideways")])  # type: ignore[list-item]
-
-
-@pytest.mark.parametrize(
-    "field", ["self", "class", "status", "status__ne", "note_", "_", "__x", "a__b__in", "match"]
-)
-@pytest.mark.parametrize("operator", ["eq", "ne", "in", "exists", "contains"])
-def test_where_keyword_escape_round_trips(field: str, operator: str) -> None:
-    spelled = keyword_name(field)
-    assert spelled is not None and spelled.isidentifier() and not iskeyword(spelled)
-    key = spelled if operator == "eq" else f"{spelled}__{operator}"
-    assert keyword_field(key) == (field, operator)
 
 
 @pytest.mark.parametrize(

@@ -15,7 +15,6 @@ from cruxible_client.advanced import (
     Duration,
     SubjectRef,
 )
-from cruxible_client.authoring.bind import bind_working_selection_input
 from cruxible_client.authoring.examples import authoring_example
 from cruxible_client.authoring.sdk_types import ClaimRole
 from cruxible_client.contracts import ClaimViewRecord
@@ -691,12 +690,6 @@ def test_shipped_claim_type_and_flow_a_examples_compose_to_a_supported_claim(
         authoring_example("claim-flow-a").model_dump(mode="json")
     )
     assert claim_input.predicate == claim_type_input.predicate
-    bound = bind_working_selection_input(
-        claim_input,
-        content=b"status: replace-me\n",
-        anchor="replace-me",
-    )
-    assert bound.statement.predicate == claim_type_input.predicate
     (workspace / "status.md").write_text("status: replace-me\n", encoding="utf-8")
     with pb.tx(because="Land Flow-A example Claim.", accept="never") as claim_tx:
         claim_tx.update_raw(

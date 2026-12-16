@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from cruxible_client.authoring.bind import bind_working_selection_input
 from cruxible_client.authoring.examples import query_claims_by_type_example
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.authoring.inputs import (
@@ -393,7 +392,18 @@ def test_fresh_template_claim_reaches_supported_through_flow_a(
         ),
     )
 
-    payload = bind_working_selection_input(
+    import base64
+    import hashlib
+
+    from cruxible_client.contracts.authoring.models import (
+        WorkingAnchorWindow,
+        WorkingDigestCoordinate,
+        WorkingSelectionObservation,
+    )
+
+    content = b"status: ready\n"
+    selected = b"status: ready"
+    base_payload = lower_authoring_input(
         ClaimInput(
             kind="claim",
             subject="project.work_item/replace-me",
@@ -401,14 +411,28 @@ def test_fresh_template_claim_reaches_supported_through_flow_a(
             object=LiteralObjectInput(kind="literal", value="ready"),
             role="observation",
             rationale="The accepted work source reports ready.",
-            source=WorkingSelectionInput(
-                kind="working_selection",
+            source=SelfSourceInput(kind="self_source", body="status: ready"),
+        )
+    )
+    payload = base_payload.model_copy(
+        update={
+            "citation_role": "evidence",
+            "source": WorkingSelectionObservation(
                 source_id="repo.replace-me",
+                coordinate=WorkingDigestCoordinate(
+                    source_content_digest="sha256:" + hashlib.sha256(content).hexdigest(),
+                    source_byte_length=len(content),
+                ),
+                selected_content_base64=base64.b64encode(selected).decode("ascii"),
+                selected_bytes_digest="sha256:" + hashlib.sha256(selected).hexdigest(),
+                selector=WorkingAnchorWindow(
+                    anchor="status: ready",
+                    start_byte=0,
+                    end_byte=len(selected),
+                    observed_occurrence_count=1,
+                ),
             ),
-            citation_role="evidence",
-        ),
-        content=b"status: ready\n",
-        anchor="status: ready",
+        }
     )
     coordinator = _coordinator(instance)
     actor = AuthenticatedActor(actor_id="owner")
