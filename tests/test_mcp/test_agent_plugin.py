@@ -35,6 +35,9 @@ CORE_AGENT_TOOLS = {
     "cruxible_get",
     "cruxible_backlinks",
     "cruxible_next",
+    "cruxible_next_claim",
+    "cruxible_next_renew",
+    "cruxible_next_release",
     "cruxible_write",
     "cruxible_proposal_list",
     "cruxible_proposal_review",
@@ -84,7 +87,7 @@ def test_generated_host_packages_are_current_and_share_the_release() -> None:
             assert target.is_relative_to(package) and target.is_file(), (path, link)
 
 
-def test_plugin_admin_catalog_is_lean_and_16_tools_are_callable() -> None:
+def test_plugin_admin_catalog_is_lean_and_19_tools_are_callable() -> None:
     config = _config()
     assert config["env"]["CRUXIBLE_MODE"] == "admin"
     assert "CRUXIBLE_MCP_PROFILE" not in config["env"]
@@ -95,7 +98,7 @@ def test_plugin_admin_catalog_is_lean_and_16_tools_are_callable() -> None:
         mode=PermissionMode.ADMIN, registered_tools=registered, curation=curation
     )
     assert names == CORE_AGENT_TOOLS
-    assert len(names) == 16 and "cruxible_authoring_submit" not in names
+    assert len(names) == 19 and "cruxible_authoring_submit" not in names
     _install_tool_curation(server, names, mode=PermissionMode.ADMIN, curation=curation)
     tools = asyncio.run(server.list_tools())
     estimate = catalog_model_visible_tokens(tools)
@@ -148,9 +151,9 @@ def test_plugin_config_starts_mcp_autostarts_scratch_daemon_and_orients(filename
                 await session.initialize()
                 listed = await session.list_tools()
                 names = {tool.name for tool in listed.tools}
-                assert names == CORE_AGENT_TOOLS and len(names) == 16
+                assert names == CORE_AGENT_TOOLS and len(names) == 19
                 for name in ("cruxible_sql", "cruxible_backlinks", "cruxible_inbox_ack"):
-                    # Incomplete arguments may refuse, but the 16-tool catalog
+                    # Incomplete arguments may refuse, but the 19-tool catalog
                     # must dispatch these names rather than hide them.
                     dispatched = await session.call_tool(name, {})
                     text = " ".join(

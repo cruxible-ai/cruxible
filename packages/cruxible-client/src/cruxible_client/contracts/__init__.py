@@ -250,6 +250,8 @@ if TYPE_CHECKING:
         NextSeverity,
         NextStatus,
         PriorRefusalCoverage,
+        WorkLease,
+        WorkLeaseResult,
     )
     from cruxible_client.contracts.operational_reads import GetRunNode
     from cruxible_client.contracts.orient import (
@@ -413,6 +415,7 @@ if TYPE_CHECKING:
         Trigger,
         WindowCloseSchedule,
     )
+    from cruxible_client.contracts.types import WorkLeasePolicy
     from cruxible_client.contracts.workspace_advertisement import (
         NOT_ATTACHED_ADVERTISEMENT,
         WorkspaceAdvertisement,
@@ -653,6 +656,9 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "NamePair": ("cruxible_client.contracts.public_names", "NamePair"),
     "NextFinding": ("cruxible_client.contracts.next_reads", "NextFinding"),
     "NextHealth": ("cruxible_client.contracts.next_reads", "NextHealth"),
+    "WorkLease": ("cruxible_client.contracts.next_reads", "WorkLease"),
+    "WorkLeasePolicy": ("cruxible_client.contracts.types", "WorkLeasePolicy"),
+    "WorkLeaseResult": ("cruxible_client.contracts.next_reads", "WorkLeaseResult"),
     "NextItem": ("cruxible_client.contracts.next_reads", "NextItem"),
     "NextReason": ("cruxible_client.contracts.next_reads", "NextReason"),
     "NextRebuildResult": ("cruxible_client.contracts._root", "NextRebuildResult"),
@@ -1187,6 +1193,9 @@ __all__ = [
     "NamePair",
     "NextFinding",
     "NextHealth",
+    "WorkLease",
+    "WorkLeasePolicy",
+    "WorkLeaseResult",
     "NextItem",
     "NextReason",
     "NextRebuildResult",

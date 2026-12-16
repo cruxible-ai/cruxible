@@ -148,7 +148,11 @@ NextRepairOperation: TypeAlias = Literal[
 # The next queue's own refusals that carry a declared repair. A page cursor
 # names the whole queue it continues; once that queue moves, re-reading page
 # one is the repair.
-NextRefusalCode: TypeAlias = Literal["cruxible.next.cursor_mismatch"]
+NextRefusalCode: TypeAlias = Literal[
+    "cruxible.next.cursor_mismatch",
+    "cruxible.next.lease_conflict",
+    "cruxible.next.lease_ttl_invalid",
+]
 
 
 class NextRepair(BaseModel):
@@ -217,11 +221,30 @@ class NextFinding(BaseModel):
     repair_requires: NextRepairRequirement | None = None
 
 
+class WorkLease(BaseModel):
+    """Active work reservation as shown by next. The holder's token stays private."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    principal_id: str
+    acquired_at: str
+    expires_at: str
+
+
+class WorkLeaseResult(BaseModel):
+    """A claim or renewal returns the acquisition token. Release returns just the item."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    item_id: str
+    lease: WorkLease | None = Field(default=None, exclude_if=lambda value: value is None)
+    lease_token: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class NextItem(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-next-item-v1"] = "playbill-next-item-v1"
     item_id: str
+    lease: WorkLease | None = Field(default=None, exclude_if=lambda value: value is None)
     severity: NextSeverity
     reason: NextReason
     subject_identity: str
@@ -324,6 +347,7 @@ class NextResult(BaseModel):
     # Every row the whole answer carries -- the queue, or on a delta its
     # changed rows -- of which `items` is one page. `result_digest` names the
     # whole queue on every page; `next_cursor` continues this answer.
+    leased_count: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
     total_items: int = Field(ge=0)
     next_cursor: str | None = None
     result_digest: str
@@ -374,6 +398,8 @@ __all__ = [
     "NextRepairOperation",
     "NextRepairRequirement",
     "NextResult",
+    "WorkLease",
+    "WorkLeaseResult",
     "NextSeverity",
     "NextStatus",
     "PriorRefusalCoverage",

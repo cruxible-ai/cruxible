@@ -514,7 +514,9 @@ def _compact_next_item(
     parent_reason: str | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    if is_delta and isinstance(item.get("item_id"), str):
+    if item.get("lease") is not None:
+        out["lease"] = item["lease"]
+    if isinstance(item.get("item_id"), str):
         out["item_id"] = item["item_id"]
     severity = item.get("severity")
     if isinstance(severity, str) and severity != parent_severity:
@@ -597,6 +599,16 @@ def _compact_next_item(
         )
         if compact_repair:
             out["repair"] = compact_repair
+            # The first template spells out ordinary changed-citation drift.
+            # Subsequent rows already say citation_drifted. Keep exceptional
+            # drift states, the locator and each actionable item_id.
+            if (
+                reason == "citation_drifted"
+                and "command" not in compact_repair
+                and "command" in repair
+                and compact_detail.get("drift_state") == "changed"
+            ):
+                compact_detail.pop("drift_state")
 
     req = _compact_next_repair_requirement(item.get("repair_requires"))
     if req is not None:
@@ -697,6 +709,8 @@ def _compact_next_result(payload: Mapping[str, Any]) -> dict[str, Any]:
         "coordinate": _compact_coordinate(payload.get("coordinate")),
         "total_items": payload.get("total_items", 0),
     }
+    if payload.get("leased_count"):
+        out["leased_count"] = payload["leased_count"]
     if payload.get("next_cursor") is not None:
         out["next_cursor"] = payload["next_cursor"]
     if payload.get("result_digest") is not None:

@@ -264,6 +264,21 @@ class ProposalRejectRequest(_StrictPlaybillRequest):
     at: PreviewAt = None
 
 
+class WorkLeaseClaimRequest(_StrictPlaybillRequest):
+    item_id: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    ttl_seconds: int | None = Field(default=None, strict=True)
+
+
+class WorkLeaseRenewRequest(WorkLeaseClaimRequest):
+    lease_token: str | None = None
+
+
+class WorkLeaseReleaseRequest(_StrictPlaybillRequest):
+    item_id: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    lease_token: str | None = None
+    force: bool = False
+
+
 class NextRequest(_StrictPlaybillRequest):
     tag: Literal["playbill-next-request-v2"] = "playbill-next-request-v2"
     at: AcceptedCoordinate | None = None
@@ -271,6 +286,7 @@ class NextRequest(_StrictPlaybillRequest):
     access_profile: dict[str, Any]
     expiring_within: dict[str, Any] | None = None
     workspace_observation: dict[str, Any] | None = None
+    include_claimed: bool = Field(default=False, exclude_if=lambda value: not value)
     since_result_digest: str | None = None
     limit: int = Field(default=NEXT_DEFAULT_LIMIT, ge=1, le=NEXT_MAX_LIMIT)
     cursor: str | None = Field(default=None, max_length=2048)

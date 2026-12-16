@@ -1,4 +1,4 @@
-"""MCP handler implementations for the 16-tool MCP surface."""
+"""MCP handler implementations for the 19-tool MCP surface."""
 
 from __future__ import annotations
 
@@ -1022,6 +1022,41 @@ def handle_playbill_inbox_dismiss(
     )
 
 
+def handle_playbill_next_claim(
+    instance_id: str, item_id: str, *, ttl_seconds: int | None = None
+) -> contracts.WorkLeaseResult:
+    return _daemon_call(
+        lambda client: client.next_claim(instance_id, item_id, ttl_seconds=ttl_seconds),
+        operation_name="cruxible_next_claim",
+    )
+
+
+def handle_playbill_next_renew(
+    instance_id: str,
+    item_id: str,
+    *,
+    ttl_seconds: int | None = None,
+    lease_token: str | None = None,
+) -> contracts.WorkLeaseResult:
+    return _daemon_call(
+        lambda client: client.next_renew(
+            instance_id, item_id, ttl_seconds=ttl_seconds, lease_token=lease_token
+        ),
+        operation_name="cruxible_next_renew",
+    )
+
+
+def handle_playbill_next_release(
+    instance_id: str, item_id: str, *, lease_token: str | None = None, force: bool = False
+) -> contracts.WorkLeaseResult:
+    return _daemon_call(
+        lambda client: client.next_release(
+            instance_id, item_id, lease_token=lease_token, force=force
+        ),
+        operation_name="cruxible_next_release",
+    )
+
+
 def handle_playbill_next(
     instance_id: str,
     *,
@@ -1029,6 +1064,7 @@ def handle_playbill_next(
     access_profile: Mapping[str, Any] | None = None,
     expiring_within: Mapping[str, Any] | None = None,
     since_result_digest: str | None = None,
+    include_claimed: bool = False,
     limit: int | None = None,
     cursor: str | None = None,
 ) -> contracts.NextResult:
@@ -1073,6 +1109,7 @@ def handle_playbill_next(
             expiring_within=expiring_within,
             workspace_observation=observed,
             since_result_digest=since_result_digest,
+            include_claimed=include_claimed,
             limit=limit,
             cursor=cursor,
             caller_surface="mcp",

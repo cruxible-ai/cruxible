@@ -869,6 +869,44 @@ def register_tools(
         )
 
     @_tool
+    def cruxible_next_claim(
+        instance_id: InstanceId = None, *, item_id: str, ttl_seconds: int | None = None
+    ) -> contracts.WorkLeaseResult:
+        """Reserve a next item for this principal. TTL defaults to instance policy."""
+        return handlers.handle_playbill_next_claim(
+            require_instance_id(instance_id), item_id, ttl_seconds=ttl_seconds
+        )
+
+    @_tool
+    def cruxible_next_renew(
+        instance_id: InstanceId = None,
+        *,
+        item_id: str,
+        ttl_seconds: int | None = None,
+        lease_token: str | None = None,
+    ) -> contracts.WorkLeaseResult:
+        """Extend your active lease. Pass its token to guard against reacquisition."""
+        return handlers.handle_playbill_next_renew(
+            require_instance_id(instance_id),
+            item_id,
+            ttl_seconds=ttl_seconds,
+            lease_token=lease_token,
+        )
+
+    @_tool
+    def cruxible_next_release(
+        instance_id: InstanceId = None,
+        *,
+        item_id: str,
+        lease_token: str | None = None,
+        force: bool = False,
+    ) -> contracts.WorkLeaseResult:
+        """Release a next item. Only ADMIN may force another holder off."""
+        return handlers.handle_playbill_next_release(
+            require_instance_id(instance_id), item_id, lease_token=lease_token, force=force
+        )
+
+    @_tool
     def cruxible_next(
         instance_id: InstanceId = None,
         *,
@@ -882,6 +920,7 @@ def register_tools(
                 )
             ),
         ] = None,
+        include_claimed: bool = False,
         since_result_digest: Annotated[
             str | None,
             Field(description="A prior result_digest; return only rows new since that queue."),
@@ -896,6 +935,7 @@ def register_tools(
             access_profile=_dump(access_profile),
             expiring_within=_dump(expiring_within),
             since_result_digest=since_result_digest,
+            include_claimed=include_claimed,
             limit=limit,
             cursor=cursor,
         )

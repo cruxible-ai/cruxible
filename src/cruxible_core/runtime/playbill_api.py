@@ -227,6 +227,7 @@ from cruxible_core.service.discovery.since import (
     validate_playbill_since_request,
 )
 from cruxible_core.service.discovery.sql_read import service_playbill_sql
+from cruxible_core.service.discovery.work_leases import service_work_lease
 from cruxible_core.service.evidence.capture_erasure import service_erase_capture
 from cruxible_core.service.evidence.capture_reads import service_read_playbill_capture
 from cruxible_core.service.evidence.claim_attestations import (
@@ -2964,6 +2965,66 @@ def _caller_authoring_refusal(instance_id: str) -> AuthoringRefusal | None:
     ):
         return None
     return refusal
+
+
+def playbill_next_claim(
+    instance_id: str, item_id: str, *, ttl_seconds: int | None = None
+) -> contracts.WorkLeaseResult:
+    check_permission("cruxible_next_claim", instance_id=instance_id)
+    return service_work_lease(
+        get_playbill_manager().get(instance_id),
+        operation="claim",
+        item_id=item_id,
+        principal_id=_attributed_actor_id(instance_id),
+        ttl_seconds=ttl_seconds,
+    )
+
+
+def playbill_next_renew(
+    instance_id: str,
+    item_id: str,
+    *,
+    ttl_seconds: int | None = None,
+    lease_token: str | None = None,
+) -> contracts.WorkLeaseResult:
+    check_permission("cruxible_next_renew", instance_id=instance_id)
+    return service_work_lease(
+        get_playbill_manager().get(instance_id),
+        operation="renew",
+        item_id=item_id,
+        principal_id=_attributed_actor_id(instance_id),
+        ttl_seconds=ttl_seconds,
+        lease_token=lease_token,
+    )
+
+
+def playbill_next_release(
+    instance_id: str, item_id: str, *, lease_token: str | None = None, force: bool = False
+) -> contracts.WorkLeaseResult:
+    check_permission("cruxible_next_release", instance_id=instance_id)
+    if force:
+        check_permission("cruxible_next_force_release", instance_id=instance_id)
+    return service_work_lease(
+        get_playbill_manager().get(instance_id),
+        operation="release",
+        item_id=item_id,
+        principal_id=_attributed_actor_id(instance_id),
+        lease_token=lease_token,
+        force=force,
+    )
+
+
+def playbill_get_work_lease_policy(instance_id: str) -> contracts.WorkLeasePolicy:
+    check_permission("cruxible_work_lease_policy", instance_id=instance_id)
+    return get_playbill_manager().get(instance_id).work_lease_policy()
+
+
+def playbill_set_work_lease_policy(
+    instance_id: str, policy: contracts.WorkLeasePolicy
+) -> contracts.WorkLeasePolicy:
+    check_permission("cruxible_work_lease_policy", instance_id=instance_id)
+    _require_writer(instance_id)
+    return get_playbill_manager().get(instance_id).set_work_lease_policy(policy)
 
 
 def playbill_next(

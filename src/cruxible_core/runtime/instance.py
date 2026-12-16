@@ -71,6 +71,7 @@ from cruxible_client.contracts.types import (
     RecoveryPosture,
     StorageLayout,
     TrustRoot,
+    WorkLeasePolicy,
     initial_authority_matrix,
 )
 from cruxible_client.contracts.workspace_advertisement import (
@@ -1465,9 +1466,8 @@ class PlaybillInstance:
     def _persisted_descriptor(self) -> Descriptor:
         """Read the descriptor from disk rather than from this handle.
 
-        Two handles can be open over one directory, and the two operational
-        fields a descriptor carries -- the terminal decommission record and the
-        mirror URL -- are written by different verbs. Merging an update into
+        Two handles can be open over one directory, and the operational
+        fields a descriptor carries are written by different verbs. Merging an update into
         THIS handle's in-memory copy would silently drop whatever the other
         handle wrote, so every write starts from the bytes on disk.
         """
@@ -1539,6 +1539,21 @@ class PlaybillInstance:
                 confirm_head(self._ledger.read_main())
             self._rewrite_descriptor(decommissioned=record)
         return record
+
+    def work_lease_policy(self) -> WorkLeasePolicy:
+        return self._persisted_descriptor().work_lease_policy or WorkLeasePolicy()
+
+    def set_work_lease_policy(self, policy: WorkLeasePolicy) -> WorkLeasePolicy:
+        self.require_writable()
+        with self._ledger.activation_lock():
+            self._rewrite_descriptor(work_lease_policy=policy)
+        return policy
+
+    def work_lease_path(self) -> Path:
+        return (
+            self._validated_paths(self.root, self.descriptor.storage)["exhaust"]
+            / "work-leases.sqlite"
+        )
 
     def ledger_mirror_url(self) -> str | None:
         """Return where this ledger publishes itself, or None if it publishes nowhere."""

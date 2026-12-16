@@ -7,7 +7,9 @@ from cruxible_core.errors import ConfigError
 
 TOOL_DESCRIPTIONS: dict[str, str] = {
     "cruxible_server_info": ("Adapter and daemon versions with state, auth, and host metadata."),
-    "cruxible_proposal_review": ("A structured candidate review and permission-filtered diff."),
+    "cruxible_proposal_review": (
+        "Review a candidate and diff. evidence_only hides rationale and self-source text."
+    ),
     "cruxible_proposal_approve": (
         "Use after review to approve a proposal with a local key (CRUXIBLE_PRINCIPAL_KEY or "
         "CRUXIBLE_MCP_KEY_DIR, with CRUXIBLE_PRINCIPAL_ID naming who acts; else the folder "
@@ -36,8 +38,11 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "Use when an open proposal can never be activated and should leave the open inventory. "
         f"reason_code: {PROPOSAL_REASON_CODE_HELP}"
     ),
+    "cruxible_next_claim": "Reserve a next item until expiry. TTL defaults to instance policy.",
+    "cruxible_next_renew": "Extend your active lease. A token guards against reacquisition.",
+    "cruxible_next_release": "Release a lease. Only ADMIN can force release.",
     "cruxible_next": (
-        "Rank repairs, conflicts and stale evidence with the exact next operation for each."
+        "Rank repairs, conflicts and stale evidence. include_claimed shows active leases."
     ),
     "cruxible_write": (
         "Write definitions, Claims, and Markdown sections. docs: append/replace heading lists "

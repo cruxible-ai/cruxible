@@ -79,6 +79,9 @@ TOOL_PERMISSIONS: dict[str, PermissionMode] = {
     "cruxible_sql": PermissionMode.READ_ONLY,
     "cruxible_get": PermissionMode.READ_ONLY,
     "cruxible_backlinks": PermissionMode.READ_ONLY,
+    "cruxible_next_claim": PermissionMode.GOVERNED_WRITE,
+    "cruxible_next_renew": PermissionMode.GOVERNED_WRITE,
+    "cruxible_next_release": PermissionMode.GOVERNED_WRITE,
     "cruxible_next": PermissionMode.READ_ONLY,
     # The write verb proposes at GOVERNED_WRITE; it activates in the same call
     # only when the caller's tier also admits cruxible_proposal_activate.
@@ -100,6 +103,8 @@ RUNTIME_OPERATION_PERMISSIONS: dict[str, PermissionMode] = {
     # Capture and Document bodies are read at the instance's read tier (C14); a
     # restricted CaptureKind's bytes additionally need cruxible_body_read_restricted,
     # re-checked per Capture in the service once its kind resolves.
+    "cruxible_next_force_release": PermissionMode.ADMIN,
+    "cruxible_work_lease_policy": PermissionMode.ADMIN,
     "cruxible_capture_read": PermissionMode.READ_ONLY,
     # Erasing a retained body cannot be undone: the reviewing tier, never a
     # propose-only agent (the contract's own erasure rule is the authority).

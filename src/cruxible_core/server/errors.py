@@ -69,6 +69,7 @@ from cruxible_core.service.discovery.audit import AuditError
 from cruxible_core.service.discovery.block_observations import BlockObservationInvalid
 from cruxible_core.service.discovery.next import NextError
 from cruxible_core.service.discovery.since import SinceError
+from cruxible_core.service.discovery.work_leases import WorkLeaseConflict
 from cruxible_core.service.procedures.predictions import PredictionRefused
 from cruxible_core.service.procedures.procedure_runs import ProcedureNotFound, ProcedureSurfaceError
 from cruxible_core.service.read_refusals import ReadRefusalError
@@ -214,7 +215,7 @@ def _status_for_error(exc: CoreError) -> int:
         return 500
     # ProposalStale (and ProposalReadmitRefused) subclass ProposalAdmissionError;
     # check them before the 400 ProposalAdmissionError branch so stale conflicts return 409.
-    if isinstance(exc, ProposalStale):
+    if isinstance(exc, ProposalStale | WorkLeaseConflict):
         return 409
     if isinstance(
         exc,
@@ -268,6 +269,8 @@ def _status_for_error(exc: CoreError) -> int:
 def error_to_response(exc: CoreError) -> tuple[int, ErrorResponse]:
     """Convert a CoreError into an HTTP status code and structured payload."""
     context: dict[str, Any] = {}
+    if isinstance(exc, WorkLeaseConflict) and exc.lease is not None:
+        context.update(exc.lease.model_dump(mode="json"))
     if isinstance(exc, BuildCapacityError):
         context["retryable"] = True
     errors: list[str] = []

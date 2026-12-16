@@ -105,6 +105,9 @@ from cruxible_core.server.playbill_request_models import (
     ReviewRequest,
     RotateDaemonKeyRequest,
     StoreBodyRequest,
+    WorkLeaseClaimRequest,
+    WorkLeaseReleaseRequest,
+    WorkLeaseRenewRequest,
 )
 from cruxible_core.server.routes import resolve_server_instance_id
 from cruxible_core.service.procedures.procedure_runs import (
@@ -1276,6 +1279,45 @@ def procedure_readings(
         name,
         request=req,
     )
+
+
+@router.post("/{instance_id}/next/claim", response_model=contracts.WorkLeaseResult)
+def next_claim(instance_id: str, req: WorkLeaseClaimRequest) -> contracts.WorkLeaseResult:
+    return playbill_api.playbill_next_claim(
+        resolve_server_instance_id(instance_id), req.item_id, ttl_seconds=req.ttl_seconds
+    )
+
+
+@router.post("/{instance_id}/next/renew", response_model=contracts.WorkLeaseResult)
+def next_renew(instance_id: str, req: WorkLeaseRenewRequest) -> contracts.WorkLeaseResult:
+    return playbill_api.playbill_next_renew(
+        resolve_server_instance_id(instance_id),
+        req.item_id,
+        ttl_seconds=req.ttl_seconds,
+        lease_token=req.lease_token,
+    )
+
+
+@router.post("/{instance_id}/next/release", response_model=contracts.WorkLeaseResult)
+def next_release(instance_id: str, req: WorkLeaseReleaseRequest) -> contracts.WorkLeaseResult:
+    return playbill_api.playbill_next_release(
+        resolve_server_instance_id(instance_id),
+        req.item_id,
+        lease_token=req.lease_token,
+        force=req.force,
+    )
+
+
+@router.get("/{instance_id}/next/lease-policy", response_model=contracts.WorkLeasePolicy)
+def get_work_lease_policy(instance_id: str) -> contracts.WorkLeasePolicy:
+    return playbill_api.playbill_get_work_lease_policy(resolve_server_instance_id(instance_id))
+
+
+@router.post("/{instance_id}/next/lease-policy", response_model=contracts.WorkLeasePolicy)
+def set_work_lease_policy(
+    instance_id: str, req: contracts.WorkLeasePolicy
+) -> contracts.WorkLeasePolicy:
+    return playbill_api.playbill_set_work_lease_policy(resolve_server_instance_id(instance_id), req)
 
 
 @router.post(

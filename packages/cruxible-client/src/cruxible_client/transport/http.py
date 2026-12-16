@@ -2086,6 +2086,50 @@ class CruxibleClient:
         response = self._client.get(f"/api/v1/{instance_id}/runbooks/{runbook}/preview")
         return self._parse_model(response, RunbookPreview)
 
+    def next_claim(
+        self, instance_id: str, item_id: str, *, ttl_seconds: int | None = None
+    ) -> contracts.WorkLeaseResult:
+        response = self._client.post(
+            f"/api/v1/{instance_id}/next/claim",
+            json={"item_id": item_id, "ttl_seconds": ttl_seconds},
+        )
+        return self._parse_model(response, contracts.WorkLeaseResult)
+
+    def next_renew(
+        self,
+        instance_id: str,
+        item_id: str,
+        *,
+        ttl_seconds: int | None = None,
+        lease_token: str | None = None,
+    ) -> contracts.WorkLeaseResult:
+        response = self._client.post(
+            f"/api/v1/{instance_id}/next/renew",
+            json={"item_id": item_id, "ttl_seconds": ttl_seconds, "lease_token": lease_token},
+        )
+        return self._parse_model(response, contracts.WorkLeaseResult)
+
+    def next_release(
+        self, instance_id: str, item_id: str, *, lease_token: str | None = None, force: bool = False
+    ) -> contracts.WorkLeaseResult:
+        response = self._client.post(
+            f"/api/v1/{instance_id}/next/release",
+            json={"item_id": item_id, "lease_token": lease_token, "force": force},
+        )
+        return self._parse_model(response, contracts.WorkLeaseResult)
+
+    def get_work_lease_policy(self, instance_id: str) -> contracts.WorkLeasePolicy:
+        response = self._client.get(f"/api/v1/{instance_id}/next/lease-policy")
+        return self._parse_model(response, contracts.WorkLeasePolicy)
+
+    def set_work_lease_policy(
+        self, instance_id: str, policy: contracts.WorkLeasePolicy
+    ) -> contracts.WorkLeasePolicy:
+        response = self._client.post(
+            f"/api/v1/{instance_id}/next/lease-policy", json=policy.model_dump(mode="json")
+        )
+        return self._parse_model(response, contracts.WorkLeasePolicy)
+
     def next(
         self,
         instance_id: str,
@@ -2096,6 +2140,7 @@ class CruxibleClient:
         expiring_within: Mapping[str, Any] | None = None,
         workspace_observation: Mapping[str, Any] | None = None,
         since_result_digest: str | None = None,
+        include_claimed: bool = False,
         at_attestation_head_digest: str | None = None,
         limit: int | None = None,
         cursor: str | None = None,
@@ -2114,6 +2159,8 @@ class CruxibleClient:
         }
         if expiring_within is not None:
             payload["expiring_within"] = dict(expiring_within)
+        if include_claimed:
+            payload["include_claimed"] = True
         if since_result_digest is not None:
             payload["since_result_digest"] = since_result_digest
         if at_attestation_head_digest is not None:

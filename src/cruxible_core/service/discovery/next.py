@@ -29,6 +29,7 @@ from cruxible_client.contracts import (
     NextRepairOperation,
     NextSeverity,
     ProviderLaneStatus,
+    WorkLease,
 )
 from cruxible_client.contracts.accepted_attestations import AcceptedClaimAttestationEvidence
 from cruxible_client.contracts.artifacts import parse_artifact_identity
@@ -533,6 +534,7 @@ class NextRequest(_StrictNextModel):
     # process still remembers yields only the rows that are new since it; one it
     # does not -- a restart, an eviction, a digest from elsewhere -- yields the
     # whole queue, which is always a correct answer to "what is outstanding".
+    include_claimed: bool = Field(default=False, exclude_if=lambda value: not value)
     since_result_digest: str | None = None
     # One page of the answer. A cursor continues the answer its first page
     # began: it carries that page's evaluation instant, coordinate, attestation
@@ -711,6 +713,7 @@ class PlaybillNextFindingV1(_StrictNextModel):
 class PlaybillNextItemV1(_StrictNextModel):
     tag: Literal["playbill-next-item-v1"] = "playbill-next-item-v1"
     item_id: str
+    lease: WorkLease | None = Field(default=None, exclude_if=lambda value: value is None)
     severity: NextSeverity
     reason: NextReason
     subject_identity: str
@@ -883,6 +886,7 @@ class PlaybillNextResultV2(_StrictNextModel):
     # changed rows -- of which `items` is one page. Neither this count nor the
     # cursor is in the digest preimage: `result_digest` names the whole queue
     # on every page, which is what binds a cursor to it.
+    leased_count: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
     total_items: int = Field(ge=0)
     next_cursor: str | None = None
     result_digest: str
@@ -1296,6 +1300,7 @@ def playbill_next_item_id(item: PlaybillNextItemV1) -> str:
     payload.pop("item_id")
     # When a row's condition began describes the row; it does not identify it.
     payload.pop("since", None)
+    payload.pop("lease", None)
     return typed_digest(Sha256Value, NEXT_ITEM_ID_DOMAIN, payload).tagged
 
 
@@ -8515,6 +8520,19 @@ def service_playbill_next(
     items = _stamp_since(instance, queue.items, coordinate=public_coordinate)
     if not request.full_ids:
         items = _humanize_next_items(instance, coordinate, items, surface=request.caller_surface)
+    # Match only the rows this queue actually carries. Resolved findings cannot
+    # reserve space or contribute to leased_count. Never enumerate the lease table.
+    from cruxible_core.exhaust.work_leases import active_work_leases
+
+    active = active_work_leases(instance.work_lease_path(), (item.item_id for item in items))
+    if active:
+        items = tuple(
+            item.model_copy(update={"lease": active[item.item_id]})
+            if item.item_id in active
+            else item
+            for item in items
+            if request.include_claimed or item.item_id not in active
+        )
     held = queue.held
     terminal = instance.descriptor.decommissioned
     status = PlaybillNextStatusV1(
@@ -8605,6 +8623,7 @@ def service_playbill_next(
         "status": status,
         "items": items,
         "total_items": len(items),
+        "leased_count": len(active),
         "attestation_head_digest": attestation_head,
     }
     provisional = PlaybillNextResultV2.model_construct(
@@ -8672,6 +8691,7 @@ def _queue_scope(
                 None if caller_authoring_refusal is None else caller_authoring_refusal.code
             ),
             "full_ids": request.full_ids,
+            "include_claimed": request.include_claimed,
         },
     ).tagged
 
@@ -8717,6 +8737,7 @@ def _delta_of(
                 for item in full.items
                 if item.item_id not in previous_ids
                 or previous_by_id[item.item_id].since != item.since
+                or previous_by_id[item.item_id].lease != item.lease
             ),
             key=_item_sort_key,
         )

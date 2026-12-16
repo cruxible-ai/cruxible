@@ -303,6 +303,19 @@ class Decommission(StrictModel):
         return validate_decommission_prose(value)
 
 
+class WorkLeasePolicy(StrictModel):
+    """Server-time lease durations. A missing policy uses these same defaults."""
+
+    default_ttl_seconds: int = Field(default=300, gt=0, strict=True)
+    max_ttl_seconds: int = Field(default=3600, gt=0, strict=True)
+
+    @model_validator(mode="after")
+    def _bounds(self) -> "WorkLeasePolicy":
+        if self.default_ttl_seconds > self.max_ttl_seconds:
+            raise ValueError("default_ttl_seconds must not exceed max_ttl_seconds")
+        return self
+
+
 class Descriptor(StrictModel):
     """The strict operational descriptor for one opt-in managed instance."""
 
@@ -331,6 +344,9 @@ class Descriptor(StrictModel):
     # did. It never carries a credential -- a URL with userinfo is refused at
     # every door -- because `orient` prints this string back.
     mirror_url: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    work_lease_policy: WorkLeasePolicy | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("instance_id")
     @classmethod

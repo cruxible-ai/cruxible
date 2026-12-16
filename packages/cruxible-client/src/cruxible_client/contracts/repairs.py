@@ -445,6 +445,8 @@ RUNNABLE_REFUSAL_REPAIRS: Mapping[str, RepairOperation] = {
     "document_modified": RepairOperation(operation="cruxible.files.propose"),
     # A next page cursor names the whole queue it continues; once that queue
     # moves, the repair is to read page one again.
+    "cruxible.next.lease_conflict": RepairOperation(operation="cruxible.next"),
+    "cruxible.next.lease_ttl_invalid": RepairOperation(operation="cruxible.next"),
     "cruxible.next.cursor_mismatch": RepairOperation(operation="cruxible.next"),
     "workspace_binding_invalid": RepairOperation(
         operation="cruxible.host.create",

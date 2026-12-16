@@ -22,7 +22,7 @@ def _run(coro: Any) -> Any:
     return asyncio.run(coro)
 
 
-def test_protocol_list_serves_exact_16_tool_surface(
+def test_protocol_list_serves_exact_19_tool_surface(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("CRUXIBLE_MCP_PROFILE", raising=False)
@@ -35,7 +35,7 @@ def test_protocol_list_serves_exact_16_tool_surface(
             return {tool.name for tool in listed.tools}
 
     names = _run(exercise())
-    assert len(names) == 16
+    assert len(names) == 19
     assert {
         "cruxible_orient",
         "cruxible_query",
@@ -43,6 +43,9 @@ def test_protocol_list_serves_exact_16_tool_surface(
         "cruxible_get",
         "cruxible_backlinks",
         "cruxible_next",
+        "cruxible_next_claim",
+        "cruxible_next_renew",
+        "cruxible_next_release",
         "cruxible_write",
         "cruxible_proposal_list",
         "cruxible_proposal_review",
@@ -209,7 +212,7 @@ def test_unwrapped_curation_seams_fail_startup() -> None:
 def test_input_schema_catalog_stays_within_agent_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The 16-tool model-visible catalog stays within the approved budget.
+    """The 19-tool model-visible catalog stays within the approved budget.
 
     The metric is what MCP hosts send the model: every tool's input schema
     plus its description, estimated as JSON text length over four. Output
@@ -228,11 +231,11 @@ def test_input_schema_catalog_stays_within_agent_budget(
 
     monkeypatch.delenv("CRUXIBLE_MCP_PROFILE", raising=False)
     tools = _run(create_server().list_tools())
-    assert len(tools) == 16
+    assert len(tools) == 19
     assert "cruxible_prediction_settle" not in {tool.name for tool in tools}
     estimate = catalog_model_visible_tokens(tools)
     assert estimate <= DEFAULT_PROFILE_MODEL_VISIBLE_TOKENS, (
-        f"16-tool input schemas plus descriptions cost about {estimate:.0f} tokens"
+        f"19-tool input schemas plus descriptions cost about {estimate:.0f} tokens"
     )
 
 
