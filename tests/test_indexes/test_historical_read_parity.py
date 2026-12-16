@@ -5292,3 +5292,243 @@ def test_r1_evicted_empty_slot_why_never_triggers_unrelated_citation_budget(
         )
     assert ev_exc.value.error_code == "cruxible.get.ref_not_found"
     assert inst.historical_projections.stats().builds_started == st0.builds_started
+
+
+def test_r2_evicted_slot_why_resolves_bare_vs_prefixed_predicate_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Astra R2 #4: when BOTH a bare predicate (`probe.shared`) and a kind-prefixed
+    predicate (`project.work_item.probe.shared`) are live on the same Subject kind,
+    evicted `kind/id#probe.shared` `detail='why'` must follow `get.py:731` precedence
+    (bare wins over prefixed) both when bare is empty and when both have live Claims.
+    """
+    from dataclasses import replace
+    from datetime import UTC, datetime, timedelta
+
+    from cruxible_client.contracts.captures import foreign_source_capture_contract
+    from cruxible_client.contracts.policies import (
+        ClaimEvidenceAdmissionPolicy,
+        ClaimEvidenceAdmissionRule,
+    )
+    from cruxible_client.contracts.write import CaptureEvidence
+    from cruxible_core.runtime import direct_ledger as dl_mod
+    from cruxible_core.runtime.direct_ledger import needs_historical_rebuild
+    from cruxible_core.service.discovery.get import service_playbill_get_with_path
+    from tests.core_support._write_support import build_claim_type
+
+    inst, _owner = seed_write_surface(tmp_path)
+    inst.retention = RetentionSettings(generations=2)
+    access = BodyAccessContext(principal_id="owner", can_read_body=True, can_read_restricted=True)
+
+    open_cc = foreign_source_capture_contract(SOURCE).model_copy(update={"body_access": "open"})
+    policy = ClaimEvidenceAdmissionPolicy(
+        rules=(
+            ClaimEvidenceAdmissionRule(
+                rule_id="r2-collision-direct",
+                claim_roles=("observation",),
+                capture_contracts=(open_cc.identity.name,),
+                admission="direct",
+                subject_binding="exact_claim_subject",
+            ),
+        )
+    )
+    bare_pred = "probe.shared"
+    prefixed_pred = f"{KIND}.probe.shared"
+    bare_ct = build_claim_type(
+        predicate=bare_pred,
+        allowed_subject_kinds=(KIND,),
+        value_type={"type": "string"},
+        cardinality="one",
+        permitted_roles=("observation",),
+    ).model_copy(update={"evidence_requirement": "captured", "evidence_admission_policy": policy})
+    prefixed_ct = build_claim_type(
+        predicate=prefixed_pred,
+        allowed_subject_kinds=(KIND,),
+        value_type={"type": "string"},
+        cardinality="one",
+        permitted_roles=("observation",),
+    ).model_copy(update={"evidence_requirement": "captured", "evidence_admission_policy": policy})
+    accept_tree(
+        inst,
+        {
+            claim_type_path(bare_pred): render_claim_type(bare_ct),
+            claim_type_path(prefixed_pred): render_claim_type(prefixed_ct),
+            capture_contract_path(open_cc.identity.name): render_capture_contract(open_cc),
+        },
+        name="r2-pred-collision",
+    )
+
+    doc = b"# R2PredCollision\nShared capture body for bare vs prefixed predicate collision.\n"
+    w_wi2 = service_playbill_write(
+        inst,
+        request=WriteRequest(
+            because="Write WI2#status creating the shared Capture.",
+            changes=(
+                SetChange(
+                    subject=WI2,
+                    field="status",
+                    value="ready",
+                    evidence=SectionEvidence(
+                        file=SOURCE,
+                        section=("R2PredCollision",),
+                        observation=observed(doc, ("R2PredCollision",)),
+                    ),
+                ),
+            ),
+            full_ids=True,
+        ),
+        caller=caller(),
+    )
+    assert w_wi2.status == "accepted"
+    wi2_claim_id = w_wi2.changes[0].claim
+    assert wi2_claim_id is not None
+    with inst.bind_accepted_projection(inst.accepted_coordinate()) as proj:
+        c2_art = proj.typed.source(f"Claim:{wi2_claim_id}")
+    shared_cap = c2_art.backing.capture_digests[0]
+
+    # Case A: Populate ONLY the prefixed predicate (WI1 + WI3 sharing shared_cap); bare is EMPTY.
+    for subj, val in ((WI1, "prefixed-wi1"), (WI3, "prefixed-wi3")):
+        w_pref = service_playbill_write(
+            inst,
+            request=WriteRequest(
+                because=f"Populate prefixed {prefixed_pred} on {subj}",
+                changes=(
+                    SetChange(
+                        subject=subj,
+                        field=prefixed_pred,
+                        value=val,
+                        evidence=CaptureEvidence(capture=shared_cap),
+                    ),
+                ),
+                full_ids=True,
+            ),
+            caller=caller(),
+        )
+        assert w_pref.status == "accepted"
+    coord_bare_empty = inst.accepted_coordinate()
+    eval_iso = (datetime.now(UTC) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Retained baseline for Case A: bare `probe.shared` wins and is empty -> ref_not_found.
+    with pytest.raises(ReadRefusalError) as ret_empty_exc:
+        service_playbill_get_with_path(
+            inst,
+            request=GetRequest(
+                ref=f"{WI1}#{bare_pred}",
+                detail="why",
+                at=coord_bare_empty.git_oid,
+                evaluation_time=eval_iso,
+                full_coordinate=True,
+                full_ids=True,
+            ),
+            access=access,
+        )
+    assert ret_empty_exc.value.error_code == "cruxible.get.ref_not_found"
+
+    # Case B: Now populate bare `probe.shared` on WI1 citing shared_cap AND retire WI2's neighbor!
+    w_bare = service_playbill_write(
+        inst,
+        request=WriteRequest(
+            because=f"Populate bare {bare_pred} on {WI1}",
+            changes=(
+                SetChange(
+                    subject=WI1,
+                    field=bare_pred,
+                    value="bare-wi1",
+                    evidence=CaptureEvidence(capture=shared_cap),
+                ),
+            ),
+            full_ids=True,
+        ),
+        caller=caller(),
+    )
+    assert w_bare.status == "accepted"
+    w_ret = service_playbill_write(
+        inst,
+        request=WriteRequest(
+            because="Retire cross-subject WI2 citation neighbor.",
+            changes=(RetireChange(target=wi2_claim_id, reason="was-wrong"),),
+            full_ids=True,
+        ),
+        caller=caller(),
+    )
+    assert w_ret.status == "accepted"
+    coord_both_live = inst.accepted_coordinate()
+
+    # Retained baseline for Case B: bare `probe.shared` has why.retirement_context with WI2!
+    _clear_all_cold_caches(inst)
+    ret_both, _ = service_playbill_get_with_path(
+        inst,
+        request=GetRequest(
+            ref=f"{WI1}#{bare_pred}",
+            detail="why",
+            at=coord_both_live.git_oid,
+            evaluation_time=eval_iso,
+            full_coordinate=True,
+            full_ids=True,
+        ),
+        access=access,
+    )
+    ret_both_json = ret_both.model_dump(mode="json")
+    assert wi2_claim_id in str(ret_both_json.get("why")), ret_both_json.get("why")
+
+    # Evict BOTH coordinates out of retention.
+    for i in range(4):
+        w_ev = service_playbill_write(
+            inst,
+            request=WriteRequest(
+                because=f"Evict R2 collision coordinates ({i})",
+                changes=(SetChange(subject=WI3, field="title", value=f"ev-r2-col-{i}"),),
+            ),
+            caller=caller(),
+        )
+        assert w_ev.status == "accepted"
+    inst.evict_projection_pieces()
+    assert needs_historical_rebuild(inst, coord_bare_empty)
+    assert needs_historical_rebuild(inst, coord_both_live)
+
+    # Verify Case B (both live) under default direct-ledger routing: exact MVCC parity (no silent
+    # omission of shared_with_retired!) and zero projection builds!
+    _clear_all_cold_caches(inst)
+    st_b0 = inst.historical_projections.stats()
+    ev_both, _ = service_playbill_get_with_path(
+        inst,
+        request=GetRequest(
+            ref=f"{WI1}#{bare_pred}",
+            detail="why",
+            at=coord_both_live.git_oid,
+            evaluation_time=eval_iso,
+            full_coordinate=True,
+            full_ids=True,
+        ),
+        access=access,
+    )
+    assert inst.historical_projections.stats().builds_started == st_b0.builds_started
+    assert ev_both.model_dump(mode="json") == ret_both_json
+
+    # Verify Case A (bare empty, prefixed populated) under tight citation caps +
+    # prefer_direct_ledger: must return ref_not_found matching MVCC (never a budget refusal).
+    monkeypatch.setattr(
+        inst.historical_projections,
+        "_budget",
+        replace(inst.historical_projections._budget, prefer_direct_ledger=True),
+    )
+    monkeypatch.setattr(dl_mod, "_CITATION_NEIGHBOR_PATH_CAP", 1)
+    monkeypatch.setattr(dl_mod, "_CITATION_NEIGHBOR_ROW_CAP", 1)
+    _clear_all_cold_caches(inst)
+    st_a0 = inst.historical_projections.stats()
+    with pytest.raises(ReadRefusalError) as ev_empty_exc:
+        service_playbill_get_with_path(
+            inst,
+            request=GetRequest(
+                ref=f"{WI1}#{bare_pred}",
+                detail="why",
+                at=coord_bare_empty.git_oid,
+                evaluation_time=eval_iso,
+                full_coordinate=True,
+                full_ids=True,
+            ),
+            access=access,
+        )
+    assert ev_empty_exc.value.error_code == "cruxible.get.ref_not_found"
+    assert inst.historical_projections.stats().builds_started == st_a0.builds_started

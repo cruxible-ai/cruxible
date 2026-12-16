@@ -43,6 +43,7 @@ from cruxible_client.contracts.captures import (
 )
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
 from cruxible_client.contracts.claim_types import (
+    ClaimTypeFormatError,
     claim_type_path,
     parse_claim_type,
 )
@@ -2488,7 +2489,10 @@ def _build_scoped_in_memory_handle(
                     external_source_relation_subject,
                 )
                 from cruxible_core.indexes.sql_batch import select_in
-                from cruxible_core.service.discovery.get import _SERVICE_ACCESS
+                from cruxible_core.service.discovery.get import (
+                    _SERVICE_ACCESS,
+                    _predicate_applies_to_kind,
+                )
                 from cruxible_core.service.evidence.body_access import (
                     NO_RESTRICTED_ACCESS,
                     CaptureAccessResolver,
@@ -2511,6 +2515,33 @@ def _build_scoped_in_memory_handle(
                         live_seed_claims.append(parsed_c)
                 if not target_claim_entries and scope.slot_field_hint:
                     base_hint = scope.slot_field_hint.split("[", 1)[0].strip()
+                    resolved_pred_by_kind: dict[str, str | None] = {}
+
+                    def _resolve_slot_predicate(subj_kind: str) -> str | None:
+                        if subj_kind in resolved_pred_by_kind:
+                            return resolved_pred_by_kind[subj_kind]
+                        candidates = (
+                            (base_hint, f"{subj_kind}.{base_hint}") if subj_kind else (base_hint,)
+                        )
+                        matched_pred: str | None = None
+                        for candidate in candidates:
+                            try:
+                                ct_path = claim_type_path(candidate)
+                            except (ClaimTypeFormatError, ValueError):
+                                continue
+                            ct_raw = sources.get(ct_path)
+                            if ct_raw is None:
+                                continue
+                            try:
+                                ct_obj = parse_claim_type(ct_raw, path=ct_path)
+                            except Exception:
+                                continue
+                            if _predicate_applies_to_kind(ct_obj, subj_kind):
+                                matched_pred = candidate
+                                break
+                        resolved_pred_by_kind[subj_kind] = matched_pred
+                        return matched_pred
+
                     narrowed: list[Any] = []
                     if exact_subject_paths:
                         for c in live_seed_claims:
@@ -2522,9 +2553,8 @@ def _build_scoped_in_memory_handle(
                                 if subj_path.startswith("subjects/")
                                 else ""
                             )
-                            if c.statement.predicate == base_hint or (
-                                subj_kind and c.statement.predicate == f"{subj_kind}.{base_hint}"
-                            ):
+                            resolved_pred = _resolve_slot_predicate(subj_kind)
+                            if resolved_pred is not None and c.statement.predicate == resolved_pred:
                                 narrowed.append(c)
                     # Only a single live Claim in the requested slot renders a `why` card;
                     # empty (`ref_not_found`) and ambiguous (`ref_ambiguous`) slots must not
@@ -2925,7 +2955,6 @@ def _build_scoped_in_memory_handle(
                 from cruxible_client.contracts.claim_evidence_attachments import (
                     parse_claim_evidence,
                 )
-                from cruxible_client.contracts.claim_types import ClaimTypeFormatError
                 from cruxible_core.storage.capture_envelope_index import CaptureEnvelopeIndex
 
                 exact_vocab_paths: set[str] = set()
@@ -3026,7 +3055,10 @@ def _build_scoped_in_memory_handle(
                 from cruxible_client.contracts.get_reads import GET_CARD_LINKS
                 from cruxible_client.contracts.notes import capture_section, parse_note
                 from cruxible_core.indexes.evidence.backlinks import _section_text, section_target
-                from cruxible_core.service.discovery.get import _SERVICE_ACCESS
+                from cruxible_core.service.discovery.get import (
+                    _SERVICE_ACCESS,
+                    _predicate_applies_to_kind,
+                )
                 from cruxible_core.storage.capture_metadata import capture_envelope
 
                 target_identities = {

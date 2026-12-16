@@ -546,8 +546,37 @@ class CaptureErasureStore:
             ).fetchone()
         return None if row is None else CaptureErasureRecord.model_validate_json(row[0])
 
+    @staticmethod
+    def _distinct_captures_with_prefix(
+        conn: sqlite3.Connection, lower: str, upper: str, *, limit: int
+    ) -> list[str]:
+        """Collect up to ``limit`` distinct erased Capture digests via indexed next-key seeks.
+
+        Avoids ``SELECT DISTINCT`` scanning duplicate sequence rows when one Capture
+        digest is erased repeatedly.
+        """
+
+        results: list[str] = []
+        cursor = lower
+        strict = False
+        while len(results) < limit:
+            op = ">" if strict else ">="
+            row = conn.execute(
+                f"SELECT capture_digest FROM erasures "
+                f"WHERE capture_digest{op}? AND capture_digest<? "
+                f"ORDER BY capture_digest ASC LIMIT 1",
+                (cursor, upper),
+            ).fetchone()
+            if row is None:
+                break
+            digest = str(row[0])
+            results.append(digest)
+            cursor = digest
+            strict = True
+        return results
+
     def captures_with_prefix(self, hex_prefix: str, *, limit: int) -> tuple[str, ...]:
-        """Erased Capture digests starting with ``hex_prefix``: one index range."""
+        """Erased Capture digests starting with ``hex_prefix``: bounded indexed next-key seeks."""
 
         if limit <= 0 or not self.root.is_dir():
             return ()
@@ -561,23 +590,14 @@ class CaptureErasureStore:
                     if lower <= entry.record.capture_digest < upper
                 }
                 if disk is not None:
-                    rows = disk.execute(
-                        "SELECT DISTINCT capture_digest FROM erasures "
-                        "WHERE capture_digest>=? AND capture_digest<? "
-                        "ORDER BY capture_digest LIMIT ?",
-                        (lower, upper, limit),
-                    ).fetchall()
-                    matches.update(str(row[0]) for row in rows)
+                    matches.update(
+                        self._distinct_captures_with_prefix(disk, lower, upper, limit=limit)
+                    )
             return tuple(sorted(matches)[:limit])
         with self._locked() as conn:
             if conn is None:
                 return ()
-            rows = conn.execute(
-                "SELECT DISTINCT capture_digest FROM erasures "
-                "WHERE capture_digest>=? AND capture_digest<? ORDER BY capture_digest LIMIT ?",
-                (lower, upper, limit),
-            ).fetchall()
-        return tuple(str(row[0]) for row in rows)
+            return tuple(self._distinct_captures_with_prefix(conn, lower, upper, limit=limit))
 
     def for_bodies(self, body_digests: tuple[str, ...]) -> dict[str, RecordedCaptureErasure]:
         """The latest erasure recorded for each of these body objects that has one.

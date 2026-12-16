@@ -812,3 +812,105 @@ def test_r1_erasure_preview_is_o1_and_creates_no_wal_shm_sidecars(
     assert steps_1000_cold <= int(steps_10_cold * 1.5) + 64, (
         f"preview cold VM steps grew: 10={steps_10_cold}, 1000={steps_1000_cold}"
     )
+
+
+def test_r2_captures_with_prefix_stays_bounded_under_repeated_erasures(
+    world: ErasureWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Astra R2 #2: repeated erasure rows for the exact same Capture digest must NOT make
+    captures_with_prefix(limit=2) linear in preview or non-preview mode.
+    """
+    import sqlite3
+    from typing import Any
+
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+    from cruxible_core.storage.preview_fence import previewing
+
+    erased = _erase(world, dry_run=False, at=_erase(world).coordinate.digest)
+    assert erased.erasure is not None
+    store = CaptureErasureStore(world.instance)
+    assert store.for_capture(world.capture) == erased.erasure
+    coord_json = AcceptedCoordinate.from_internal(
+        world.instance.accepted_coordinate()
+    ).model_dump_json()
+
+    repeated_cap = "sha256:" + "a" * 64
+    second_cap = "sha256:" + "a" * 12 + "b" * 52
+    prefix = "a" * 12
+
+    def _seed_repeated(count: int, *, include_second: bool) -> None:
+        raw_conn = sqlite3.connect(store.path)
+        try:
+            raw_conn.execute("DELETE FROM erasures WHERE sequence > 1")
+            raw_conn.execute("DELETE FROM erased_bodies WHERE sequence > 1")
+            for seq in range(2, count + 2):
+                rec = erased.erasure.model_copy(
+                    update={"capture_digest": repeated_cap, "because": f"repeat {seq}"}
+                )
+                raw_conn.execute(
+                    "INSERT INTO erasures VALUES (?,?,?,?)",
+                    (seq, repeated_cap, rec.model_dump_json(), coord_json),
+                )
+            max_seq = count + 1
+            if include_second:
+                max_seq += 1
+                rec2 = erased.erasure.model_copy(
+                    update={"capture_digest": second_cap, "because": "second distinct"}
+                )
+                raw_conn.execute(
+                    "INSERT INTO erasures VALUES (?,?,?,?)",
+                    (max_seq, second_cap, rec2.model_dump_json(), coord_json),
+                )
+            raw_conn.execute("INSERT OR REPLACE INTO progress VALUES (1,?)", (max_seq,))
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+
+    def _measure_prefix_steps(*, preview: bool) -> tuple[tuple[str, ...], int]:
+        steps = 0
+        orig_connect = sqlite3.connect
+
+        def _traced_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+            conn = orig_connect(*args, **kwargs)
+
+            def _tick() -> int:
+                nonlocal steps
+                steps += 1
+                return 0
+
+            conn.set_progress_handler(_tick, 1)
+            return conn
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sqlite3, "connect", _traced_connect)
+            if preview:
+                with previewing():
+                    res = store.captures_with_prefix(prefix, limit=2)
+            else:
+                res = store.captures_with_prefix(prefix, limit=2)
+        return res, steps
+
+    # Single repeated digest (10 vs 1,000 duplicates): both preview and non-preview stay O(log N)!
+    _seed_repeated(10, include_second=False)
+    res_p10, steps_p10 = _measure_prefix_steps(preview=True)
+    res_n10, steps_n10 = _measure_prefix_steps(preview=False)
+    assert res_p10 == res_n10 == (repeated_cap,)
+
+    _seed_repeated(1000, include_second=False)
+    res_p1000, steps_p1000 = _measure_prefix_steps(preview=True)
+    res_n1000, steps_n1000 = _measure_prefix_steps(preview=False)
+    assert res_p1000 == res_n1000 == (repeated_cap,)
+
+    assert steps_p1000 <= int(steps_p10 * 1.5) + 64, (
+        f"preview repeated-erasure prefix steps grew: 10={steps_p10}, 1000={steps_p1000}"
+    )
+    assert steps_n1000 <= int(steps_n10 * 1.5) + 64, (
+        f"non-preview repeated-erasure prefix steps grew: 10={steps_n10}, 1000={steps_n1000}"
+    )
+
+    # Also verify exact multi-digest results when a second distinct digest follows 1,000 repeats.
+    _seed_repeated(1000, include_second=True)
+    res_both_p, _ = _measure_prefix_steps(preview=True)
+    res_both_n, _ = _measure_prefix_steps(preview=False)
+    assert res_both_p == res_both_n == (repeated_cap, second_cap)
