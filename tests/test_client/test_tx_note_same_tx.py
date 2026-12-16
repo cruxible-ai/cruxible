@@ -34,8 +34,10 @@ def test_note_raw_key_and_slug(playbill_http: tuple[TestClient, str, Path], tmp_
 
 @pytest.mark.parametrize("keys", [("ADV-007", "adv-007"), ("adv-007", "ADV-007")])
 def test_note_ambiguous_slug(
-    playbill_http: tuple[TestClient, str, Path], tmp_path: Path, keys: tuple[str, str]
-) -> None:  # noqa: F811
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+    keys: tuple[str, str],
+) -> None:
     cx = _make_sdk(*playbill_http[:2], tmp_path / "workspace")
     with pytest.raises(ValueError, match="ambiguous.*Ref returned"):
         with cx.tx(because="Ambiguous aliases cannot select the intended ticket") as tx:
@@ -43,3 +45,24 @@ def test_note_ambiguous_slug(
             for key in keys:
                 tx.put(Ticket(id=key, title=key))
             tx.note("notes.md", heading="Which", text="Linked", about=["demo.ticket/adv-007"])
+
+
+def test_list_kind_includes_all_model_fields(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    cx = _make_sdk(*playbill_http[:2], tmp_path / "workspace")
+    with cx.tx(because="Include unset and set ticket fields") as tx:
+        tx.schema(Ticket)
+        tx.put(Ticket(id="first", title="Unassigned"))
+        tx.put(Ticket(id="second", title="Assigned", owner="Sam", tags=["new"]))
+    typed = {ticket.id: ticket.to_dict() for ticket in cx.list(Ticket)}
+    rows = {row["subject_id"]: row for row in cx.list(Ticket.kind)}
+    assert rows.keys() == typed.keys()
+    for sid, model in typed.items():
+        # Raw rows use subject_id for the slug and id for the default key.
+        assert rows[sid].keys() - {"subject_id", "id"} == model.keys() - {"id", "key"}
+        assert rows[sid]["owner"] == model["owner"]
+        assert rows[sid]["tags"] == model["tags"]
+    assert rows["first"]["owner"] is None
+    assert rows["first"]["tags"] == []

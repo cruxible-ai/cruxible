@@ -656,7 +656,7 @@ def list_kind_rows(
             else getattr(read_at, "git_oid", None)
         )
     )
-    many_field_names: set[str] = set()
+    field_defaults: dict[str, Literal["one", "many"]] = {}
     predicate_cardinality: dict[str, Literal["one", "many"]] = {}
     orient_page = cx._client.orient(
         cx._instance_id,
@@ -667,13 +667,7 @@ def list_kind_rows(
     if orient_page.kind_detail is not None:
         for pred_info in orient_page.kind_detail.predicates:
             predicate_cardinality[pred_info.predicate] = pred_info.cardinality
-            if pred_info.cardinality == "many":
-                fname = (
-                    pred_info.predicate.removeprefix(prefix)
-                    if pred_info.predicate.startswith(prefix)
-                    else pred_info.predicate
-                )
-                many_field_names.add(fname)
+            field_defaults[pred_info.predicate.removeprefix(prefix)] = pred_info.cardinality
     rows: list[dict[str, Any]] = []
     for sid in subject_ids:
         views = claims_map.get(f"subjects/{clean_kind}/{sid}.json", ())
@@ -690,13 +684,13 @@ def list_kind_rows(
             grouped.setdefault(field_name, []).append(view)
             field_predicates.setdefault(field_name, view.predicate)
         row: dict[str, Any] = {"subject_id": sid}
-        for field_name in sorted(many_field_names):
-            row[field_name] = []
+        for field_name, field_cardinality in field_defaults.items():
+            row.setdefault(field_name, [] if field_cardinality == "many" else None)
         for field_name in sorted(grouped):
             items = sorted(grouped[field_name], key=lambda v: v.claim_id)
             non_null = [item.value for item in items if item.object_kind != "none"]
             cardinality = predicate_cardinality.get(field_predicates[field_name])
-            if cardinality == "many" or field_name in many_field_names:
+            if cardinality == "many" or field_defaults.get(field_name) == "many":
                 row[field_name] = non_null
             elif len(items) == 1:
                 if non_null:
