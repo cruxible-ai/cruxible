@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from cruxible_client.contracts._repr import one_line_repr
 from cruxible_client.contracts.approval_policy import ApprovalPolicyMode
 from cruxible_client.contracts.authoring.inputs import AuthoringInput
 from cruxible_client.contracts.authoring.models import (
@@ -148,19 +149,19 @@ ProviderLaneUnavailableCode: TypeAlias = Literal[
 ]
 
 
-class GitWorkspaceNote(BaseModel):
-    """Client-side advisory when CWD wins over inherited Git selectors."""
-
+class _StrictContractModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class GitWorkspaceNote(_StrictContractModel):
+    """Client-side advisory when CWD wins over inherited Git selectors."""
 
     code: Literal["inherited_git_workspace_ignored"]
     cwd_workspace_root: str
     inherited_workspace_root: str
 
 
-class HostResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class HostResult(_StrictContractModel):
     instance_id: str
     status: HostStatus
     git_workspace_note: GitWorkspaceNote | None = None
@@ -169,10 +170,8 @@ class HostResult(BaseModel):
     coordinate: StateCoordinate | None = None
 
 
-class HostWorkspaceRegistration(BaseModel):
+class HostWorkspaceRegistration(_StrictContractModel):
     """Whether one daemon host has a daemon-local workspace registration."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-host-workspace-registration-v1"] = (
         "playbill-host-workspace-registration-v1"
@@ -200,18 +199,14 @@ HostCompatibilityReasonCode: TypeAlias = Literal[
 ]
 
 
-class HostCompatibilityReason(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class HostCompatibilityReason(_StrictContractModel):
     code: HostCompatibilityReasonCode
     detail: str
     repair_commands: tuple[str, ...]
 
 
-class HostInspection(BaseModel):
+class HostInspection(_StrictContractModel):
     """Credential-safe compatibility view of one governed daemon host."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-host-inspection-v1"] = "playbill-host-inspection-v1"
     instance_id: str
@@ -296,9 +291,7 @@ class RuntimeCredentialListResult(BaseModel):
     credentials: list[RuntimeCredentialMetadata] = Field(default_factory=list)
 
 
-class ProviderLaneStatus(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ProviderLaneStatus(_StrictContractModel):
     tag: Literal["cruxible-provider-lane-status-v1"] = "cruxible-provider-lane-status-v1"
     # `not_applicable` is a third answer, not a softer `unavailable`: the lane
     # is not broken, it is not part of this deployment's surface. A hosted
@@ -330,10 +323,8 @@ class ProviderLaneStatus(BaseModel):
         return self
 
 
-class ConsumerStatus(BaseModel):
+class ConsumerStatus(_StrictContractModel):
     """One daemon consumer on one instance: an enabled Line, or a built-in worker."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-consumer-status-v1"] = "playbill-consumer-status-v1"
     instance_id: str
@@ -378,7 +369,7 @@ class ServerStopResult(BaseModel):
     pid: int
 
 
-class IsolatedExecutorRegistration(BaseModel):
+class IsolatedExecutorRegistration(_StrictContractModel):
     """What a runtime must publish to be a REGISTERED isolated executor.
 
     A shared hosted profile executes Provider code only through an executor
@@ -390,19 +381,15 @@ class IsolatedExecutorRegistration(BaseModel):
     covers.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
     tag: Literal["isolated-executor-registration-v1"] = "isolated-executor-registration-v1"
     backend_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9._-]*$")
     implementation_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     capabilities: tuple[str, ...] = ()
 
 
-class InitBaseKit(BaseModel):
+class InitBaseKit(_StrictContractModel):
     """The base kit creation installs: ``accepted`` at once, or ``proposed`` under
     independent approval, with the proposal that awaits a second approver."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     kit_id: str
     version: str
@@ -410,9 +397,7 @@ class InitBaseKit(BaseModel):
     proposal_id: str | None = None
 
 
-class InitResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class InitResult(_StrictContractModel):
     tag: Literal["playbill-init-v1"] = "playbill-init-v1"
     instance_id: str
     coordinate: AcceptedCoordinate
@@ -426,18 +411,14 @@ class InitResult(BaseModel):
     base_kit: InitBaseKit | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
-class CasObjectResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class CasObjectResult(_StrictContractModel):
     digest: str
     present: bool
     byte_length: int | None
     redacted: bool
 
 
-class ProposalInspection(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ProposalInspection(_StrictContractModel):
     tag: Literal["playbill-proposal-inspection-v1"] = "playbill-proposal-inspection-v1"
     #: ``admitted``: ``proposal`` is the admitted proposal (its own evaluation
     #: says whether it passed). ``would_propose``/``would_block``: a preview that
@@ -468,17 +449,13 @@ class ProposalInspection(BaseModel):
     warnings: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
 
 
-class ProposalSelectorResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ProposalSelectorResult(_StrictContractModel):
     tag: Literal["playbill-proposal-selector-result-v1"] = "playbill-proposal-selector-result-v1"
     selector: str
     proposal_id: str
 
 
-class ProposalReadmitResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ProposalReadmitResult(_StrictContractModel):
     tag: Literal["playbill-proposal-readmit-result-v1"]
     #: ``already_live``: every change the stale proposal carried is live at the
     #: head; nothing was proposed, the source closed as answered, and
@@ -495,9 +472,7 @@ class ProposalReadmitResult(BaseModel):
     )
 
 
-class ProposalWithdrawResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ProposalWithdrawResult(_StrictContractModel):
     tag: Literal["playbill-proposal-withdraw-result-v1"] = "playbill-proposal-withdraw-result-v1"
     #: ``would_withdraw`` answers a preview, which recorded nothing.
     status: Literal["withdrawn", "would_withdraw"] = "withdrawn"
@@ -513,9 +488,7 @@ class ProposalWithdrawResult(BaseModel):
     coordinate: AcceptedCoordinate | None = None
 
 
-class ProposalRejectResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ProposalRejectResult(_StrictContractModel):
     tag: Literal["playbill-proposal-reject-result-v1"] = "playbill-proposal-reject-result-v1"
     #: ``would_reject`` answers a preview, which recorded nothing.
     status: Literal["rejected", "would_reject"] = "rejected"
@@ -531,9 +504,7 @@ class ProposalRejectResult(BaseModel):
     coordinate: AcceptedCoordinate | None = None
 
 
-class WhoAmI(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class WhoAmI(_StrictContractModel):
     tag: Literal["playbill-whoami-v1"] = "playbill-whoami-v1"
     # None only for an unbound credential, which acts as no principal.
     actor_id: str | None
@@ -562,15 +533,10 @@ class WhoAmI(BaseModel):
 
         return "\n".join(whoami_lines(self))
 
-    def __repr__(self) -> str:
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
-class SemanticFieldValue(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class SemanticFieldValue(_StrictContractModel):
     state: Literal["absent", "present"]
     value: Any
 
@@ -581,18 +547,14 @@ class SemanticFieldValue(BaseModel):
         return self
 
 
-class SemanticFieldDelta(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class SemanticFieldDelta(_StrictContractModel):
     tag: Literal["playbill-semantic-field-delta-v1"] = "playbill-semantic-field-delta-v1"
     field_path: str
     before: SemanticFieldValue
     after: SemanticFieldValue
 
 
-class ReviewedMember(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ReviewedMember(_StrictContractModel):
     path: str
     artifact_kind: str
     disposition: str
@@ -610,9 +572,7 @@ class ReviewedMember(BaseModel):
     prior_refusals: list[PriorRefusalReceipt] = Field(default_factory=list)
 
 
-class ProjectionAdvisory(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ProjectionAdvisory(_StrictContractModel):
     tag: Literal["playbill-projection-advisory-v1"] = "playbill-projection-advisory-v1"
     unprojected_count: int = Field(ge=1)
     artifact_identities: list[str]
@@ -632,10 +592,8 @@ class ProjectionAdvisory(BaseModel):
         return self
 
 
-class ProjectionEvidence(BaseModel):
+class ProjectionEvidence(_StrictContractModel):
     """Whether one bounded workspace projection observation informed review."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-projection-evidence-v1"] = "playbill-projection-evidence-v1"
     status: Literal["used", "rejected"]
@@ -660,9 +618,7 @@ class ProjectionEvidence(BaseModel):
         return self
 
 
-class ProposalReview(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ProposalReview(_StrictContractModel):
     tag: Literal["playbill-proposal-review-v1"] = "playbill-proposal-review-v1"
     coordinate_kind: Literal["provisional"] = "provisional"
     proposal_id: str
@@ -725,9 +681,7 @@ ProposalReviewResponse: TypeAlias = Annotated[
 ]
 
 
-class ApprovalChallenge(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ApprovalChallenge(_StrictContractModel):
     tag: Literal["playbill-approval-challenge-v1"] = "playbill-approval-challenge-v1"
     proposal_id: str
     signer_principal: dict[str, Any]
@@ -739,9 +693,7 @@ class ApprovalChallenge(BaseModel):
     )
 
 
-class ActivationReceipt(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ActivationReceipt(_StrictContractModel):
     tag: Literal["playbill-activation-receipt-v1"] = "playbill-activation-receipt-v1"
     proposal_id: str
     activated_by: str
@@ -759,10 +711,7 @@ class ActivationReceipt(BaseModel):
 
         return "\n".join(approval_result_lines(self))
 
-    def __repr__(self) -> str:
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 #: Why an approval did not activate its candidate: the signer held activation
@@ -771,14 +720,12 @@ class ActivationReceipt(BaseModel):
 ApprovalNotActivated = Literal["held", "approvals_remaining", "activation_not_permitted", "stale"]
 
 
-class ApprovalReceipt(BaseModel):
+class ApprovalReceipt(_StrictContractModel):
     """One recorded approval, and the activation it completed or why there was none.
 
     An approval that leaves nothing outstanding activates the candidate in the
     same call unless the signer held it (``hold``) or may not activate.
     """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-approval-receipt-v1"] = "playbill-approval-receipt-v1"
     proposal_id: str
@@ -807,20 +754,15 @@ class ApprovalReceipt(BaseModel):
 
         return "\n".join(approval_result_lines(self))
 
-    def __repr__(self) -> str:
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 ProposalActivationResult = ActivationReceipt | ProposalRecompiled
 ProposalApprovalResult = ApprovalReceipt | ActivationReceipt | ProposalRecompiled
 
 
-class FloorRefreshResult(BaseModel):
+class FloorRefreshResult(_StrictContractModel):
     """Client-owned truth about the optional workspace floor refresh."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-floor-refresh-result-v1"] = "playbill-floor-refresh-result-v1"
     status: Literal["not_configured", "refreshed", "failed"]
@@ -831,27 +773,21 @@ class FloorRefreshResult(BaseModel):
     message: str | None = None
 
 
-class FileContext(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class FileContext(_StrictContractModel):
     tag: Literal["playbill-source-context-v1"] = "playbill-source-context-v1"
     accepted_coordinate: AcceptedCoordinate
     documents: list[dict[str, Any]]
 
 
-class FileCheckResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class FileCheckResult(_StrictContractModel):
     tag: Literal["playbill-source-check-v1"] = "playbill-source-check-v1"
     compilation_digest: str
     accepted_coordinate: AcceptedCoordinate
     alignments: list[dict[str, Any]]
 
 
-class NextRebuildResult(BaseModel):
+class NextRebuildResult(_StrictContractModel):
     """Receipt for rebuilding the next worker's facts and rows from nothing."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-next-rebuild-result-v1"] = "playbill-next-rebuild-result-v1"
     instance_id: str
@@ -865,10 +801,8 @@ class NextRebuildResult(BaseModel):
     rows: int
 
 
-class InstanceDecommissionResult(BaseModel):
+class InstanceDecommissionResult(_StrictContractModel):
     """Receipt for the terminal lifecycle state of one governed instance."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-instance-decommission-result-v1"] = (
         "playbill-instance-decommission-result-v1"
@@ -883,7 +817,7 @@ class InstanceDecommissionResult(BaseModel):
     coordinate: AcceptedCoordinate
 
 
-class LedgerMirror(BaseModel):
+class LedgerMirror(_StrictContractModel):
     """Where one instance publishes its ledger, and whether that copy is current.
 
     `ledger set-mirror` binds a remote and waits boundedly for initial publication;
@@ -893,8 +827,6 @@ class LedgerMirror(BaseModel):
     so this model is safe to print, log and hand to anyone who may read the
     instance at all.
     """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-ledger-mirror-v1"] = "playbill-ledger-mirror-v1"
     instance_id: str
@@ -914,14 +846,12 @@ class LedgerMirror(BaseModel):
     detail: str | None = None
 
 
-class LedgerMirrorCleared(BaseModel):
+class LedgerMirrorCleared(_StrictContractModel):
     """The mirror an instance stopped publishing to, or would stop on a preview.
 
     Clearing calls nothing back: what was already sent stays on the remote.
     ``already_clear`` answers an instance that had no mirror bound.
     """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["cruxible-ledger-mirror-cleared-v1"] = "cruxible-ledger-mirror-cleared-v1"
     instance_id: str
@@ -931,9 +861,7 @@ class LedgerMirrorCleared(BaseModel):
     coordinate: AcceptedCoordinate | None = None
 
 
-class ClaimTypeInputProposalResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ClaimTypeInputProposalResult(_StrictContractModel):
     tag: Literal["playbill-claim-type-input-proposal-result-v1"] = (
         "playbill-claim-type-input-proposal-result-v1"
     )
@@ -941,9 +869,7 @@ class ClaimTypeInputProposalResult(BaseModel):
     lint: ClaimTypeProposalLint
 
 
-class ClaimTypeMigrationPreflight(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ClaimTypeMigrationPreflight(_StrictContractModel):
     tag: Literal["playbill-claim-type-migration-preflight-v1"] = (
         "playbill-claim-type-migration-preflight-v1"
     )
@@ -958,9 +884,7 @@ class ClaimTypeMigrationPreflight(BaseModel):
     )
 
 
-class ClaimTypeMigrationResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ClaimTypeMigrationResult(_StrictContractModel):
     tag: Literal["playbill-claim-type-migration-result-v3"] = (
         "playbill-claim-type-migration-result-v3"
     )
@@ -978,9 +902,7 @@ class ClaimTypeMigrationResult(BaseModel):
 ClaimTypeMigrationResponse: TypeAlias = ClaimTypeMigrationPreflight | ClaimTypeMigrationResult
 
 
-class CaptureEvidenceAdmission(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class CaptureEvidenceAdmission(_StrictContractModel):
     tag: Literal["cruxible-capture-evidence-admission-v2"]
     status: Literal["admitted", "not_admitted"]
     rule_id: str | None = None
@@ -989,9 +911,7 @@ class CaptureEvidenceAdmission(BaseModel):
     closest_rule_id: str | None = None
 
 
-class CaptureAdmissionAccount(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class CaptureAdmissionAccount(_StrictContractModel):
     tag: Literal["cruxible-capture-admission-account-v2"]
     citation_id: str
     capture_digest: str
@@ -1003,9 +923,7 @@ class CaptureAdmissionAccount(BaseModel):
     decision: CaptureEvidenceAdmission | None
 
 
-class ClaimViewRecord(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ClaimViewRecord(_StrictContractModel):
     tag: Literal["playbill-claim-read-v2"]
     coordinate_kind: Literal["canonical"]
     coordinate: AcceptedCoordinate
@@ -1016,9 +934,7 @@ class ClaimViewRecord(BaseModel):
     statement: ClaimStatementCard
 
 
-class CandidateStatusRecord(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class CandidateStatusRecord(_StrictContractModel):
     tag: Literal["playbill-candidate-status-v1"] = "playbill-candidate-status-v1"
     state: Literal[
         "draft",
@@ -1039,17 +955,13 @@ class CandidateStatusRecord(BaseModel):
     accepted_generation: AcceptedCoordinate | None = None
 
 
-class AuthoringIntentViewRecord(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuthoringIntentViewRecord(_StrictContractModel):
     tag: Literal["playbill-authoring-intent-view-v1"] = "playbill-authoring-intent-view-v1"
     intent: dict[str, Any]
 
 
-class AuthoringExampleResult(BaseModel):
+class AuthoringExampleResult(_StrictContractModel):
     """One model-constructed, executable authoring input example."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-authoring-example-result-v1"] = "playbill-authoring-example-result-v1"
     name: AuthoringExampleName
@@ -1058,16 +970,12 @@ class AuthoringExampleResult(BaseModel):
     note: str | None = None
 
 
-class AuthoringIntentListRecord(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuthoringIntentListRecord(_StrictContractModel):
     tag: Literal["playbill-authoring-intent-list-v1"] = "playbill-authoring-intent-list-v1"
     intents: list[dict[str, Any]] = Field(default_factory=list)
 
 
-class AuthoringPreflightResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuthoringPreflightResult(_StrictContractModel):
     tag: Literal["playbill-authoring-preflight-result-v1"] = (
         "playbill-authoring-preflight-result-v1"
     )
@@ -1089,9 +997,7 @@ class AuthoringPreflightResult(BaseModel):
     unchanged: bool = Field(default=False, exclude_if=lambda value: value is False)
 
 
-class AuthoringSubmitResultRecord(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuthoringSubmitResultRecord(_StrictContractModel):
     tag: Literal["playbill-authoring-submit-result-v1"] = "playbill-authoring-submit-result-v1"
     outcome: AuthoringLanding
     #: Each kit-bundled definition this change retires, said once (S7): it
@@ -1114,7 +1020,7 @@ class AuthoringSubmitResultRecord(BaseModel):
     )
 
 
-class BlockDeclareResult(BaseModel):
+class BlockDeclareResult(_StrictContractModel):
     """One projection block registered with the instance that governs its page.
 
     A block declared with `block repin` was known only to the bytes in the page:
@@ -1125,8 +1031,6 @@ class BlockDeclareResult(BaseModel):
     not what the marker says.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
     tag: Literal["playbill-block-declare-result-v1"] = "playbill-block-declare-result-v1"
     source_id: str
     block_id: str
@@ -1135,15 +1039,13 @@ class BlockDeclareResult(BaseModel):
     coordinate: AcceptedCoordinate
 
 
-class BlockDepublishResult(BaseModel):
+class BlockDepublishResult(_StrictContractModel):
     """One declared block released from the registration that demanded it.
 
     A registration nothing released kept `next` demanding the frame back for a
     block a later ruling had deleted, with the repair "restore it". This is the
     transition out, addressed the way the page names it: a source and a block.
     """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-block-depublish-result-v1"] = "playbill-block-depublish-result-v1"
     source_id: str
@@ -1153,10 +1055,8 @@ class BlockDepublishResult(BaseModel):
     coordinate: AcceptedCoordinate
 
 
-class ProcedureReadiness(BaseModel):
+class ProcedureReadiness(_StrictContractModel):
     """How one accepted Procedure can run, with its exact artifact (SDK internal read)."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-procedure-readiness-result-v2"] = (
         "playbill-procedure-readiness-result-v2"
@@ -1173,9 +1073,7 @@ class ProcedureReadiness(BaseModel):
     next_operation: dict[str, Any]
 
 
-class PolicyInForceList(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class PolicyInForceList(_StrictContractModel):
     tag: Literal["playbill-policy-in-force-list-v1"] = "playbill-policy-in-force-list-v1"
     coordinate: AcceptedCoordinate
     policies: list[PolicyInForce]
@@ -1183,10 +1081,9 @@ class PolicyInForceList(BaseModel):
     next_cursor: str | None = None
 
 
-class ProcedureRunState(BaseModel):
+class ProcedureRunState(_StrictContractModel):
     investigation: InvestigationBinding | None = None
     trigger_binding: LineTriggerBinding | None = None
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-procedure-run-state-v2"] = "playbill-procedure-run-state-v2"
     run_id: str | None
@@ -1262,10 +1159,8 @@ class ProcedureRunState(BaseModel):
         return self.bound_coordinate
 
 
-class BlockObserveResult(BaseModel):
+class BlockObserveResult(_StrictContractModel):
     """The declared blocks of the pages a client read, recorded for block-churn detection."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-block-observe-result-v1"] = "playbill-block-observe-result-v1"
     #: ``would_record`` answers a preview, which appended nothing.
@@ -1275,10 +1170,8 @@ class BlockObserveResult(BaseModel):
     observation_coverage: dict[str, Any]
 
 
-class AuditFactors(BaseModel):
+class AuditFactors(_StrictContractModel):
     """Exact integer factors behind one audit row's rank."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     unique_dependent_count: int = Field(ge=0)
     qualifying_consumption_touch_count: int = Field(ge=0)
@@ -1294,9 +1187,7 @@ class AuditFactors(BaseModel):
     staleness: int = Field(ge=1)
 
 
-class AuditEvidenceRef(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuditEvidenceRef(_StrictContractModel):
     kind: Literal[
         "accepted_claim",
         "claim_attestation",
@@ -1311,9 +1202,7 @@ class AuditEvidenceRef(BaseModel):
     facts: dict[str, Any] = Field(default_factory=dict)
 
 
-class AuditRow(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuditRow(_StrictContractModel):
     tag: Literal["playbill-audit-claim-row-v1"] = "playbill-audit-claim-row-v1"
     claim_path: str
     claim_identity: dict[str, Any]
@@ -1330,24 +1219,18 @@ class AuditRow(BaseModel):
     statement: ClaimLine | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
-class AuditScope(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuditScope(_StrictContractModel):
     tag: Literal["playbill-audit-scope-v1"] = "playbill-audit-scope-v1"
     claim_type_identities: list[str] = Field(default_factory=list)
     subject_kinds: list[str] = Field(default_factory=list)
 
 
-class AuditCoveredClaim(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuditCoveredClaim(_StrictContractModel):
     claim_identity: dict[str, Any]
     artifact_digest: str
 
 
-class AuditCoverage(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuditCoverage(_StrictContractModel):
     tag: Literal["playbill-audit-coverage-v1"] = "playbill-audit-coverage-v1"
     access_permitted: bool
     declared_scope: AuditScope
@@ -1358,9 +1241,7 @@ class AuditCoverage(BaseModel):
     omission_reasons: list[Literal["byte_budget_exceeded", "row_budget_exceeded"]]
 
 
-class AuditCursor(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuditCursor(_StrictContractModel):
     tag: Literal["playbill-audit-cursor-v1"] = "playbill-audit-cursor-v1"
     coordinate: AcceptedCoordinate
     evaluation_time: str
@@ -1370,10 +1251,8 @@ class AuditCursor(BaseModel):
     cursor_digest: str
 
 
-class AuditResult(BaseModel):
+class AuditResult(_StrictContractModel):
     """Read-only ranked Claim patrol plus completed-run coverage accounting."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-audit-result-v1"] = "playbill-audit-result-v1"
     coordinate: AcceptedCoordinate
@@ -1423,9 +1302,7 @@ def _validate_since_access_profile(value: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
-class SinceCursor(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class SinceCursor(_StrictContractModel):
     tag: Literal["playbill-since-cursor-v1"] = "playbill-since-cursor-v1"
     instance_id: str
     lower_generation: int = Field(ge=0)
@@ -1449,9 +1326,7 @@ class SinceCursor(BaseModel):
         return self
 
 
-class SinceRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class SinceRequest(_StrictContractModel):
     tag: Literal["playbill-since-request-v1"] = "playbill-since-request-v1"
     generation: int = Field(ge=0)
     at: AcceptedCoordinate | None = None
@@ -1463,9 +1338,7 @@ class SinceRequest(BaseModel):
     _profile = field_validator("access_profile")(_validate_since_access_profile)
 
 
-class SinceRow(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class SinceRow(_StrictContractModel):
     tag: Literal["playbill-since-row-v1"] = "playbill-since-row-v1"
     generation: int = Field(ge=1)
     changeset_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
@@ -1501,9 +1374,7 @@ class SinceRow(BaseModel):
         return value
 
 
-class SinceResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class SinceResult(_StrictContractModel):
     tag: Literal["playbill-since-result-v1"] = "playbill-since-result-v1"
     coordinate: AcceptedCoordinate
     generation: int = Field(ge=0)
@@ -1522,7 +1393,7 @@ class SinceResult(BaseModel):
         return self
 
 
-class CoverageResult(BaseModel):
+class CoverageResult(_StrictContractModel):
     """One resolved coverage answer: the whole `playbill-coverage-result-v1`.
 
     ``result`` carries the frozen coverage grammar verbatim -- span results,
@@ -1532,8 +1403,6 @@ class CoverageResult(BaseModel):
     a successful outer read may additionally append a local consumption touch,
     which enters neither this answer nor accepted state.
     """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-coverage-result-v1"] = "playbill-coverage-result-v1"
     coordinate: AcceptedCoordinate
@@ -1546,9 +1415,7 @@ class CoverageResult(BaseModel):
     observation_receipt: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
-class FloorFile(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class FloorFile(_StrictContractModel):
     path: str
     content_base64: str
 
@@ -1561,7 +1428,7 @@ FloorExportPart = Literal["discovery"]
 """
 
 
-class FloorExport(BaseModel):
+class FloorExport(_StrictContractModel):
     """The deterministic greppable floor as base64 bytes keyed by floor path.
 
     ``manifest`` is the decoded compact root ``manifest.json``: it binds
@@ -1570,18 +1437,14 @@ class FloorExport(BaseModel):
     so materializing the directory is the client's act.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
     tag: Literal["playbill-floor-export-v7"] = "playbill-floor-export-v7"
     coordinate: AcceptedCoordinate
     manifest: dict[str, Any]
     files: list[FloorFile]
 
 
-class WorkspaceFloorWriteResult(BaseModel):
+class WorkspaceFloorWriteResult(_StrictContractModel):
     """A verified floor export materialized by the workspace writer."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-workspace-floor-write-result-v1"] = (
         "playbill-workspace-floor-write-result-v1"
@@ -1596,20 +1459,18 @@ class WorkspaceFloorWriteResult(BaseModel):
     git_workspace_note: GitWorkspaceNote | None = None
 
 
-class FloorDeliveryResult(BaseModel):
+class FloorDeliveryResult(_StrictContractModel):
     """The same floor delta and write receipt returned by a daemon delivery."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
     tag: Literal["playbill-floor-delivery-result-v1"] = "playbill-floor-delivery-result-v1"
     delta: FloorDelta
     written: WorkspaceFloorWriteResult
     export: FloorExport | None = None
 
 
-class FloorConsumerOutcome(BaseModel):
+class FloorConsumerOutcome(_StrictContractModel):
     """One floor refresh at an accepted head, including a typed stalled outcome."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
     tag: Literal["playbill-floor-consumer-outcome-v1"] = "playbill-floor-consumer-outcome-v1"
     generation: int = Field(ge=0)
     status: Literal["written", "unchanged", "failed"]
@@ -1617,21 +1478,17 @@ class FloorConsumerOutcome(BaseModel):
     error: str | None = None
 
 
-class FloorDeliverNowRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+class FloorDeliverNowRequest(_StrictContractModel):
     include: tuple[FloorExportPart, ...] = ()
     at: AcceptedCoordinate | None = None
 
 
-class FloorDeliveryRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+class FloorDeliveryRequest(_StrictContractModel):
     enabled: bool
 
 
-class WorkspaceAttachResult(BaseModel):
+class WorkspaceAttachResult(_StrictContractModel):
     """Client-owned result of binding local config to an existing daemon host."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-workspace-attach-result-v1"] = "playbill-workspace-attach-result-v1"
     instance_id: str
@@ -1641,7 +1498,7 @@ class WorkspaceAttachResult(BaseModel):
     git_workspace_note: GitWorkspaceNote | None = None
 
 
-class WorkspaceDetachResult(BaseModel):
+class WorkspaceDetachResult(_StrictContractModel):
     """One daemon host released from the Git worktree it was attached to.
 
     The registry exclusivity is a UNIQUE index on (backend, workspace_root), so
@@ -1650,8 +1507,6 @@ class WorkspaceDetachResult(BaseModel):
     either, and the rollback that does exactly this was reachable only from an
     initialization failure.
     """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-workspace-detach-result-v1"] = "playbill-workspace-detach-result-v1"
     instance_id: str
@@ -1663,7 +1518,7 @@ class WorkspaceDetachResult(BaseModel):
     coordinate: StateCoordinate | None = None
 
 
-class HostWorkspaceAttachResult(BaseModel):
+class HostWorkspaceAttachResult(_StrictContractModel):
     """One daemon host attached to a folder (Git or not), before or after its init.
 
     An initialized host attaches a plain folder, or a Git worktree in the
@@ -1672,8 +1527,6 @@ class HostWorkspaceAttachResult(BaseModel):
     already has (its ledger mirror is rebound). ``would_attach`` answers a
     preview, which registered nothing.
     """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-host-workspace-attach-result-v1"] = (
         "playbill-host-workspace-attach-result-v1"

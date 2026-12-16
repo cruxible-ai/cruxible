@@ -32,6 +32,8 @@ from cruxible_client.contracts.canonical import (
     normalize_canonical,
     pretty_canonical_bytes,
     typed_digest,
+    validate_optional_sha256_tagged,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.canonical_forms import is_canonical_literal
 from cruxible_client.contracts.capture_erasure import RecordedCaptureErasure
@@ -275,12 +277,7 @@ class ClaimStatement(_StrictClaimModel):
         ArtifactDigest.from_tagged(value)
         return value
 
-    @field_validator("shell_context_digest")
-    @classmethod
-    def _shell_context_digest(cls, value: str | None) -> str | None:
-        if value is not None:
-            Sha256Value.from_tagged(value)
-        return value
+    _shell_context_digest = field_validator("shell_context_digest")(validate_optional_sha256_tagged)
 
     @model_validator(mode="after")
     def _statement_shape(self) -> "ClaimStatement":
@@ -441,11 +438,7 @@ class ClaimCitation(_StrictClaimModel):
     role: CitationRole
     origin: CitationOrigin
 
-    @field_validator("citation_id")
-    @classmethod
-    def _citation_id(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _citation_id = field_validator("citation_id")(validate_sha256_tagged)
 
     @field_validator("capture_digest")
     @classmethod
@@ -651,11 +644,7 @@ class ClaimRetireDependent(_StrictClaimModel):
     absence: AbsenceWitness | None = Field(default=None, exclude_if=lambda value: value is None)
     effective_until: datetime | None = None
 
-    @field_validator("predecessor_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("predecessor_digest")(validate_sha256_tagged)
 
     @field_validator("artifact_identity")
     @classmethod
@@ -873,13 +862,9 @@ class ClaimLawEvidence(_StrictClaimModel):
         default=None, exclude_if=lambda value: value is None
     )
 
-    @field_validator(
+    _digests = field_validator(
         "law_digest", "adjudication_rule_digest", "statement_digest", "artifact_digest"
-    )
-    @classmethod
-    def _digests(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    )(validate_sha256_tagged)
 
     @field_validator("evaluation_time")
     @classmethod

@@ -15,7 +15,7 @@ from pydantic import (
 )
 
 from cruxible_client.contracts.artifacts import ArtifactPin
-from cruxible_client.contracts.canonical import Sha256Value
+from cruxible_client.contracts.canonical import Sha256Value, validate_sha256_tagged
 from cruxible_client.contracts.projection import AcceptedCoordinate
 
 
@@ -38,11 +38,7 @@ class ExtractedBasis(_Receipt):
     record_key: dict[str, JsonValue] = Field(default_factory=dict)
     transform_node_ids: tuple[str, ...] = ()
 
-    @field_validator("capture_digest", "extract_spec_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("capture_digest", "extract_spec_digest")(validate_sha256_tagged)
 
 
 class CaptureBasis(_Receipt):

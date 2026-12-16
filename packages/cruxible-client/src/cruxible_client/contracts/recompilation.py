@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from cruxible_client.contracts._repr import one_line_repr
 from cruxible_client.contracts.procedures.node_summary import ReobservationRefusalReason
 from cruxible_client.contracts.projection import AcceptedCoordinate
 
@@ -61,7 +62,4 @@ class ProposalRecompiled(BaseModel):
 
         return "\n".join(approval_result_lines(self))
 
-    def __repr__(self) -> str:
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr

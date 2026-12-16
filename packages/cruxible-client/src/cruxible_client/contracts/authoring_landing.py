@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Annotated, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from cruxible_client.contracts._repr import one_line_repr
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.repairs import RepairOperation
 
@@ -32,12 +33,7 @@ class AuthoringLanded(BaseModel):
 
         return "\n".join(landing_lines(self))
 
-    def __repr__(self) -> str:
-        """The first line of what the CLI prints (S1); ``model_dump()`` is the model."""
-
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 class AuthoringProposed(BaseModel):
@@ -70,12 +66,7 @@ class AuthoringProposed(BaseModel):
 
         return "\n".join(landing_lines(self))
 
-    def __repr__(self) -> str:
-        """The first line of what the CLI prints (S1); ``model_dump()`` is the model."""
-
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 class AuthoringRefused(BaseModel):
@@ -103,12 +94,7 @@ class AuthoringRefused(BaseModel):
 
         return "\n".join(landing_lines(self))
 
-    def __repr__(self) -> str:
-        """The first line of what the CLI prints (S1); ``model_dump()`` is the model."""
-
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 AuthoringLanding: TypeAlias = Annotated[

@@ -30,6 +30,7 @@ from cruxible_client.contracts._read_limits import (
 from cruxible_client.contracts._read_limits import (
     OrientSection as OrientSection,
 )
+from cruxible_client.contracts._repr import one_line_repr
 from cruxible_client.contracts.claim_evidence import RunCompleteness
 from cruxible_client.contracts.claim_type_structure import ClaimRole
 from cruxible_client.contracts.claim_types import (
@@ -906,12 +907,7 @@ class OrientResult(_StrictOrientModel):
 
         return render_orient(self.model_dump(mode="json"))
 
-    def __repr__(self) -> str:
-        """The first line of what the CLI prints (S1); ``model_dump()`` is the model."""
-
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 __all__ = [

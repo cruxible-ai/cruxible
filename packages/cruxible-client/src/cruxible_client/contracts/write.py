@@ -48,6 +48,7 @@ from pydantic_core import PydanticCustomError
 from typing_extensions import TypeAliasType
 
 from cruxible_client.contracts import AcceptedCoordinate
+from cruxible_client.contracts._repr import one_line_repr
 from cruxible_client.contracts.authoring.inputs import (
     ApprovalPolicyInput,
     CapabilityInput,
@@ -2176,12 +2177,7 @@ class WriteOutcome(_StrictWriteModel):
 
         return render_write_outcome(self)
 
-    def __repr__(self) -> str:
-        """The first line of what the CLI prints (S1); ``model_dump()`` is the model."""
-
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 __all__ = [

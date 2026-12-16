@@ -8,7 +8,11 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cruxible_client.contracts.artifacts import ArtifactIdentity
-from cruxible_client.contracts.canonical import Sha256Value, typed_digest
+from cruxible_client.contracts.canonical import (
+    Sha256Value,
+    typed_digest,
+    validate_optional_sha256_tagged,
+)
 from cruxible_client.contracts.claim_attestations import (
     ClaimAttestation,
     VerifiedClaimAttestation,
@@ -244,14 +248,9 @@ class ClaimAttestationPublishedRoot(_StrictStoreModel):
     partition_map_digest: str
     root_digest: str
 
-    @field_validator(
+    _root_digests = field_validator(
         "previous_published_root_digest", "event_digest", "partition_map_digest", "root_digest"
-    )
-    @classmethod
-    def _root_digests(cls, value: str | None) -> str | None:
-        if value is not None:
-            Sha256Value.from_tagged(value)
-        return value
+    )(validate_optional_sha256_tagged)
 
     @model_validator(mode="after")
     def _shape(self) -> "ClaimAttestationPublishedRoot":

@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from cruxible_client.contracts.canonical import Sha256Value
+from cruxible_client.contracts.canonical import Sha256Value, validate_sha256_tagged
 from cruxible_client.contracts.codes import CurrentCode
 from cruxible_client.contracts.principals import AuthoringRefusal
 from cruxible_client.contracts.projection import AcceptedCoordinate
@@ -242,11 +242,7 @@ class NextItem(BaseModel):
     #: carries a kept row whose ``since`` moved, under the same ``item_id``.
     since: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
-    @field_validator("item_id")
-    @classmethod
-    def _item_id(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _item_id = field_validator("item_id")(validate_sha256_tagged)
 
 
 class NextHealth(BaseModel):
@@ -349,11 +345,7 @@ class NextResult(BaseModel):
             raise ValueError("removed next item IDs must be ASCII byte-sorted and unique")
         return value
 
-    @field_validator("attestation_head_digest")
-    @classmethod
-    def _attestation_head(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _attestation_head = field_validator("attestation_head_digest")(validate_sha256_tagged)
 
     @model_validator(mode="after")
     def _page_shape(self) -> NextResult:

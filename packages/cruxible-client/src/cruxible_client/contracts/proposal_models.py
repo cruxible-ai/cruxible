@@ -24,6 +24,8 @@ from cruxible_client.contracts.canonical import (
     Sha256Value,
     canonical_bytes,
     typed_digest,
+    validate_optional_sha256_tagged,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
 from cruxible_client.contracts.mandate_scope import SettleScopeGap, settle_scope_gap_key
@@ -301,12 +303,9 @@ class ProposalAdmissionRequest(_StrictProposalModel):
             raise ValueError("proposed_base_oid is malformed")
         return value
 
-    @field_validator("source_compilation_digest")
-    @classmethod
-    def _source_compilation_digest(cls, value: str | None) -> str | None:
-        if value is not None:
-            Sha256Value.from_tagged(value)
-        return value
+    _source_compilation_digest = field_validator("source_compilation_digest")(
+        validate_optional_sha256_tagged
+    )
 
     @field_validator("claim_type_expansions")
     @classmethod
@@ -561,11 +560,7 @@ class ProposalSettleSubmission(_StrictProposalModel):
         default=(), exclude_if=lambda value: not value
     )
 
-    @field_validator("mandate_digest")
-    @classmethod
-    def _mandate_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _mandate_digest = field_validator("mandate_digest")(validate_sha256_tagged)
 
     @field_validator("outside_scope")
     @classmethod
@@ -632,11 +627,7 @@ class OriginatingLine(_StrictProposalModel):
             raise ValueError("originating Line must name a Line")
         return value
 
-    @field_validator("artifact_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("artifact_digest")(validate_sha256_tagged)
 
 
 class ProposalAdmissionRecord(_StrictProposalModel):
@@ -718,12 +709,9 @@ class ProposalAdmissionRecord(_StrictProposalModel):
             raise ValueError("proposal admission Git OID is malformed")
         return value
 
-    @field_validator("source_compilation_digest")
-    @classmethod
-    def _compilation_digest(cls, value: str | None) -> str | None:
-        if value is not None:
-            Sha256Value.from_tagged(value)
-        return value
+    _compilation_digest = field_validator("source_compilation_digest")(
+        validate_optional_sha256_tagged
+    )
 
     @field_validator("admitted_at")
     @classmethod

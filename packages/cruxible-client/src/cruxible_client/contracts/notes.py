@@ -29,6 +29,7 @@ from cruxible_client.contracts.canonical import (
     Sha256Value,
     pretty_canonical_bytes,
     typed_digest,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
 from cruxible_client.contracts.doc_sections import SectionPath
@@ -101,11 +102,7 @@ class Note(_StrictNoteModel):
         CasDigest.from_tagged(value)
         return value
 
-    @field_validator("section_digest")
-    @classmethod
-    def _section_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _section_digest = field_validator("section_digest")(validate_sha256_tagged)
 
     @field_validator("about")
     @classmethod

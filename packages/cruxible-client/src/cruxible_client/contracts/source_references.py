@@ -19,6 +19,8 @@ from cruxible_client.contracts.canonical import (
     canonical_bytes,
     normalize_canonical,
     typed_digest,
+    validate_optional_sha256_tagged,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.semantic import ContentSpan, SemanticAddress
@@ -159,11 +161,7 @@ class CasSourceReference(_StrictSourceModel):
     kind: Literal["cas"] = "cas"
     content_digest: str
 
-    @field_validator("content_digest")
-    @classmethod
-    def _content_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _content_digest = field_validator("content_digest")(validate_sha256_tagged)
 
 
 # A selector field that quotes the source's own bytes to locate a window in
@@ -269,11 +267,7 @@ class ExternalSourceReference(_StrictSourceModel):
             raise ValueError("external source_identity must be logical and locator-free")
         return value
 
-    @field_validator("producer_binding_digest")
-    @classmethod
-    def _producer_binding_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _producer_binding_digest = field_validator("producer_binding_digest")(validate_sha256_tagged)
 
     @field_validator("coordinate_type", "selector_type")
     @classmethod
@@ -345,11 +339,7 @@ class EvidenceCommitment(_StrictSourceModel):
     byte_length: int | None = Field(default=None, ge=0)
     materialization: Literal["ledger", "cas", "external", "none"]
 
-    @field_validator("digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("digest")(validate_sha256_tagged)
 
     @model_validator(mode="after")
     def _byte_shape(self) -> "EvidenceCommitment":
@@ -498,12 +488,9 @@ class SourceDereferenceResult(_StrictSourceModel):
     body_access: BodyAccessResult | None = None
     coverage: CoverageDescriptor
 
-    @field_validator("source_handle_digest", "observed_commitment_digest")
-    @classmethod
-    def _digest(cls, value: str | None) -> str | None:
-        if value is not None:
-            Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("source_handle_digest", "observed_commitment_digest")(
+        validate_optional_sha256_tagged
+    )
 
     @field_validator("canonical_material")
     @classmethod

@@ -17,6 +17,7 @@ from cruxible_client.contracts.canonical import (
     CasDigest,
     Sha256Value,
     typed_digest,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.documents import (
     DocumentAuthority,
@@ -248,16 +249,9 @@ class FileCompilationManifest(_StrictCatalogModel):
     compiler_digest: str
     compilation_digest: str
 
-    @field_validator(
-        "catalog_digest",
-        "proposed_tree_digest",
-        "compiler_digest",
-        "compilation_digest",
-    )
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator(
+        "catalog_digest", "proposed_tree_digest", "compiler_digest", "compilation_digest"
+    )(validate_sha256_tagged)
 
     @model_validator(mode="after")
     def _self_digest(self) -> FileCompilationManifest:

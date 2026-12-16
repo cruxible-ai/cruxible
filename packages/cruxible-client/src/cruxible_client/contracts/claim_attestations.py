@@ -22,6 +22,8 @@ from cruxible_client.contracts.canonical import (
     Sha256Value,
     canonical_bytes,
     typed_digest,
+    validate_optional_sha256_tagged,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.errors import FormatError
 from cruxible_client.contracts.projection import AcceptedCoordinate
@@ -111,18 +113,13 @@ class ClaimAttestationStatement(_StrictClaimAttestationModel):
     attested_at: datetime = Field(description="Reads ASSERTION TIME.")
     valid_until: datetime | None = Field(default=None, description="Reads VALIDITY WINDOW.")
 
-    @field_validator(
+    _sha256 = field_validator(
         "claim_artifact_digest",
         "claim_statement_digest",
         "subject_shell_digest",
         "object_shell_digest",
         "signing_key_digest",
-    )
-    @classmethod
-    def _sha256(cls, value: str | None) -> str | None:
-        if value is not None:
-            Sha256Value.from_tagged(value)
-        return value
+    )(validate_optional_sha256_tagged)
 
     @field_validator("cited_capture_digests")
     @classmethod
@@ -240,11 +237,7 @@ class ClaimAttestationResolvedArtifact(_StrictClaimAttestationModel):
     artifact_digest: str
     live_at_append: bool
 
-    @field_validator("artifact_digest")
-    @classmethod
-    def _artifact_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _artifact_digest = field_validator("artifact_digest")(validate_sha256_tagged)
 
 
 class VerifiedClaimAttestation(_StrictClaimAttestationModel):
@@ -263,11 +256,7 @@ class VerifiedClaimAttestation(_StrictClaimAttestationModel):
     admitted_capture_digests: tuple[str, ...] = ()
     recorded_at: datetime
 
-    @field_validator("statement_digest", "envelope_digest")
-    @classmethod
-    def _account_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _account_digest = field_validator("statement_digest", "envelope_digest")(validate_sha256_tagged)
 
     @field_validator("admitted_capture_digests")
     @classmethod
@@ -348,18 +337,14 @@ class ClaimAttestationAppendResult(_StrictClaimAttestationModel):
     submitted_by: str
     recorded_at: datetime
 
-    @field_validator(
+    _result_digest = field_validator(
         "event_digest",
         "partition_digest",
         "statement_digest",
         "envelope_digest",
         "recorded_head",
         "current_head",
-    )
-    @classmethod
-    def _result_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    )(validate_sha256_tagged)
 
     @field_validator("recorded_at")
     @classmethod

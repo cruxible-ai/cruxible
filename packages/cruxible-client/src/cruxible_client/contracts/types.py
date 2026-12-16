@@ -10,7 +10,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cruxible_client.contracts.approval_policy import ApprovalPolicyMode
-from cruxible_client.contracts.canonical import Sha256Value
+from cruxible_client.contracts.canonical import validate_sha256_tagged
 from cruxible_client.contracts.ledger_mirror import validate_mirror_url
 from cruxible_client.contracts.webauthn import (
     WebAuthnCredentialBinding,
@@ -181,11 +181,7 @@ class CompilerCoordinate(StrictModel):
     schema_version: Literal[1] = 1
     rule_digest: str
 
-    @field_validator("rule_digest")
-    @classmethod
-    def _rule_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _rule_digest = field_validator("rule_digest")(validate_sha256_tagged)
 
 
 class GenesisCoordinate(StrictModel):
@@ -203,11 +199,9 @@ class GenesisCoordinate(StrictModel):
             raise ValueError("git_oid must be lowercase SHA-1 or SHA-256 hex")
         return value
 
-    @field_validator("bootstrap_root", "semantic_root", "generation_root")
-    @classmethod
-    def _sha256_coordinate(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _sha256_coordinate = field_validator("bootstrap_root", "semantic_root", "generation_root")(
+        validate_sha256_tagged
+    )
 
 
 class GenerationDescriptor(StrictModel):

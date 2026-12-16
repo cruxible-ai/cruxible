@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from cruxible_client._error_base import printable
+from cruxible_client.contracts._repr import one_line_repr as one_line_repr
 from cruxible_client.contracts.claim_type_inputs import CLAIM_TYPE_LINT_TEXT
 from cruxible_client.contracts.get_display import get_value_display
 from cruxible_client.contracts.get_text import based_on_text, file_shown
@@ -52,17 +53,6 @@ def short_oid(git_oid: str) -> str:
     """A Git OID as text shows it: its first ``SHORT_OID`` hex digits."""
 
     return git_oid[:SHORT_OID]
-
-
-def one_line_repr(result: object) -> str:
-    """An SDK result's ``repr()``: the first line of the text the CLI prints for it.
-
-    Ruling S1: a REPL echo is one short line, never a model dump; ``print()``
-    shows the whole text and ``model_dump()`` (or the result's fields) the model.
-    """
-
-    first = str(result).split("\n", 1)[0].strip()
-    return first or type(result).__name__
 
 
 def short_provider_build(name: str) -> str:

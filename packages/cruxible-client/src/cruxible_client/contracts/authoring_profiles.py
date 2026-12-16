@@ -11,6 +11,7 @@ from cruxible_client.contracts.canonical import (
     Sha256Value,
     normalize_canonical,
     typed_digest,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.claim_types import ClaimType, claim_type_digest, render_claim_type
 from cruxible_client.contracts.errors import FormatError
@@ -57,11 +58,7 @@ class ClaimTypeProfileDefinition(_StrictProfileModel):
             raise ValueError("profile definition sets must be sorted and unique")
         return value
 
-    @field_validator("profile_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("profile_digest")(validate_sha256_tagged)
 
     @model_validator(mode="after")
     def _self_digest(self) -> "ClaimTypeProfileDefinition":
@@ -140,18 +137,14 @@ class ClaimTypeExpansionEvidence(_StrictProfileModel):
     expanded_output_digest: str
     expanded_artifact_digest: str
 
-    @field_validator(
+    _digest = field_validator(
         "profile_digest",
         "authoring_source_digest",
         "compiler_digest",
         "overrides_digest",
         "expanded_output_digest",
         "expanded_artifact_digest",
-    )
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    )(validate_sha256_tagged)
 
     @field_validator("overrides")
     @classmethod

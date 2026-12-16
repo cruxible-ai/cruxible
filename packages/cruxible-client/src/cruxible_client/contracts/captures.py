@@ -71,6 +71,8 @@ from cruxible_client.contracts.canonical import (
     normalize_canonical,
     pretty_canonical_bytes,
     typed_digest,
+    validate_optional_sha256_tagged,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.capture_erasure import CaptureErasureRecord, RecordedCaptureErasure
 from cruxible_client.contracts.cas_contracts import (
@@ -233,12 +235,7 @@ class CaptureRetentionErasurePolicy(_StrictCaptureModel):
     erasure_rule_digest: str | None = None
     selector_privacy: Literal["direct_allowed", "pseudonymous_required"]
 
-    @field_validator("erasure_rule_digest")
-    @classmethod
-    def _erasure_digest(cls, value: str | None) -> str | None:
-        if value is not None:
-            Sha256Value.from_tagged(value)
-        return value
+    _erasure_digest = field_validator("erasure_rule_digest")(validate_optional_sha256_tagged)
 
     @model_validator(mode="after")
     def _policy_shape(self) -> "CaptureRetentionErasurePolicy":
@@ -315,15 +312,9 @@ class CaptureContractV1(_StrictCaptureModel):
             raise ValueError("Capture contract pins must be unique by role and target")
         return value
 
-    @field_validator(
-        "replay_policy_digest",
-        "provenance_rule_digest",
-        "source_subject_mapping_digest",
-    )
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator(
+        "replay_policy_digest", "provenance_rule_digest", "source_subject_mapping_digest"
+    )(validate_sha256_tagged)
 
     @model_validator(mode="after")
     def _contract_shape(self) -> "CaptureContractV1":
@@ -1770,11 +1761,7 @@ class CaptureRunCoordinate(_StrictCaptureModel):
             raise ValueError("Capture v2 run_id is not canonical")
         return value
 
-    @field_validator("bound_generation", "executable_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("bound_generation", "executable_digest")(validate_sha256_tagged)
 
 
 class ProviderInvocationCaptureEvidence(_StrictCaptureModel):
@@ -1796,7 +1783,7 @@ class ProviderInvocationCaptureEvidence(_StrictCaptureModel):
     secret_references: tuple[ProviderSecretReference, ...] = ()
     egress: ProviderEgressObservation
 
-    @field_validator(
+    _digests = field_validator(
         "provider_artifact_digest",
         "external_occurrence_plan_digest",
         "operation_signature_digest",
@@ -1804,13 +1791,7 @@ class ProviderInvocationCaptureEvidence(_StrictCaptureModel):
         "materialization_digest",
         "invocation_receipt_digest",
         "source_read_receipt_digest",
-    )
-    @classmethod
-    def _digests(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        Sha256Value.from_tagged(value)
-        return value
+    )(validate_optional_sha256_tagged)
 
     @field_validator("secret_references")
     @classmethod
@@ -1851,11 +1832,7 @@ class ProcedureEgressCaptureEvidence(_StrictCaptureModel):
     )
     procedure_producer_receipt_digest: str
 
-    @field_validator("procedure_producer_receipt_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("procedure_producer_receipt_digest")(validate_sha256_tagged)
 
 
 class SourceAdmissionCaptureEvidence(_StrictCaptureModel):
@@ -1866,11 +1843,7 @@ class SourceAdmissionCaptureEvidence(_StrictCaptureModel):
     )
     source_admission_receipt_digest: str
 
-    @field_validator("source_admission_receipt_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("source_admission_receipt_digest")(validate_sha256_tagged)
 
 
 def source_admission_capture_receipt_digest(
@@ -2166,11 +2139,7 @@ class ProviderResultToExternalCapture(_StrictCaptureModel):
         normalize_canonical
     )
 
-    @field_validator("bytes_digest")
-    @classmethod
-    def _bytes_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _bytes_digest = field_validator("bytes_digest")(validate_sha256_tagged)
 
     @field_validator("observed_at")
     @classmethod
@@ -2231,18 +2200,13 @@ class CaptureEnvelope(_StrictCaptureModel):
     input_receipt_set_manifest_digest: str | None = None
     production_evidence: CaptureProductionEvidence
 
-    @field_validator(
+    _digest = field_validator(
         "capture_contract_digest",
         "producer_receipt_digest",
         "producer_binding_digest",
         "reducer_digest",
         "input_receipt_set_manifest_digest",
-    )
-    @classmethod
-    def _digest(cls, value: str | None) -> str | None:
-        if value is not None:
-            Sha256Value.from_tagged(value)
-        return value
+    )(validate_optional_sha256_tagged)
 
     @field_validator("observed_at")
     @classmethod
@@ -2462,16 +2426,12 @@ class DeriveReducer(_StrictCaptureModel):
     implementation_digest: str
     input_template_digest: str
 
-    @field_validator(
+    _digest = field_validator(
         "provider_artifact_digest",
         "operation_signature_digest",
         "implementation_digest",
         "input_template_digest",
-    )
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    )(validate_sha256_tagged)
 
 
 def render_derive_reducer(reducer: DeriveReducer) -> bytes:

@@ -20,6 +20,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
+from cruxible_client.contracts._repr import one_line_repr
+
 from ._linear_regex import LinearPatternError, compile_linear, linear_fullmatch
 from .canonical import Sha256Value, canonical_digest
 from .change_control import DryRun, PreviewAt
@@ -1695,7 +1697,4 @@ class KitStatus(_Strict):
 
         return "\n".join(kit_status_lines(self))
 
-    def __repr__(self) -> str:
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr

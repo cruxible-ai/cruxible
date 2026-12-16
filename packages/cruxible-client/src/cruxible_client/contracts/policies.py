@@ -12,9 +12,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from cruxible_client.contracts.artifacts import ArtifactRef
 from cruxible_client.contracts.canonical import (
     ArtifactDigest,
-    Sha256Value,
     canonical_bytes,
     normalize_canonical,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.captures import FOREIGN_SOURCE_CONTRACT_PREFIX, CaptureShape
 from cruxible_client.contracts.claim_type_structure import (
@@ -397,11 +397,9 @@ class ClaimCorroborationResult(_StrictPolicyModel):
     def _requirement_id(cls, value: str) -> str:
         return governance_identifier(value, label="claim corroboration requirement_id")
 
-    @field_validator("query_definition_digest", "parameter_digest", "result_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("query_definition_digest", "parameter_digest", "result_digest")(
+        validate_sha256_tagged
+    )
 
     @model_validator(mode="after")
     def _verdict_shape(self) -> "ClaimCorroborationResult":
@@ -423,11 +421,7 @@ class ClaimAdmissionEvaluationAccount(_StrictPolicyModel):
     corroboration_results: tuple[ClaimCorroborationResult, ...] = ()
     satisfied: bool
 
-    @field_validator("claim_type_digest", "policy_digest")
-    @classmethod
-    def _digests(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digests = field_validator("claim_type_digest", "policy_digest")(validate_sha256_tagged)
 
     @field_validator("corroboration_results")
     @classmethod

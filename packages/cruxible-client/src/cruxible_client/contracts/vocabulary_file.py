@@ -49,6 +49,7 @@ from pydantic import (
 )
 
 from cruxible_client.contracts import AuthoringLanding, ClaimTypeProposalLint
+from cruxible_client.contracts._repr import one_line_repr
 from cruxible_client.contracts.authoring.models import DiagnosticFrontier
 from cruxible_client.contracts.claim_type_inputs import ClaimTypeInputRecord
 from cruxible_client.contracts.claims import ClaimRetirementReason
@@ -409,12 +410,7 @@ class VocabularyExportResult(_StrictResultModel):
 
         return render_vocabulary_export(self)
 
-    def __repr__(self) -> str:
-        """The first line of what the CLI prints (S1); ``model_dump()`` is the model."""
-
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 VocabularyAction = Literal["add", "replace", "retire", "not_in_file"]
@@ -483,12 +479,7 @@ class VocabularyPlan(_StrictResultModel):
 
         return "\n".join(vocabulary_plan_lines(self))
 
-    def __repr__(self) -> str:
-        """The first line of what the CLI prints (S1); ``model_dump()`` is the model."""
-
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
     @property
     def changes(self) -> tuple[VocabularyPlanEntry, ...]:
@@ -519,12 +510,7 @@ class VocabularyApplyResult(_StrictResultModel):
 
         return render_vocabulary_apply(self)
 
-    def __repr__(self) -> str:
-        """The first line of what the CLI prints (S1); ``model_dump()`` is the model."""
-
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 __all__ = [

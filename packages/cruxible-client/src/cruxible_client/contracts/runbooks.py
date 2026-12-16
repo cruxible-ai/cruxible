@@ -31,6 +31,7 @@ from typing import Annotated, ClassVar, Final, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from cruxible_client.contracts._repr import one_line_repr
 from cruxible_client.contracts.artifacts import (
     ArtifactIdentity,
     ArtifactLifecycle,
@@ -451,10 +452,7 @@ class RunbookRunResult(_StrictRunbookModel):
 
         return "\n".join(runbook_run_lines(self))
 
-    def __repr__(self) -> str:
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 class RunbookRunRequest(_StrictRunbookModel):
@@ -736,10 +734,7 @@ class RunbookPreview(_StrictRunbookModel):
 
         return "\n".join(runbook_preview_lines(self))
 
-    def __repr__(self) -> str:
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 __all__ = [

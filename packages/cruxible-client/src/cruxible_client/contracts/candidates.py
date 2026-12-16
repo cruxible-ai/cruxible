@@ -25,6 +25,7 @@ from cruxible_client.contracts.canonical import (
     normalize_canonical,
     normalize_manifest_paths,
     typed_digest,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.content_memo import ValueMemo, request_derive, seal, sealed_memo
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
@@ -293,11 +294,7 @@ class LawEvaluationCoordinate(_StrictCandidateModel):
         GenerationRoot.from_tagged(value)
         return value
 
-    @field_validator("compiler_digest")
-    @classmethod
-    def _compiler_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _compiler_digest = field_validator("compiler_digest")(validate_sha256_tagged)
 
 
 class MemberLawEvaluation(_StrictCandidateModel):
@@ -510,11 +507,7 @@ class CandidateMemberLawEvidence(_StrictCandidateModel):
         AcceptanceLawDigest.from_tagged(value)
         return value
 
-    @field_validator("law_evidence_digest")
-    @classmethod
-    def _law_evidence_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _law_evidence_digest = field_validator("law_evidence_digest")(validate_sha256_tagged)
 
     @field_validator("dependency_proof_refs")
     @classmethod
@@ -589,11 +582,7 @@ class ClosureProof(_StrictCandidateModel):
         DependencyEdgeRoot.from_tagged(value)
         return value
 
-    @field_validator("member_evidence_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("member_evidence_digest")(validate_sha256_tagged)
 
     @model_validator(mode="after")
     def _tag_strategy_lockstep(self) -> "ClosureProof":
@@ -765,11 +754,7 @@ class CandidateRecord(_StrictCandidateModel):
     def _law_digests(cls, value: dict[str, str]) -> dict[str, str]:
         return _validated_multi_member_law_digests(value, label="candidate")
 
-    @field_validator("compiler_digest")
-    @classmethod
-    def _compiler_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _compiler_digest = field_validator("compiler_digest")(validate_sha256_tagged)
 
     @model_validator(mode="after")
     def _complete_binding(self) -> "CandidateRecord":

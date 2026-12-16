@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
-from cruxible_client.contracts.canonical import Sha256Value, canonical_bytes
+from cruxible_client.contracts.canonical import canonical_bytes, validate_sha256_tagged
 from cruxible_client.contracts.codes import (
     CODE_PREFIX as CODE_PREFIX,
 )
@@ -54,11 +54,7 @@ class LocalDraftEdit(_StrictDiagnosticModel):
             raise ValueError("draft_id must be a canonical client-local identifier")
         return value
 
-    @field_validator("content_digest")
-    @classmethod
-    def _content_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _content_digest = field_validator("content_digest")(validate_sha256_tagged)
 
     @field_validator("replacement_text")
     @classmethod

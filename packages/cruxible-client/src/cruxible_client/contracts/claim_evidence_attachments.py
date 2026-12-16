@@ -32,6 +32,7 @@ from cruxible_client.contracts.canonical import (
     Sha256Value,
     canonical_bytes,
     typed_digest,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.capture_erasure import RecordedCaptureErasure
 from cruxible_client.contracts.captures import (
@@ -179,11 +180,7 @@ class ClaimEvidenceAttachment(_StrictAttachmentModel):
         ArtifactDigest.from_tagged(value)
         return value
 
-    @field_validator("claim_statement_digest")
-    @classmethod
-    def _claim_statement_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _claim_statement_digest = field_validator("claim_statement_digest")(validate_sha256_tagged)
 
     @field_validator("pins")
     @classmethod
@@ -316,11 +313,7 @@ class ClaimEvidenceLawEvidence(_StrictAttachmentModel):
         ArtifactDigest.from_tagged(value)
         return value
 
-    @field_validator("claim_statement_digest")
-    @classmethod
-    def _statement_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _statement_digest = field_validator("claim_statement_digest")(validate_sha256_tagged)
 
     @field_validator("law_digest")
     @classmethod
