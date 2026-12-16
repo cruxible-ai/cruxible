@@ -185,6 +185,27 @@ class CaptureRef:
 
 
 @dataclass(frozen=True)
+class EvidenceVerificationResult:
+    """Byte comparison at one accepted coordinate. No judgment of evidentiary sufficiency.
+
+    Digests and the zero-based, half-open byte range describe the retained
+    selection. Comparisons are None when unavailable. A verified span can
+    have source_matches=False when other bytes of the source have changed.
+    """
+
+    status: Literal["verified", "mismatch", "restricted", "unavailable"]
+    coordinate: AcceptedCoordinate
+    capture_digest: str | None = None
+    reason: str | None = None
+    source_content_digest: str | None = None
+    selected_bytes_digest: str | None = None
+    byte_range: tuple[int, int] | None = None
+    source_matches: bool | None = None
+    selected_bytes_match: bool | None = None
+    selector_matches: bool | None = None
+
+
+@dataclass(frozen=True)
 class CaptureView:
     """Verified evidence metadata and explicitly available retained material.
 
@@ -583,6 +604,7 @@ __all__ = [
     "RefKind",
     "CaptureRef",
     "CaptureView",
+    "EvidenceVerificationResult",
     "RunSourceCapture",
     "ReferenceKindError",
     "ReferentSensitivity",

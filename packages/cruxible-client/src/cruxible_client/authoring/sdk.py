@@ -78,6 +78,7 @@ from cruxible_client.authoring.sdk_types import (
     ClaimRef,
     ClaimTypeRef,
     Duration,
+    EvidenceVerificationResult,
     LiteralValue,
     ProcedureRef,
     QueryRef,
@@ -2063,6 +2064,81 @@ class Cruxible:
         )
         self._observe_read(result.coordinate, expected=_api_coordinate(target), historical=True)
         return CaptureView(result=result)
+
+    def verify_evidence(
+        self,
+        ref: str | CaptureRef | ClaimRef | SubjectRef,
+        *,
+        path: str | Path | None = None,
+        lines: int | tuple[int, int] | None = None,
+        byte_range: tuple[int, int] | None = None,
+        content: bytes | None = None,
+        at: ReadAt | None = None,
+    ) -> EvidenceVerificationResult:
+        """Compare a retained Capture with one supplied whole source.
+
+        Pass a Capture handle, digest or Ref, or a Claim or Subject with one
+        independent citation. Relative paths use the connection's workspace.
+        The historical selector pins accepted evidence only. Source bytes must
+        always be supplied explicitly. Lines are one-based inclusive, byte
+        ranges zero-based half-open. Omit both to use the recorded selector.
+
+        Next: check ``result.status`` and ``result.source_matches`` separately.
+        Use ``cx.capture(result.capture_digest)`` to inspect available material.
+        """
+        from cruxible_client.authoring.evidence_verification import compare_capture
+        from cruxible_client.contracts.get_reads import GetEvidence, GetSubjectEvidence
+
+        if (content is None) == (path is None):
+            raise ValueError("supply exactly one whole source via path= or content=")
+        if lines is not None and byte_range is not None:
+            raise ValueError("choose either lines= or byte_range=")
+        capture: str | CaptureRef
+        if (
+            isinstance(ref, CaptureRef)
+            or isinstance(ref, str)
+            and ref.startswith(("CAP-", "sha256:"))
+        ):
+            capture = ref
+        else:
+            card = self.get(ref, detail="evidence", at=at)
+            evidence = card.value
+            if isinstance(evidence, GetSubjectEvidence):
+                if evidence.withheld or any(item.withheld for item in evidence.captures):
+                    return EvidenceVerificationResult(
+                        "restricted", card.coordinate, reason="body_restricted"
+                    )
+                if evidence.truncated:
+                    raise ValueError("truncated Subject evidence: pass an explicit Capture digest")
+                refs = [item.digest for item in evidence.captures if item.origin == "independent"]
+            elif isinstance(evidence, GetEvidence):
+                refs = [item.capture for item in evidence.captures if item.origin == "independent"]
+            else:
+                raise ValueError("pass a Capture, Claim or Subject reference")
+            if len(refs) != 1:
+                raise ValueError(
+                    f"found {len(refs)} independent citations: pass an explicit Capture digest"
+                )
+            capture = refs[0]
+            at = card.coordinate
+        view = self.capture(capture, at=at)
+        if view.result.status != "verified":
+            return EvidenceVerificationResult(
+                view.result.status,
+                view.accepted_coordinate,
+                view.result.capture_digest,
+                view.result.reason,
+            )
+        if path is not None:
+            from cruxible_client._safe_files import read_regular_file
+
+            source_path = Path(path).expanduser()
+            if not source_path.is_absolute():
+                source_path = self._workspace_root / source_path
+            content = read_regular_file(source_path)
+        if not isinstance(content, bytes):
+            raise TypeError("content= must be the whole source as bytes")
+        return compare_capture(view, content, lines=lines, byte_range=byte_range)
 
     def erase_capture(
         self,

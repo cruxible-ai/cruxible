@@ -28,10 +28,12 @@ if TYPE_CHECKING:
         Prediction,
         PredictionSettlement,
     )
+    from cruxible_client.authoring.sdk_types import EvidenceVerificationResult
     from cruxible_client.authoring.signing import ApprovalSigner, LocalEd25519ApprovalSigner
     from cruxible_client.authoring.tx import Tx, TxReceipt
 
 __all__ = [
+    "EvidenceVerificationResult",
     "Refusals",
     "Tx",
     "TxReceipt",
@@ -62,6 +64,10 @@ def __getattr__(name: str) -> Any:
         from cruxible_client.authoring import tx
 
         return getattr(tx, name)
+    if name == "EvidenceVerificationResult":
+        from cruxible_client.authoring.sdk_types import EvidenceVerificationResult
+
+        return EvidenceVerificationResult
     if name == "Refusals":
         from cruxible_client.authoring.refusals import Refusals
 
