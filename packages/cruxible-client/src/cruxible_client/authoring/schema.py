@@ -2435,7 +2435,11 @@ def to_wire_claim_value(info: SubjectFieldInfo, value: Any) -> ClaimValue:
     if isinstance(value, Decimal):
         return str(value)
     if isinstance(value, float):
-        return value  # type: ignore[return-value]
+        raise SchemaDefinitionError(
+            f"{info.predicate}: float values cannot be authored as Claims. Cruxible "
+            "number Claims require canonical integers. Use a scaled int "
+            "(e.g. confidence_pct: int) or declare a decimal string field (str)."
+        )
     if isinstance(value, list):
         return [to_wire_claim_value(info, item) for item in value]
     return value  # type: ignore[no-any-return]

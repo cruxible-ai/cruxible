@@ -14,7 +14,7 @@ import pytest
 
 import cruxible_client
 from cruxible_client import ContendedClaimError, Field, Ref, SchemaDefinitionError, Subject, ref
-from cruxible_client.authoring.schema import subject_schema_inputs
+from cruxible_client.authoring.schema import subject_schema_inputs, to_wire_claim_value
 from cruxible_client.authoring.schema_stub import render_schema_stub, schema_vocabulary_digest
 from cruxible_client.contracts.authoring.inputs import (
     ClaimTypeInput,
@@ -58,6 +58,19 @@ class Decision(Subject):
     reviewed_at: datetime | None = None
     depends_on: list[Ref[Premise | Mitigation]] = []
     tags: Annotated[list[str], Field(list_value=True, max_items=16)] = []
+
+
+def test_float_model_requires_scaling_before_wire_conversion() -> None:
+    # Existing float declarations remain readable as NumberType. Writes must
+    # never send an ambiguous float to a Pydantic change model.
+    field = Decision.subject_fields()["score"]
+    decision = Decision(id="d01", status="active", score=0.75)
+    for raw in (decision.score, 1.0, float("nan"), [0.25]):
+        with pytest.raises(
+            SchemaDefinitionError, match=r"sec.decision.score.*canonical integers.*scaled int.*str"
+        ):
+            to_wire_claim_value(field, raw)
+    assert to_wire_claim_value(field, 75) == 75
 
 
 def test_ref_bare_canonical_and_normalization() -> None:
