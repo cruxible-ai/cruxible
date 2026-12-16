@@ -2333,18 +2333,41 @@ class JournalIndex:
                     ).fetchone()[0]
                 )
                 stream_id = _lookup_stream(conn, _key(stream))
-                rows = conn.execute(
+                query = (
                     "SELECT s.record_id,s.recorded_at,rn.run_id,s.logical_source,"
                     "s.contract_digest,s.capture_digest "
                     "FROM source_capture_landings s INDEXED BY source_capture_history "
                     "JOIN records r ON r.id=s.record_id "
                     "LEFT JOIN run_names rn ON rn.id=r.run_ref "
                     "WHERE s.stream_id=? AND s.source_id=? "
-                    + ("AND (s.recorded_at,s.record_id)<(?,?) " if before else "")
-                    + "ORDER BY s.recorded_at DESC,s.record_id DESC LIMIT ?",
-                    (stream_id, source_id, *(before or ()), limit),
                 )
-                return identity, tuple(SourceCaptureLanding(*row) for row in rows)
+                order = " ORDER BY s.recorded_at DESC,s.record_id DESC LIMIT ?"
+                rows: list[SourceCaptureLanding] = []
+                # SQLite seeks only to the timestamp for a row-value comparison
+                # with an INTEGER PRIMARY KEY. Seek the rest of a tie separately
+                # so the last page of a large batch costs no more than the first.
+                if before is not None:
+                    rows.extend(
+                        SourceCaptureLanding(*row)
+                        for row in conn.execute(
+                            query + "AND s.recorded_at=? AND s.record_id<?" + order,
+                            (stream_id, source_id, *before, limit),
+                        )
+                    )
+                if len(rows) < limit:
+                    rows.extend(
+                        SourceCaptureLanding(*row)
+                        for row in conn.execute(
+                            query + ("AND s.recorded_at<?" if before else "") + order,
+                            (
+                                stream_id,
+                                source_id,
+                                *(before[:1] if before else ()),
+                                limit - len(rows),
+                            ),
+                        )
+                    )
+                return identity, tuple(rows)
 
     def _project_capture_contract_names(
         self,

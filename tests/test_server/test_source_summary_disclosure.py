@@ -424,24 +424,31 @@ def test_source_capture_history_keysets_and_disclosure(
     client._client = http  # type: ignore[assignment]
     monkeypatch.setattr(handlers, "_get_client", lambda: client)
     digests = [open_digest]
-    for data in (b'{"other":true}', OPEN_PAYLOAD):
+    for data in (OPEN_PAYLOAD, b'{"other":true}', OPEN_PAYLOAD):
         result = client.admit_source_capture(
             iid,
             "src-open",
             {
                 "capture_contract": OPEN_CONTRACT,
+                "observed_at": "2025-01-01T00:00:00Z",
                 "content_base64": base64.b64encode(data).decode("ascii"),
             },
         )
         digests.append(result.capture_digest)
+    assert digests[1] == digests[3] != digests[2]
     first = handlers.handle_playbill_source_capture_landings(iid, "src-open", limit=1)
     assert first.next_cursor and len(first.landings) == 1
-    rest = client.source_capture_landings(iid, "src-open", cursor=first.next_cursor, limit=2)
+    rest = client.source_capture_landings(iid, "src-open", cursor=first.next_cursor, limit=3)
     assert rest.next_cursor is None
     rows = first.landings + rest.landings
     assert [x.ref for x in rows] == [f"Capture:{x}" for x in reversed(digests)]
-    assert [x.size for x in rows] == [len(OPEN_PAYLOAD), len(b'{"other":true}'), len(OPEN_PAYLOAD)]
-    assert len({x.record_id for x in rows}) == 3
+    assert [x.size for x in rows] == [
+        len(OPEN_PAYLOAD),
+        len(b'{"other":true}'),
+        len(OPEN_PAYLOAD),
+        len(OPEN_PAYLOAD),
+    ]
+    assert len({x.record_id for x in rows}) == 4
     assert rows == tuple(sorted(rows, key=lambda x: (x.landed_at, x.record_id), reverse=True))
     assert not client.source_capture_landings(iid, "missing").landings
     url = f"/api/v1/{iid}/sources/src-restricted/landings"
