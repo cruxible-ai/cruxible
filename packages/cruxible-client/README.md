@@ -46,7 +46,7 @@ class Decision(Subject):
     review_by: date | None = None
 ```
 
-- Types: `str`, `int`, `float`, `bool`, `date`, `datetime`, `Literal[...]`, `list[T]` (`cardinality="many"`), `T | None`, `Ref[K]` / `Ref[A | B]`. Strings have no 256-char default cap (64 KiB UTF-8 max).
+- Types: `str`, `int`, `bool`, `date`, `datetime`, `Literal[...]`, `list[T]` (`cardinality="many"`), `T | None`, `Ref[K]` / `Ref[A | B]`. Use a scaled `int` (e.g. `confidence_pct: int`) for canonical numbers or a decimal `str` to preserve exact text. Strings have no 256-char default cap (64 KiB UTF-8 max).
 - `Field(*, default=..., max_len=None, min_len=None, pattern=None, min=None, max=None, role=None, permitted_roles=None, key=False, description=None, predicate=None, evidence=None, revision_evidence="replace", contracts=None, ordered=False, max_items=None, list_value=False)`. `role="observation"` needs unversioned `contracts=("sec.scan",)`. Submit colliding enum successions in their own proposal first.
 
 ## Atomic writes (`cx.tx`), reads, and `cite`

@@ -5,30 +5,23 @@ description: Author or adapt Cruxible pipelines, Procedures, Lines, Triggers, Ma
 
 # Automate state
 
-> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/ontology/{lines,procedures,mandates}/`. Author via `cruxible python` typed by `.cruxible/schema.py` (`*Row` in `.cruxible/schema_types.py`). Filter `SDK doc:` or `lines-and-automation.md` with `rg ... | head -40`; skip `advanced-sdk.md` and `cli-reference.md`.
+Start with `cruxible orient`, `cruxible next` and `.cruxible/floor/ontology/{lines,procedures,mandates}/`. Run `cruxible python` with `.cruxible/schema.py`. Search `lines-and-automation.md` and heavy exports in `.cruxible/inspect/` with `rg`.
 
-Procedures and Lines keep accepted state aligned at zero LLM tokens, waking `cruxible next` only for review.
-
-## 1. Inspect automation
-
-- Read Lines, Procedures, Mandates from `.cruxible/floor/ontology/{lines,procedures,mandates}/<name>.yaml` instead of CLI JSON.
-- CLI `--json` is single-line. Heavy reads (`get --detail proof|full`, `inbox get`, `line run --full`, `capture read`) auto-export to `.cruxible/inspect/` (`rg`, `--inline`, or `--metadata-only`).
-
-## 2. Canonical pipeline (`cx.pipeline`, `pipe.test`, `tx.stage`)
+## Test and stage a pipeline
 
 ```python
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from cruxible_client import Cruxible
+from cruxible_client import Cruxible, Emit
 from cruxible_provider_runtime import decline  # plain sync reducer; no @derive
 
 if TYPE_CHECKING:
     from schema import PartRow  # guard schema imports so provider publish stays standalone
 
-def sync_batch(feed, policy) -> list[PartRow]:  # multi-target: TypedDict of list[*Row]
+def sync_batch(feed, policy) -> list[PartRow]:
     if not isinstance(policy, dict) or not isinstance(policy.get("value"), bool):
         raise decline("coverage_uncertain", "Policy absent or non-boolean")
-    if policy["value"]:  # state_input yields {subject, value, ...}
+    if policy["value"]:
         raise decline("sync_paused", "Manual review required")
     try:
         data = feed.json() if hasattr(feed, "json") else feed
@@ -41,38 +34,41 @@ def sync_batch(feed, policy) -> list[PartRow]:  # multi-target: TypedDict of lis
         raise decline("coverage_uncertain", "Outside routine coverage")
     return [{"id": r["id"], "state": "available", "tags": []} for r in items]
 
-from schema import SyncPolicy  # authoring script import (outside reducer module)
+from schema import Part, SyncPolicy  # authoring script import (outside reducer module)
 
 with Cruxible.connect() as cx:
     pipe = cx.pipeline(
         "catalog.sync_batch",
         inputs={
-            "feed": cx.file_input("feed", capture_contract="catalog.raw_batch", logical_source="batch-feed"),
+            "feed": cx.file_input("feed", path="feeds/batch.json"),
             "policy": cx.state_input("policy", model=SyncPolicy, field="paused", subject="default"),
         },
         fn=sync_batch,
-        output=Emit(Part, fields=("state", "tags")),
+        output=Emit(Part, fields=("state", "tags"), role="normative"),
         refusals={"sync_paused": "Paused by policy", "coverage_uncertain": "Outside routine coverage"},
     )
-    res = pipe.test(feed={"items": [{"id": "p1"}]}, policy={"subject": "catalog.sync_policy/default", "value": False})
+    res = pipe.test()  # declared workspace files and live state, no writes
+    trial = pipe.test(feed={"items": [{"id": "p1"}]})  # keep the live policy
     with cx.tx(because="Register catalog.sync_batch pipeline", accept="never") as tx:
         tx.stage(pipe, mandate="settle", expires="P30D")
 ```
 
-- `cx.state_input("items", model=M)` (no `field=`) yields `list[dict]` (`subject_id` + fields) in `pipe.test()` and `line run`; `field=` + `subject=` yields `{subject, value}`. `CaptureView` has `.text`, `.decode(...)`, `.raw_bytes`, `.json()`.
+- `file_input` defaults both contract and logical source to `feed.raw` here. Add `model=MyPayload` to validate in tests and live runs.
+- `Emit` defaults to observation. Default Subject fields permit normative writes only. Choose `role="normative"` explicitly for those fields or declare observation fields with their CaptureContracts.
+- `cx.state_input("items", model=M)` yields rows with lowercase `subject_id` and authored fields. Always emit the authored key (`row["id"]` or the declared key field), never `subject_id`. A single `field=` with `subject=` yields `{subject, value}`.
 - Reducers return wire dicts (`list[T]` for `cardinality="many"`, including `[]`) + optional `holds` (`[{"target", "reason"}]`). Revisions clear `based_on`; use `Field(revision_evidence="accumulate")` to keep citations.
-- Stage code, Procedure, Line, and Mandate in one proposal via `tx.stage(pipe, ...)` or `cruxible pipeline plan|test|stage|replay TARGET` (`code=` inferred or explicit `.py`/`.whl`). Optional row types: `pipe.write_types(cx)` / `--write-types`.
-- **Succession & mandates:** `tx.stage(pipe, carry_lines=True)` carries Mandates as `propose` (`renew_mandate=True` only for non-widening observation renewals). Replace settle Mandates via `replace_mandate="old"`, `mandate="settle"`, `mandate_name="new"`, `scope="from_pipeline"`, `expires=` / `expires_at=` (`enable=True`, `line_name=`). Advanced: `cruxible_client.advanced`.
+- `tx.stage` bundles code, Procedure, Line and Mandate. Or use `cruxible pipeline plan|test|stage|replay TARGET`. Generate row types with `pipe.write_types(cx)`.
+- `carry_lines=True` carries Mandates as propose. Reserve `renew_mandate=True` for non-widening observation renewals. For settle succession use `replace_mandate="old"`, `mandate="settle"`, `mandate_name="new"`, `scope="from_pipeline"` and `expires=`. Names must match lowercase `^[a-z][a-z0-9_.-]+$` and `mandate_name != replace_mandate`.
 
-## 3. Positive routine coverage and structured holds
+## Routine coverage and holds
 
-- **Cruxible vs. Procedure:** Cruxible enforces contracts/authority; the Procedure decides routine coverage.
-- **Coverage != schema validity:** Open models still allow unexpected keys, novel values, or empty batches; `cx.file_input(...)` misses unbound files.
-- **Observe the set, match positively:** If extra files matter, bind `cx.files_input("incoming", glob="incoming/**/*", max_files=...)` and check `view.coordinate["relative_path"]` before parsing. Allowlist keys, require non-empty records, match routine values positively.
-- **Structured hold, zero writes, retained evidence:** On uncertain coverage, `raise decline("coverage_uncertain", ..., repair=...)` (`refusals={...}`) -> `GateOutcome(status="review_required", cause="declared_domain_refusal", retryable=False, written_coordinate=None)` + retained Captures (`cx.run_source_captures(run_id)`). Examples: [routine-coverage.md](examples/routine-coverage.md), [routine-hold-transitions.md](examples/routine-hold-transitions.md).
+- Cruxible enforces authority. Reducers must check keys, values and non-empty batches. To catch extra files, use `cx.files_input("incoming", glob="incoming/**/*", max_files=...)` and check `view.coordinate["relative_path"]`.
+- `raise decline("coverage_uncertain", ...)` yields `review_required` with `cause="declared_domain_refusal"` and `written_coordinate=None`. Inspect `cx.run_source_captures(run_id)`. See [coverage](examples/routine-coverage.md) and [hold transitions](examples/routine-hold-transitions.md).
 
-## 4. Govern, enable, and dispatch
+## Govern and dispatch
 
-- Never self-approve; commit `accept="never"`, trust `tx.receipt`, wait once on an independent `reviewer`, reconcile stale coordinates.
-- Enable Lines (`cruxible line enable NAME`) first. Admit captures via `cx.admit_source_capture(...)`, backfill via `cruxible line evaluate NAME --backfill`, drain via `cruxible line dispatch NAME` (`--resolve OCC_ID --because TEXT`).
-- **Zero-LLM hooks:** check `run["gate_outcome"]["status"]` (`settled`, `no_changes`, `proposed`, `review_required`) from `cruxible line run NAME --json` instead of `cx.list(...)`.
+- Use `accept="never"`, check `tx.receipt` and wait for independent review. Never self-approve.
+- Enable Lines with `cruxible line enable NAME`, backfill with `cruxible line evaluate NAME --backfill`, drain with `cruxible line dispatch NAME`.
+- For a registered external source, call `cx.admit_source_capture(source_id, capture_contract="feed.raw", content=raw_bytes)` before parsing or running the Line. An observed-only contract can retain malformed deliveries even if the Mandate expired. Keep the returned `.capture_digest` instead of a separate archive or raw-input Subjects.
+- **Zero-LLM hooks** — use one `cruxible python` process with `with Cruxible.connect() as cx:`, `cx.line(name).run().gate_outcome` and `cx.next().status`. For CLI hooks use `cruxible line run NAME --json` (about 1 KB), never `--full` (about 200 KB). Read `gate_outcome["status"]` and optional `gate_outcome["code"]` even on exit 1. Route `review_required` to review and `operational_failure` to recovery. Treat a missing outcome as unknown. Never substring-match `json.dumps(run)`.
+- Check `next --json` for `status["blocking"]` and `status["held"]` separately. Keep expiry warnings visible. `total_items` includes advisories so a count alone should never wake a reviewer.

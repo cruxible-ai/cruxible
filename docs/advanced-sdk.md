@@ -1247,7 +1247,7 @@ Scans the attached workspace and reads actionable work with explicit access prof
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `expiring_within` | `None` (seven days) | A `cruxible_client.Duration`: how far ahead expiring evidence counts. Only fields that set `stale_after` expire; see [freshness in 0.5.0](evidence-and-admission.md#what-freshness-does-and-does-not-do-in-060). |
+| `expiring_within` | `None` (seven days) | A `cruxible_client.advanced.Duration`: how far ahead expiring evidence counts. Only fields that set `stale_after` expire; see [freshness in 0.5.0](evidence-and-admission.md#what-freshness-does-and-does-not-do-in-060). |
 
 <a id="api-cruxible-duplicates"></a>
 
@@ -2177,8 +2177,7 @@ verified capture; `.content` (aliased as `.raw_bytes`) requires verified availab
 body bytes. `.text` (UTF-8 property) and `.decode(encoding)` can raise decoding
 errors; `.json()` can raise JSON decoding errors.
 
-`ExactContent` is retired and refuses with `ExactContentTypeError`. Prose lives
-in Documents; cite a Document section. `Duration` uses nonnegative integer microseconds and
+For prose, cite a Document section. `Duration` uses nonnegative integer microseconds and
 rejects booleans. EffectivePeriod normalizes UTC and requires end > start when
 both are supplied. AccessProfile requires a canonical nonblank ID and sorted,
 unique classes. Enum values below are the actual accepted SDK spellings.
@@ -2298,7 +2297,7 @@ Import: `cruxible_client.authoring.sdk_types.SourceRef`. [Source](https://github
 One field of one Subject: the slot a single-value Claim fills, which
 `Cruxible.retire` and `Tx.retire` take to end the Claim in it.
 
-Import: `cruxible_client.SlotRef` (defined in `cruxible_client.contracts.write`). [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py)
+Import: `cruxible_client.advanced.SlotRef` (defined in `cruxible_client.contracts.write`). [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3318,7 +3317,7 @@ sign_claim_attestation_v2(statement: ClaimAttestationStatement) -> ClaimAttestat
 
 ## Exported contract constructors
 
-These models are directly exported from `cruxible_client`. Construct them with
+Import these models from the indicated `cruxible_client.contracts` modules. Construct them with
 keyword fields or validate mappings through `model_validate(...)`; serialize
 with `model_dump(...)` / `model_dump_json(...)`, and inspect the full validation
 schema with `model_json_schema()`. Validation occurs at construction, independently
@@ -3333,7 +3332,7 @@ A `Field(...)` without a default is required even when it also declares bounds.
 
 ### `ArtifactIdentity`
 
-Import: `cruxible_client.ArtifactIdentity`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py)
+Import: `cruxible_client.contracts.artifacts.ArtifactIdentity`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py)
 
 Kind and name must already be NFC-normalized and canonical. `qualified` returns `kind:name`; it performs no lookup.
 
@@ -3346,7 +3345,7 @@ Kind and name must already be NFC-normalized and canonical. `qualified` returns 
 
 ### `ArtifactLifecycle`
 
-Import: `cruxible_client.ArtifactLifecycle`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py)
+Import: `cruxible_client.contracts.artifacts.ArtifactLifecycle`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py)
 
 An optional predecessor is a tagged artifact digest. Lifecycle metadata does not itself retire an artifact; it is admitted with the governed definition.
 
@@ -3359,7 +3358,7 @@ An optional predecessor is a tagged artifact digest. Lifecycle metadata does not
 
 ### `ArtifactPin`
 
-Import: `cruxible_client.ArtifactPin`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py)
+Import: `cruxible_client.contracts.artifacts.ArtifactPin`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py)
 
 `role` must be canonical. `artifact_digest` is a tagged artifact digest; the identity alone does not pin a version.
 
@@ -3373,7 +3372,7 @@ Import: `cruxible_client.ArtifactPin`. [Source](https://github.com/cruxible-ai/c
 
 ### `ClaimAdmissionPolicy`
 
-Import: `cruxible_client.ClaimAdmissionPolicy`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py)
+Import: `cruxible_client.contracts.policies.ClaimAdmissionPolicy`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py)
 
 Requirement groups must be sorted and unique by requirement ID, with IDs unique across kinds. Unknown freeze transition exceptions are refused.
 
@@ -3387,7 +3386,7 @@ Requirement groups must be sorted and unique by requirement ID, with IDs unique 
 
 ### `ClaimResolutionPolicy`
 
-Import: `cruxible_client.ClaimResolutionPolicy`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py)
+Import: `cruxible_client.contracts.policies.ClaimResolutionPolicy`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py)
 
 Eligible verdicts are nonempty, sorted, and unique; basis kinds are sorted and unique. Many-cardinality requires `selector="all"`; one-cardinality cannot select all contenders.
 
@@ -3405,7 +3404,7 @@ Eligible verdicts are nonempty, sorted, and unique; basis kinds are sorted and u
 
 ### `CanonicalDuration`
 
-Import: `cruxible_client.CanonicalDuration`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py)
+Import: `cruxible_client.contracts.captures.CanonicalDuration`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py)
 
 Duration is represented in integer microseconds, not floating-point seconds. Procedure budgets/caps additionally require their wall-clock duration to be nonzero.
 
@@ -3418,7 +3417,7 @@ Duration is represented in integer microseconds, not floating-point seconds. Pro
 
 ### `ProcedureBudget`
 
-Import: `cruxible_client.ProcedureBudget`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
+Import: `cruxible_client.contracts.procedures.models.ProcedureBudget`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
 
 Wall-clock budget must be nonzero. Omitted optional result/item limits do not disable effective daemon policy. Bounds in the field declarations remain enforced.
 
@@ -3436,7 +3435,7 @@ Wall-clock budget must be nonzero. Omitted optional result/item limits do not di
 
 ### `ProcedureDefinition`
 
-Import: `cruxible_client.ProcedureDefinition`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
+Import: `cruxible_client.contracts.procedures.models.ProcedureDefinition`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
 
 The one Procedure graph format (8), the stored form a `ProcedureSpec` lowers to. Every dependency field names a governed identity; an execution plan resolves each to its exact pin at the run's accepted coordinate. `slots` names, per slot, the capability its provider calls go through (pinned by digest at acceptance) and optionally `may_truncate`; the Procedure never names a provider, and a Line binds every slot to one exact build and operation when it is accepted.
 
@@ -3461,7 +3460,7 @@ The one Procedure graph format (8), the stored form a `ProcedureSpec` lowers to.
 
 ### `ProcedureHardCaps`
 
-Import: `cruxible_client.ProcedureHardCaps`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
+Import: `cruxible_client.contracts.procedures.models.ProcedureHardCaps`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
 
 Maximum wall-clock duration must be nonzero. Caps constrain declared/effective execution; their values do not grant execution authority.
 
@@ -3486,7 +3485,7 @@ Maximum wall-clock duration must be nonzero. Caps constrain declared/effective e
 
 ### `ProjectNode`
 
-Import: `cruxible_client.ProjectNode`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
+Import: `cruxible_client.contracts.procedures.nodes.ProjectNode`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py)
 
 Pure projection under the declared output contract. It does not invoke a provider or mutate accepted state.
 
@@ -3506,7 +3505,7 @@ Pure projection under the declared output contract. It does not invoke a provide
 
 ### `TransformNode`
 
-Import: `cruxible_client.TransformNode`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
+Import: `cruxible_client.contracts.procedures.nodes.TransformNode`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py)
 
 A contracted built-in transformation, restricted to the transform kind/specification in the versioned graph contract.
 
@@ -3926,22 +3925,22 @@ Inspect the live method signatures and typed contracts directly with
 
 | Family | Handling |
 |---|---|
-| SdkError | Local SDK refusal, also a ValueError/CoreError; inspect code and error-specific fields. |
-| QueryNameError | A query named a kind, field or query that does not exist; `nearest` lists the closest valid names. |
-| ClaimRoleNotPermittedError | A write or Claim named a role its ClaimType does not permit. |
-| WholeValueUnavailable | `read_whole` or `read_whole_many` was given a `TruncatedText` that names no whole read (a plain query row cell, a write's `after`); or `read_whole_many` was given one Claim previewed at two generations, or a daemon that cannot pin a batched read to a git oid. |
-| WriteRefusalError, ReadRefusalError | A served write or read refused; the outcome or refusal carries its code, nearest names and repair. |
-| ReferenceKindError, LiteralValueTypeError, ExactContentTypeError | Wrong reference/object relationship; repair the typed authoring input. |
-| AbsentSubject, ClaimValueError, SourceSelectionError | Missing vocabulary/Subject, invalid constrained value, or invalid source selection. |
-| CapabilityNotServed | Explicit unsupported feature with capability, code, and repair. |
-| ProcedureCompositionError | Contains `.preview`, including per-step errors and pending checks. |
-| ApprovalReviewMismatch | Review/signing context does not match; obtain and inspect a new review rather than silently signing a changed candidate. |
-| `CoreError` with `error_code` `cruxible.approval.reviewed_candidate_changed` | The reviewed proposal was proposed again at the head; nothing was signed. `exc.repair.arguments["proposal_id"]` names the successor to review and approve. `cruxible.approval.creator_forbidden` refuses a proposal's own author under independent approval. |
-| SigningKeyError | `cx.signer(...)` found no key for the principal, or the key is not the one the instance holds for it; the message names the repair. |
-| ProjectionMarkerError, ProjectionRepinError, ProjectionSyncError | Invalid/corrupt declaration, refused repin, or policy-enforced sync failure. |
-| IncompatibleDaemonVersion | Client and daemon authoring contract snapshots differ: across release series every call refuses; within one `major.minor` series reads serve and writes refuse before sending. Upgrade deliberately. |
-| ServerUnreachableError | Connection failure or timeout; a timed-out mutation may have completed. |
-| AuthenticationError / PermissionDeniedError / typed daemon errors | Repair credentials, scope, authority, or the server’s structured refusal. |
+| `cruxible_client.authoring.sdk_types.SdkError` | Local SDK refusal, also a ValueError/CoreError; inspect code and error-specific fields. |
+| `cruxible_client.authoring.compact_query.QueryNameError` | A query named a kind, field or query that does not exist; `nearest` lists the closest valid names. |
+| `cruxible.write.role_not_permitted` | Choose a role permitted by the ClaimType from the write refusal’s candidates. |
+| `cruxible_client.advanced.WholeValueUnavailable` | `read_whole` or `read_whole_many` was given a `TruncatedText` that names no whole read (a plain query row cell, a write's `after`); or `read_whole_many` was given one Claim previewed at two generations, or a daemon that cannot pin a batched read to a git oid. |
+| `cruxible_client.contracts.errors.WriteRefusalError`, `cruxible_client.contracts.errors.ReadRefusalError` | A served write or read refused; the outcome or refusal carries its code, nearest names and repair. |
+| `cruxible_client.authoring.sdk_types.ReferenceKindError` | Wrong reference/object relationship; repair the typed authoring input. |
+| `cruxible_client.authoring.sdk_types.AbsentSubject`, `cruxible_client.authoring.sdk_types.ClaimValueError`, `cruxible_client.authoring.sdk_types.SourceSelectionError` | Missing vocabulary/Subject, invalid constrained value, or invalid source selection. |
+| `cruxible_client.authoring.sdk_types.CapabilityNotServed` | Explicit unsupported feature with capability, code, and repair. |
+| `cruxible_client.authoring.procedures.ProcedureCompositionError` | Contains `.preview`, including per-step errors and pending checks. |
+| `cruxible_client.authoring.approval.ApprovalReviewMismatch` | Review/signing context does not match; obtain and inspect a new review rather than silently signing a changed candidate. |
+| `cruxible_client.errors.CoreError` with `error_code` `cruxible.approval.reviewed_candidate_changed` | The reviewed proposal was proposed again at the head; nothing was signed. `exc.repair.arguments["proposal_id"]` names the successor to review and approve. `cruxible.approval.creator_forbidden` refuses a proposal's own author under independent approval. |
+| `cruxible_client.contracts.errors.SigningKeyError` | `cx.signer(...)` found no key for the principal, or the key is not the one the instance holds for it; the message names the repair. |
+| `cruxible_client.contracts.declared_blocks.ProjectionMarkerError`, `cruxible_client.authoring.blocks.ProjectionRepinError`, `cruxible_client.authoring.blocks.ProjectionSyncError` | Invalid/corrupt declaration, refused repin, or policy-enforced sync failure. |
+| `cruxible_client.authoring.sdk_types.IncompatibleDaemonVersion` | Client and daemon authoring contract snapshots differ: across release series every call refuses; within one `major.minor` series reads serve and writes refuse before sending. Upgrade deliberately. |
+| `cruxible_client.errors.ServerUnreachableError` | Connection failure or timeout; a timed-out mutation may have completed. |
+| `cruxible_client.errors.AuthenticationError` / `cruxible_client.errors.PermissionDeniedError` / typed daemon errors | Repair credentials, scope, authority, or the server’s structured refusal. |
 
 `ClaimDraft.derived_by()` always raises the unavailable derivation-carry refusal.
 
