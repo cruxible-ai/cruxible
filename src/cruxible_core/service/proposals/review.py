@@ -454,6 +454,25 @@ def _projection_advisory(
     )
 
 
+def _verified_generation_sequence(
+    instance: PlaybillInstance,
+    coordinate: AcceptedCoordinate,
+) -> int | None:
+    """Resolve ``coordinate`` against replay-verified accepted history in O(1)."""
+
+    generation = instance._generation_for_oid(coordinate.git_oid)
+    if generation is None:
+        return None
+    if (
+        generation.oid != coordinate.git_oid
+        or generation.semantic_root.tagged != coordinate.semantic_root
+        or generation.generation_root.tagged != coordinate.generation_root
+        or generation.compiler.rule_digest != coordinate.compiler_digest
+    ):
+        return None
+    return generation.sequence
+
+
 def _assess_projection_evidence(
     instance: PlaybillInstance,
     *,
@@ -464,19 +483,11 @@ def _assess_projection_evidence(
     ProjectionEvidence | None,
     tuple[AcceptedCoordinate, ...],
 ]:
-    history = tuple(
-        AcceptedCoordinate.from_internal(instance.coordinate_for_oid(generation.oid))
-        for generation in instance.accepted_history()
-    )
-    try:
-        base_index = history.index(settlement_base)
-    except ValueError as exc:  # pragma: no cover - settlement base is replay-verified
-        raise ProposalIntegrityError(
-            "proposal settlement base is outside accepted history"
-        ) from exc
-    eligible = history[base_index:]
+    base_sequence = _verified_generation_sequence(instance, settlement_base)
+    if base_sequence is None:  # pragma: no cover - settlement base is replay-verified
+        raise ProposalIntegrityError("proposal settlement base is outside accepted history")
     if workspace_observation is None:
-        return None, None, eligible
+        return None, None, ()
     if not isinstance(workspace_observation, ReviewWorkspaceObservation):
         try:
             workspace_observation = ReviewWorkspaceObservation.model_validate(workspace_observation)
@@ -487,7 +498,7 @@ def _assess_projection_evidence(
                     status="rejected",
                     reason="observation_invalid",
                 ),
-                eligible,
+                (),
             )
     if workspace_observation.presentation_policy_notes:
         return (
@@ -496,17 +507,22 @@ def _assess_projection_evidence(
                 status="rejected",
                 reason="presentation_policy_invalid",
             ),
-            eligible,
+            (),
         )
     coverage = workspace_observation.projection_coverage
     if coverage is None:
         return (
             None,
             ProjectionEvidence(status="rejected", reason="coverage_missing"),
-            eligible,
+            (),
         )
     coordinate = coverage.coordinate
-    if coordinate not in history:
+    obs_sequence = (
+        base_sequence
+        if coordinate == settlement_base
+        else _verified_generation_sequence(instance, coordinate)
+    )
+    if obs_sequence is None:
         return (
             None,
             ProjectionEvidence(
@@ -514,9 +530,9 @@ def _assess_projection_evidence(
                 coordinate=coordinate,
                 reason="coordinate_not_accepted",
             ),
-            eligible,
+            (),
         )
-    if coordinate not in eligible:
+    if obs_sequence < base_sequence:
         return (
             None,
             ProjectionEvidence(
@@ -524,12 +540,12 @@ def _assess_projection_evidence(
                 coordinate=coordinate,
                 reason="coordinate_before_settlement_base",
             ),
-            eligible,
+            (),
         )
     return (
         workspace_observation,
         ProjectionEvidence(status="used", coordinate=coordinate),
-        eligible,
+        (coordinate,),
     )
 
 

@@ -688,3 +688,215 @@ def test_item11_render_proposal_review_shows_admin_activation_tier_for_provider_
     retired_text = render_playbill_proposal_review(retired_review)
     assert "Activate requires: graph_write" in retired_text
     assert "Activate requires: admin" not in retired_text
+
+
+def test_item13_detailed_proposal_review_scales_o1_with_accepted_generations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 13 (dev.law/per-change-cost-invariant-at-scale): detailed proposal review
+    verifies settlement_base and workspace_observation in O(1) via indexed history lookup
+    rather than scanning all accepted generations, staying flat across 5 vs 50 extra
+    generations (10x) both with and without workspace_observation.
+    """
+    from typing import Any
+
+    from cruxible_client.contracts.write import SetChange, WriteRequest
+    from cruxible_core.runtime.instance import PlaybillInstance
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from tests.core_support._write_support import KIND, caller, seed_write_surface
+
+    def _measure(label: str, extra_generations: int) -> dict[str, dict[str, int]]:
+        inst, _owner = seed_write_surface(tmp_path / label)
+        earlier_coord = AcceptedCoordinate.from_internal(inst.accepted_coordinate())
+        for idx in range(extra_generations):
+            w = service_playbill_write(
+                inst,
+                request=WriteRequest(
+                    because=f"Advance accepted history {idx}",
+                    changes=(SetChange(subject=f"{KIND}/wi-2", field="title", value=f"gen-{idx}"),),
+                ),
+                caller=caller(),
+            )
+            assert w.status == "accepted"
+
+        # Stage one pending proposal at current head, then advance one more generation so
+        # we can also test workspace_observation at a newer accepted head.
+        staged = service_playbill_write(
+            inst,
+            request=WriteRequest(
+                because="Pending proposal for O(1) review test",
+                changes=(SetChange(subject=f"{KIND}/wi-1", field="title", value="pending-review"),),
+                accept="never",
+            ),
+            caller=caller(),
+        )
+        assert staged.proposal is not None
+        proposal_id = staged.proposal.proposal_id
+        base_coord = AcceptedCoordinate.from_internal(inst.accepted_coordinate())
+
+        w_after = service_playbill_write(
+            inst,
+            request=WriteRequest(
+                because="Advance one generation past proposal base",
+                changes=(SetChange(subject=f"{KIND}/wi-2", field="title", value="after-base"),),
+            ),
+            caller=caller(),
+        )
+        assert w_after.status == "accepted"
+        newer_coord = AcceptedCoordinate.from_internal(inst.accepted_coordinate())
+        access = BodyAccessContext(principal_id="owner", can_read_body=True)
+
+        # Warm the refusal index once outside the measurement so we measure steady-state review.
+        service_review_playbill_proposal(inst, proposal_id=proposal_id, access=access, detail=True)
+
+        counts = {"accepted_history": 0, "coordinate_for_oid": 0, "generation_for_oid": 0}
+        orig_hist = PlaybillInstance.accepted_history
+        orig_coord = PlaybillInstance.coordinate_for_oid
+        orig_gen = PlaybillInstance._generation_for_oid
+
+        def _count_hist(self: PlaybillInstance) -> Any:
+            counts["accepted_history"] += 1
+            return orig_hist(self)
+
+        def _count_coord(self: PlaybillInstance, oid: str) -> Any:
+            counts["coordinate_for_oid"] += 1
+            return orig_coord(self, oid)
+
+        def _count_gen(self: PlaybillInstance, oid: str) -> Any:
+            counts["generation_for_oid"] += 1
+            return orig_gen(self, oid)
+
+        results: dict[str, dict[str, int]] = {}
+        with monkeypatch.context() as mp:
+            mp.setattr(PlaybillInstance, "accepted_history", _count_hist)
+            mp.setattr(PlaybillInstance, "coordinate_for_oid", _count_coord)
+            mp.setattr(PlaybillInstance, "_generation_for_oid", _count_gen)
+
+            # 1. Without workspace_observation.
+            for k in counts:
+                counts[k] = 0
+            r_none = service_review_playbill_proposal(
+                inst, proposal_id=proposal_id, access=access, detail=True
+            )
+            assert r_none.projection_evidence is None
+            assert counts["accepted_history"] == 0
+            results["none"] = dict(counts)
+
+            # 2. With workspace_observation at settlement base (short-circuit, status='used').
+            obs_base = ReviewWorkspaceObservation(
+                presentation_policy=CLAIM_PROJECTION_POLICY,
+                projection_coverage=ProjectionCoverageObservation(
+                    coordinate=base_coord,
+                    complete_kinds=("Claim",),
+                    bindings=(),
+                ),
+            )
+            for k in counts:
+                counts[k] = 0
+            r_base = service_review_playbill_proposal(
+                inst,
+                proposal_id=proposal_id,
+                access=access,
+                workspace_observation=obs_base,
+                detail=True,
+            )
+            assert r_base.projection_evidence is not None
+            assert r_base.projection_evidence.status == "used"
+            assert r_base.projection_evidence.coordinate == base_coord
+            assert r_base.projection_advisory is not None
+            assert counts["accepted_history"] == 0
+            results["base"] = dict(counts)
+
+            # 3. With workspace_observation at newer accepted head (status='used').
+            obs_newer = ReviewWorkspaceObservation(
+                presentation_policy=CLAIM_PROJECTION_POLICY,
+                projection_coverage=ProjectionCoverageObservation(
+                    coordinate=newer_coord,
+                    complete_kinds=("Claim",),
+                    bindings=(),
+                ),
+            )
+            for k in counts:
+                counts[k] = 0
+            r_used = service_review_playbill_proposal(
+                inst,
+                proposal_id=proposal_id,
+                access=access,
+                workspace_observation=obs_newer,
+                detail=True,
+            )
+            assert r_used.projection_evidence is not None
+            assert r_used.projection_evidence.status == "used"
+            assert r_used.projection_evidence.coordinate == newer_coord
+            assert r_used.projection_advisory is not None
+            assert counts["accepted_history"] == 0
+            results["used"] = dict(counts)
+
+            # 4. With workspace_observation before settlement base (rejected).
+            obs_older = ReviewWorkspaceObservation(
+                presentation_policy=CLAIM_PROJECTION_POLICY,
+                projection_coverage=ProjectionCoverageObservation(
+                    coordinate=earlier_coord,
+                    complete_kinds=("Claim",),
+                    bindings=(),
+                ),
+            )
+            for k in counts:
+                counts[k] = 0
+            r_older = service_review_playbill_proposal(
+                inst,
+                proposal_id=proposal_id,
+                access=access,
+                workspace_observation=obs_older,
+                detail=True,
+            )
+            assert r_older.projection_evidence is not None
+            assert r_older.projection_evidence.status == "rejected"
+            assert r_older.projection_evidence.reason == "coordinate_before_settlement_base"
+            assert r_older.projection_advisory is None
+            assert counts["accepted_history"] == 0
+            results["older"] = dict(counts)
+
+            # 5. With tampered semantic_root on an accepted OID (coordinate_not_accepted).
+            obs_tampered = ReviewWorkspaceObservation(
+                presentation_policy=CLAIM_PROJECTION_POLICY,
+                projection_coverage=ProjectionCoverageObservation(
+                    coordinate=newer_coord.model_copy(
+                        update={"semantic_root": "sha256:" + "0" * 64}
+                    ),
+                    complete_kinds=("Claim",),
+                    bindings=(),
+                ),
+            )
+            for k in counts:
+                counts[k] = 0
+            r_tampered = service_review_playbill_proposal(
+                inst,
+                proposal_id=proposal_id,
+                access=access,
+                workspace_observation=obs_tampered,
+                detail=True,
+            )
+            assert r_tampered.projection_evidence is not None
+            assert r_tampered.projection_evidence.status == "rejected"
+            assert r_tampered.projection_evidence.reason == "coordinate_not_accepted"
+            assert counts["accepted_history"] == 0
+            results["tampered"] = dict(counts)
+
+        return results
+
+    (tmp_path / "small").mkdir()
+    (tmp_path / "large").mkdir()
+    small = _measure("small", 5)
+    large = _measure("large", 50)
+    for case in ("none", "base", "used", "older", "tampered"):
+        assert large[case] == small[case], (
+            f"detailed proposal review work grew with generation count ({case}): "
+            f"small={small[case]} large={large[case]}"
+        )
+        assert large[case]["accepted_history"] == 0, large[case]
+        assert large[case]["generation_for_oid"] <= 8, large[case]
+    assert large["base"]["generation_for_oid"] == large["none"]["generation_for_oid"]
+    for case in ("used", "older", "tampered"):
+        assert large[case]["generation_for_oid"] == large["none"]["generation_for_oid"] + 1
