@@ -232,7 +232,9 @@
     },
     "NextRefusalCode": {
       "values": [
-        "cruxible.next.cursor_mismatch"
+        "cruxible.next.cursor_mismatch",
+        "cruxible.next.lease_conflict",
+        "cruxible.next.lease_ttl_invalid"
       ]
     },
     "NextRepairGate": {
@@ -45835,6 +45837,25 @@
             "type": "string"
           }
         },
+        "lease": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "lease",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkLease"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
         "reason": {
           "has_default": false,
           "has_default_factory": false,
@@ -46393,6 +46414,31 @@
             ],
             "title": "RepairOperation",
             "type": "object"
+          },
+          "WorkLease": {
+            "additionalProperties": false,
+            "description": "Active work reservation as shown by next. The holder's token stays private.",
+            "properties": {
+              "acquired_at": {
+                "title": "Acquired At",
+                "type": "string"
+              },
+              "expires_at": {
+                "title": "Expires At",
+                "type": "string"
+              },
+              "principal_id": {
+                "title": "Principal Id",
+                "type": "string"
+              }
+            },
+            "required": [
+              "principal_id",
+              "acquired_at",
+              "expires_at"
+            ],
+            "title": "WorkLease",
+            "type": "object"
           }
         },
         "additionalProperties": false,
@@ -46410,6 +46456,17 @@
           "item_id": {
             "title": "Item Id",
             "type": "string"
+          },
+          "lease": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkLease"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "reason": {
             "enum": [
@@ -47271,6 +47328,20 @@
             "type": "array"
           }
         },
+        "leased_count": {
+          "default": 0,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "leased_count",
+          "required": false,
+          "schema": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Leased Count",
+            "type": "integer"
+          }
+        },
         "next_cursor": {
           "default": null,
           "default_json_serializable": true,
@@ -47677,6 +47748,17 @@
               "item_id": {
                 "title": "Item Id",
                 "type": "string"
+              },
+              "lease": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkLease"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
               },
               "reason": {
                 "enum": [
@@ -48134,6 +48216,31 @@
             ],
             "title": "RepairOperation",
             "type": "object"
+          },
+          "WorkLease": {
+            "additionalProperties": false,
+            "description": "Active work reservation as shown by next. The holder's token stays private.",
+            "properties": {
+              "acquired_at": {
+                "title": "Acquired At",
+                "type": "string"
+              },
+              "expires_at": {
+                "title": "Expires At",
+                "type": "string"
+              },
+              "principal_id": {
+                "title": "Principal Id",
+                "type": "string"
+              }
+            },
+            "required": [
+              "principal_id",
+              "acquired_at",
+              "expires_at"
+            ],
+            "title": "WorkLease",
+            "type": "object"
           }
         },
         "additionalProperties": false,
@@ -48167,6 +48274,12 @@
             },
             "title": "Items",
             "type": "array"
+          },
+          "leased_count": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Leased Count",
+            "type": "integer"
           },
           "next_cursor": {
             "anyOf": [
@@ -72125,6 +72238,26 @@
             "type": "string"
           }
         },
+        "mandate_name": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "mandate_name",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Mandate Name"
+          }
+        },
         "next_operation": {
           "has_default": false,
           "has_default_factory": false,
@@ -77698,6 +77831,18 @@
             "title": "Lane",
             "type": "string"
           },
+          "mandate_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Mandate Name"
+          },
           "next_operation": {
             "additionalProperties": true,
             "title": "Next Operation",
@@ -82539,6 +82684,34 @@
                 ],
                 "title": "Admitted At"
               },
+              "affected_subject_count": {
+                "anyOf": [
+                  {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Affected Subject Count"
+              },
+              "affected_subject_kinds": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Affected Subject Kinds"
+              },
               "candidate_digest": {
                 "anyOf": [
                   {
@@ -82823,6 +82996,50 @@
               }
             ],
             "title": "Admitted At"
+          }
+        },
+        "affected_subject_count": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "affected_subject_count",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Affected Subject Count"
+          }
+        },
+        "affected_subject_kinds": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "affected_subject_kinds",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Affected Subject Kinds"
           }
         },
         "candidate_digest": {
@@ -83117,6 +83334,34 @@
               }
             ],
             "title": "Admitted At"
+          },
+          "affected_subject_count": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Affected Subject Count"
+          },
+          "affected_subject_kinds": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Affected Subject Kinds"
           },
           "candidate_digest": {
             "anyOf": [
@@ -120382,6 +120627,261 @@
         "predecessor_artifact_digest"
       ]
     },
+    "SourceCaptureLandings": {
+      "fields": {
+        "landings": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "landings",
+          "required": true,
+          "schema": {
+            "items": {
+              "$ref": "#/$defs/SourceCaptureLanding"
+            },
+            "title": "Landings",
+            "type": "array"
+          }
+        },
+        "next_cursor": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "next_cursor",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Next Cursor"
+          }
+        },
+        "source_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "source_id",
+          "required": true,
+          "schema": {
+            "title": "Source Id",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "GetCaptureErasure": {
+            "additionalProperties": false,
+            "description": "Who erased a Capture's retained body, when and why.",
+            "properties": {
+              "at": {
+                "format": "date-time",
+                "title": "At",
+                "type": "string"
+              },
+              "because": {
+                "title": "Because",
+                "type": "string"
+              },
+              "by": {
+                "title": "By",
+                "type": "string"
+              }
+            },
+            "required": [
+              "by",
+              "at",
+              "because"
+            ],
+            "title": "GetCaptureErasure",
+            "type": "object"
+          },
+          "SourceCaptureLanding": {
+            "additionalProperties": false,
+            "description": "A produced_capture event, including repeated landings of the same bytes.",
+            "properties": {
+              "capture": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Capture"
+              },
+              "contract_digest": {
+                "title": "Contract Digest",
+                "type": "string"
+              },
+              "erased": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/GetCaptureErasure"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "landed_at": {
+                "format": "date-time",
+                "title": "Landed At",
+                "type": "string"
+              },
+              "line": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Line"
+              },
+              "logical_source": {
+                "title": "Logical Source",
+                "type": "string"
+              },
+              "observed_at": {
+                "anyOf": [
+                  {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At"
+              },
+              "record_id": {
+                "title": "Record Id",
+                "type": "integer"
+              },
+              "ref": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Ref"
+              },
+              "run": {
+                "title": "Run",
+                "type": "string"
+              },
+              "size": {
+                "anyOf": [
+                  {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Size"
+              },
+              "status": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "available",
+                      "unavailable"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Status"
+              },
+              "status_detail": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Status Detail"
+              },
+              "unavailable": {
+                "default": false,
+                "title": "Unavailable",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "landed_at",
+              "run",
+              "record_id",
+              "logical_source",
+              "contract_digest"
+            ],
+            "title": "SourceCaptureLanding",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "landings": {
+            "items": {
+              "$ref": "#/$defs/SourceCaptureLanding"
+            },
+            "title": "Landings",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Next Cursor"
+          },
+          "source_id": {
+            "title": "Source Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_id",
+          "landings"
+        ],
+        "title": "SourceCaptureLandings",
+        "type": "object"
+      },
+      "required_fields": [
+        "landings",
+        "source_id"
+      ]
+    },
     "SourceReadReceipt": {
       "fields": {
         "admission_binding_digest": {
@@ -122898,6 +123398,244 @@
       },
       "required_fields": [
         "window"
+      ]
+    },
+    "WorkLease": {
+      "fields": {
+        "acquired_at": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "acquired_at",
+          "required": true,
+          "schema": {
+            "title": "Acquired At",
+            "type": "string"
+          }
+        },
+        "expires_at": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "expires_at",
+          "required": true,
+          "schema": {
+            "title": "Expires At",
+            "type": "string"
+          }
+        },
+        "principal_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "principal_id",
+          "required": true,
+          "schema": {
+            "title": "Principal Id",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "description": "Active work reservation as shown by next. The holder's token stays private.",
+        "properties": {
+          "acquired_at": {
+            "title": "Acquired At",
+            "type": "string"
+          },
+          "expires_at": {
+            "title": "Expires At",
+            "type": "string"
+          },
+          "principal_id": {
+            "title": "Principal Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal_id",
+          "acquired_at",
+          "expires_at"
+        ],
+        "title": "WorkLease",
+        "type": "object"
+      },
+      "required_fields": [
+        "acquired_at",
+        "expires_at",
+        "principal_id"
+      ]
+    },
+    "WorkLeasePolicy": {
+      "fields": {
+        "default_ttl_seconds": {
+          "default": 300,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "default_ttl_seconds",
+          "required": false,
+          "schema": {
+            "default": 300,
+            "exclusiveMinimum": 0,
+            "title": "Default Ttl Seconds",
+            "type": "integer"
+          }
+        },
+        "max_ttl_seconds": {
+          "default": 3600,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "max_ttl_seconds",
+          "required": false,
+          "schema": {
+            "default": 3600,
+            "exclusiveMinimum": 0,
+            "title": "Max Ttl Seconds",
+            "type": "integer"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "description": "Server-time lease durations. A missing policy uses these same defaults.",
+        "properties": {
+          "default_ttl_seconds": {
+            "default": 300,
+            "exclusiveMinimum": 0,
+            "title": "Default Ttl Seconds",
+            "type": "integer"
+          },
+          "max_ttl_seconds": {
+            "default": 3600,
+            "exclusiveMinimum": 0,
+            "title": "Max Ttl Seconds",
+            "type": "integer"
+          }
+        },
+        "title": "WorkLeasePolicy",
+        "type": "object"
+      },
+      "required_fields": []
+    },
+    "WorkLeaseResult": {
+      "fields": {
+        "item_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "item_id",
+          "required": true,
+          "schema": {
+            "title": "Item Id",
+            "type": "string"
+          }
+        },
+        "lease": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "lease",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkLease"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "lease_token": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "lease_token",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Lease Token"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "WorkLease": {
+            "additionalProperties": false,
+            "description": "Active work reservation as shown by next. The holder's token stays private.",
+            "properties": {
+              "acquired_at": {
+                "title": "Acquired At",
+                "type": "string"
+              },
+              "expires_at": {
+                "title": "Expires At",
+                "type": "string"
+              },
+              "principal_id": {
+                "title": "Principal Id",
+                "type": "string"
+              }
+            },
+            "required": [
+              "principal_id",
+              "acquired_at",
+              "expires_at"
+            ],
+            "title": "WorkLease",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "A claim or renewal returns the acquisition token. Release returns just the item.",
+        "properties": {
+          "item_id": {
+            "title": "Item Id",
+            "type": "string"
+          },
+          "lease": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkLease"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "lease_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Lease Token"
+          }
+        },
+        "required": [
+          "item_id"
+        ],
+        "title": "WorkLeaseResult",
+        "type": "object"
+      },
+      "required_fields": [
+        "item_id"
       ]
     },
     "WorkspaceAdvertisement": {
