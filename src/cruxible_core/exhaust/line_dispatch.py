@@ -1078,20 +1078,6 @@ class LineDispatchStore:
             pending_explicit=pending_explicit,
         )
 
-    def occurrence_states(self, line_id: str, occurrence_ids: tuple[str, ...]) -> dict[str, str]:
-        # An occurrence identity already names its Line epoch and Trigger.
-        with self.locked() as conn:
-            return {
-                row[0]: row[1]
-                for row in conn.execute(
-                    "SELECT occurrence_id,disposition FROM pending WHERE line_id=? "
-                    + "AND occurrence_id IN ("
-                    + ",".join("?" for _ in occurrence_ids)
-                    + ")",
-                    (line_id, *occurrence_ids),
-                )
-            }
-
     def occurrence_obligations(
         self, line_id: str, occurrence_ids: tuple[str, ...]
     ) -> dict[str, tuple[str, str, str | None]]:

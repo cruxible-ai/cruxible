@@ -281,10 +281,6 @@ if TYPE_CHECKING:
         attestation_counts_text as _attestation_counts_text,
     )
     from cruxible_client.contracts.get_text import (
-        history_lines,
-        proposed_reason_lines,
-    )
-    from cruxible_client.contracts.get_text import (
         run_node_line as _run_node_line,
     )
     from cruxible_client.contracts.kit_requires import KitRequirement
@@ -603,7 +599,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
         "cruxible_core.governance.keys",
         "generate_client_principal_key",
     ),
-    "history_lines": ("cruxible_client.contracts.get_text", "history_lines"),
     "init_resume_marker": ("cruxible_core.governance.init_custody", "init_resume_marker"),
     "install_provider_wheel": ("cruxible_core.cli.provider_wheels", "install_provider_wheel"),
     "is_canonical_principal_id": (
@@ -636,7 +631,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     ),
     "principal_records": ("cruxible_client.authoring.attestations", "principal_records"),
     "printable": ("cruxible_client._error_base", "printable"),
-    "proposed_reason_lines": ("cruxible_client.contracts.get_text", "proposed_reason_lines"),
     "read_kit_build_files": ("cruxible_client.kits", "read_kit_build_files"),
     "rebind_evidence": ("cruxible_client.authoring.write_evidence", "rebind_evidence"),
     "render_coverage_manifest": ("cruxible_core.coverage.render", "render_coverage_manifest"),
@@ -732,57 +726,6 @@ def _ensure(*names: str) -> None:
         if name not in g:
             mod_name, attr = _LAZY_IMPORTS[name]
             g[name] = getattr(importlib.import_module(mod_name), attr)
-
-
-if TYPE_CHECKING:
-    _ChoiceBase = click.Choice[str]
-else:
-    _ChoiceBase = click.Choice
-
-
-class _LazyChoice(_ChoiceBase):
-    """Click Choice whose choices load only when the command parses or renders help."""
-
-    def __init__(self, loader: Callable[[], Sequence[str]]) -> None:
-        self._loader = loader
-        self._loaded: tuple[str, ...] | None = None
-        super().__init__(())
-
-    @property
-    def choices(self) -> Sequence[str]:
-        if self._loaded is None:
-            self._loaded = tuple(self._loader())
-        return self._loaded
-
-    @choices.setter
-    def choices(self, value: Sequence[str]) -> None:
-        if value:
-            self._loaded = tuple(value)
-
-
-class _AlwaysJsonCommand(click.Command):
-    """Command that always outputs JSON; guide callers who pass ``--json``."""
-
-    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
-        raw_args = list(args)
-        try:
-            return super().parse_args(ctx, args)
-        except click.NoSuchOption as exc:
-            if exc.option_name == "--json":
-                names: list[str] = []
-                current: click.Context | None = ctx
-                while current is not None and current.parent is not None:
-                    if current.command.name:
-                        names.append(current.command.name)
-                    current = current.parent
-                command = " ".join(("cruxible", *reversed(names)))
-                cleaned = [arg for arg in raw_args if arg != "--json"]
-                rerun = " ".join((command, *cleaned)).strip()
-                ctx.fail(
-                    f"No such option: --json. `{command}` always outputs JSON; omit --json.\n"
-                    f"Repair: {rerun}"
-                )
-            raise
 
 
 class _HintedGroup(click.Group):
@@ -9998,18 +9941,6 @@ def section_read(locator: str, workspace_root: str, output_json: bool) -> None:
         )
 
 
-def _echo_history(history: Any) -> None:
-    _ensure("history_lines")
-    for line in history_lines(history):
-        click.echo(line)
-
-
-def _echo_proposed_reason(reason: Any) -> None:
-    _ensure("proposed_reason_lines")
-    for line in proposed_reason_lines(reason):
-        click.echo(line)
-
-
 @playbill_group.group("block")
 def block_group() -> None:
     """Maintain local declarations without rendering or replacing authored prose."""
@@ -10710,12 +10641,6 @@ def _cli_repair(repair: Any) -> str:
     return render_repair(repair, surface="cli")
 
 
-def _inbox_counts_text(counts: Any) -> str:
-    from cruxible_client.contracts.text_display import inbox_counts_text
-
-    return inbox_counts_text(counts)
-
-
 def _counts_text(counts: Any) -> str:
     """A run's counts on one line; incompleteness and refusals named."""
 
@@ -11268,12 +11193,6 @@ def inbox_group() -> None:
     with the same payload is counted and keeps its decision (`linked (+N
     since)`); a changed payload is a new item.
     """
-
-
-def _inbox_row(envelope: Any) -> str:
-    from cruxible_client.contracts.text_display import inbox_row
-
-    return inbox_row(envelope)
 
 
 @inbox_group.command("list")

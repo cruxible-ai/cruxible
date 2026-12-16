@@ -776,19 +776,6 @@ class HistoryReader:
                 found[path] = int(row[0])
         return found
 
-    def member_paths_after(self, sequence: int) -> frozenset[str]:
-        """Every member path the change records after ``sequence`` touched, to this cutoff."""
-        if sequence < 0 or sequence > self.sequence:
-            raise FormatError("generation is outside requested accepted history")
-        return frozenset(
-            str(row[0])
-            for row in self._connection.execute(
-                "SELECT DISTINCT member_path FROM accepted_member_locations "
-                "WHERE sequence>? AND sequence<=?",
-                (sequence, self.sequence),
-            )
-        )
-
     def latest_sequences(
         self, paths: Iterable[str] | None = None, *, at_most: int | None = None
     ) -> dict[str, int]:

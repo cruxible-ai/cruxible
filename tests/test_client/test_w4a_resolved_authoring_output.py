@@ -934,7 +934,7 @@ def test_h4_schema_reads_pin_single_coordinate_across_two_generations(tmp_path: 
             self.write_reqs: list[WriteRequest] = []
 
         def head(self, _instance_id: str, *, at: Any = None) -> Any:
-            from cruxible_client.contracts._root import Head
+            from cruxible_client.contracts.projection import Head
 
             return Head(
                 instance="inst_h4",

@@ -915,43 +915,6 @@ class ReviewOperationalStore:
                 payload_bytes=payload_bytes,
             )
 
-    def check_append(
-        self,
-        *,
-        family: ReviewOperationalFamily,
-        partition_id: str,
-        event_id: str,
-        payload: BaseModel | dict[str, object],
-        expected_latest_event_digest: str | None | object = _UNCHECKED_PARTITION_HEAD,
-    ) -> None:
-        """Everything `append` checks before it writes, writing nothing (R12).
-
-        The same event-identity and partition-head checks, read without
-        initializing the store or creating the partition.
-        """
-
-        value = payload.model_dump(mode="json") if isinstance(payload, BaseModel) else payload
-        payload_digest = _payload_digest(value)
-        with self._locked():
-            held: _PartitionReplay | None = None
-            if self.root.exists():
-                replay = self._sync()
-                self._manifest(replay)
-                held = self._target(replay, family, partition_id)
-            if held is not None and event_id in held.event_ids:
-                event = held.events[held.event_ids[event_id]][0]
-                if event.payload_digest != payload_digest:
-                    raise ReviewOperationalStoreError(
-                        "operational event identity has conflicting payload bytes"
-                    )
-                return
-            latest = held.events[-1][0].event_digest if held is not None and held.events else None
-            if (
-                expected_latest_event_digest is not _UNCHECKED_PARTITION_HEAD
-                and expected_latest_event_digest != latest
-            ):
-                raise ReviewOperationalConcurrentChangeError
-
     def ensure_first(
         self,
         *,

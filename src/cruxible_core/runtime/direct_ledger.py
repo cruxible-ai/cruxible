@@ -3458,12 +3458,6 @@ def _is_eligible_exact_lookup(
 
     if not scope.exact_lookup:
         return False
-    if scope.raw_artifact_path_candidate is not None:
-        raw_hits = instance._ledger.list_tree_with_sizes(
-            coordinate.git_oid, paths=(scope.raw_artifact_path_candidate,)
-        )
-        if raw_hits:
-            return False
     if scope.allow_alias_fallback and scope.target_subject_paths:
         # Shorthand `<kind>/<id>` (or exact `query` on `subject_id`): confirm
         # either an exact Subject path exists or its SubjectKind is declared at

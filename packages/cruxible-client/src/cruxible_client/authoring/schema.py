@@ -2419,23 +2419,6 @@ def _coerce_field_value(info: SubjectFieldInfo, value: Any, *, owner: type[Subje
                 f"{owner.__name__}.{info.name}: expected list, got {type(value).__name__}"
             )
         return [_coerce_single_value(info, item, owner=owner) for item in value]
-    if isinstance(info.field_type, ListType):
-        if not isinstance(value, (list, tuple)):
-            raise TypeError(
-                f"{owner.__name__}.{info.name}: expected list, got {type(value).__name__}"
-            )
-        item_info = SubjectFieldInfo(
-            name=info.name,
-            predicate=info.predicate,
-            annotation=info.annotation,
-            field_type=info.field_type.item,
-            cardinality="one",
-            optional=False,
-            is_ref=info.is_ref,
-            ref_kinds=info.ref_kinds,
-            spec=FieldSpec(),
-        )
-        return [_coerce_single_value(item_info, item, owner=owner) for item in value]
     return _coerce_single_value(info, value, owner=owner)
 
 

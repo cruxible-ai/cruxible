@@ -444,16 +444,6 @@ class EvaluationRows:
             SelectedRows(claims, lambda: self.keys("claims", "subject_path")),
         )
 
-    def claim_type_items(self, identity: str) -> tuple[tuple[str, bytes], ...]:
-        paths = self.connection.execute(
-            f"SELECT DISTINCT c.path FROM {self.table('pins')} p "
-            f"JOIN {self.table('claims')} c ON c.identity=p.source_identity "
-            "WHERE p.edge_kind='required_pin' AND p.target_identity=? "
-            "AND c.claim_type_identity=? ORDER BY c.path",
-            (identity, identity),
-        )
-        return tuple((row[0], self.source_bytes(row[0])) for row in paths)
-
     def claim_items(self, statement: ClaimPredicateKey) -> tuple[tuple[str, bytes], ...]:
         subject = statement.subject
         paths = sorted(

@@ -171,15 +171,6 @@ def _target(trigger: Trigger) -> tuple[str, str]:
     return "action", str(trigger.action)
 
 
-def _created_object_kinds(node: ClaimsNode) -> tuple[str, ...]:
-    """The kinds a node's value templates create, with the pair ends they create."""
-
-    kinds: set[str] = set()
-    for template in node.all_claims():
-        kinds |= spec_created_kinds(template.value)
-    return _sorted(kinds)
-
-
 def _reads(reader: DefinitionReader, definition: Any) -> tuple[RunbookPreviewRead, ...]:
     late = late_state_taps(definition)
     reads = []

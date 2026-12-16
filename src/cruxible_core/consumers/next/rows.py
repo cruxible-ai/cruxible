@@ -373,21 +373,6 @@ class RowContext:
     def interval(self, fact: Mapping[str, Any] | None) -> tuple[int | None, int | None]:
         return (None, None) if fact is None else (fact["lower_us"], fact["upper_us"])
 
-    def claims_by(self, table: str, column: str, values: Iterable[str]) -> set[str]:
-        wanted = sorted(set(values))
-        found: set[str] = set()
-        for start in range(0, len(wanted), 500):
-            chunk = wanted[start : start + 500]
-            found.update(
-                str(row[0])
-                for row in self.connection.execute(
-                    f"SELECT claim_id FROM {table} "
-                    f"WHERE {column} IN ({','.join('?' for _ in chunk)})",
-                    chunk,
-                )
-            )
-        return found
-
     def slot_members(self, res_slot: str) -> list[ClaimArtifact]:
         """The live Claims of one (predicate, Subject) slot at the coordinate: one seek."""
 

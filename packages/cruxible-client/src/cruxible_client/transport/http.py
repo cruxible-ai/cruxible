@@ -1565,19 +1565,6 @@ class CruxibleClient:
             return None
         return at.model_dump(mode="json") if isinstance(at, BaseModel) else dict(at)
 
-    def _proposal_payload(
-        self,
-        *,
-        proposal_name: str,
-        base: contracts.AcceptedCoordinate | Mapping[str, Any] | None,
-        **fields: Any,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"proposal_name": proposal_name, **fields}
-        base_payload = self._coordinate_body(base)
-        if base_payload is not None:
-            payload["base"] = base_payload
-        return payload
-
     def migrate_claim_type(
         self,
         instance_id: str,

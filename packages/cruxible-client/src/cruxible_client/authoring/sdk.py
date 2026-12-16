@@ -150,7 +150,6 @@ from cruxible_client.contracts.duplicates import DuplicatesAuditResult
 from cruxible_client.contracts.errors import WriteRefusalError
 from cruxible_client.contracts.get_reads import (
     ByteRange,
-    GetBatchRequest,
     GetCoordinate,
     GetDetail,
     GetProcedureCard,
@@ -4462,26 +4461,6 @@ class Cruxible:
                         view.value if view.object_kind == "literal" else self.read_whole(preview)
                     )
         return values
-
-    def _get_subject(self, ref: str, coordinate: AcceptedCoordinate) -> GetResult:
-        """World's indexed Subject lookup, through the SDK-internal batch contract."""
-
-        requested = self._read_at(coordinate)
-        batch = self._client.get_batch(
-            self._instance_id,
-            request=GetBatchRequest(
-                refs=(ref,),
-                detail="summary",
-                at=requested,
-                evaluation_time=datetime.fromisoformat(self._evaluation_time()),
-                subject_suggestions=False,
-            ),
-        )
-        (result,) = batch.results
-        if result.accepted_coordinate != batch.coordinate:
-            raise ValueError("the Subject lookup returned inconsistent accepted coordinates")
-        self._observe_read(_get_coordinate(result), expected=requested)
-        return result
 
     def _get(
         self,

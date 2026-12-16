@@ -3627,27 +3627,6 @@ def plan_repins_for_write(
     return planner, plan, required_sources, refusal
 
 
-def plan_repin_for_write(
-    instance: PlaybillInstance,
-    *,
-    head: AcceptedProjectionCoordinate,
-    read_at: AcceptedProjectionCoordinate,
-    evaluation_time: datetime,
-    request: RepinRequest,
-    request_id: str | None = None,
-    change_index: int | None = None,
-) -> tuple[_RepinPlanner, _RepinPlan, tuple[str, ...], WriteRefusal | None]:
-    """Run ``_RepinPlanner`` and all Astra Run 4 gates for one ``RepinChange`` inside ``/write``."""
-    return plan_repins_for_write(
-        instance,
-        head=head,
-        read_at=read_at,
-        evaluation_time=evaluation_time,
-        entries=((change_index, request),),
-        request_id=request_id,
-    )
-
-
 def _build_repin_change_set(
     plan: _RepinPlan,
     *,
