@@ -3017,8 +3017,13 @@ def playbill_next_release(
     instance_id: str, item_id: str, *, lease_token: str | None = None, force: bool = False
 ) -> contracts.WorkLeaseResult:
     check_permission("cruxible_next_release", instance_id=instance_id)
-    if force:
+
+    # The Cloud surface records nested permission checks as conditional.
+    def require_force_release() -> None:
         check_permission("cruxible_next_force_release", instance_id=instance_id)
+
+    if force:
+        require_force_release()
     return service_work_lease(
         get_playbill_manager().get(instance_id),
         operation="release",
@@ -3031,6 +3036,7 @@ def playbill_next_release(
 
 def playbill_get_work_lease_policy(instance_id: str) -> contracts.WorkLeasePolicy:
     check_permission("cruxible_work_lease_policy", instance_id=instance_id)
+    _require_writer(instance_id)
     return get_playbill_manager().get(instance_id).work_lease_policy()
 
 

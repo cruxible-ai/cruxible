@@ -106,8 +106,20 @@ def test_next_lease_delta_and_authority(
         == 409
     )
     assert http.post(url + "/release", json=force, headers=other).status_code == 200
+    monkeypatch.setenv("CRUXIBLE_MODE", "governed_write")
+    reset_permissions()
+    assert api.next_claim(iid, item).lease
     assert handlers.handle_playbill_next_release(iid, item).lease is None
+    assert api.next_claim(iid, item).lease
     assert instance.accepted_coordinate() == head
+    monkeypatch.delenv("CRUXIBLE_MODE")
+    reset_permissions()
+    proposal = api.list_proposals(iid, status="open").entries[0]
+    http.headers[PRINCIPAL_ID_HEADER] = "reviewer"
+    api.withdraw_proposal(iid, proposal.proposal_id, reason="Resolved the work.")
+    del http.headers[PRINCIPAL_ID_HEADER]
+    resolved = read(include=True)
+    assert resolved.leased_count == 0 and item not in {row.item_id for row in resolved.items}
 
 
 def test_two_principals_race_for_one_item(playbill_http: tuple[TestClient, str, Path]) -> None:
