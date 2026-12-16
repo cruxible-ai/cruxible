@@ -70,6 +70,7 @@ from cruxible_client.authoring.principal_settings import (
     remembered_principal_settings,
 )
 from cruxible_client.authoring.procedures import procedure_record_constructor
+from cruxible_client.authoring.refusals import Refusals
 from cruxible_client.authoring.sdk_types import (
     AccessProfile,
     CaptureRef,
@@ -2851,7 +2852,9 @@ class Cruxible:
         output: PipelineTarget | EmitSpec | None = None,
         fn: Callable[..., Any] | None = None,
         steps: Mapping[str, DeriveSpec] | None = None,
-        refusals: Sequence[str | PipelineRefusalSpec] | Mapping[str, str | Mapping[str, Any]] = (),
+        refusals: type[Refusals]
+        | Sequence[str | PipelineRefusalSpec]
+        | Mapping[str, str | Mapping[str, Any]] = (),
         description: str | None = None,
         rationale: str | None = None,
         capture_contract: str | None = None,

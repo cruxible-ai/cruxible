@@ -55,6 +55,7 @@ if TYPE_CHECKING:
         PipelineTypeDriftReport,
         PipelineTypesResult,
     )
+    from cruxible_client.authoring.refusals import Refusals
     from cruxible_client.authoring.resolved_output import (
         PolicyAuthorityDelta,
         ResolvedAuthoringDefinition,
@@ -153,6 +154,7 @@ _PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "Pipeline": ("cruxible_client.authoring.pipeline", "Pipeline"),
     "PipelineTestRefusal": ("cruxible_client.authoring.pipeline", "PipelineTestRefusal"),
+    "Refusals": ("cruxible_client.authoring.refusals", "Refusals"),
     "PipelineTestResult": ("cruxible_client.authoring.pipeline", "PipelineTestResult"),
     "PipelineTypeDriftDiff": (
         "cruxible_client.authoring.pipeline_types",
@@ -252,6 +254,7 @@ __all__ = [
     "Pipeline",
     "PipelineTestRefusal",
     "PipelineTestResult",
+    "Refusals",
     "PipelineTypeDriftDiff",
     "PipelineTypeDriftReport",
     "PipelineTypesResult",

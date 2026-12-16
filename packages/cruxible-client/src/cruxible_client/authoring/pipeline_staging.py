@@ -1696,6 +1696,14 @@ def _verify_callable_matches_disk_bytes(
             for attr_name, runtime_attr in cls_obj.__dict__.items():
                 if attr_name in _SYNTHESIZED_CLASS_ATTRS or attr_name.startswith("__pydantic_"):
                     continue
+                # EnumType installs str's descriptors on a StrEnum even when
+                # the declaration contains only literal refusal codes.
+                if (
+                    issubclass(cls_obj, enum.StrEnum)
+                    and attr_name in {"__str__", "__format__"}
+                    and runtime_attr is getattr(str, attr_name)
+                ):
+                    continue
                 if inspect.isfunction(runtime_attr) or isinstance(
                     runtime_attr, (staticmethod, classmethod, property)
                 ):

@@ -54,6 +54,7 @@ from cruxible_client import (
     PipelineTestResult,
     Read,
     Ref,
+    Refusals,
     Subject,
     cite,
 )
@@ -644,11 +645,14 @@ def test_local_to_live_parity_authored_keys_canonical_ids_and_t32_attestation_ex
             reducer_file = tmp_path / "t32_parity_reducer.py"
             reducer_file.write_text(
                 "import json\n"
+                "from enum import StrEnum\n"
                 "from cruxible_provider_runtime import decline\n\n"
+                "class Codes(StrEnum):\n"
+                "    BLOCKED = 'audit_blocked'\n\n"
                 "def evaluate(trigger, releases, waivers, contested):\n"
                 "    cfg = trigger.json()\n"
                 "    if cfg.get('refuse'):\n"
-                "        raise decline('audit_blocked', 'Refused by trigger flag.')\n"
+                "        raise decline(Codes.BLOCKED, 'Refused by trigger flag.')\n"
                 "    snapshot = {\n"
                 "        'releases': sorted(releases, key=lambda r: r['subject_id']),\n"
                 "        'waivers': sorted(waivers, key=lambda r: r['subject_id']),\n"
@@ -663,6 +667,7 @@ def test_local_to_live_parity_authored_keys_canonical_ids_and_t32_attestation_ex
                 encoding="utf-8",
             )
             mod = _load_module(reducer_file, mod_name)
+            codes = Refusals.from_enum(mod.Codes)
             pipe = Pipeline(
                 "w3c2b.t32_parity",
                 inputs={
@@ -673,7 +678,7 @@ def test_local_to_live_parity_authored_keys_canonical_ids_and_t32_attestation_ex
                 },
                 output=Emit(AuditResult),
                 fn=mod.evaluate,
-                refusals={"audit_blocked": "Audit refused by trigger flag."},
+                refusals=codes,
             )
 
             # Patch daemon clock to current_clock[0] so live execution uses the exact same instant.
@@ -776,6 +781,7 @@ def test_local_to_live_parity_authored_keys_canonical_ids_and_t32_attestation_ex
             assert live_ref.status == "node_refused", (live_ref.status, live_ref.outcome.terminal)
             assert live_ref.gate_outcome is not None
             assert live_ref.gate_outcome.code == local_ref.refusal.code == "audit_blocked"
+            assert live_ref.gate_outcome.code in codes and codes.matches(live_ref.gate_outcome)
     finally:
         sys.modules.pop(mod_name, None)
         get_playbill_manager().clear()
@@ -1531,3 +1537,51 @@ def test_file_input_names_refuse_before_http(
     if field == "logical_source":
         assert "^[a-z][a-z0-9_.-]{0,255}$" in detail
     assert declare("policy", logical_source="a" * 256, **options).logical_source == "a" * 256
+
+
+def test_refusal_vocabulary_and_dispatch(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    from cruxible_provider_runtime import decline
+
+    from cruxible_client import GateOutcome, Tx, TxReceipt, authoring
+
+    assert (authoring.Refusals, authoring.Tx, authoring.TxReceipt) == (Refusals, Tx, TxReceipt)
+
+    class Codes(Refusals):
+        BLOCKED = "blocked_mode"
+
+    def reducer(feed: Any) -> None:
+        mode = feed.json()["mode"]
+        if mode == "unknown":
+            raise decline("other_code", "Undeclared")
+        if mode == "crash":
+            raise RuntimeError("Operational failure")
+        raise decline(Codes.BLOCKED, "Pending review")
+
+    cx = _make_sdk(*playbill_http[:2], tmp_path / "refusals")
+    with cx.tx(because="Define audit model") as tx:
+        tx.schema(AuditResult)
+    pipe = cx.pipeline(
+        "w3c2b.refuse",
+        inputs={"feed": Read.file("mode.json")},
+        output=Emit(AuditResult),
+        fn=reducer,
+        refusals=Codes,
+    )
+    result = pipe.test(isolated=True, inputs={"feed": {"mode": "block"}})
+    assert result.status == "refused" and result.refusal is not None
+    gate = GateOutcome(
+        status="review_required", cause="declared_domain_refusal", code=result.refusal.code
+    )
+    assert gate.code in Codes and Codes.matches(gate)
+    assert not Codes.matches(gate.model_copy(update={"code": "other_code"}))
+    assert not Codes.matches(
+        GateOutcome(status="operational_failure", cause="operational_failure", code=gate.code)
+    )
+    assert None not in Codes
+    with pytest.raises(PipelineError, match="undeclared code"):
+        pipe.test(isolated=True, inputs={"feed": {"mode": "unknown"}})
+    with pytest.raises(RuntimeError, match="Operational failure"):
+        pipe.test(isolated=True, inputs={"feed": {"mode": "crash"}})

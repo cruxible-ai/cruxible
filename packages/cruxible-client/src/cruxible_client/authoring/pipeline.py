@@ -48,6 +48,7 @@ from cruxible_client.authoring.pipeline_staging import (
 )
 from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
 from cruxible_client.authoring.procedures import item
+from cruxible_client.authoring.refusals import Refusals
 from cruxible_client.contracts._file_model_schema import (
     FILE_INPUT_VALIDATION_REFUSAL_CODE,
     compile_file_input_model_schema,
@@ -1416,9 +1417,13 @@ def _extract_declined(
 
 
 def _normalize_refusals(
-    refusals: Sequence[str | PipelineRefusalSpec] | Mapping[str, str | Mapping[str, Any]],
+    refusals: type[Refusals]
+    | Sequence[str | PipelineRefusalSpec]
+    | Mapping[str, str | Mapping[str, Any]],
 ) -> tuple[PipelineRefusalSpec, ...]:
     specs: dict[str, PipelineRefusalSpec] = {}
+    if isinstance(refusals, type):
+        refusals = tuple(entry.value for entry in refusals)
     if isinstance(refusals, Mapping):
         for code, detail in refusals.items():
             if isinstance(detail, str):
@@ -2326,7 +2331,9 @@ class Pipeline:
         output: PipelineTarget | EmitSpec | None = None,
         fn: Callable[..., Any] | None = None,
         steps: Mapping[str, DeriveSpec] | None = None,
-        refusals: Sequence[str | PipelineRefusalSpec] | Mapping[str, str | Mapping[str, Any]] = (),
+        refusals: type[Refusals]
+        | Sequence[str | PipelineRefusalSpec]
+        | Mapping[str, str | Mapping[str, Any]] = (),
         description: str | None = None,
         rationale: str | None = None,
         capture_contract: str | None = None,
