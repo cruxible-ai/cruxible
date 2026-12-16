@@ -93,10 +93,14 @@ def subject_world(  # type: ignore[no-untyped-def]
     *,
     namespace: tuple[str, ...] = (SELF_SOURCE_NAMESPACE, "claims", f"subjects/{KIND}"),
     document: bool = False,
+    case_sensitive: bool = False,
 ):
     """The proposal world, with packages keyed by slug and a mandate reaching them."""
 
     slug = bare_slug_claim_type(KIND)
+    if case_sensitive:
+        assert isinstance(slug, ClaimType)
+        slug = slug.model_copy(update={"canonical_form": ()})
     severity = _severity_type()
     instance, owner, root, line, procedure = delivery.proposal_world(
         tmp_path,
@@ -257,7 +261,7 @@ def test_create_new_on_a_unique_kind_refuses(tmp_path: Path) -> None:
 # -- Identity changes cannot redirect claims bound at the accepted coordinate -----------
 
 
-def _identity_world(tmp_path: Path, *slugs: str):
+def _identity_world(tmp_path: Path, *slugs: str, case_sensitive: bool = False):
     """Accepted packages and direct evidence rules for identity-changing templates."""
     from cruxible_client.contracts.artifacts import ArtifactLifecycle
     from cruxible_client.contracts.authoring.inputs import SubjectInput
@@ -268,7 +272,9 @@ def _identity_world(tmp_path: Path, *slugs: str):
     )
     from tests.support.operation_world import author
 
-    instance, owner, root, _line = subject_world(tmp_path, (subject_item(),))
+    instance, owner, root, _line = subject_world(
+        tmp_path, (subject_item(),), case_sensitive=case_sensitive
+    )
     tree = instance.tree_at(instance.accepted_coordinate().git_oid)
     updates = {}
     for predicate in (SLUG, "semantic.alias"):
@@ -1103,3 +1109,26 @@ def test_a_reimport_naming_live_subjects_restates_their_claims(tmp_path: Path) -
     live = [claim for claim in severities if claim.lifecycle.state == "live"]
     assert [claim.statement.object.model_dump(mode="json")["value"] for claim in live] == ["low"]
     assert live[0].statement.subject.artifact_path == f"subjects/{KIND}/click.json"
+
+
+def test_reducer_must_emit_the_authored_key_not_the_rendered_slug(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    instance, owner, root = _identity_world(tmp_path, "ATT-YAML", case_sensitive=True)
+    line = _identity_terminal(
+        instance, owner, root, [{"id": "att-yaml", "severity": "high"}], create="if_absent"
+    )
+    refused = delivery._refusal(delivery.run_line(instance, root, line))
+    assert refused.code == "proposal_lowering_refused"
+    assert refused.details["slug"] == "att-yaml"
+    assert refused.details["authored_key"] == "ATT-YAML"
+    assert "row['subject_id']" in refused.details["repair"]
+    assert "row['key']" in refused.message and "ATT-YAML" in refused.message
+    (root / fixtures.RELATIVE_PATH).write_bytes(
+        fixtures.canonical_bytes({"proposals": [{"id": "ATT-YAML", "severity": "high"}]})
+    )
+    egress = _delivered(
+        instance, delivery.run_line(instance, root, line, at=fixtures.NOW + timedelta(minutes=1))
+    )
+    assert not any(path.startswith("subjects/") for path in egress.target_paths)
+    assert _holder(instance, "ATT-YAML") == f"subjects/{KIND}/att-yaml.json"

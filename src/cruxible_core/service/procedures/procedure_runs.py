@@ -273,6 +273,7 @@ from cruxible_core.procedures.execution import (
 from cruxible_core.procedures.inbox_delivery import InboxTerminalEgressSink
 from cruxible_core.procedures.line_admission import LINE_ARM_ADMISSION_GATE
 from cruxible_core.procedures.proposal_delivery import (
+    IDENTITY_REFERENCE_UNSTABLE,
     ProposalTerminalEgressSink,
 )
 from cruxible_core.procedures.reference_binding import (
@@ -291,6 +292,7 @@ from cruxible_core.procedures.terminal_payloads import (
     join_source_capture_associations,
     join_terminal_egress_read,
 )
+from cruxible_core.procedures.terminal_services import ProposalDeliveryRefused
 from cruxible_core.providers.operation_index import (
     accepted_capability_side,
     memoized_slot_fitter,
@@ -4408,6 +4410,55 @@ def _accepted_line_mandates(
         return tuple(result)
 
 
+def _slug_collision(
+    instance: PlaybillInstance,
+    request: TerminalEgressRequestV1,
+    refusal: ProposalDeliveryRefused,
+) -> ProposalDeliveryRefused | None:
+    """Distinguish a reducer copying a Subject id from an intentional identity change."""
+    from cruxible_client.contracts.subject_kinds import render_key_slug
+    from cruxible_core.indexes.subject_identity import live_key_claims, single_key
+
+    details = refusal.details
+    if not isinstance(details, dict) or details.get("code") != IDENTITY_REFERENCE_UNSTABLE:
+        return None
+    base = instance.coordinate_for_oid(request.accepted_coordinate.git_oid)
+    tree = instance.immutable_tree_at(base.git_oid)
+    with instance.bind_accepted_projection(base) as projection:
+        for change in details["references"]:
+            reference = change["reference"]
+            kind = reference["subject_kind"]
+            values = reference["key"]
+            if len(values) != 1:
+                continue
+            slug = next(iter(values.values()))
+            if not isinstance(slug, str) or change["final"] != f"subjects/{kind}/{slug}.json":
+                continue
+            key = single_key(tree, kind)
+            if key is None:
+                continue
+            held = live_key_claims(projection.typed.connection, change["final"], key.predicate)
+            if len(held) != 1:
+                continue
+            authored = held[0][1]
+            if (
+                isinstance(authored, str)
+                and authored != slug
+                and render_key_slug((authored,)) == slug
+            ):
+                repair = (
+                    "Emit the authored key (row['id'] / row['key']), "
+                    "not normalized row['subject_id']."
+                )
+                return ProposalDeliveryRefused(
+                    refusal.code,
+                    f"The emitted {kind} slug {slug!r} collides with the authored key "
+                    f"{authored!r}. {repair}",
+                    details={**details, "slug": slug, "authored_key": authored, "repair": repair},
+                )
+    return None
+
+
 class _LineTerminalEgressSink:
     """Dispatch each served terminal to its existing authority-owning sink."""
 
@@ -4461,13 +4512,19 @@ class _LineTerminalEgressSink:
         derivations: Mapping[str, Collection[str]] | None = None,
         capture_root_cache: CaptureRootCache | None = None,
     ) -> PreparedTerminalEgressV1:
-        return self.proposal.prepare_terminal_egress(
-            request=request,
-            admission=admission,
-            manifests=manifests,
-            derivations=derivations,
-            capture_root_cache=capture_root_cache,
-        )
+        try:
+            return self.proposal.prepare_terminal_egress(
+                request=request,
+                admission=admission,
+                manifests=manifests,
+                derivations=derivations,
+                capture_root_cache=capture_root_cache,
+            )
+        except ProposalDeliveryRefused as exc:
+            diagnostic = _slug_collision(self.proposal.instance, request, exc)
+            if diagnostic is None:
+                raise
+            raise diagnostic from exc
 
     def deliver_terminal_egress(
         self, *, request: TerminalEgressRequestV1, admission: ProcedureRunAdmission | None = None
