@@ -529,3 +529,82 @@ def test_a_replaced_touch_log_makes_the_next_reader_list_the_store_again(
     _curation_append(other, coordinate, "two", "two-0")
     (root / "partitions.log").unlink()
     assert {payload["event_id"] for _event, payload in store.events()} == {"one-0", "two-0"}
+
+
+def test_item12c_touch_handles_short_writes_and_sync_falls_back_on_malformed_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 12c: _touch() loops os.write on short writes until every byte is written, and
+    _sync() falls back to _list_partitions() on malformed non-empty touch-log lines (both
+    bad ASCII structure and invalid non-ASCII bytes).
+    """
+    import os
+
+    from cruxible_core.exhaust import review_operational as ro_mod
+
+    instance, _owner = initialize_local(tmp_path)
+    coordinate = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+    exhaust = Path(instance.inspect().storage_directories["exhaust"])
+    store = instance.review_operational_store()
+    root = exhaust / "review-operational-v1"
+    touch_log = root / "partitions.log"
+
+    # 1. Short os.write in _touch(): write at most 3 bytes per syscall and confirm complete line.
+    real_write = os.write
+    short_calls: list[int] = []
+
+    def _short_write(fd: int, data: bytes | memoryview) -> int:
+        chunk = bytes(data)[:3]
+        n = real_write(fd, chunk)
+        short_calls.append(n)
+        return n
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ro_mod.os, "write", _short_write)
+        _curation_append(store, coordinate, "short-part", "short-0")
+    assert len(short_calls) >= 2
+    short_dir_name = store._partition_directory("curation", "short-part", create=False).name
+    assert touch_log.read_bytes().endswith(f"curation\t{short_dir_name}\n".encode("ascii"))
+    assert {payload["event_id"] for _ev, payload in store.events()} == {"short-0"}
+
+    # 2. Malformed ASCII touch-log line (missing tab / unknown family) falls back to full list.
+    list_calls = 0
+    orig_list_partitions = ReviewOperationalStore._list_partitions
+
+    def _counted_list_partitions(self: ReviewOperationalStore, rep: object) -> None:
+        nonlocal list_calls
+        list_calls += 1
+        orig_list_partitions(self, rep)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ReviewOperationalStore, "_list_partitions", _counted_list_partitions)
+
+    other = ReviewOperationalStore(exhaust, instance_id=instance.descriptor.instance_id)
+    _curation_append(other, coordinate, "ascii-part", "ascii-0")
+    # Simulate another process having written `ascii-part` while appending a malformed line:
+    # forget `ascii-part` from this process's replay and point log_offset at the bad tail.
+    ascii_dir_name = store._partition_directory("curation", "ascii-part", create=False).name
+    replay = ro_mod._replay(store.root, store.instance_id)
+    replay.partitions.pop(("curation", ascii_dir_name), None)
+    replay.family_events.pop("curation", None)
+    bad_ascii = b"not_a_valid_touch_line_without_tab\n"
+    with touch_log.open("ab") as fh:
+        fh.write(bad_ascii)
+    replay.log_offset = touch_log.stat().st_size - len(bad_ascii)
+    assert {payload["event_id"] for _ev, payload in store.events()} == {"short-0", "ascii-0"}
+    assert list_calls == 1
+
+    # 3. Invalid non-ASCII bytes in touch-log line also fall back cleanly (no UnicodeDecodeError).
+    _curation_append(other, coordinate, "binary-part", "binary-0")
+    binary_dir_name = store._partition_directory("curation", "binary-part", create=False).name
+    replay.partitions.pop(("curation", binary_dir_name), None)
+    replay.family_events.pop("curation", None)
+    bad_bytes = b"\xff\xfe\x80\n"
+    with touch_log.open("ab") as fh:
+        fh.write(bad_bytes)
+    replay.log_offset = touch_log.stat().st_size - len(bad_bytes)
+    assert {payload["event_id"] for _ev, payload in store.events()} == {
+        "short-0",
+        "ascii-0",
+        "binary-0",
+    }
+    assert list_calls == 2

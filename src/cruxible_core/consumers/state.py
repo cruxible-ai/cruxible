@@ -142,9 +142,9 @@ class DisposableState:
                         self._verified[key] = sig
             finally:
                 connection.close()
-                with _LOCKS_GUARD:
-                    _HOLDERS.pop(key, None)
         finally:
+            with _LOCKS_GUARD:
+                _HOLDERS.pop(key, None)
             lock.release()
 
     def _maybe_checkpoint_wal(

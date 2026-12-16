@@ -170,3 +170,67 @@ def test_disposable_state_bounds_wal_journal_size_and_checkpoints(
         assert wal_path.exists() and wal_path.stat().st_size <= 4096
     finally:
         keeper.close()
+
+
+def test_item12b_disposable_state_clears_holder_on_missing_db_and_connect_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 12b: DisposableState.open clears _HOLDERS in the outer finally block so raced
+    missing-DB read-only opens (not create and sig is None) and sqlite3.connect failures
+    never leak the thread re-entry marker.
+    """
+    import sqlite3
+
+    from cruxible_core.consumers import state as state_module
+
+    instance = SimpleNamespace(
+        root=str(tmp_path), descriptor=SimpleNamespace(storage=SimpleNamespace(exhaust="exhaust"))
+    )
+    state = DisposableState("next/holder_cleanup", _SCHEMA)
+    key = state.path(instance).resolve()
+
+    # 1. Plain missing DB opened twice with create=False on the same thread.
+    with state.open(instance, create=False) as conn:
+        assert conn is None
+    with state.open(instance, create=False) as conn:
+        assert conn is None
+    assert key not in state_module._HOLDERS
+
+    # 2. Raced unlink between pre_sig and post-lock sig (not create and sig is None):
+    # previously returned before inner finally, leaking _HOLDERS[key] on this thread!
+    stat_calls = 0
+    real_stat_sig = state_module._stat_sig
+
+    def _raced_stat_sig(path: Path) -> tuple[int, int, int, int] | None:
+        nonlocal stat_calls
+        stat_calls += 1
+        if stat_calls == 1:
+            return (1, 1, 1, 1)  # pretend file existed before acquiring lock
+        return real_stat_sig(path)  # None after acquiring lock
+
+    with monkeypatch.context() as mp:
+        mp.setattr(state_module, "_stat_sig", _raced_stat_sig)
+        with state.open(instance, create=False) as conn:
+            assert conn is None
+    assert key not in state_module._HOLDERS
+
+    # Re-opening on the same thread immediately succeeds (no false "already open" error).
+    with state.open(instance, create=False) as conn:
+        assert conn is None
+
+    # 3. sqlite3.connect failure after _HOLDERS[key] is set must also clear _HOLDERS[key].
+    def _failing_connect(*_args: object, **_kwargs: object) -> sqlite3.Connection:
+        raise sqlite3.OperationalError("simulated connect failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(state_module.sqlite3, "connect", _failing_connect)
+        with pytest.raises(sqlite3.OperationalError, match="simulated connect failure"):
+            with state.open(instance, create=True):
+                pass
+    assert key not in state_module._HOLDERS
+
+    # Subsequent real open on the exact same thread succeeds cleanly.
+    with state.open(instance, create=True) as conn:
+        assert conn is not None
+        conn.execute("INSERT INTO rows VALUES (42)")
+    assert key not in state_module._HOLDERS

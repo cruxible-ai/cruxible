@@ -589,10 +589,19 @@ class ReviewOperationalStore:
         path = self.root / _TOUCH_LOG
         if path.is_symlink():
             raise ReviewOperationalStoreError("operational touch log is not trustworthy")
+        payload = f"{family}\t{directory.name}\n".encode("ascii")
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(path, flags, 0o600)
         try:
-            os.write(descriptor, f"{family}\t{directory.name}\n".encode("ascii"))
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                step = os.write(descriptor, view[written:])
+                if step <= 0:
+                    raise ReviewOperationalStoreError(
+                        "operational touch log write made no progress"
+                    )
+                written += step
         finally:
             os.close(descriptor)
 
@@ -646,10 +655,28 @@ class ReviewOperationalStore:
                 added = stream.read(size - replay.log_offset)
             # Only whole lines: a writer holds the lock, so none is partial.
             size = replay.log_offset + added.rfind(b"\n") + 1
+            malformed = False
             for line in added[: size - replay.log_offset].splitlines():
-                family, _separator, name = line.decode("ascii").partition("\t")
-                if family in _FAMILIES and name:
-                    replay.touched(family, name)
+                if not line:
+                    continue
+                try:
+                    decoded = line.decode("ascii")
+                except UnicodeDecodeError:
+                    malformed = True
+                    break
+                family, separator, name = decoded.partition("\t")
+                if (
+                    separator != "\t"
+                    or family not in _FAMILIES
+                    or not name
+                    or "\t" in name
+                    or name.startswith(".")
+                ):
+                    malformed = True
+                    break
+                replay.touched(family, name)
+            if malformed:
+                self._list_partitions(replay)
         replay.log_identity = identity
         replay.log_offset = size
         if compact and size > _TOUCH_LOG_COMPACT_BYTES and not is_previewing():

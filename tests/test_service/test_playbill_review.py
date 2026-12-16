@@ -619,3 +619,72 @@ def test_detailed_review_deduplicates_member_evidence_and_create_deltas(tmp_path
         assert "Work item 1 with descriptive text" in rendered_text
     finally:
         instance.settled_workspace_advertisement()
+
+
+def test_item11_render_proposal_review_shows_admin_activation_tier_for_provider_code(
+    tmp_path: Path,
+) -> None:
+    """Item 11: render_proposal_review prints 'Activate requires: admin' when the candidate
+    stages executable Provider code (requires_admin=True), matching text_display.py and
+    CLI `proposal approve --full`, and keeps 'Activate requires: graph_write' otherwise.
+    """
+    from cruxible_client import contracts as client_contracts
+    from cruxible_client.contracts.proposal_summary import ReviewedProviderCodeDiff
+    from cruxible_client.contracts.write import SetChange, WriteRequest
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.proposals.review import ProposalReview
+    from tests.core_support._write_support import KIND, caller, seed_write_surface
+
+    instance, _owner = seed_write_surface(tmp_path)
+    result = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            because="Item 11 review tier check",
+            changes=(SetChange(subject=f"{KIND}/wi-1", field="title", value="ordinary claim"),),
+            accept="never",
+        ),
+        caller=caller(),
+    )
+    assert result.proposal is not None
+    review = service_review_playbill_proposal(
+        instance,
+        proposal_id=result.proposal.proposal_id,
+        access=BodyAccessContext(principal_id="owner", can_read_body=True),
+        detail=True,
+    )
+    assert isinstance(review, ProposalReview)
+    assert review.requires_admin is False
+
+    # Ordinary proposal: graph_write.
+    ordinary_text = render_playbill_proposal_review(review)
+    assert "Approve requires: graph_write" in ordinary_text
+    assert "Activate requires: graph_write" in ordinary_text
+    assert "Activate requires: admin" not in ordinary_text
+
+    # Executable Provider code staged (requires_admin=True): admin (both core & wire models).
+    admin_review = review.model_copy(update={"requires_admin": True})
+    admin_text = render_playbill_proposal_review(admin_review)
+    assert "Approve requires: graph_write" in admin_text
+    assert "Activate requires: admin" in admin_text
+    assert "Activate requires: graph_write" not in admin_text
+
+    wire_admin = client_contracts.ProposalReview.model_validate(
+        admin_review.model_dump(mode="json")
+    )
+    wire_admin_text = render_playbill_proposal_review(wire_admin)
+    assert "Activate requires: admin" in wire_admin_text
+    assert "Activate requires: graph_write" not in wire_admin_text
+
+    # Retired-only provider diff with requires_admin=False stays graph_write.
+    retired_diff = ReviewedProviderCodeDiff(
+        provider="acme.old",
+        build="b1",
+        action="retired",
+        artifact_kind="cas_python",
+    )
+    retired_review = review.model_copy(
+        update={"requires_admin": False, "code_diffs": (retired_diff,)}
+    )
+    retired_text = render_playbill_proposal_review(retired_review)
+    assert "Activate requires: graph_write" in retired_text
+    assert "Activate requires: admin" not in retired_text

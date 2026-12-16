@@ -306,6 +306,7 @@ def render_proposal_review(review: Any) -> str:
     """Render the exact candidate a signer is about to attest to."""
 
     required_tier = _field(review.candidate, "required_tier")
+    activate_tier = "admin" if bool(_field(review, "requires_admin", False)) else "graph_write"
     lines = [
         f"Proposal: {review.proposal_id}",
         f"Candidate: {review.candidate_digest}",
@@ -314,7 +315,7 @@ def render_proposal_review(review: Any) -> str:
         f"Settlement base OID: {review.base_oid}",
         f"Proposal admission tier: {required_tier}",
         "Approve requires: graph_write",
-        "Activate requires: graph_write",
+        f"Activate requires: {activate_tier}",
         "Required approvals: " + _required_approvals_text(review),
     ]
     if review.rationale is not None:
