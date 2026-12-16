@@ -17,7 +17,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, cast, runtime_checkable
 
 from cruxible_client.authoring.approval import ReviewedProposal
 from cruxible_client.authoring.schema import SubjectSchemaCompilation
@@ -433,8 +433,58 @@ def compute_claim_type_policy_deltas(
     return tuple(deltas)
 
 
+def _dump_coordinate(coordinate: AcceptedCoordinate | None) -> dict[str, Any] | None:
+    return None if coordinate is None else coordinate.model_dump(mode="json")
+
+
+def _resolved_tail(
+    *,
+    coordinate: AcceptedCoordinate | None,
+    base_coordinate: AcceptedCoordinate | None,
+    definition: Any | None,
+    attribution: Mapping[str, ValueOrigin],
+    policy_deltas: tuple[PolicyAuthorityDelta, ...] | None = None,
+    extra_before_definition: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "coordinate": _dump_coordinate(coordinate),
+        "base_coordinate": _dump_coordinate(base_coordinate),
+    }
+    if extra_before_definition:
+        out.update(extra_before_definition)
+    out["definition"] = None if definition is None else definition.model_dump(mode="json")
+    out["attribution"] = dict(attribution)
+    if policy_deltas is not None:
+        out["policy_deltas"] = [delta.to_dict() for delta in policy_deltas]
+    return out
+
+
+class _ResolvedDefinitionMixin:
+    attribution: Mapping[str, ValueOrigin]
+    coordinate: AcceptedCoordinate | None
+    base_coordinate: AcceptedCoordinate | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.attribution, MappingProxyType):
+            object.__setattr__(self, "attribution", MappingProxyType(dict(self.attribution)))
+
+    def with_coordinate(
+        self,
+        coordinate: AcceptedCoordinate | None,
+        *,
+        base_coordinate: AcceptedCoordinate | None = None,
+    ) -> Self:
+        return replace(
+            self,  # type: ignore[type-var]
+            coordinate=coordinate,
+            base_coordinate=(
+                base_coordinate if base_coordinate is not None else self.base_coordinate
+            ),
+        )
+
+
 @dataclass(frozen=True)
-class ResolvedClaimType:
+class ResolvedClaimType(_ResolvedDefinitionMixin):
     """Complete resolved ClaimType definition with per-value origin attribution."""
 
     claim_type: ClaimType
@@ -444,10 +494,6 @@ class ResolvedClaimType:
     base_coordinate: AcceptedCoordinate | None = None
     predecessor: ClaimType | None = None
     policy_deltas: tuple[PolicyAuthorityDelta, ...] = ()
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.attribution, MappingProxyType):
-            object.__setattr__(self, "attribution", MappingProxyType(dict(self.attribution)))
 
     @property
     def kind(self) -> Literal["claim_type"]:
@@ -594,24 +640,6 @@ class ResolvedClaimType:
     def pins(self) -> tuple[ArtifactPin, ...]:
         return self.claim_type.pins
 
-    def with_coordinate(
-        self,
-        coordinate: AcceptedCoordinate | None,
-        *,
-        base_coordinate: AcceptedCoordinate | None = None,
-    ) -> ResolvedClaimType:
-        return ResolvedClaimType(
-            claim_type=self.claim_type,
-            action=self.action,
-            attribution=self.attribution,
-            coordinate=coordinate,
-            base_coordinate=(
-                base_coordinate if base_coordinate is not None else self.base_coordinate
-            ),
-            predecessor=self.predecessor,
-            policy_deltas=self.policy_deltas,
-        )
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "kind": self.kind,
@@ -619,24 +647,22 @@ class ResolvedClaimType:
             "predicate": self.predicate,
             "action": self.action,
             "digest": self.digest,
-            "coordinate": (
-                None if self.coordinate is None else self.coordinate.model_dump(mode="json")
+            **_resolved_tail(
+                coordinate=self.coordinate,
+                base_coordinate=self.base_coordinate,
+                extra_before_definition={
+                    "evidence_stale_after": self.evidence_stale_after,
+                    "conflict_result": self.conflict_result,
+                },
+                definition=self.claim_type,
+                attribution=self.attribution,
+                policy_deltas=self.policy_deltas,
             ),
-            "base_coordinate": (
-                None
-                if self.base_coordinate is None
-                else self.base_coordinate.model_dump(mode="json")
-            ),
-            "evidence_stale_after": self.evidence_stale_after,
-            "conflict_result": self.conflict_result,
-            "definition": self.claim_type.model_dump(mode="json"),
-            "attribution": dict(self.attribution),
-            "policy_deltas": [delta.to_dict() for delta in self.policy_deltas],
         }
 
 
 @dataclass(frozen=True)
-class ResolvedSubjectKind:
+class ResolvedSubjectKind(_ResolvedDefinitionMixin):
     """Complete resolved SubjectKind definition with per-value origin attribution."""
 
     artifact: SubjectKind
@@ -646,10 +672,6 @@ class ResolvedSubjectKind:
     base_coordinate: AcceptedCoordinate | None = None
     predecessor: SubjectKind | None = None
     policy_deltas: tuple[PolicyAuthorityDelta, ...] = ()
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.attribution, MappingProxyType):
-            object.__setattr__(self, "attribution", MappingProxyType(dict(self.attribution)))
 
     @property
     def kind(self) -> Literal["subject_kind"]:
@@ -692,24 +714,6 @@ class ResolvedSubjectKind:
         rule = self.artifact.identity_rule
         return rule.uniqueness if isinstance(rule, SubjectKindKeys) else None
 
-    def with_coordinate(
-        self,
-        coordinate: AcceptedCoordinate | None,
-        *,
-        base_coordinate: AcceptedCoordinate | None = None,
-    ) -> ResolvedSubjectKind:
-        return ResolvedSubjectKind(
-            artifact=self.artifact,
-            action=self.action,
-            attribution=self.attribution,
-            coordinate=coordinate,
-            base_coordinate=(
-                base_coordinate if base_coordinate is not None else self.base_coordinate
-            ),
-            predecessor=self.predecessor,
-            policy_deltas=self.policy_deltas,
-        )
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "kind": self.kind,
@@ -717,16 +721,12 @@ class ResolvedSubjectKind:
             "subject_kind": self.subject_kind,
             "action": self.action,
             "digest": self.digest,
-            "coordinate": (
-                None if self.coordinate is None else self.coordinate.model_dump(mode="json")
+            **_resolved_tail(
+                coordinate=self.coordinate,
+                base_coordinate=self.base_coordinate,
+                definition=self.artifact,
+                attribution=self.attribution,
             ),
-            "base_coordinate": (
-                None
-                if self.base_coordinate is None
-                else self.base_coordinate.model_dump(mode="json")
-            ),
-            "definition": self.artifact.model_dump(mode="json"),
-            "attribution": dict(self.attribution),
         }
 
 
@@ -970,7 +970,7 @@ def compute_mandate_policy_deltas(
 
 
 @dataclass(frozen=True)
-class ResolvedProcedure:
+class ResolvedProcedure(_ResolvedDefinitionMixin):
     """Resolved Procedure definition with per-value origin attribution and deltas."""
 
     name: str
@@ -988,10 +988,6 @@ class ResolvedProcedure:
     predecessor: ProcedureArtifact | None = None
     policy_deltas: tuple[PolicyAuthorityDelta, ...] = ()
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.attribution, MappingProxyType):
-            object.__setattr__(self, "attribution", MappingProxyType(dict(self.attribution)))
-
     @property
     def kind(self) -> Literal["procedure"]:
         return "procedure"
@@ -999,31 +995,6 @@ class ResolvedProcedure:
     @property
     def identity(self) -> str:
         return f"Procedure:{self.name}"
-
-    def with_coordinate(
-        self,
-        coordinate: AcceptedCoordinate | None,
-        *,
-        base_coordinate: AcceptedCoordinate | None = None,
-    ) -> ResolvedProcedure:
-        return ResolvedProcedure(
-            name=self.name,
-            action=self.action,
-            attribution=self.attribution,
-            artifact=self.artifact,
-            description=self.description,
-            activation_policy=self.activation_policy,
-            inputs=self.inputs,
-            targets=self.targets,
-            predicates=self.predicates,
-            digest=self.digest,
-            coordinate=coordinate,
-            base_coordinate=(
-                base_coordinate if base_coordinate is not None else self.base_coordinate
-            ),
-            predecessor=self.predecessor,
-            policy_deltas=self.policy_deltas,
-        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1037,24 +1008,18 @@ class ResolvedProcedure:
             "inputs": list(self.inputs),
             "targets": list(self.targets),
             "predicates": list(self.predicates),
-            "coordinate": (
-                None if self.coordinate is None else self.coordinate.model_dump(mode="json")
+            **_resolved_tail(
+                coordinate=self.coordinate,
+                base_coordinate=self.base_coordinate,
+                definition=self.artifact,
+                attribution=self.attribution,
+                policy_deltas=self.policy_deltas,
             ),
-            "base_coordinate": (
-                None
-                if self.base_coordinate is None
-                else self.base_coordinate.model_dump(mode="json")
-            ),
-            "definition": (
-                None if self.artifact is None else self.artifact.model_dump(mode="json")
-            ),
-            "attribution": dict(self.attribution),
-            "policy_deltas": [delta.to_dict() for delta in self.policy_deltas],
         }
 
 
 @dataclass(frozen=True)
-class ResolvedProvider:
+class ResolvedProvider(_ResolvedDefinitionMixin):
     """Resolved executable Provider definition with source/wheel pins, attribution, and deltas."""
 
     provider_name: str
@@ -1074,10 +1039,6 @@ class ResolvedProvider:
     predecessor: NamedProviderBuild | None = None
     policy_deltas: tuple[PolicyAuthorityDelta, ...] = ()
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.attribution, MappingProxyType):
-            object.__setattr__(self, "attribution", MappingProxyType(dict(self.attribution)))
-
     @property
     def kind(self) -> Literal["provider"]:
         return "provider"
@@ -1091,33 +1052,6 @@ class ResolvedProvider:
         if self.build_key:
             return f"Provider:{self.provider_name}/{self.build_key}"
         return f"Provider:{self.provider_name}"
-
-    def with_coordinate(
-        self,
-        coordinate: AcceptedCoordinate | None,
-        *,
-        base_coordinate: AcceptedCoordinate | None = None,
-    ) -> ResolvedProvider:
-        return ResolvedProvider(
-            provider_name=self.provider_name,
-            action=self.action,
-            attribution=self.attribution,
-            build_key=self.build_key,
-            artifact=self.artifact,
-            artifact_kind=self.artifact_kind,
-            source_digest=self.source_digest,
-            wheel_digest=self.wheel_digest,
-            filename=self.filename,
-            function_name=self.function_name,
-            requires_admin=self.requires_admin,
-            digest=self.digest,
-            coordinate=coordinate,
-            base_coordinate=(
-                base_coordinate if base_coordinate is not None else self.base_coordinate
-            ),
-            predecessor=self.predecessor,
-            policy_deltas=self.policy_deltas,
-        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1133,24 +1067,18 @@ class ResolvedProvider:
             "function_name": self.function_name,
             "requires_admin": self.requires_admin,
             "digest": self.digest,
-            "coordinate": (
-                None if self.coordinate is None else self.coordinate.model_dump(mode="json")
+            **_resolved_tail(
+                coordinate=self.coordinate,
+                base_coordinate=self.base_coordinate,
+                definition=self.artifact,
+                attribution=self.attribution,
+                policy_deltas=self.policy_deltas,
             ),
-            "base_coordinate": (
-                None
-                if self.base_coordinate is None
-                else self.base_coordinate.model_dump(mode="json")
-            ),
-            "definition": (
-                None if self.artifact is None else self.artifact.model_dump(mode="json")
-            ),
-            "attribution": dict(self.attribution),
-            "policy_deltas": [delta.to_dict() for delta in self.policy_deltas],
         }
 
 
 @dataclass(frozen=True)
-class ResolvedLine:
+class ResolvedLine(_ResolvedDefinitionMixin):
     """Resolved Line definition with per-value origin attribution and authority/binding deltas."""
 
     name: str
@@ -1168,8 +1096,7 @@ class ResolvedLine:
     policy_deltas: tuple[PolicyAuthorityDelta, ...] = ()
 
     def __post_init__(self) -> None:
-        if not isinstance(self.attribution, MappingProxyType):
-            object.__setattr__(self, "attribution", MappingProxyType(dict(self.attribution)))
+        super().__post_init__()
         if not isinstance(self.bindings, MappingProxyType):
             object.__setattr__(self, "bindings", MappingProxyType(dict(self.bindings)))
         if not isinstance(self.parameters, MappingProxyType):
@@ -1183,30 +1110,6 @@ class ResolvedLine:
     def identity(self) -> str:
         return f"Line:{self.name}"
 
-    def with_coordinate(
-        self,
-        coordinate: AcceptedCoordinate | None,
-        *,
-        base_coordinate: AcceptedCoordinate | None = None,
-    ) -> ResolvedLine:
-        return ResolvedLine(
-            name=self.name,
-            procedure_name=self.procedure_name,
-            action=self.action,
-            attribution=self.attribution,
-            artifact=self.artifact,
-            max_authority=self.max_authority,
-            bindings=self.bindings,
-            parameters=self.parameters,
-            digest=self.digest,
-            coordinate=coordinate,
-            base_coordinate=(
-                base_coordinate if base_coordinate is not None else self.base_coordinate
-            ),
-            predecessor=self.predecessor,
-            policy_deltas=self.policy_deltas,
-        )
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "kind": self.kind,
@@ -1218,24 +1121,18 @@ class ResolvedLine:
             "bindings": dict(self.bindings),
             "parameters": _plain_value(self.parameters),
             "digest": self.digest,
-            "coordinate": (
-                None if self.coordinate is None else self.coordinate.model_dump(mode="json")
+            **_resolved_tail(
+                coordinate=self.coordinate,
+                base_coordinate=self.base_coordinate,
+                definition=self.artifact,
+                attribution=self.attribution,
+                policy_deltas=self.policy_deltas,
             ),
-            "base_coordinate": (
-                None
-                if self.base_coordinate is None
-                else self.base_coordinate.model_dump(mode="json")
-            ),
-            "definition": (
-                None if self.artifact is None else self.artifact.model_dump(mode="json")
-            ),
-            "attribution": dict(self.attribution),
-            "policy_deltas": [delta.to_dict() for delta in self.policy_deltas],
         }
 
 
 @dataclass(frozen=True)
-class ResolvedProcedureMandate:
+class ResolvedProcedureMandate(_ResolvedDefinitionMixin):
     """Resolved ProcedureMandate definition with per-value origin attribution and grant deltas."""
 
     name: str
@@ -1257,10 +1154,6 @@ class ResolvedProcedureMandate:
     predecessor: ProcedureMandate | None = None
     policy_deltas: tuple[PolicyAuthorityDelta, ...] = ()
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.attribution, MappingProxyType):
-            object.__setattr__(self, "attribution", MappingProxyType(dict(self.attribution)))
-
     @property
     def kind(self) -> Literal["procedure_mandate"]:
         return "procedure_mandate"
@@ -1268,35 +1161,6 @@ class ResolvedProcedureMandate:
     @property
     def identity(self) -> str:
         return f"ProcedureMandate:{self.name}"
-
-    def with_coordinate(
-        self,
-        coordinate: AcceptedCoordinate | None,
-        *,
-        base_coordinate: AcceptedCoordinate | None = None,
-    ) -> ResolvedProcedureMandate:
-        return ResolvedProcedureMandate(
-            name=self.name,
-            line_name=self.line_name,
-            action=self.action,
-            attribution=self.attribution,
-            artifact=self.artifact,
-            grants=self.grants,
-            namespace=self.namespace,
-            scope=self.scope,
-            subject_creation=self.subject_creation,
-            valid_from=self.valid_from,
-            expires=self.expires,
-            expires_at=self.expires_at,
-            suspended=self.suspended,
-            digest=self.digest,
-            coordinate=coordinate,
-            base_coordinate=(
-                base_coordinate if base_coordinate is not None else self.base_coordinate
-            ),
-            predecessor=self.predecessor,
-            policy_deltas=self.policy_deltas,
-        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1314,19 +1178,13 @@ class ResolvedProcedureMandate:
             "expires_at": None if self.expires_at is None else self.expires_at.isoformat(),
             "suspended": self.suspended,
             "digest": self.digest,
-            "coordinate": (
-                None if self.coordinate is None else self.coordinate.model_dump(mode="json")
+            **_resolved_tail(
+                coordinate=self.coordinate,
+                base_coordinate=self.base_coordinate,
+                definition=self.artifact,
+                attribution=self.attribution,
+                policy_deltas=self.policy_deltas,
             ),
-            "base_coordinate": (
-                None
-                if self.base_coordinate is None
-                else self.base_coordinate.model_dump(mode="json")
-            ),
-            "definition": (
-                None if self.artifact is None else self.artifact.model_dump(mode="json")
-            ),
-            "attribution": dict(self.attribution),
-            "policy_deltas": [delta.to_dict() for delta in self.policy_deltas],
         }
 
 
