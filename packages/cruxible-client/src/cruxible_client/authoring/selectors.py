@@ -705,10 +705,11 @@ class WorkspaceFiles:
                     self._root_aliases = load_local_root_aliases(self.workspace)
                 else:
                     local = FileCatalog.model_validate(raw_local)
-            if (
+            self.is_v1_sources_file = (
                 isinstance(raw_portable, dict)
                 and raw_portable.get("format") == "cruxible-sources-v1"
-            ):
+            )
+            if self.is_v1_sources_file:
                 from cruxible_client.authoring.source_file import source_file_to_file_catalog
 
                 self.catalog = source_file_to_file_catalog(portable_paths[0], local=local)

@@ -5029,11 +5029,17 @@ class Cruxible:
         limit: int | None = None,
         cursor: str | None = None,
         on_unavailable_delta: Literal["full", "raise"] = "full",
+        skip_workspace_scan: bool = False,
     ) -> NextPage:
         """Read the repair queue, or an incremental delta since a previous ``result_digest``.
 
-        The queue covers accepted state and this workspace. When ``limit`` and ``cursor``
-        are omitted, every page is drained, pinned to the first page's instant, coordinate
+        The queue covers accepted state and this workspace. For a second clock
+        poll after a full scan, ``skip_workspace_scan=True`` omits local observations
+        entirely. Inspect the first poll for floor and source drift. A skipped
+        scan does not establish that the workspace is clean.
+
+        When ``limit`` and ``cursor`` are omitted, every page is drained, pinned
+        to the first page's instant, coordinate
         and attestation head. Passing ``limit`` or ``cursor`` returns one bounded page
         with ``next_cursor`` and ``truncated``.
 
@@ -5126,24 +5132,27 @@ class Cruxible:
             expiring_within = Duration.days(count=7)
         requested_coordinate = self._read_at()
         access_profile = self._access_profile.model_dump()
-        from cruxible_client.authoring import workspace as _ws_mod
+        if skip_workspace_scan:
+            observation, scanned_coordinate = None, None
+        else:
+            from cruxible_client.authoring import workspace as _ws_mod
 
-        workspace_observation = (
-            None
-            if observe_next_workspace is _ws_mod.observe_next_workspace
-            else observe_next_workspace(self._workspace_root)
-        )
-        observation, scanned_coordinate = observe_next_workspace_with_coverage(
-            self._client,
-            self._instance_id,
-            self._workspace_root,
-            observation=workspace_observation,
-            coordinate=requested_coordinate,
-            access_profile=access_profile,
-            # Only procedure-projection-only workspaces need a separate head
-            # binding. Resolve metadata, not a whole-world orientation page.
-            resolve_coordinate=lambda: self._client.whoami(self._instance_id).coordinate,
-        )
+            workspace_observation = (
+                None
+                if observe_next_workspace is _ws_mod.observe_next_workspace
+                else observe_next_workspace(self._workspace_root)
+            )
+            observation, scanned_coordinate = observe_next_workspace_with_coverage(
+                self._client,
+                self._instance_id,
+                self._workspace_root,
+                observation=workspace_observation,
+                coordinate=requested_coordinate,
+                access_profile=access_profile,
+                # Only procedure-projection-only workspaces need a separate head
+                # binding. Resolve metadata, not a whole-world orientation page.
+                resolve_coordinate=lambda: self._client.whoami(self._instance_id).coordinate,
+            )
         evaluation_time = self._evaluation_time()
         paged_mode = limit is not None or cursor is not None
         page_limit = (
@@ -5222,9 +5231,9 @@ class Cruxible:
             status=result.status,
             attestation_head_digest=result.attestation_head_digest,
             # The same workspace this request observed, read here, never in str().
-            unobserved=tuple(
-                next_unobserved_reasons(result.unobserved_domains, self._workspace_root)
-            ),
+            unobserved=tuple(result.unobserved_domains)
+            if skip_workspace_scan
+            else tuple(next_unobserved_reasons(result.unobserved_domains, self._workspace_root)),
             delta_since=delta_since,
             removed_item_ids=removed_ids,
             total_items=total_items,

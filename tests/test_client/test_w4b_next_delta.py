@@ -604,3 +604,35 @@ def test_next_fallback_cursors_isolate_concurrent_streams_ordinary_pages_and_fre
         assert coord_a.git_oid in str(pin_conflict.value)
     finally:
         _close_world(gen)
+
+
+def test_next_second_poll_skips_workspace_only_on_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_client.authoring import sdk, workspace
+
+    gen, cx, _, _, _ = _make_world(tmp_path, monkeypatch)
+    try:
+        scans = []
+        scan = sdk.observe_next_workspace_with_coverage
+        roots = workspace._quick_local_root_aliases
+        aliases = []
+
+        def observed(*args: Any, **kwargs: Any) -> Any:
+            scans.append(1)
+            return scan(*args, **kwargs)
+
+        def counted(root: Path) -> dict[str, Path]:
+            aliases.append(root)
+            return roots(root)
+
+        monkeypatch.setattr(sdk, "observe_next_workspace_with_coverage", observed)
+        monkeypatch.setattr(workspace, "_quick_local_root_aliases", counted)
+        first = cx.next()
+        second = cx.next(skip_workspace_scan=True)
+        assert first.coordinate == second.coordinate
+        assert len(scans) == len(aliases) == 1
+        cx.next()
+        assert len(scans) == len(aliases) == 2
+    finally:
+        _close_world(gen)
