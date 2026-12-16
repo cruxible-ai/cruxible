@@ -296,6 +296,26 @@ class FilePipelineInput:
 
     def __post_init__(self) -> None:
         _check_field_identifier(self.name, label="file_input name")
+        from cruxible_client.contracts.captures import _CONTRACT_ID_RE
+        from cruxible_client.contracts.workspace_file import _LOGICAL_SOURCE_RE
+
+        for field_name, value, pattern in (
+            ("capture_contract", self.capture_contract, _CONTRACT_ID_RE),
+            ("logical_source", self.logical_source, _LOGICAL_SOURCE_RE),
+        ):
+            if isinstance(value, str):
+                bare = (
+                    value.removeprefix("CaptureContract:")
+                    if field_name == "capture_contract"
+                    else value
+                )
+                if pattern.fullmatch(bare):
+                    continue
+            raise PipelineError(
+                f"file input {self.name!r}: {field_name}={value!r} must match {pattern.pattern}. "
+                f"Use a lowercase logical name or omit `{field_name}=` "
+                "to derive a valid default from `name`."
+            )
         if self.glob is not None:
             if self.optional or self.path is not None:
                 raise PipelineError(
@@ -309,10 +329,6 @@ class FilePipelineInput:
             )
         if self.path is None:
             _check_field_identifier(self.path_param, label="file_input path_param")
-        if not self.capture_contract or not self.capture_contract.strip():
-            raise PipelineError("file_input requires a non-empty capture_contract name")
-        if not self.logical_source or not self.logical_source.strip():
-            raise PipelineError("file_input requires a non-empty logical_source")
         if self.model is not None and self.file_input_schema is None:
             try:
                 compiled = compile_file_input_model_schema(

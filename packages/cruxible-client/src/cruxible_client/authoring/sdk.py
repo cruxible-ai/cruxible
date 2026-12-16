@@ -2568,8 +2568,12 @@ class Cruxible:
 
         Next: pass the returned input to ``cx.pipeline(..., inputs=...)``.
         """
-        eff_cc = capture_contract or f"{name}.raw"
-        eff_logical = logical_source or eff_cc
+        eff_cc = f"{name}.raw" if capture_contract is None else capture_contract
+        eff_logical = logical_source
+        if eff_logical is None:
+            eff_logical = (
+                eff_cc.removeprefix("CaptureContract:") if isinstance(eff_cc, str) else name
+            )
         return FilePipelineInput(
             name=name,
             capture_contract=eff_cc,
@@ -2607,8 +2611,8 @@ class Cruxible:
             max_files=max_files,
             workspace=workspace,
             model=model,
-            capture_contract=capture_contract or name,
-            logical_source=logical_source or name,
+            capture_contract=name if capture_contract is None else capture_contract,
+            logical_source=name if logical_source is None else logical_source,
         )
 
     @staticmethod

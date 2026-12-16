@@ -1496,3 +1496,38 @@ def test_s2_bug2_bug3_allof_anyof_oneof_siblings_fail_fast_and_single_source_shi
     _assert_parity(root_ref_with_sibling, 12, expect_valid=True)
     _assert_parity(root_ref_with_sibling, 5, expect_valid=False)
     _assert_parity(root_ref_with_sibling, 20, expect_valid=False)
+
+
+@pytest.mark.parametrize("many", [False, True])
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        ("logical_source", "feeds-POLICY.md"),
+        ("logical_source", "feed/path"),
+        ("logical_source", ""),
+        ("logical_source", "a" * 257),
+        ("capture_contract", ""),
+        ("capture_contract", "bad name"),
+        ("capture_contract", "BAD"),
+        ("capture_contract", "bad//name"),
+        ("capture_contract", "CaptureContract:"),
+    ],
+)
+def test_file_input_names_refuse_before_http(
+    monkeypatch: pytest.MonkeyPatch, many: bool, field: str, bad: str
+) -> None:
+    import httpx
+
+    def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("file input construction must not contact the daemon")
+
+    monkeypatch.setattr(httpx.Client, "send", unexpected)
+    declare = Cruxible.files_input if many else Cruxible.file_input
+    options: dict[str, Any] = {"glob": "*.txt"} if many else {}
+    with pytest.raises(PipelineError) as refusal:
+        declare("policy", **options, **{field: bad})
+    detail = str(refusal.value)
+    assert "policy" in detail and repr(bad) in detail and f"omit `{field}=`" in detail
+    if field == "logical_source":
+        assert "^[a-z][a-z0-9_.-]{0,255}$" in detail
+    assert declare("policy", logical_source="a" * 256, **options).logical_source == "a" * 256
