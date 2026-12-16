@@ -1553,6 +1553,18 @@ def _parse_next_delta(ctx: click.Context, param: click.Parameter, value: str | N
 )
 @click.option("--cursor", default=None, help="Continue a previous page of the same queue.")
 @click.option(
+    "--include-claimed",
+    is_flag=True,
+    default=False,
+    help="Include work items currently held by active leases.",
+)
+@click.option(
+    "--skip-workspace-scan",
+    is_flag=True,
+    default=False,
+    help="Skip local floor and source observations (for fast follow-up polls).",
+)
+@click.option(
     "--verbose",
     is_flag=True,
     default=False,
@@ -1571,6 +1583,8 @@ def next_work(
     since_result_digest: str | None,
     limit: int,
     cursor: str | None,
+    include_claimed: bool,
+    skip_workspace_scan: bool,
     verbose: bool,
     output_brief: bool,
     output_json: bool,
@@ -1594,22 +1608,25 @@ def next_work(
     def _next_at_scanned_coordinate(
         client: CruxibleClient, instance_id: str
     ) -> contracts.NextResult:
-        workspace_observation = None
-        if "observe_next_workspace" in globals():
-            from cruxible_client.authoring.workspace import (
-                observe_next_workspace as _default_observe_next_workspace,
-            )
+        if skip_workspace_scan:
+            observed, coordinate = None, None
+        else:
+            workspace_observation = None
+            if "observe_next_workspace" in globals():
+                from cruxible_client.authoring.workspace import (
+                    observe_next_workspace as _default_observe_next_workspace,
+                )
 
-            observe_fn = globals()["observe_next_workspace"]
-            if observe_fn is not _default_observe_next_workspace:
-                workspace_observation = observe_fn(Path(workspace_root))
-        observed, coordinate = _observe_next_workspace_with_coverage_fn()(
-            client,
-            instance_id,
-            Path(workspace_root),
-            observation=workspace_observation,
-            access_profile=profile,
-        )
+                observe_fn = globals()["observe_next_workspace"]
+                if observe_fn is not _default_observe_next_workspace:
+                    workspace_observation = observe_fn(Path(workspace_root))
+            observed, coordinate = _observe_next_workspace_with_coverage_fn()(
+                client,
+                instance_id,
+                Path(workspace_root),
+                observation=workspace_observation,
+                access_profile=profile,
+            )
         return client.next(
             instance_id,
             evaluation_time=stamped_evaluation_time,
@@ -1618,6 +1635,7 @@ def next_work(
             expiring_within={"microseconds": expiring_within},
             workspace_observation=observed,
             since_result_digest=since_result_digest,
+            include_claimed=include_claimed,
             limit=limit,
             cursor=cursor,
             full_ids=full_ids_requested(),
@@ -1653,10 +1671,15 @@ def next_work(
             items=result.items,
             delta_since=result.delta_since,
             removed_item_ids=result.removed_item_ids,
-            unobserved=next_unobserved_reasons(result.unobserved_domains, Path(workspace_root)),
+            unobserved=(
+                tuple(result.unobserved_domains)
+                if skip_workspace_scan
+                else next_unobserved_reasons(result.unobserved_domains, Path(workspace_root))
+            ),
             brief=output_brief,
             total_items=result.total_items,
             next_cursor=result.next_cursor,
+            leased_count=result.leased_count,
         )
     )
     # A proposal row names its proposal, and its repair command, by the 12-character
@@ -2421,9 +2444,209 @@ def sql(
     click.echo(_render_sql_table(result, truncate=not no_truncate))
 
 
+@click.group("lease")
+def lease_group() -> None:
+    """Reserve, renew, release, or configure work-queue leases for ``cruxible next``."""
+
+
+@lease_group.command("claim")
+@click.argument("item_id")
+@click.option(
+    "--ttl",
+    "ttl_seconds",
+    type=int,
+    default=None,
+    help="Lease duration in seconds (bounded by instance work-lease policy).",
+)
+@json_option
+@handle_errors
+def lease_claim(
+    item_id: str,
+    ttl_seconds: int | None,
+    output_json: bool,
+) -> None:
+    """Claim one ``next`` work item for this principal with a server-time TTL."""
+
+    result = _server_call(
+        lambda client, instance_id: client.next_claim(
+            instance_id,
+            item_id,
+            ttl_seconds=ttl_seconds,
+        ),
+        command_name="cruxible lease claim",
+    )
+    if output_json:
+        _emit_json(result.model_dump(mode="json"))
+        return
+    lease = result.lease
+    if lease is not None:
+        token_part = f" (token: {result.lease_token})" if result.lease_token else ""
+        click.echo(
+            f"Claimed {result.item_id} as {lease.principal_id} until {lease.expires_at}{token_part}"
+        )
+    else:
+        click.echo(f"Claimed {result.item_id}")
+
+
+@lease_group.command("renew")
+@click.argument("item_id")
+@click.option(
+    "--ttl",
+    "ttl_seconds",
+    type=int,
+    default=None,
+    help="Extended lease duration in seconds.",
+)
+@click.option(
+    "--token",
+    "lease_token",
+    default=None,
+    help="Opaque lease token returned when claiming this item.",
+)
+@json_option
+@handle_errors
+def lease_renew(
+    item_id: str,
+    ttl_seconds: int | None,
+    lease_token: str | None,
+    output_json: bool,
+) -> None:
+    """Extend an active ``next`` work lease held by this principal."""
+
+    result = _server_call(
+        lambda client, instance_id: client.next_renew(
+            instance_id,
+            item_id,
+            ttl_seconds=ttl_seconds,
+            lease_token=lease_token,
+        ),
+        command_name="cruxible lease renew",
+    )
+    if output_json:
+        _emit_json(result.model_dump(mode="json"))
+        return
+    lease = result.lease
+    if lease is not None:
+        click.echo(f"Renewed {result.item_id} as {lease.principal_id} until {lease.expires_at}")
+    else:
+        click.echo(f"Renewed {result.item_id}")
+
+
+@lease_group.command("release")
+@click.argument("item_id")
+@click.option(
+    "--token",
+    "lease_token",
+    default=None,
+    help="Opaque lease token returned when claiming this item.",
+)
+@click.option(
+    "--force",
+    is_flag=True,
+    default=False,
+    help="Force-release another principal's lease (requires ADMIN).",
+)
+@json_option
+@handle_errors
+def lease_release(
+    item_id: str,
+    lease_token: str | None,
+    force: bool,
+    output_json: bool,
+) -> None:
+    """Release an active ``next`` work lease."""
+
+    result = _server_call(
+        lambda client, instance_id: client.next_release(
+            instance_id,
+            item_id,
+            lease_token=lease_token,
+            force=force,
+        ),
+        command_name="cruxible lease release",
+    )
+    if output_json:
+        _emit_json(result.model_dump(mode="json"))
+        return
+    click.echo(f"Released {result.item_id}")
+
+
+@lease_group.command("policy")
+@click.option(
+    "--default-ttl",
+    "default_ttl_seconds",
+    type=int,
+    default=None,
+    help="Set default lease TTL in seconds (requires ADMIN).",
+)
+@click.option(
+    "--max-ttl",
+    "max_ttl_seconds",
+    type=int,
+    default=None,
+    help="Set maximum lease TTL in seconds (requires ADMIN).",
+)
+@json_option
+@handle_errors
+def lease_policy(
+    default_ttl_seconds: int | None,
+    max_ttl_seconds: int | None,
+    output_json: bool,
+) -> None:
+    """Read or update this instance's server-time work-lease TTL policy (requires ADMIN)."""
+
+    if default_ttl_seconds is None and max_ttl_seconds is None:
+        policy = _server_call(
+            lambda client, instance_id: client.get_work_lease_policy(instance_id),
+            command_name="cruxible lease policy",
+        )
+    else:
+        from pydantic import ValidationError
+
+        from cruxible_client.contracts.types import WorkLeasePolicy
+
+        def _update_policy(client: CruxibleClient, instance_id: str) -> WorkLeasePolicy:
+            if default_ttl_seconds is None or max_ttl_seconds is None:
+                current = client.get_work_lease_policy(instance_id)
+                resolved_default = (
+                    current.default_ttl_seconds
+                    if default_ttl_seconds is None
+                    else default_ttl_seconds
+                )
+                resolved_max = (
+                    current.max_ttl_seconds if max_ttl_seconds is None else max_ttl_seconds
+                )
+            else:
+                resolved_default = default_ttl_seconds
+                resolved_max = max_ttl_seconds
+            try:
+                desired = WorkLeasePolicy(
+                    default_ttl_seconds=resolved_default,
+                    max_ttl_seconds=resolved_max,
+                )
+            except ValidationError as exc:
+                raise click.UsageError("; ".join(_model_field_errors(exc))) from None
+            return client.set_work_lease_policy(instance_id, desired)
+
+        policy = _server_call(_update_policy, command_name="cruxible lease policy")
+
+    if output_json:
+        _emit_json(policy.model_dump(mode="json"))
+        return
+    click.echo(
+        f"Work lease policy: default_ttl={policy.default_ttl_seconds}s, "
+        f"max_ttl={policy.max_ttl_seconds}s"
+    )
+
+
 __all__ = [
     "backlinks",
     "get_by_ref",
+    "lease_claim",
+    "lease_group",
+    "lease_policy",
+    "lease_release",
+    "lease_renew",
     "next_work",
     "orient",
     "query_group",

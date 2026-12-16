@@ -88,6 +88,10 @@ MUTATING_COMMAND_TARGETS: dict[tuple[str, ...], str] = {
     ("proposal", "readmit"): "active",
     ("proposal", "withdraw"): "active",
     ("proposal", "reject"): "active",
+    ("lease", "claim"): "active",
+    ("lease", "renew"): "active",
+    ("lease", "release"): "active",
+    ("lease", "policy"): "active",
     ("files", "propose"): "active",
     ("compiler", "upgrade"): "active",
     ("principal", "add"): "active",
@@ -453,6 +457,12 @@ def handle_errors(f: Any) -> Any:
                     ("pipeline", "stage"),
                 } and kwargs.get("dry_run"):
                     target_mode = None
+                if (
+                    command_path == ("lease", "policy")
+                    and kwargs.get("default_ttl_seconds") is None
+                    and kwargs.get("max_ttl_seconds") is None
+                ):
+                    target_mode = None
                 if target_mode is not None and target_mode != "manual":
                     # Runtime import avoids the main <-> commands import cycle.
                     from cruxible_core.cli.commands._common import _echo_write_target
@@ -681,6 +691,7 @@ _ROOT_HELP_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "orient",
             "status",
             "next",
+            "lease",
             "get",
             "query",
             "list",
@@ -1268,6 +1279,33 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         attr="inbox_group",
     ),
     "next": _command("read_commands", "next_work", "Read the deterministic repair queue."),
+    "lease": _group(
+        "Reserve, renew, release, or configure work-queue leases for next.",
+        {
+            "claim": _command(
+                "read_commands",
+                "lease_claim",
+                "Claim one next work item for this principal.",
+            ),
+            "renew": _command(
+                "read_commands",
+                "lease_renew",
+                "Extend an active next work lease.",
+            ),
+            "release": _command(
+                "read_commands",
+                "lease_release",
+                "Release an active next work lease.",
+            ),
+            "policy": _command(
+                "read_commands",
+                "lease_policy",
+                "Read or update the instance work-lease TTL policy.",
+            ),
+        },
+        module="read_commands",
+        attr="lease_group",
+    ),
     "audit": _command("playbill", "audit", "Read ranked Claim verification work."),
     "duplicates": _command(
         "playbill",
@@ -1405,6 +1443,11 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
                 "source_commands",
                 "source_show",
                 "Show one governed source registration.",
+            ),
+            "landings": _command(
+                "source_commands",
+                "source_landings",
+                "List chronological Capture landing history for one governed source.",
             ),
             "export": _command(
                 "source_commands",

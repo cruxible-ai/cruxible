@@ -6,8 +6,8 @@ follow the CLI command path: `cruxible proposal approve` is
 `cruxible_proposal_approve`. `cruxible_server_info` reports adapter and daemon
 metadata.
 
-The MCP server serves a single 16-tool agent surface covering the everyday
-read, write, proposal, inbox disposition, and identity loop:
+The MCP server serves a single 20-tool agent surface covering the everyday
+read, write, work-lease, proposal, inbox disposition, and identity loop:
 
 - reads and attention: `cruxible_orient` (the map of accepted state, one kind
   in full, or one paged section), `cruxible_query` (any question as rows of
@@ -16,7 +16,10 @@ read, write, proposal, inbox disposition, and identity loop:
   reference; `detail` picks summary, evidence, why, history, incoming,
   dependents, pairs, runs, backlinks, notes, proof, or a Document body range),
   `cruxible_backlinks` (notes, section citations, and guidance pointing at a
-  target), and `cruxible_next` (the ranked work queue);
+  target), `cruxible_source_capture_landings` (chronological Capture landing
+  history for one governed source), and `cruxible_next` (the ranked work queue);
+- work-queue coordination leases: `cruxible_next_claim`, `cruxible_next_renew`,
+  and `cruxible_next_release`;
 - governed writes: `cruxible_write` (atomic `create`, `set`, `add`, `retire`,
   `rebind`, and `about` changes, Markdown `docs` operations, and `definitions`);
 - proposals through activation: `cruxible_proposal_list`,
@@ -36,7 +39,7 @@ available through the [CLI](cli-reference.md) and the Python SDK.
 The legacy `CRUXIBLE_MCP_PROFILE=full` split has been retired: setting
 `CRUXIBLE_MCP_PROFILE=full` (or any value other than unset/`default`) is
 refused at startup. `CRUXIBLE_MCP_TOOLS` (a comma-separated list of tool names
-from the 16-tool catalog) narrows the advertised set further to exactly those
+from the 20-tool catalog) narrows the advertised set further to exactly those
 tools; unknown or retired names fail closed at startup. `CRUXIBLE_MODE`
 (below) caps the server's permission tier, hiding tools above it and capping
 every call at the daemon. There is no separate version tool: `cruxible_whoami`
@@ -322,7 +325,11 @@ values and carry `flags` (`stale`, `contested`, `contradicted`, `uncovered`,
 | `cruxible_sql` | Run one bounded, CTE-safe read-only SQL `SELECT` (or `WITH ... SELECT`) over accepted logical views (`sql`, `params`, `limit`, `at`, `timeout_ms`) with C14 restricted-citation redaction under `READ_ONLY` | `READ_ONLY` |
 | `cruxible_get` | Read one thing by any reference (Claim id or prefix, `kind/id` or `Subject:kind/id`, predicate, `ClaimType:`/`Document:`/`Procedure:`/`Capability:NAME@N`/`Contract:NAME@N`/`query:`/`CaptureContract:`/`Trigger:`/`Principal:`/`Provider:NAME[/BUILD]`, `ApprovalPolicy:instance`, `ProcedureRuntimePolicy:instance`, artifact path, proposal id or 8+ hex prefix, `NOTE-...`, or operational ref `ProcedureRun:RUN-...`, `Line:<name>`, `CAP-<12+ hex>`/`Capture:<digest>`, `ResolutionContract:<name>`, `Mandate:<name>`); `detail` selects `summary`, `evidence`, `why`, `history`, `incoming`, `dependents`, `pairs`, `runs`, `backlinks`, `notes`, `proof`, `proof_full`/`proof-full`, or `body` (with byte `range`); a wrong name refuses with the nearest names | `READ_ONLY` |
 | `cruxible_backlinks` | Read what points into one target: `ref` a Subject (`kind/id`) for the notes and Documents linked `about` it and the workspace sections its live Claims cite; a ClaimType or Procedure for the Documents linked `guides` it; `file` alone or with `section` for the live Claims resting on that file/source or section; keyset-paged (`limit`, `cursor`) with workspace `drift` checks | `READ_ONLY` |
-| `cruxible_next` | Rank outstanding repair work, conflicts, and stale evidence with the exact next operation for each row; observes the MCP workspace's floor and declared sources as `cruxible next` does | `READ_ONLY` |
+| `cruxible_source_capture_landings` | List chronological Capture landing history for one governed `source_id` (`limit`, `cursor`), newest first, respecting C14 withholding fail-closed | `READ_ONLY` |
+| `cruxible_next` | Rank outstanding repair work, conflicts, and stale evidence with the exact next operation for each row; observes the MCP workspace's floor and declared sources as `cruxible next` does (`include_claimed` shows items held by active work leases) | `READ_ONLY` |
+| `cruxible_next_claim` | Reserve one `next` work item for the calling principal under a server-time TTL (`item_id`, optional `ttl_seconds`) | `GOVERNED_WRITE` |
+| `cruxible_next_renew` | Extend an active `next` work lease held by the calling principal (`item_id`, optional `ttl_seconds`, `lease_token`) | `GOVERNED_WRITE` |
+| `cruxible_next_release` | Release an active `next` work lease (`item_id`, optional `lease_token`, `force=true` requires `ADMIN`) | `GOVERNED_WRITE` |
 
 A row or nested finding in `cruxible_next` whose repair cannot run on this MCP
 session (because its operation has no MCP tool, is excluded by
@@ -352,7 +359,7 @@ exact version as a `based-on` pin.
 | Tool | Purpose | Permission |
 |---|---|---|
 | `cruxible_proposal_list` | List one page of open and terminal proposal evidence (`status`, `limit`, `cursor`) | `READ_ONLY` |
-| `cruxible_proposal_review` | A proposal as a reviewer reads it: value changes with citations, definitions, blast radius, and paging (`changes_from`, `changes_limit`, `definitions_from`, `groups`, `include_changes`, `include_blast_radius`, `detail`, `item_reasons_after`, `item_reasons_limit`) | `READ_ONLY` |
+| `cruxible_proposal_review` | A proposal as a reviewer reads it: value changes with citations, definitions, blast radius, and paging (`changes_from`, `changes_limit`, `definitions_from`, `groups`, `include_changes`, `include_blast_radius`, `detail`, `evidence_only`, `item_reasons_after`, `item_reasons_limit`) | `READ_ONLY` |
 | `cruxible_proposal_approve` | Challenge, sign with the signer's local key (`CRUXIBLE_PRINCIPAL_KEY`, `CRUXIBLE_MCP_KEY_DIR`, remembered settings, or folder record), and submit in one call; pass reviewed `candidate_digest` to bind to what you read; activates a candidate it completes unless `hold=true` | `GRAPH_WRITE` |
 | `cruxible_proposal_withdraw` | Retire an open proposal that will never activate, with a recorded `reason` and optional `reason_code` | `GOVERNED_WRITE` |
 | `cruxible_proposal_activate` | Activate an admitted candidate by compare-and-set once required approvals are in; returns the activation receipt (the daemon delivers the floor) | `GRAPH_WRITE` |

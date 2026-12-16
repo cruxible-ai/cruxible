@@ -805,6 +805,7 @@ sources.remove(source_id: str, *, because=None, dry_run=False, accept="if_allowe
 sources.list(*, source_class=None, include_retired=False, root=None, path=None,
              limit=200, cursor=None, at=None) -> SourceListResponse
 sources.get(source_id: str, *, detail="summary") -> Any
+sources.landings(source_id: str, *, limit=50, cursor=None) -> SourceCaptureLandings
 sources.export(path=None, *, force=False) -> SourceExportResult
 sources.plan(path=None) -> SourcePlan
 sources.apply(path=None, *, because=None, dry_run=False, accept="if_allowed") -> SourceApplyResult
@@ -862,6 +863,28 @@ Reads retained capture metadata and available bytes at cx.coordinate. Does not r
 |---|---|---|
 | `capture` | Required | Capture digest or typed CaptureRef to retained evidence; does not initiate acquisition. |
 | `max_bytes` | `4 * 1024 * 1024` | Byte bound for this operation, in bytes. It is not permission to exceed effective daemon policy. |
+
+<a id="api-cruxible-verify-evidence"></a>
+
+### `Cruxible.verify_evidence`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+verify_evidence(
+    ref: str | CaptureRef | ClaimRef | SubjectRef,
+    *,
+    path: str | Path | None = None,
+    lines: int | tuple[int, int] | None = None,
+    byte_range: tuple[int, int] | None = None,
+    content: bytes | None = None,
+    at: ReadAt | None = None,
+) -> EvidenceVerificationResult
+```
+
+Compares a retained Capture (or the single independent citation of a Claim or Subject) against one explicitly supplied whole source (`path=` or `content=`), verifying the recorded selector or an explicit `lines=` / `byte_range=` slice without mutating state.
+
+**Conditions and effects:** Read-only. Respects C14 withholding (`status == "restricted"`). Check `result.status` and `result.source_matches` separately.
 
 <a id="api-cruxible-get"></a>
 
@@ -1238,16 +1261,54 @@ Signs that the caller examined the exact Claim and appends it once. Accepts a `C
 [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
-next(*, expiring_within: Duration | None = None) -> NextPage
+next(
+    *,
+    expiring_within: Duration | None = None,
+    since_result_digest: str | None = None,
+    include_claimed: bool = False,
+    limit: int | None = None,
+    cursor: str | None = None,
+    on_unavailable_delta: Literal["full", "raise"] = "full",
+    skip_workspace_scan: bool = False,
+) -> NextPage
 ```
 
 Scans the attached workspace and reads actionable work with explicit access profile, evaluation time, and expiry horizon (`expiring_within` defaults to seven days, as `cruxible next`).
 
-**Conditions and effects:** Inspect observed_domains/unobserved_domains; an empty page does not imply every possible domain was observed. `print(page)` shows what `cruxible next` prints (status, rows, repairs in SDK syntax, and `page.unobserved`, the reasons read from the workspace when `next()` observed it); `repr()` is its first line, and `str()` makes no request. Each row's `repair.command` is the SDK call that performs it (for example `cx.line('hourly').enable()`), leaving out an operand only the caller holds, such as the signer or the observation; it is `None` when the SDK has no method for that repair.
+**Conditions and effects:** Inspect observed_domains/unobserved_domains; an empty page does not imply every possible domain was observed. By default, rows held by active work leases are omitted and counted in `page.leased_count`; pass `include_claimed=True` to include leased items with their `item.lease` metadata. Pass `skip_workspace_scan=True` on fast follow-up polls to skip local floor/source scans (a skipped scan does not establish that the workspace is clean). `print(page)` shows what `cruxible next` prints (status, rows, repairs in SDK syntax, and `page.unobserved`, the reasons read from the workspace when `next()` observed it); `repr()` is its first line, and `str()` makes no request. Each row's `repair.command` is the SDK call that performs it (for example `cx.line('hourly').enable()`), leaving out an operand only the caller holds, such as the signer or the observation; it is `None` when the SDK has no method for that repair.
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `expiring_within` | `None` (seven days) | A `cruxible_client.advanced.Duration`: how far ahead expiring evidence counts. Only fields that set `stale_after` expire; see [freshness in 0.5.0](evidence-and-admission.md#what-freshness-does-and-does-not-do-in-060). |
+| `include_claimed` | `False` | When `True`, include items currently held by active work leases alongside their `lease` metadata. |
+| `skip_workspace_scan` | `False` | When `True`, skip local floor and source observations for fast follow-up polls. |
+
+<a id="api-cruxible-next-claim"></a>
+
+### `Cruxible.next_claim`, `Cruxible.next_renew`, `Cruxible.next_release`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+next_claim(item_id: str, *, ttl_seconds: int | None = None) -> api.WorkLeaseResult
+next_renew(item_id: str, *, ttl_seconds: int | None = None, lease_token: str | None = None) -> api.WorkLeaseResult
+next_release(item_id: str, *, lease_token: str | None = None, force: bool = False) -> api.WorkLeaseResult
+```
+
+Reserve, extend, or release an operational work-queue lease on one `NextItem.item_id` using server-time TTLs. Claiming and renewing require `GOVERNED_WRITE` and return the active `WorkLease` plus the holder's opaque `lease_token`; `force=True` on release requires `ADMIN` to clear another principal's lease.
+
+<a id="api-cruxible-work-lease-policy"></a>
+
+### `Cruxible.get_work_lease_policy`, `Cruxible.set_work_lease_policy`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+get_work_lease_policy() -> api.WorkLeasePolicy
+set_work_lease_policy(policy: api.WorkLeasePolicy) -> api.WorkLeasePolicy
+```
+
+Read or persist this instance's operational server-time work-lease TTL policy (`default_ttl_seconds`, `max_ttl_seconds`; defaults 300s / 3600s). Requires `ADMIN`.
 
 <a id="api-cruxible-duplicates"></a>
 
@@ -1664,14 +1725,18 @@ match the principal.
 [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
-review() -> ReviewedProposal
+review(
+    *,
+    limit: int | None = None,
+    cursor: str | None = None,
+    candidate_digest: str | None = None,
+    include_changes: bool = True,
+    include_blast_radius: bool | None = None,
+    evidence_only: bool = False,
+) -> ResolvedReviewedProposal | ReviewedProposalPage
 ```
 
-Fetch an immutable full review; read it before approving. `print(review)`
-shows what `cruxible proposal review` prints: each value change with what it
-cites and the cited text, then one block per definition. `review.summary` is
-that page as a `ProposalReviewSummary`, and `review.details` the full
-candidate review.
+Fetch an immutable full review (or a bounded `ReviewedProposalPage` when `limit` / `cursor` is passed); read it before approving. Passing `evidence_only=True` omits author rationale, item reasons, and `self_source` citation text while keeping primary external citations and exact candidate identity (continuing a paged review requires keeping the same `evidence_only` setting). `print(review)` shows what `cruxible proposal review` prints: each value change with what it cites and the cited text, then one block per definition. `review.summary` is that page as a `ProposalReviewSummary`, and `review.details` the full candidate review.
 
 <a id="api-proposal-activate"></a>
 
@@ -2979,6 +3044,18 @@ Import: `cruxible_client.authoring.sdk.ProcedureRun`. [Source](https://github.co
 ```text
 run_id: str | None
 ```
+
+<a id="api-procedurerun-mandate-name"></a>
+
+### `ProcedureRun.mandate_name`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+mandate_name: str | None
+```
+
+Derived read-time name of the active `ProcedureMandate` resolved for this run, if uniquely identifiable.
 
 <a id="api-procedurerun-status"></a>
 

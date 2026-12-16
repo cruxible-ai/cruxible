@@ -602,12 +602,65 @@ def source_apply(
     _finish_apply(result, output_json=output_json)
 
 
+@source_group.command("landings")
+@click.argument("source_id")
+@click.option(
+    "--limit",
+    default=50,
+    show_default=True,
+    type=click.IntRange(1, 500),
+    help="Maximum capture landing events per page.",
+)
+@click.option("--cursor", default=None, help="Continuation cursor from a previous page.")
+@json_option
+@handle_errors
+def source_landings(
+    source_id: str,
+    limit: int,
+    cursor: str | None,
+    output_json: bool,
+) -> None:
+    """List chronological Capture landing history for one governed SOURCE_ID (newest first)."""
+
+    result = _server_call(
+        lambda client, instance_id: client.source_capture_landings(
+            instance_id,
+            source_id,
+            limit=limit,
+            cursor=cursor,
+        ),
+        command_name="cruxible source landings",
+    )
+    if output_json:
+        _emit_json(result.model_dump(mode="json"))
+        return
+    if not result.landings:
+        click.echo(f"No capture landings recorded for source {result.source_id}.")
+        return
+    click.echo(f"Source: {result.source_id} ({len(result.landings)} landing(s))")
+    for row in result.landings:
+        landed_at = row.landed_at.isoformat().replace("+00:00", "Z")
+        ref_part = row.ref or "unavailable"
+        extra_parts: list[str] = []
+        if row.size is not None:
+            extra_parts.append(f"{row.size} bytes")
+        if row.status is not None:
+            extra_parts.append(row.status)
+        if row.line is not None:
+            extra_parts.append(f"line={row.line}")
+        extra = f"  ({' '.join(extra_parts)})" if extra_parts else ""
+        click.echo(f"  {landed_at}  record={row.record_id}  {ref_part}  run={row.run}{extra}")
+    if result.next_cursor is not None:
+        click.echo(f"Next: --cursor {result.next_cursor}")
+
+
 __all__ = [
     "source_add",
     "source_apply",
     "source_export",
     "source_group",
     "source_ingest",
+    "source_landings",
     "source_list",
     "source_plan",
     "source_remove",

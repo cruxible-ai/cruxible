@@ -3949,7 +3949,8 @@ or by hand and it clears.
 ~~~text
 cruxible next [--evaluation-time TS] [--access-profile FILE|-]
   [--expiring-within P7D] [--workspace-root DIR] [--delta DIGEST]
-  [--limit N] [--cursor CURSOR] [--brief | --json]
+  [--limit N] [--cursor CURSOR] [--include-claimed] [--skip-workspace-scan]
+  [--brief | --json]
 ~~~
 
 Returns the deterministic repair queue at one accepted coordinate. The client
@@ -4199,6 +4200,28 @@ after creation). Renew the mandate in place (e.g.
 `tx.renew_mandate(...)`, or a `procedure_mandate` definition via
 `cruxible write`) so its window
 reaches past the lead time, or retire it, to close the row.
+
+By default, rows held by active operational work leases are omitted and counted
+in `leased_count`; pass `--include-claimed` to include leased rows with their
+active `lease` metadata. Pass `--skip-workspace-scan` on fast follow-up polls to
+skip local floor and source scans (a skipped scan leaves workspace domains
+explicitly unobserved).
+
+## lease
+
+~~~text
+cruxible lease claim ITEM_ID [--ttl SECONDS] [--json]
+cruxible lease renew ITEM_ID [--ttl SECONDS] [--token TOKEN] [--json]
+cruxible lease release ITEM_ID [--token TOKEN] [--force] [--json]
+cruxible lease policy [--default-ttl SECONDS] [--max-ttl SECONDS] [--json]
+~~~
+
+Reserve, renew, or release operational work-queue leases on a `NextItem.item_id`
+using server-time TTLs so multiple agents do not claim the same work row at
+once. `lease claim`, `lease renew`, and `lease release` require
+`GOVERNED_WRITE` for your own principal; `lease release --force` and
+`lease policy` require `ADMIN`. Passing neither `--default-ttl` nor `--max-ttl`
+to `lease policy` reads the current instance bounds (defaults 300s / 3600s).
 
 ## duplicates
 
@@ -5392,7 +5415,7 @@ cruxible proposal list [--status open|awaiting_readmit|settled|incomplete] [--li
 cruxible proposal readmit PROPOSAL_ID [--dry-run|--commit] [--at OID] [--json]
 cruxible proposal withdraw PROPOSAL_ID --reason TEXT [--dry-run|--commit] [--at OID] [--json]
 cruxible proposal reject PROPOSAL_ID --reason TEXT [--dry-run|--commit] [--at OID] [--json]
-cruxible proposal review PROPOSAL_ID [--detail] [--include-body|--redacted]
+cruxible proposal review PROPOSAL_ID [--detail] [--evidence-only] [--include-body|--redacted]
   [--changes-from N] [--definitions-from N]
   [--summary-after CURSOR] [--summary-group GROUP] [--rows-after CURSOR]
   [--rows-limit N] [--groups-limit N] [--findings-after CURSOR]
@@ -5873,6 +5896,7 @@ cruxible source remove SOURCE_ID [--because TEXT] [--dry-run] [--no-accept] [--j
 cruxible source list [--class workspace|remote|snapshot] [--root NAME] [--path PATH]
   [--include-retired] [--limit N] [--cursor TOKEN] [--at OID] [--json]
 cruxible source show SOURCE_ID [--detail summary|history|proof] [--at OID] [--json]
+cruxible source landings SOURCE_ID [--limit N] [--cursor CURSOR] [--json]
 cruxible source export [FILE] [--workspace-root DIR] [--force] [--json]
 cruxible source plan [FILE] [--workspace-root DIR] [--json]
 cruxible source apply [FILE] [--workspace-root DIR] [--because TEXT]
@@ -5891,7 +5915,9 @@ names a reusable slot; `--replace` advances an existing slot and triggers
 incremental `citation_drifted` checks only on citing Claims). `source add`
 registers a `workspace` or `remote` source; `source remove` retires a source
 without removing historical proofs. `source list` and `source show` read the
-governed source registry from the daemon.
+governed source registry from the daemon, and `source landings` lists the
+chronological Capture landing history (newest first, keyset-paged) for one
+`SOURCE_ID` while respecting C14 body-access withholding.
 
 `source export`, `source plan`, and `source apply` maintain `.cruxible/files.yaml`
 (`format: cruxible-sources-v1`) as an optional Git-tracked declarative view of

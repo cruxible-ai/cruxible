@@ -4727,6 +4727,12 @@ def reject_proposal(
     "governance and attestation coverage.",
 )
 @click.option(
+    "--evidence-only",
+    is_flag=True,
+    default=False,
+    help="Omit author rationale, item reasons, and self-source citation text.",
+)
+@click.option(
     "--changes-from",
     default=None,
     type=click.IntRange(0),
@@ -4790,6 +4796,7 @@ def review_proposal(
     item_reasons_limit: int | None,
     output_json: bool,
     detail: bool,
+    evidence_only: bool,
     summary_after: str | None,
     summary_group: str | None,
     rows_after: str | None,
@@ -4868,6 +4875,8 @@ def review_proposal(
             extra_kwargs["include_changes"] = False
         if not (detail or want_blast_radius):
             extra_kwargs["include_blast_radius"] = False
+        if evidence_only:
+            extra_kwargs["evidence_only"] = True
         return client.review_proposal(
             instance_id,
             resolved_id,
@@ -12325,6 +12334,8 @@ def _compact_line_run_payload(
         run_id = result.get("run_id")
         if run_id is not None:
             payload["run_id"] = run_id
+        if result.get("mandate_name") is not None:
+            payload["mandate_name"] = result["mandate_name"]
         if result.get("receipt_digest") is not None:
             payload["receipt_digest"] = result["receipt_digest"]
         for key in ("counts", "gate_outcome", "completeness", "terminal", "withheld"):
@@ -12407,6 +12418,8 @@ def _compact_line_run_payload(
     }
     if result.run_id is not None:
         payload["run_id"] = result.run_id
+    if result.mandate_name is not None:
+        payload["mandate_name"] = result.mandate_name
     if result.receipt_digest is not None:
         payload["receipt_digest"] = result.receipt_digest
     if result.counts is not None:
