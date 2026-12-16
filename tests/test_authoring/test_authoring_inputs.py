@@ -7,13 +7,19 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
-from cruxible_client.authoring.examples import query_claims_by_type_example
+from cruxible_client.authoring.examples import (
+    AUTHORING_EXAMPLE_FACTORIES,
+    query_claims_by_type_example,
+)
+from cruxible_client.authoring.sdk_types import Disposition
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.authoring.inputs import (
+    AuthoringInput,
     AuthoringInputError,
     ChangeSetInput,
+    ClaimDispositionInput,
     ClaimInput,
     ExistingCaptureInput,
     LiteralObjectInput,
@@ -21,6 +27,7 @@ from cruxible_client.contracts.authoring.inputs import (
     WorkingSelectionInput,
     lower_authoring_input,
 )
+from cruxible_client.contracts.authoring.models import AuthoringExistingClaimDisposition
 from cruxible_client.contracts.captures import (
     DIRECT_SELF_ASSERTED_CAPTURE_CONTRACT,
     capture_contract_digest,
@@ -734,3 +741,21 @@ def test_subject_kind_and_claim_type_description_lints_reach_preflight(tmp_path:
                     "$.description",
                 ),
             ]
+
+
+def test_every_example_is_constructed_as_a_valid_authoring_union_member() -> None:
+    adapter = TypeAdapter(AuthoringInput)
+
+    for factory in AUTHORING_EXAMPLE_FACTORIES.values():
+        model = factory()
+        assert adapter.validate_python(model.model_dump(mode="json")) == model
+
+
+def test_supersede_is_not_a_claim_input_or_governed_disposition() -> None:
+    values = {"claim_id": "CLM-" + "a" * 32, "disposition": "supersede"}
+
+    with pytest.raises(ValidationError, match="not_tested.*support.*contradict.*unsure"):
+        ClaimDispositionInput.model_validate(values)
+    with pytest.raises(ValidationError, match="not_tested.*support.*contradict.*unsure"):
+        AuthoringExistingClaimDisposition.model_validate(values)
+    assert "supersede" not in {member.value for member in Disposition}

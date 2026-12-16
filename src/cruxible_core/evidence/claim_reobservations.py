@@ -1440,6 +1440,7 @@ class ClaimReobservationStore:
             )
             stamp = self._durable_stamp(conn, record.recorded_at)
             cited_record = replace(record, observed_content_digest=cited_content)
+            observed_at = self._resolved_observed_at(cited_record, call)
             shared = self._shared_fields(
                 cited_record,
                 call=call,
@@ -1465,7 +1466,7 @@ class ClaimReobservationStore:
             conn.commit()
         return replace(
             cited_record,
-            observed_at=_instant(shared["observed_at"]),
+            observed_at=observed_at,
             recorded_at=stamp,
         )
 
@@ -1711,7 +1712,16 @@ class ClaimReobservationStore:
         return journal, bodies, head
 
     @staticmethod
+    def _resolved_observed_at(
+        record: ReobservationRecord, call: tuple[datetime, datetime] | None
+    ) -> datetime:
+        if call is None:
+            return record.observed_at
+        return max(record.observed_at, min(call[0].astimezone(UTC), record.recorded_at))
+
+    @classmethod
     def _shared_fields(
+        cls,
         record: ReobservationRecord,
         *,
         call: tuple[datetime, datetime] | None,
@@ -1727,9 +1737,7 @@ class ClaimReobservationStore:
         durable ``stamp``); otherwise it ends at ``stamp``.
         """
 
-        observed_at = record.observed_at
-        if call is not None:
-            observed_at = max(observed_at, min(call[0].astimezone(UTC), record.recorded_at))
+        observed_at = cls._resolved_observed_at(record, call)
         fields: dict[str, Any] = {
             "capture_digest": record.capture_digest,
             "contract_digest": record.contract_digest,

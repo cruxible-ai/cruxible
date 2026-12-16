@@ -16,6 +16,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from cruxible_client.authoring.sdk_types import SdkError
 from cruxible_client.contracts._read_limits import WHERE_SYNTAX as WHERE_SYNTAX
 from cruxible_client.contracts.compact_query import (
     QueryColumn,
@@ -25,6 +26,18 @@ from cruxible_client.contracts.compact_query import (
 )
 from cruxible_client.contracts.public_names import public_name
 from cruxible_client.contracts.read_values import ShownObject, TruncatedText
+
+
+class QueryNameError(SdkError):
+    """A query names a field, operator or value the accepted vocabulary does not hold."""
+
+    code = "cruxible.sdk.query_name_refused"
+
+    def __init__(self, message: str, *, nearest: Sequence[str] = ()) -> None:
+        self.nearest = tuple(nearest)
+        hint = f"; nearest: {', '.join(self.nearest)}" if self.nearest else ""
+        super().__init__(f"{message}{hint}")
+
 
 # -- the answer page --------------------------------------------------------------
 
@@ -337,6 +350,7 @@ def filters_from_mappings(where: Sequence[QueryFilter | Mapping[str, Any]]) -> t
 
 
 __all__ = [
+    "QueryNameError",
     "QueryResult",
     "WHERE_SYNTAX",
     "filters_from_mappings",

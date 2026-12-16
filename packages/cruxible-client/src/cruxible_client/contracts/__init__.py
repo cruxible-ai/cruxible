@@ -15,6 +15,7 @@ from cruxible_client.contracts._read_limits import (
 )
 
 if TYPE_CHECKING:
+    from cruxible_client.contracts import shapes as _shapes
     from cruxible_client.contracts._root import (
         ActivationReceipt,
         ApprovalChallenge,
@@ -112,6 +113,10 @@ if TYPE_CHECKING:
         WorkspaceAttachResult,
         WorkspaceDetachResult,
         WorkspaceFloorWriteResult,
+    )
+    from cruxible_client.contracts._root import _since_digest as _since_digest
+    from cruxible_client.contracts._root import (
+        _validate_since_access_profile as _validate_since_access_profile,
     )
     from cruxible_client.contracts.actions import (
         ActionRunOutcome,
@@ -285,6 +290,8 @@ if TYPE_CHECKING:
         ProcedureRunReplayRequest,
         ProcedureRunReplayResult,
     )
+    from cruxible_client.contracts.procedures import artifacts as _procedures_artifacts
+    from cruxible_client.contracts.procedures import node_summary as _procedures_node_summary
     from cruxible_client.contracts.procedures.artifacts import (
         ProcedureNodeSupport,
         ProcedureRunnable,
@@ -416,6 +423,11 @@ if TYPE_CHECKING:
         WorkspaceFileSourceRequest,
         WorkspaceFileSourceRequestV2,
     )
+
+    _Contract = _shapes.Contract
+    _ProcedureArtifact = _procedures_artifacts.ProcedureArtifact
+    _ReobservationRefusalReason = _procedures_node_summary.ReobservationRefusalReason
+    _SummaryCount = _procedures_node_summary.SummaryCount
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "BLAST_RADIUS_DEFAULT_MAX_DEPTH": (

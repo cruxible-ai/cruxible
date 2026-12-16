@@ -19,6 +19,7 @@ from cruxible_client._error_base import CoreError
 from cruxible_client.contracts.canonical import CanonicalValue
 from cruxible_client.contracts.capture_reads import CaptureRead
 from cruxible_client.contracts.projection import AcceptedCoordinate
+from cruxible_client.contracts.temporal import ensure_utc
 
 
 class RefKind(str, Enum):
@@ -398,6 +399,24 @@ class ReferentSensitivity(str, Enum):
 
 
 @dataclass(frozen=True)
+class EffectivePeriod:
+    starts_at: datetime | None
+    ends_at: datetime | None
+
+    def __post_init__(self) -> None:
+        if self.starts_at is not None:
+            object.__setattr__(self, "starts_at", ensure_utc(self.starts_at))
+        if self.ends_at is not None:
+            object.__setattr__(self, "ends_at", ensure_utc(self.ends_at))
+        if (
+            self.starts_at is not None
+            and self.ends_at is not None
+            and self.ends_at <= self.starts_at
+        ):
+            raise ValueError("effective period must be increasing")
+
+
+@dataclass(frozen=True)
 class AccessProfile:
     profile_id: str
     permitted_access_classes: tuple[str, ...]
@@ -425,6 +444,14 @@ class SdkError(CoreError, ValueError):
         super().__init__(f"{self.code}: {message}")
 
 
+class CapabilityNotServed(SdkError):
+    def __init__(self, *, code: str, capability: str, repair: str) -> None:
+        self.code = code
+        self.capability = capability
+        self.repair = repair
+        super().__init__(f"{capability} is not served. Repair: {repair}")
+
+
 class ReferenceKindError(SdkError):
     code = "cruxible.sdk.reference_kind_mismatch"
 
@@ -439,6 +466,41 @@ class WholeValueUnavailable(SdkError):
     """
 
     code = "cruxible.sdk.whole_value_unavailable"
+
+
+class AbsentSubject(SdkError):
+    """No Subject of this kind carries this ID at the world's coordinate."""
+
+    code = "cruxible.sdk.subject_absent_in_world"
+
+    def __init__(
+        self,
+        *,
+        subject_kind: str,
+        subject_id: str,
+        coordinate: AcceptedCoordinate,
+    ) -> None:
+        self.subject_kind = subject_kind
+        self.subject_id = subject_id
+        self.coordinate = coordinate
+        super().__init__(
+            f"no accepted Subject {subject_kind}/{subject_id} exists at coordinate "
+            f"{coordinate.git_oid}. Repair: create it by its key, "
+            f"w.write(w.{subject_kind}.define(<key>, ...), because=...) (core assigns "
+            "the id, and a key a live Subject holds lands on it), or find the id the "
+            f"daemon accepted with cx.query({subject_kind!r}, ...)."
+        )
+
+
+class ClaimValueError(SdkError):
+    """A value refused by its ClaimType's declared native value type."""
+
+    code = "cruxible.sdk.value_invalid"
+
+    def __init__(self, *, predicate: str, reason: str) -> None:
+        self.predicate = predicate
+        self.reason = reason
+        super().__init__(f"ClaimType {predicate!r} does not admit this value: {reason}")
 
 
 class SourceSelectionError(SdkError):
@@ -500,16 +562,20 @@ class IncompatibleDaemonVersion(SdkError):
 
 
 __all__ = [
+    "AbsentSubject",
     "AccessProfile",
     "ActivationPolicy",
     "CanonicalValue",
+    "CapabilityNotServed",
     "Cardinality",
     "ClaimRef",
     "ClaimRole",
     "ClaimTypeRef",
     "Disposition",
     "Duration",
+    "EffectivePeriod",
     "IncompatibleDaemonVersion",
+    "ClaimValueError",
     "LiteralValue",
     "SdkError",
     "ProcedureRef",
