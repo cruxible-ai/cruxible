@@ -253,7 +253,7 @@ if TYPE_CHECKING:
         WorkLease,
         WorkLeaseResult,
     )
-    from cruxible_client.contracts.operational_reads import GetRunNode
+    from cruxible_client.contracts.operational_reads import GetRunNode, SourceCaptureLandings
     from cruxible_client.contracts.orient import (
         ORIENT_DEFAULT_LIMIT,
         ORIENT_MAX_LIMIT,
@@ -977,6 +977,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "SQL_MAX_QUERY_CHARS": ("cruxible_client.contracts.sql_read", "SQL_MAX_QUERY_CHARS"),
     "SQL_MAX_RESPONSE_BYTES": ("cruxible_client.contracts.sql_read", "SQL_MAX_RESPONSE_BYTES"),
     "SQL_MAX_TIMEOUT_MS": ("cruxible_client.contracts.sql_read", "SQL_MAX_TIMEOUT_MS"),
+    "SourceCaptureLandings": (
+        "cruxible_client.contracts.operational_reads",
+        "SourceCaptureLandings",
+    ),
     "SourceReadReceipt": ("cruxible_client.contracts.workspace_file", "SourceReadReceipt"),
     "SqlParam": ("cruxible_client.contracts.sql_read", "SqlParam"),
     "SqlReadRequest": ("cruxible_client.contracts.sql_read", "SqlReadRequest"),
@@ -1360,6 +1364,7 @@ __all__ = [
     "SQL_MAX_QUERY_CHARS",
     "SQL_MAX_RESPONSE_BYTES",
     "SQL_MAX_TIMEOUT_MS",
+    "SourceCaptureLandings",
     "SourceReadReceipt",
     "SqlParam",
     "SqlReadRequest",

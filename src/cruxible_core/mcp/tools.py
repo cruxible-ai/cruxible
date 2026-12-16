@@ -869,6 +869,18 @@ def register_tools(
         )
 
     @_tool
+    def cruxible_source_capture_landings(
+        instance_id: InstanceId = None,
+        *,
+        source_id: str,
+        limit: Annotated[int, Field(ge=1, le=500)] = 50,
+        cursor: str | None = None,
+    ) -> contracts.SourceCaptureLandings:
+        return handlers.handle_playbill_source_capture_landings(
+            require_instance_id(instance_id), source_id, limit=limit, cursor=cursor
+        )
+
+    @_tool
     def cruxible_next_claim(
         instance_id: InstanceId = None, *, item_id: str, ttl_seconds: int | None = None
     ) -> contracts.WorkLeaseResult:

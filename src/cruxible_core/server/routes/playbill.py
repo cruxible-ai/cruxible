@@ -346,6 +346,20 @@ def capture_upload_complete_cas(instance_id: str, upload_id: str) -> contracts.C
     )
 
 
+@router.get(
+    "/{instance_id}/sources/{source_id}/landings", response_model=contracts.SourceCaptureLandings
+)
+def source_capture_landings(
+    instance_id: str,
+    source_id: str,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    cursor: Annotated[str | None, Query(max_length=4096)] = None,
+) -> contracts.SourceCaptureLandings:
+    return playbill_api.playbill_source_capture_landings(
+        resolve_server_instance_id(instance_id), source_id, limit=limit, cursor=cursor
+    )
+
+
 @router.get("/{instance_id}/sources", response_model=SourceListResponse)
 def list_sources(
     instance_id: str,

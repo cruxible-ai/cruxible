@@ -411,3 +411,64 @@ def test_erased_restricted_capture_matches_c14_visibility_across_tiers(
     finally:
         monkeypatch.delenv("CRUXIBLE_MODE")
         reset_permissions()
+
+
+def test_source_capture_history_keysets_and_disclosure(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_core.mcp import handlers
+
+    http, iid, _ = playbill_http
+    open_digest, restricted_digest, _ = _seed_open_and_restricted_sources(http, iid, tmp_path)
+    client = CruxibleClient(base_url="http://cruxible")
+    client._client = http  # type: ignore[assignment]
+    monkeypatch.setattr(handlers, "_get_client", lambda: client)
+    digests = [open_digest]
+    for data in (b'{"other":true}', OPEN_PAYLOAD):
+        result = client.admit_source_capture(
+            iid,
+            "src-open",
+            {
+                "capture_contract": OPEN_CONTRACT,
+                "content_base64": base64.b64encode(data).decode("ascii"),
+            },
+        )
+        digests.append(result.capture_digest)
+    first = handlers.handle_playbill_source_capture_landings(iid, "src-open", limit=1)
+    assert first.next_cursor and len(first.landings) == 1
+    rest = client.source_capture_landings(iid, "src-open", cursor=first.next_cursor, limit=2)
+    assert rest.next_cursor is None
+    rows = first.landings + rest.landings
+    assert [x.ref for x in rows] == [f"Capture:{x}" for x in reversed(digests)]
+    assert [x.size for x in rows] == [len(OPEN_PAYLOAD), len(b'{"other":true}'), len(OPEN_PAYLOAD)]
+    assert len({x.record_id for x in rows}) == 3
+    assert rows == tuple(sorted(rows, key=lambda x: (x.landed_at, x.record_id), reverse=True))
+    assert not client.source_capture_landings(iid, "missing").landings
+    url = f"/api/v1/{iid}/sources/src-restricted/landings"
+    assert http.get(url, params={"cursor": first.next_cursor}).status_code == 400
+    assert http.get(url, params={"limit": 0}).status_code == 422
+    (authorized,) = client.source_capture_landings(iid, "src-restricted").landings
+    assert authorized.size == len(RESTRICTED_PAYLOAD) and authorized.observed_at
+    monkeypatch.setenv("CRUXIBLE_MODE", "read_only")
+    reset_permissions()
+    try:
+        reads = []
+        original = ContentAddressedBodyStore.read
+
+        def spy(
+            self: ContentAddressedBodyStore, digest: str, *, access: BodyAccessContext
+        ) -> bytes:
+            reads.append(digest)
+            return original(self, digest, access=access)
+
+        monkeypatch.setattr(ContentAddressedBodyStore, "read", spy)
+        response = http.get(url)
+        assert response.status_code == 200, response.text
+        (restricted,) = response.json()["landings"]
+        assert restricted["ref"] == f"Capture:{restricted_digest}"
+        assert restricted["status"] == "available"
+        assert {"observed_at", "size", "status_detail", "erased"}.isdisjoint(restricted)
+        assert reads == []
+    finally:
+        monkeypatch.delenv("CRUXIBLE_MODE")
+        reset_permissions()

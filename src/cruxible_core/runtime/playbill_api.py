@@ -1105,6 +1105,21 @@ def playbill_capture_upload_complete_cas(
     return contracts.CasObjectResult.model_validate(result.model_dump(mode="json"))
 
 
+def playbill_source_capture_landings(
+    instance_id: str, source_id: str, *, limit: int = 50, cursor: str | None = None
+) -> contracts.SourceCaptureLandings:
+    from cruxible_core.service.discovery.sources import source_capture_landings
+
+    check_permission("cruxible_source_capture_landings", instance_id=instance_id)
+    return source_capture_landings(
+        get_playbill_manager().get(instance_id),
+        source_id=source_id,
+        limit=limit,
+        cursor=cursor,
+        access=_access(instance_id, include_body=True),
+    )
+
+
 def playbill_list_sources(
     instance_id: str,
     *,

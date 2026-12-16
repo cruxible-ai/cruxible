@@ -1,4 +1,4 @@
-"""Transport-tier and curation laws for the 19-tool Cruxible MCP surface."""
+"""Transport-tier and curation laws for the 20-tool Cruxible MCP surface."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ EXPECTED_MCP_TOOLS = {
     "cruxible_next_claim",
     "cruxible_next_renew",
     "cruxible_next_release",
+    "cruxible_source_capture_landings",
     "cruxible_next",
     "cruxible_write",
     "cruxible_proposal_list",
@@ -106,16 +107,16 @@ RETIRED_MCP_TOOLS = {
 }
 
 
-def test_single_mcp_surface_serves_exact_19_tools(
+def test_single_mcp_surface_serves_exact_20_tools(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("CRUXIBLE_MODE", "admin")
     reset_permissions()
 
-    assert len(EXPECTED_MCP_TOOLS) == 19
+    assert len(EXPECTED_MCP_TOOLS) == 20
     assert set(TOOL_PERMISSIONS) == EXPECTED_MCP_TOOLS
     assert _tool_names() == EXPECTED_MCP_TOOLS
-    # Legacy CRUXIBLE_MCP_PROFILE=default remains a harmless no-op on the 19-tool surface.
+    # Legacy CRUXIBLE_MCP_PROFILE=default remains a harmless no-op on the 20-tool surface.
     monkeypatch.setenv("CRUXIBLE_MCP_PROFILE", "default")
     assert _tool_names() == EXPECTED_MCP_TOOLS
 
@@ -144,7 +145,7 @@ def test_removed_tools_are_unregistered_but_keep_runtime_operation_permissions(
         ("admin", PermissionMode.ADMIN),
     ],
 )
-def test_cruxible_mode_filters_the_19_tool_surface_by_tier(
+def test_cruxible_mode_filters_the_20_tool_surface_by_tier(
     monkeypatch: pytest.MonkeyPatch,
     mode_name: str,
     mode: PermissionMode,

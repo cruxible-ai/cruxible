@@ -687,6 +687,20 @@ class OrientSourceLanding(_StrictOperationalModel):
     unavailable: bool = Field(default=False, exclude_if=lambda value: value is False)
 
 
+class SourceCaptureLanding(OrientSourceLanding):
+    """A produced_capture event, including repeated landings of the same bytes."""
+
+    record_id: int
+    logical_source: str
+    contract_digest: str
+
+
+class SourceCaptureLandings(_StrictOperationalModel):
+    source_id: str
+    landings: tuple[SourceCaptureLanding, ...]
+    next_cursor: str | None = Field(default=None, exclude_if=_omit_none)
+
+
 class OrientSource(_StrictOperationalModel):
     """One logical source runs have landed Captures from, cited or not.
 

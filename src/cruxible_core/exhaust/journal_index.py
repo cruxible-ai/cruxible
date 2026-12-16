@@ -231,7 +231,13 @@ CREATE TRIGGER IF NOT EXISTS capture_unattributed_fixed BEFORE UPDATE ON capture
 END;
 """
 _RETIRED_LANDING_GUARDS = ("capture_landing_fixed", "capture_landing_frozen")
-_LANDING_SCHEMA += _LANDING_GUARDS
+# Contract-specific locators cannot order all a source's contracts together.
+# Install on first open of an existing v16 projection, never rebuild its rows.
+_SOURCE_HISTORY_INDEX = """
+CREATE INDEX IF NOT EXISTS source_capture_history
+ ON source_capture_landings(stream_id, source_id, recorded_at DESC, record_id DESC);
+"""
+_LANDING_SCHEMA += _LANDING_GUARDS + _SOURCE_HISTORY_INDEX
 _SCHEMA = (
     """
 CREATE TABLE IF NOT EXISTS initialized (singleton INTEGER PRIMARY KEY);
@@ -908,6 +914,16 @@ _LANDING_CHUNK = 1024
 
 
 @dataclass(frozen=True)
+class SourceCaptureLanding:
+    record_id: int
+    recorded_at: str
+    run_id: str
+    logical_source: str
+    contract_digest: str
+    capture_digest: str
+
+
+@dataclass(frozen=True)
 class SourceLandings:
     """One logical source: its landings per contract digest and its newest landing's record."""
 
@@ -1097,6 +1113,7 @@ class JournalIndex:
             if conn.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
                 _rebuild_schema(conn)
             _install_landing_guards(conn)
+            conn.execute(_SOURCE_HISTORY_INDEX)
             conn.execute("INSERT OR IGNORE INTO index_identity VALUES(1,?)", (uuid4().hex,))
             if not conn.execute("SELECT 1 FROM initialized").fetchone():
                 for identity in self.backend._streams_root.glob("*/*/identity.json"):
@@ -2295,6 +2312,39 @@ class JournalIndex:
             with self.connection() as conn:
                 if self._project_landings(conn, stream, bodies):
                     return source_landing_page(conn, _key(stream), limit=limit, after=after)
+
+    def source_capture_landings(
+        self,
+        stream: JournalStreamIdentityV1,
+        *,
+        source_id: str,
+        bodies: Any,
+        limit: int,
+        before: tuple[str, int] | None = None,
+    ) -> tuple[str, tuple[SourceCaptureLanding, ...]]:
+        """Seek one source across all contracts. The index identity binds record IDs."""
+        while True:
+            with self.connection() as conn:
+                if not self._project_landings(conn, stream, bodies):
+                    continue
+                identity = str(
+                    conn.execute(
+                        "SELECT identity FROM index_identity WHERE singleton=1"
+                    ).fetchone()[0]
+                )
+                stream_id = _lookup_stream(conn, _key(stream))
+                rows = conn.execute(
+                    "SELECT s.record_id,s.recorded_at,rn.run_id,s.logical_source,"
+                    "s.contract_digest,s.capture_digest "
+                    "FROM source_capture_landings s INDEXED BY source_capture_history "
+                    "JOIN records r ON r.id=s.record_id "
+                    "LEFT JOIN run_names rn ON rn.id=r.run_ref "
+                    "WHERE s.stream_id=? AND s.source_id=? "
+                    + ("AND (s.recorded_at,s.record_id)<(?,?) " if before else "")
+                    + "ORDER BY s.recorded_at DESC,s.record_id DESC LIMIT ?",
+                    (stream_id, source_id, *(before or ()), limit),
+                )
+                return identity, tuple(SourceCaptureLanding(*row) for row in rows)
 
     def _project_capture_contract_names(
         self,

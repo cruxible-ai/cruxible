@@ -14,7 +14,7 @@ _LEGACY_DEFAULT_PROFILE = "default"
 
 @dataclass(frozen=True)
 class ToolCuration:
-    """Narrowing applied to the single 19-tool MCP surface."""
+    """Narrowing applied to the single 20-tool MCP surface."""
 
     allowlist: frozenset[str] | None = None
 
@@ -42,7 +42,7 @@ def resolve_tool_curation(
         if profile == "full":
             raise ConfigError(
                 "CRUXIBLE_MCP_PROFILE='full' has been retired: MCP serves a single "
-                "19-tool surface (specialized administration and authoring stay on the "
+                "20-tool surface (specialized administration and authoring stay on the "
                 "CLI and Python SDK). Unset CRUXIBLE_MCP_PROFILE and use "
                 "CRUXIBLE_MCP_TOOLS to narrow tools."
             )

@@ -762,6 +762,18 @@ class CruxibleClient:
         )
         return SourceListResponse.model_validate(payload)
 
+    def source_capture_landings(
+        self, instance_id: str, source_id: str, *, limit: int = 50, cursor: str | None = None
+    ) -> contracts.SourceCaptureLandings:
+        params: dict[str, str | int] = {"limit": limit}
+        if cursor is not None:
+            params["cursor"] = cursor
+        response = self._client.get(
+            f"/api/v1/{instance_id}/sources/{quote(source_id, safe='')}/landings",
+            params=params,
+        )
+        return self._parse_model(response, contracts.SourceCaptureLandings)
+
     def admit_source_capture(
         self,
         instance_id: str,

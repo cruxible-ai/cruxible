@@ -1,4 +1,4 @@
-"""Schema laws for the 19-tool Cruxible MCP catalog."""
+"""Schema laws for the 20-tool Cruxible MCP catalog."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ def _schemas() -> dict[str, Any]:
 
 def test_registered_schema_catalog_matches_permission_catalog() -> None:
     schemas = _schemas()
-    assert len(schemas) == 19
+    assert len(schemas) == 20
     assert set(schemas) == set(TOOL_PERMISSIONS)
 
 

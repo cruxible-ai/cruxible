@@ -169,7 +169,14 @@ def _install_tool_curation(
                 compact_write_schema(hide_wire_tags(tool.parameters))
                 if tool.name == "cruxible_write"
                 else compact_review_schema(hide_wire_tags(tool.parameters))
-                if tool.name == "cruxible_proposal_review"
+                if tool.name
+                in {
+                    "cruxible_proposal_review",
+                    "cruxible_next_claim",
+                    "cruxible_next_release",
+                    "cruxible_next_renew",
+                    "cruxible_source_capture_landings",
+                }
                 else hide_wire_tags(tool.parameters)
             ),
             outputSchema=compact_output_schema(tool.name, tool.output_schema),

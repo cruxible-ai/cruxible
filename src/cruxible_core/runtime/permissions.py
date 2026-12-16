@@ -82,6 +82,7 @@ TOOL_PERMISSIONS: dict[str, PermissionMode] = {
     "cruxible_next_claim": PermissionMode.GOVERNED_WRITE,
     "cruxible_next_renew": PermissionMode.GOVERNED_WRITE,
     "cruxible_next_release": PermissionMode.GOVERNED_WRITE,
+    "cruxible_source_capture_landings": PermissionMode.READ_ONLY,
     "cruxible_next": PermissionMode.READ_ONLY,
     # The write verb proposes at GOVERNED_WRITE; it activates in the same call
     # only when the caller's tier also admits cruxible_proposal_activate.

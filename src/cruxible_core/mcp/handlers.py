@@ -1,4 +1,4 @@
-"""MCP handler implementations for the 19-tool MCP surface."""
+"""MCP handler implementations for the 20-tool MCP surface."""
 
 from __future__ import annotations
 
@@ -1019,6 +1019,17 @@ def handle_playbill_inbox_dismiss(
     return _daemon_call(
         lambda client: client.dismiss_inbox_item(instance_id, item_id, reason=reason),
         operation_name="cruxible_inbox_dismiss",
+    )
+
+
+def handle_playbill_source_capture_landings(
+    instance_id: str, source_id: str, *, limit: int = 50, cursor: str | None = None
+) -> contracts.SourceCaptureLandings:
+    return _daemon_call(
+        lambda client: client.source_capture_landings(
+            instance_id, source_id, limit=limit, cursor=cursor
+        ),
+        operation_name="cruxible_source_capture_landings",
     )
 
 

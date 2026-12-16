@@ -41,6 +41,7 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "cruxible_next_claim": "Reserve a next item until expiry. TTL defaults to instance policy.",
     "cruxible_next_renew": "Extend your active lease. A token guards against reacquisition.",
     "cruxible_next_release": "Release a lease. Only ADMIN can force release.",
+    "cruxible_source_capture_landings": "Page one source’s landed Captures, newest first.",
     "cruxible_next": (
         "Rank repairs, conflicts and stale evidence. include_claimed shows active leases."
     ),
