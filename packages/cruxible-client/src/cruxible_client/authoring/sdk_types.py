@@ -202,7 +202,7 @@ class EvidenceVerificationResult:
     byte_range: tuple[int, int] | None = None
     source_matches: bool | None = None
     selected_bytes_match: bool | None = None
-    selector_matches: bool | None = None
+    selection_matches: bool | None = None
 
 
 @dataclass(frozen=True)

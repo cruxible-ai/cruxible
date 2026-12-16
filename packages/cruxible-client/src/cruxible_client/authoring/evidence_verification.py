@@ -100,10 +100,10 @@ def compare_capture(
         requested = byte_range
     else:
         requested = recorded
-    selector_matches = requested == recorded
+    selection_matches = requested == recorded
     selected = source if whole else source[recorded[0] : recorded[1]]
     bytes_match = selected == retained
-    verified = selector_matches and bytes_match
+    verified = selection_matches and bytes_match
     return EvidenceVerificationResult(
         status="verified" if verified else "mismatch",
         coordinate=result.coordinate,
@@ -111,12 +111,12 @@ def compare_capture(
         reason=None
         if verified
         else "selector_mismatch"
-        if not selector_matches
+        if not selection_matches
         else "selected_bytes_changed",
         source_content_digest=source_digest,
         selected_bytes_digest=selected_digest,
         byte_range=recorded,
         source_matches=_digest(source) == source_digest if source_digest is not None else None,
         selected_bytes_match=bytes_match,
-        selector_matches=selector_matches,
+        selection_matches=selection_matches,
     )

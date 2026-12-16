@@ -293,9 +293,21 @@ def _resolution_disposition_refusal_repair(code: str) -> object:
 
 
 def _next_refusal_repair(code: str) -> object:
+    from cruxible_client.contracts.next_reads import WorkLeaseResult
     from cruxible_core.server.errors import error_to_response
     from cruxible_core.service.discovery.next import NextCursorMismatch
+    from cruxible_core.service.discovery.work_leases import WorkLeaseConflict, WorkLeaseTTLInvalid
 
+    if code == WorkLeaseConflict.code:
+        status, response = error_to_response(WorkLeaseConflict(WorkLeaseResult(item_id="item")))
+        assert status == 409
+        assert response.error_code == code
+        return response.repair
+    if code == WorkLeaseTTLInvalid.code:
+        status, response = error_to_response(WorkLeaseTTLInvalid("refused"))
+        assert status == 400
+        assert response.error_code == code
+        return response.repair
     assert code == NextCursorMismatch.code
     status, response = error_to_response(NextCursorMismatch("refused"))
     assert status == 400

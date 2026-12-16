@@ -51,7 +51,7 @@ def test_verify_evidence_against_source(
         assert whole.source_matches and whole.selected_bytes_match
         assert whole.source_content_digest == whole.selected_bytes_digest
         span = cx.verify_evidence("demo.report/span", content=content, lines=(2, 3))
-        assert span.status == "verified" and span.source_matches and span.selector_matches
+        assert span.status == "verified" and span.source_matches and span.selection_matches
         assert span.byte_range == (5, 5 + len(selected))
         assert span.selected_bytes_digest == "sha256:" + hashlib.sha256(selected).hexdigest()
         assert span.source_content_digest == "sha256:" + hashlib.sha256(content).hexdigest()
@@ -66,7 +66,7 @@ def test_verify_evidence_against_source(
             == "selector_mismatch"
         )
         wrong = cx.verify_evidence(digest, content=content, lines=1)
-        assert wrong.status == "mismatch" and not wrong.selector_matches
+        assert wrong.status == "mismatch" and not wrong.selection_matches
         changed = cx.verify_evidence(digest, content=content.replace(b"two", b"TWO"))
         assert changed.status == "mismatch" and not changed.selected_bytes_match
         source.write_bytes(content + b"outside\n")

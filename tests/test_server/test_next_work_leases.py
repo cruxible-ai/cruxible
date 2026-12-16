@@ -131,7 +131,7 @@ def test_two_principals_race_for_one_item(playbill_http: tuple[TestClient, str, 
         start.wait()
         try:
             result = service_work_lease(
-                instance, operation="claim", principal_id=actor, item_id="sha256:" + "a" * 64
+                instance, action="claim", principal_id=actor, item_id="sha256:" + "a" * 64
             )
         except WorkLeaseConflict:
             return "conflict"

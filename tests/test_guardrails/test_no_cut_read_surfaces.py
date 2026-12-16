@@ -80,7 +80,8 @@ _CLI = re.compile(
     r"|document (?:list|get|body|history)"
     r"|policy list"
     r"|query (?:list|get|run)"
-    r"|discover|search|list|expand|explain"
+    # `cruxible list` was restored in 0.8.0 W4C (E10) as a lazy alias for `cruxible query`.
+    r"|discover|search|expand|explain"
     r")\b"
 )
 

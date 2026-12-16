@@ -119,6 +119,13 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     ("LineCoverageGap", "missed"): "VALIDITY WINDOW",
     ("LinePendingWork", "oldest_eligible_at"): "VALIDITY WINDOW",
     ("LineOutstandingObligation", "eligible_at"): "VALIDITY WINDOW",
+    # Server-time operational work leases and TTL policy bounds for `next`.
+    ("WorkLease", "acquired_at"): "VALIDITY WINDOW",
+    ("WorkLease", "expires_at"): "VALIDITY WINDOW",
+    ("WorkLeasePolicy", "default_ttl_seconds"): "VALIDITY WINDOW",
+    ("WorkLeasePolicy", "max_ttl_seconds"): "VALIDITY WINDOW",
+    # Operational journal landing index timestamp for one source Capture landing.
+    ("SourceCaptureLanding", "recorded_at"): "ASSERTION TIME",
     # Governed SourceRegistration capture admission: observed_at is the caller's
     # or bound snapshot's assertion instant; max_age is the freshness validity bound.
     ("SourceCaptureAdmissionRequest", "observed_at"): "ASSERTION TIME",

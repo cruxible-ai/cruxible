@@ -34,7 +34,7 @@ class WorkLeaseTTLInvalid(NextError):
 def service_work_lease(
     instance: PlaybillInstance,
     *,
-    operation: Literal["claim", "renew", "release"],
+    action: Literal["claim", "renew", "release"],
     item_id: str,
     principal_id: str,
     ttl_seconds: int | None = None,
@@ -51,12 +51,12 @@ def service_work_lease(
             or (
                 held is not None
                 and held.principal_id != principal_id
-                and not (operation == "release" and force)
+                and not (action == "release" and force)
             )
-            or (operation == "renew" and held is None)
+            or (action == "renew" and held is None)
         ):
             raise WorkLeaseConflict(current)
-        if operation == "release":
+        if action == "release":
             result = WorkLeaseResult(item_id=item_id)
         else:
             policy = instance.work_lease_policy()

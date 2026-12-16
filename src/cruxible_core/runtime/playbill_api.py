@@ -2988,7 +2988,7 @@ def playbill_next_claim(
     check_permission("cruxible_next_claim", instance_id=instance_id)
     return service_work_lease(
         get_playbill_manager().get(instance_id),
-        operation="claim",
+        action="claim",
         item_id=item_id,
         principal_id=_attributed_actor_id(instance_id),
         ttl_seconds=ttl_seconds,
@@ -3005,7 +3005,7 @@ def playbill_next_renew(
     check_permission("cruxible_next_renew", instance_id=instance_id)
     return service_work_lease(
         get_playbill_manager().get(instance_id),
-        operation="renew",
+        action="renew",
         item_id=item_id,
         principal_id=_attributed_actor_id(instance_id),
         ttl_seconds=ttl_seconds,
@@ -3026,7 +3026,7 @@ def playbill_next_release(
         require_force_release()
     return service_work_lease(
         get_playbill_manager().get(instance_id),
-        operation="release",
+        action="release",
         item_id=item_id,
         principal_id=_attributed_actor_id(instance_id),
         lease_token=lease_token,
