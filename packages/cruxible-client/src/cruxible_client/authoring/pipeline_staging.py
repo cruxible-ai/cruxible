@@ -2684,6 +2684,8 @@ class LineGrantPreview:
     )
     overlapping_mandates: tuple[OverlappingMandateInfo, ...] = ()
     deltas: tuple[LineGrantDelta, ...] = ()
+    # The bound Provider artifact pin, distinct from its source, wheel and build key.
+    provider_digest: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2704,6 +2706,7 @@ class LineGrantPreview:
             "code_source": self.code_source,
             "source_digest": self.source_digest,
             "wheel_digest": self.wheel_digest,
+            "provider_digest": self.provider_digest,
             "attribution": dict(self.attribution),
             "overlapping_mandates": [item.to_dict() for item in self.overlapping_mandates],
             "deltas": [item.to_dict() for item in self.deltas],

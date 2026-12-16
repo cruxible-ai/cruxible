@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
 
 from cruxible_client.authoring.cite import CiteInput, resolve_evidence_arg
@@ -150,6 +150,18 @@ class TxReceipt:
     resolved: ResolvedAuthoringMap = field(default_factory=ResolvedAuthoringMap)
     affected_claims: tuple[AffectedClaimDisposition, ...] = ()
     grants: tuple[LineGrantPreview, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the full receipt as JSON-compatible values."""
+        return self.model_dump()
+
+    def model_dump(self, *, mode: Literal["json", "python"] = "json") -> dict[str, Any]:
+        """Dump nested wire models and immutable resolved definitions by value."""
+        from pydantic import TypeAdapter
+
+        payload = {item.name: getattr(self, item.name) for item in fields(self)}
+        payload["resolved"] = self.resolved.to_dict()
+        return cast(dict[str, Any], TypeAdapter(dict[str, Any]).dump_python(payload, mode=mode))
 
     @property
     def accepted_coordinate(self) -> AcceptedCoordinate | None:
@@ -3846,6 +3858,21 @@ class Tx:
             )
             if self._dry_run and outcome.pipeline_preview is not None:
                 resolved_pinned = resolved_pinned._with_preview_pins(outcome.pipeline_preview)
+        # Only the bound Line knows the Provider artifact pin. A dry-run
+        # build key alone cannot establish it. Multiple derivations may share
+        # one Provider, but never guess when distinct Providers are bound.
+        grants = []
+        for grant in self._grant_previews:
+            line = resolved_pinned.get_line(grant.line_name)
+            if line is not None and line.artifact is not None:
+                pins = {
+                    binding.build.artifact_digest
+                    for slot, binding in line.artifact.bindings.items()
+                    if slot == "reduce" or slot.startswith("derive_")
+                }
+                if len(pins) == 1:
+                    grant = replace(grant, provider_digest=next(iter(pins)))
+            grants.append(grant)
         self.receipt = TxReceipt(
             status=status,
             coordinate=outcome.accepted_coordinate or outcome.coordinate,
@@ -3862,7 +3889,7 @@ class Tx:
             outcome=outcome,
             resolved=resolved_pinned,
             affected_claims=tuple(self._affected_claims),
-            grants=tuple(self._grant_previews),
+            grants=tuple(grants),
         )
         if self._lines_to_enable and status == "accepted":
             landed_at = (

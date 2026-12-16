@@ -21,6 +21,7 @@ Covers:
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import importlib.util
 import json
@@ -618,6 +619,16 @@ def test_resolved_authoring_output_creation_review_accept_readback_and_revision_
         changed = {d.field: d.after for d in preview.lines["w3c.gate"].policy_deltas}
         assert changed["procedure"] == accepted_line.procedure.artifact_digest
         binding = accepted_line.bindings["reduce"]
+        receipt = rev_accept_tx.receipt
+        assert receipt.grants[0].provider_digest == binding.build.artifact_digest
+        assert receipt.grants[0].to_dict()["provider_digest"] == binding.build.artifact_digest
+        assert dataclasses.asdict(receipt)["resolved"] == receipt.resolved
+        assert receipt.model_dump(mode="python")["status"] == "accepted"
+        for payload in (receipt.to_dict(), receipt.model_dump(mode="json")):
+            serialized = json.loads(json.dumps(payload))
+            assert serialized["grants"][0]["provider_digest"] == binding.build.artifact_digest
+            assert serialized["resolved"]["definitions"]
+            assert serialized["outcome"]["accepted_coordinate"] == coord2.model_dump(mode="json")
         assert changed["bindings"]["reduce"] == f"{binding.build.target.name}#{binding.operation}"
         for compiled in (rev_review.resolved, rev_accept_tx.receipt.resolved):
             assert preview.lines["w3c.gate"].bindings == compiled.lines["w3c.gate"].bindings

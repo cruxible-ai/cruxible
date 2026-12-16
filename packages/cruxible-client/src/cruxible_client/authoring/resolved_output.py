@@ -1250,6 +1250,10 @@ class ResolvedAuthoringMap(Mapping[str, Any]):
         self._coordinate = coordinate
         self._base_coordinate = base_coordinate
 
+    def __deepcopy__(self, memo: dict[int, Any]) -> ResolvedAuthoringMap:
+        """Share the immutable view without trying to pickle its mapping proxies."""
+        return self
+
     @property
     def coordinate(self) -> AcceptedCoordinate | None:
         """Accepted coordinate these definitions are pinned to, or ``None`` if provisional."""
