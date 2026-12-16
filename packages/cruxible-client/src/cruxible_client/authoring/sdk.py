@@ -753,6 +753,8 @@ class NextPage:
     requested_since_result_digest: str | None = None
     #: Actionable explanation when ``requested_since_result_digest`` was unavailable.
     delta_unavailable_reason: str | None = None
+    #: Count of matching rows currently hidden by active work leases.
+    leased_count: int = 0
 
     @property
     def is_delta(self) -> bool:
@@ -828,6 +830,7 @@ class NextPage:
                 unobserved=self.unobserved,
                 total_items=self.total_items,
                 next_cursor=self.next_cursor,
+                leased_count=self.leased_count,
             )
         )
 
@@ -1116,6 +1119,7 @@ class Proposal:
         candidate_digest: str | None = None,
         include_changes: Literal[True] = True,
         include_blast_radius: None = None,
+        evidence_only: bool = False,
     ) -> ResolvedReviewedProposal: ...
 
     @overload
@@ -1127,6 +1131,7 @@ class Proposal:
         candidate_digest: str | None = None,
         include_changes: bool = True,
         include_blast_radius: bool | None = None,
+        evidence_only: bool = False,
     ) -> ReviewedProposalPage: ...
 
     def review(
@@ -1137,6 +1142,7 @@ class Proposal:
         candidate_digest: str | None = None,
         include_changes: bool = True,
         include_blast_radius: bool | None = None,
+        evidence_only: bool = False,
     ) -> ResolvedReviewedProposal | ReviewedProposalPage:
         """Fetch an immutable proposal review (full or bounded page-by-page).
 
@@ -1153,8 +1159,10 @@ class Proposal:
                     candidate_digest=page1.candidate_digest,
                 )
 
-        Passing ``candidate_digest`` locks the page to that exact candidate and refuses
-        mixed or moved candidates loudly.
+        Passing ``evidence_only=True`` omits author rationale, item reasons, and
+        self-source citation text while preserving primary external citations and
+        exact candidate identity. Passing ``candidate_digest`` locks the page to
+        that exact candidate and refuses mixed or moved candidates loudly.
         Next: ``proposal.approve(signer=cx.signer(), reviewed=review)``.
         """
         paged = (
@@ -1176,6 +1184,7 @@ class Proposal:
                 include_blast_radius=(
                     False if include_blast_radius is None else include_blast_radius
                 ),
+                evidence_only=evidence_only,
             )
         from cruxible_client.authoring.resolved_output import enrich_reviewed_proposal
 
@@ -1184,6 +1193,7 @@ class Proposal:
                 self._playbill,
                 self.proposal_id,
                 expected_candidate_digest=candidate_digest,
+                evidence_only=evidence_only,
             )
         )
 
@@ -5102,6 +5112,7 @@ class Cruxible:
         *,
         expiring_within: Duration | None = None,
         since_result_digest: str | None = None,
+        include_claimed: bool = False,
         limit: int | None = None,
         cursor: str | None = None,
         on_unavailable_delta: Literal["full", "raise"] = "full",
@@ -5246,6 +5257,7 @@ class Cruxible:
                 "workspace_observation": observation,
                 "limit": page_limit,
                 "cursor": page_cursor,
+                "include_claimed": include_claimed,
                 # Repairs render as SDK calls, not CLI commands.
                 "caller_surface": "sdk",
             }
@@ -5316,11 +5328,90 @@ class Cruxible:
             next_cursor=next_cursor,
             requested_since_result_digest=effective_requested_since,
             delta_unavailable_reason=unavailable_reason,
+            leased_count=first_result.leased_count,
         )
         if next_page.delta_unavailable and on_unavailable_delta == "raise":
             assert effective_requested_since is not None
             raise NextDeltaUnavailableError(effective_requested_since, next_page)
         return next_page
+
+    def next_claim(
+        self,
+        item_id: str,
+        *,
+        ttl_seconds: int | None = None,
+    ) -> api.WorkLeaseResult:
+        """Reserve one ``next`` work item for this principal with a server-time TTL.
+
+        Returns the active lease metadata and opaque ``lease_token`` required to
+        renew or release the lease cleanly.
+        Next: renew with ``cx.next_renew(item_id, lease_token=...)`` or release
+        with ``cx.next_release(item_id, lease_token=...)``.
+        """
+
+        return self._client.next_claim(
+            self._instance_id,
+            item_id,
+            ttl_seconds=ttl_seconds,
+        )
+
+    def next_renew(
+        self,
+        item_id: str,
+        *,
+        ttl_seconds: int | None = None,
+        lease_token: str | None = None,
+    ) -> api.WorkLeaseResult:
+        """Extend an active ``next`` work lease held by this principal.
+
+        Next: release the item with ``cx.next_release(item_id, lease_token=...)``
+        once the repair settles.
+        """
+
+        return self._client.next_renew(
+            self._instance_id,
+            item_id,
+            ttl_seconds=ttl_seconds,
+            lease_token=lease_token,
+        )
+
+    def next_release(
+        self,
+        item_id: str,
+        *,
+        lease_token: str | None = None,
+        force: bool = False,
+    ) -> api.WorkLeaseResult:
+        """Release an active ``next`` work lease (``force=True`` requires ``ADMIN``).
+
+        Next: poll ``cx.next()`` to verify the item returned to the queue.
+        """
+
+        return self._client.next_release(
+            self._instance_id,
+            item_id,
+            lease_token=lease_token,
+            force=force,
+        )
+
+    def get_work_lease_policy(self) -> api.WorkLeasePolicy:
+        """Read this instance's server-time work-lease TTL policy (requires ``ADMIN``).
+
+        Next: update bounds with ``cx.set_work_lease_policy(WorkLeasePolicy(...))``.
+        """
+
+        return self._client.get_work_lease_policy(self._instance_id)
+
+    def set_work_lease_policy(
+        self,
+        policy: api.WorkLeasePolicy,
+    ) -> api.WorkLeasePolicy:
+        """Persist this instance's server-time work-lease TTL policy (requires ``ADMIN``).
+
+        Next: claim items with ``cx.next_claim(item_id)``.
+        """
+
+        return self._client.set_work_lease_policy(self._instance_id, policy)
 
     def since(
         self,
@@ -6255,6 +6346,15 @@ class ProcedureRun:
         """
 
         return self._raw.run_id
+
+    @property
+    def mandate_name(self) -> str | None:
+        """The active ProcedureMandate name resolved for this run, if any.
+
+        Next: ``cx.get(f"Mandate:{run.mandate_name}")``.
+        """
+
+        return self._raw.mandate_name
 
     @property
     def status(self) -> str:

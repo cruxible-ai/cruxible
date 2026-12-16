@@ -1546,6 +1546,7 @@ def next_lines(
     brief: bool = False,
     total_items: int | None = None,
     next_cursor: str | None = None,
+    leased_count: int = 0,
 ) -> list[str]:
     """A ``next`` queue as ``cruxible next`` prints it.
 
@@ -1567,6 +1568,8 @@ def next_lines(
         about = next_claim_about(item)
         if about is not None:
             row += f"  ({about})"
+        if item.lease is not None:
+            row += f"  [leased by {item.lease.principal_id} until {item.lease.expires_at}]"
         if item.repair is None:
             author = item.detail.get("actor_id") if isinstance(item.detail, dict) else None
             needs = next_requirement_hint(
@@ -1610,6 +1613,9 @@ def next_lines(
     if delta_since is not None:
         for removed_id in removed_list:
             lines.append(f"removed  {removed_id}")
+    if leased_count > 0 and not brief:
+        noun = "item" if leased_count == 1 else "items"
+        lines.append(f"Leased: {leased_count} {noun} hidden by active leases.")
     if unobserved and not brief:
         lines.append("Unobserved: " + "; ".join(unobserved))
     if next_cursor is not None:

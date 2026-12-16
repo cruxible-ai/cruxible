@@ -226,6 +226,7 @@ class _DecodedReviewCursor:
     definitions_skip: int
     change_count: int
     definition_count: int
+    evidence_only: bool = False
 
 
 def _review_cursor_key(cx: Cruxible) -> bytes:
@@ -260,6 +261,7 @@ def _encode_review_cursor(
     definitions_skip: int,
     change_count: int,
     definition_count: int,
+    evidence_only: bool = False,
 ) -> str:
     payload = {
         "v": 2,
@@ -273,6 +275,7 @@ def _encode_review_cursor(
         "definitions_skip": definitions_skip,
         "change_count": change_count,
         "definition_count": definition_count,
+        "evidence_only": evidence_only,
     }
     body_bytes = canonical_json(payload).encode("utf-8")
     mac = hmac.new(
@@ -314,6 +317,7 @@ def _decode_review_cursor(cx: Cruxible, cursor: str) -> _DecodedReviewCursor:
         definitions_skip = decoded["definitions_skip"]
         change_count = decoded["change_count"]
         definition_count = decoded["definition_count"]
+        evidence_only = decoded.get("evidence_only", False)
         if not isinstance(instance_id, str) or instance_id != cx._instance_id:
             raise ValueError("cursor belongs to a different instance")
         if not isinstance(pid, str) or not pid:
@@ -325,6 +329,8 @@ def _decode_review_cursor(cx: Cruxible, cursor: str) -> _DecodedReviewCursor:
             raise ValueError("missing settlement_base_oid")
         if not isinstance(include_changes, bool):
             raise ValueError("invalid include_changes")
+        if not isinstance(evidence_only, bool):
+            raise ValueError("invalid evidence_only")
         for count in (definitions_skip, change_count, definition_count):
             if isinstance(count, bool) or not isinstance(count, int) or count < 0:
                 raise ValueError("invalid cursor count")
@@ -352,6 +358,7 @@ def _decode_review_cursor(cx: Cruxible, cursor: str) -> _DecodedReviewCursor:
             definitions_skip=definitions_skip,
             change_count=change_count,
             definition_count=definition_count,
+            evidence_only=evidence_only,
         )
     except (KeyError, TypeError, ValueError, UnicodeError, binascii.Error) as exc:
         raise ApprovalReviewMismatch(
@@ -506,13 +513,20 @@ def review_proposal(
     proposal_id: str,
     *,
     expected_candidate_digest: str | None = None,
+    evidence_only: bool = False,
 ) -> ReviewedProposal:
     locked_digest = (
         None
         if expected_candidate_digest is None
         else _validate_candidate_digest(expected_candidate_digest)
     )
-    raw = cx._client.review_proposal(cx._instance_id, proposal_id, include_body=True, detail=True)
+    raw = cx._client.review_proposal(
+        cx._instance_id,
+        proposal_id,
+        include_body=True,
+        detail=True,
+        evidence_only=evidence_only,
+    )
     review = api.ProposalReview.model_validate(raw.model_dump(mode="json"))
     if locked_digest is not None and review.candidate_digest != locked_digest:
         raise _candidate_changed_for_digest(
@@ -532,7 +546,12 @@ def review_proposal(
         raise
     except ValueError as exc:
         raise ApprovalReviewMismatch("Daemon returned an inconsistent review") from exc
-    summary = cx._client.review_proposal(cx._instance_id, proposal_id, groups=False)
+    summary = cx._client.review_proposal(
+        cx._instance_id,
+        proposal_id,
+        groups=False,
+        evidence_only=evidence_only,
+    )
     if (
         not isinstance(summary, api.ProposalReviewSummary)
         or summary.candidate_digest != review.candidate_digest
@@ -557,6 +576,7 @@ def review_proposal_page(
     expected_candidate_digest: str | None = None,
     include_changes: bool = True,
     include_blast_radius: bool = False,
+    evidence_only: bool = False,
 ) -> ReviewedProposalPage:
     """Fetch one bounded page of a proposal review, enforcing exact candidate identity."""
 
@@ -595,6 +615,12 @@ def review_proposal_page(
                 f"be changed to include_changes={include_changes!r} on continuation; "
                 "mixed or truncated review streams are refused"
             )
+        if evidence_only != decoded_cursor.evidence_only:
+            raise ApprovalReviewMismatch(
+                f"Review cursor mode (evidence_only={decoded_cursor.evidence_only!r}) cannot "
+                f"be changed to evidence_only={evidence_only!r} on continuation; "
+                "mixed review streams are refused"
+            )
         locked_digest = decoded_cursor.candidate_digest
         emit_changes = decoded_cursor.changes_from is not None
         req_changes_from = (
@@ -616,6 +642,7 @@ def review_proposal_page(
         cx._instance_id,
         proposal_id,
         detail=False,
+        evidence_only=evidence_only,
         groups=False,
         changes_from=req_changes_from,
         changes_limit=limit,
@@ -701,6 +728,7 @@ def review_proposal_page(
             definitions_skip=summary.definition_count,
             change_count=summary.change_count,
             definition_count=summary.definition_count,
+            evidence_only=evidence_only,
         )
         if next_changes is not None or next_definitions is not None
         else None

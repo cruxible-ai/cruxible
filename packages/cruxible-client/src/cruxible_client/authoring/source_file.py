@@ -72,6 +72,7 @@ from cruxible_client.contracts.write import (
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.sdk import Cruxible
     from cruxible_client.contracts.get_reads import GetCoordinate
+    from cruxible_client.contracts.operational_reads import SourceCaptureLandings
     from cruxible_client.transport.http import CruxibleClient
 
 SOURCES_FILE_FORMAT = "cruxible-sources-v1"
@@ -2548,6 +2549,26 @@ class Sources:
 
         ref = source_id if source_id.startswith("Source:") else f"Source:{source_id}"
         return self._cx.get(ref, detail=detail, at=at)
+
+    def landings(
+        self,
+        source_id: str,
+        *,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> SourceCaptureLandings:
+        """Read chronological Capture landing history for one governed ``source_id``.
+
+        Returns a :class:`cruxible_client.contracts.SourceCaptureLandings` page
+        ordered newest-first, paged via ``limit`` and ``cursor``.
+        """
+
+        return self._cx._client.source_capture_landings(
+            self._cx._instance_id,
+            source_id,
+            limit=limit,
+            cursor=cursor,
+        )
 
     def export(
         self,
