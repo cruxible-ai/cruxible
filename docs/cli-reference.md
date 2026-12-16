@@ -2964,13 +2964,18 @@ cruxible line enable [LINE]... [--runbook RUNBOOK] [--dry-run|--commit] [--at OI
   [--json]
 cruxible line disable LINE [--dry-run|--commit] [--at OID] [--yes] [--json]
 cruxible line run LINE [--event FILE|-] [--repeat] [--resolution-contract FILE|-]
-  [--occurrence-id ID] [--evaluation-time TS] [--parameters FILE|-] [--json]
+  [--occurrence-id ID] [--evaluation-time TS] [--parameters FILE|-] [--json [--full]]
 cruxible line evaluate LINE [--since TS --until TS] [--dry-run | --dispatch] [--limit N]
   [--cursor CURSOR] [--json]
 cruxible line dispatch LINE [--occurrence-id DIGEST] [--retry] [--limit N] [--json]
 cruxible line grant LINE --settle-observations [--include-derived] [--create-subjects KIND]...
   [--expires SPAN|TS] [--name NAME] [--dry-run] [--no-accept] [--json]
 ~~~
+
+Use `cruxible line run LINE --json` for hooks. The summary identifies the
+generation the run read by its full Git OID (`coordinate_oid`) and 12-character
+prefix (`coordinate`). A settlement records the generation it wrote separately
+in `gate_outcome.written_coordinate`. Reserve `--full` for debugging.
 
 `enable`, `disable` and `run` are the normal flow; `evaluate` and `dispatch`
 recover what automation missed, and `cruxible next` points to them.

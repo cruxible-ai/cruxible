@@ -97,6 +97,49 @@ def test_change_set_input_accepts_capture_contract_wrapped_and_flat() -> None:
     assert lowered_flat.members[0].tag == "playbill-capture-contract-authoring-payload-v1"
 
 
+def test_compact_line_run_json_keeps_the_bound_oid_and_refusal_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cruxible_core.cli.commands.playbill import _compact_line_run_payload
+
+    wire = contracts.ProcedureRunState(
+        run_id=None,
+        procedure_identity={"kind": "Procedure", "name": "catalog.sync"},
+        procedure_artifact_digest="sha256:" + "9" * 64,
+        bound_coordinate=COORDINATE,
+        head_at_admission=COORDINATE,
+        lane="current",
+        evaluation_time="2026-12-10T12:00:00Z",
+        status="admission_refused",
+        pending_inputs=[],
+        outcomes=[],
+        next_operation={"kind": "terminal"},
+        gate_outcome=contracts.GateOutcome(
+            status="review_required", cause="policy_refusal", code="line_mandate_required"
+        ),
+    )
+
+    class StubClient:
+        def run_line(
+            self, instance_id: str, line: str, **kwargs: Any
+        ) -> contracts.ProcedureRunState:
+            assert (instance_id, line) == ("inst_test", "catalog.sync")
+            assert kwargs["compact"] is True
+            return wire
+
+    monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: StubClient())
+    result = CliRunner().invoke(cli, [*BASE, "line", "run", "catalog.sync", "--json"])
+    assert result.exit_code == 1, result.output
+    assert result.stderr == ""
+    assert len(result.stdout_bytes) < 4 * 1024
+    payload = json.loads(result.stdout)
+    assert payload["coordinate_oid"] == COORDINATE.git_oid
+    assert payload["coordinate"] == COORDINATE.git_oid[:12]
+    assert payload["gate_outcome"]["code"] == "line_mandate_required"
+    # The lightweight JSON transport bypasses typed receipt construction.
+    assert _compact_line_run_payload(wire.model_dump(mode="json")) == payload
+
+
 def test_proposal_readmit_json_is_compact_by_default_and_full_with_flag(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

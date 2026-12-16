@@ -12197,9 +12197,7 @@ def dispatch_line(
     "output_full",
     is_flag=True,
     default=False,
-    help=(
-        "With --json, emit the full raw ProcedureRunState receipt instead of the compact summary."
-    ),
+    help="Debugging only. With --json, emit the full raw ProcedureRunState receipt.",
 )
 @inline_option
 @json_option
@@ -12321,6 +12319,7 @@ def _compact_line_run_payload(
             "status": result.get("status"),
             "procedure": procedure,
             "coordinate": git_oid[:12],
+            "coordinate_oid": git_oid,
             "evaluation_time": result.get("evaluation_time"),
         }
         run_id = result.get("run_id")
@@ -12403,6 +12402,7 @@ def _compact_line_run_payload(
         "status": result.status,
         "procedure": procedure,
         "coordinate": result.bound_coordinate.git_oid[:12],
+        "coordinate_oid": result.bound_coordinate.git_oid,
         "evaluation_time": result.evaluation_time,
     }
     if result.run_id is not None:
