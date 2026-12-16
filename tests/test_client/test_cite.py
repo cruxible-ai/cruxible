@@ -177,3 +177,57 @@ def test_file_evidence_whole_flag_validation() -> None:
         FileEvidence.model_validate({"file": "docs/a.md#anchor", "whole": True})
     with pytest.raises(ValueError, match="whole=True"):
         FileEvidence.model_validate({"file": "docs/a.md", "lines": (1, 2), "whole": True})
+
+
+def test_match_exact_lines_and_workspace_relative_resolution(tmp_path: Path) -> None:
+    path = tmp_path / "sample.txt"
+    path.write_bytes(b"a needle\r\nneedle\r\n  details\r\nend")
+    assert cite(path, match="needle").lines == (2, 2)
+    spec = cite("sample.txt", match="needle\n  details")
+    assert isinstance(spec, CitationSpec)
+    evidence = spec.resolve(workspace=tmp_path)
+    assert isinstance(evidence, FileEvidence) and evidence.lines == (2, 3)
+    snapshot = cite(path, match="end", snapshot=True).resolve(workspace=tmp_path)
+    assert isinstance(snapshot, SnapshotEvidence) and snapshot.lines == (4, 4)
+    with pytest.raises(ValueError, match="no match"):
+        cite(path, match="need")
+    with pytest.raises(ValueError, match="another selector"):
+        cite(path, match="needle", lines=1)
+    with pytest.raises(ValueError, match="another selector"):
+        cite(f"{path}:1", match="needle")
+    prior = cite(path, match="end")
+    path.write_text("end\n")
+    with pytest.raises(ValueError, match="moved"):
+        prior.resolve(workspace=tmp_path)
+    path.write_text("x\nx\nx")
+    with pytest.raises(ValueError, match="ambiguous"):
+        cite(path, match="x\nx")
+
+
+def test_match_json_object_with_escaped_and_nested_braces(tmp_path: Path) -> None:
+    path = tmp_path / "items.json"
+    path.write_text(
+        '[\n  {"id":"other"},\n  {\n    "id":"ADV-007",\n'
+        '    "data":{"nested":true,"label":"} \\" { "}\n  }\n]\n'
+    )
+    assert cite(path, match={"id": "ADV-007"}).lines == (3, 6)
+    assert cite(path, match={"nested": True}).lines == (5, 5)
+    with pytest.raises(ValueError, match="no match"):
+        cite(path, match={"nested": 1})
+    path.write_text('[{"id":"x"},{"id":"x"}]')
+    with pytest.raises(ValueError, match="ambiguous"):
+        cite(path, match={"id": "x"})
+    path.write_text('{"id":"x","id":"y"}')
+    with pytest.raises(ValueError, match="duplicate"):
+        cite(path, match={"id": "x"})
+
+
+def test_match_line_budget(tmp_path: Path) -> None:
+    path = tmp_path / "items.json"
+    for size in (200, 201):
+        path.write_text('{"id":"x",\n' + "\n" * (size - 2) + '"ok":true}')
+        if size == 200:
+            assert cite(path, match={"id": "x"}).lines == (1, size)
+        else:
+            with pytest.raises(ValueError, match="200 lines"):
+                cite(path, match={"id": "x"})

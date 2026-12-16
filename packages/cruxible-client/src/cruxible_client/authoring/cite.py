@@ -8,17 +8,20 @@ sections), external local snapshots stored in CAS, and existing ``CAP-`` /
 from __future__ import annotations
 
 import errno
+import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeAlias
 
+from cruxible_client._safe_files import read_regular_file
 from cruxible_client.authoring.sdk_types import CaptureRef
 from cruxible_client.authoring.selectors import EvidenceSelection
 from cruxible_client.contracts.sources import SOURCE_ID_RE
 from cruxible_client.contracts.write import (
     CAPTURE_REF_PATTERN,
+    FILE_EVIDENCE_MAX_LINES,
     CaptureEvidence,
     ContractEvidence,
     Evidence,
@@ -81,6 +84,74 @@ def _normalize_section(section: SectionArg | None) -> tuple[str, ...] | None:
     return tuple(str(part) for part in section)
 
 
+MatchArg: TypeAlias = str | Mapping[str, object]
+
+
+def _json_object_spans(text: str, fields: Mapping[str, object]) -> list[tuple[int, int]]:
+    """Pair the decoder's object completion order with closing braces outside strings."""
+    matches: list[bool] = []
+
+    def completed(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("ambiguous JSON object with duplicate keys")
+        matches.append(
+            all(
+                key in obj and type(obj[key]) is type(value) and obj[key] == value
+                for key, value in fields.items()
+            )
+        )
+        return obj
+
+    json.loads(text, object_pairs_hook=completed)
+    # JSON has already been validated. Skip escaped strings as a unit, so
+    # braces inside values cannot open or close the selected object.
+    decisions = iter(matches)
+    stack: list[int] = []
+    spans: list[tuple[int, int]] = []
+    line = 1
+    for token in re.finditer(r'"(?:[^"\\]|\\.)*"|[{}\n]', text):
+        if token[0] == "\n":
+            line += 1
+        elif token[0] == "{":
+            stack.append(line)
+        elif token[0] == "}":
+            first = stack.pop()
+            if next(decisions):
+                spans.append((first, line))
+    return spans
+
+
+def _matching_lines(path: Path, match: MatchArg) -> tuple[int, int]:
+    text = read_regular_file(path).decode("utf-8")
+    if isinstance(match, str) and match.strip():
+        # Match entire lines including indentation. LF and CRLF denote the
+        # same line boundaries. Count overlapping blocks as separate matches.
+        needle = match.replace("\r\n", "\n").removesuffix("\n")
+        size = needle.count("\n") + 1
+        spans = []
+        normalized = text.replace("\r\n", "\n")
+        for found in re.finditer(r"(?m)(?=^" + re.escape(needle) + r"$)", normalized):
+            start = normalized.count("\n", 0, found.start()) + 1
+            spans.append((start, start + size - 1))
+            if len(spans) > 1:
+                break
+    elif isinstance(match, Mapping) and match:
+        spans = _json_object_spans(text, match)
+    else:
+        raise ValueError("match= requires nonblank exact text or a nonempty JSON field mapping")
+    if not spans:
+        raise ValueError(f"no match in {path}: check the exact text or JSON fields")
+    if len(spans) != 1:
+        raise ValueError(f"ambiguous match in {path}: supply more text or JSON fields")
+    first, last = spans[0]
+    if last - first + 1 > FILE_EVIDENCE_MAX_LINES:
+        raise ValueError(
+            f"match in {path} exceeds {FILE_EVIDENCE_MAX_LINES} lines: select a smaller block"
+        )
+    return first, last
+
+
 @dataclass(frozen=True)
 class CitationSpec:
     """Typed evidence specification created by :func:`cite` and resolved at write time."""
@@ -96,6 +167,7 @@ class CitationSpec:
     replace: bool = False
     own_words: bool = False
     is_capture: bool = False
+    match: MatchArg | None = None
 
     def _has_selector(self) -> bool:
         return self.lines is not None or self.section is not None or self.anchor is not None
@@ -164,6 +236,15 @@ class CitationSpec:
                         rel_workspace = resolved_cwd.relative_to(ws_root).as_posix()
                     local_file = resolved_cwd
 
+        lines = self.lines
+        if self.match is not None:
+            if local_file is None:
+                raise ValueError(f"match= requires a readable local file: {self.target!r}")
+            lines = _matching_lines(local_file, self.match)
+            if self.lines is not None and self.lines != lines:
+                raise ValueError("match= moved since selection: rebuild the citation")
+            has_selector = True
+
         if (
             explicit_snapshot
             or (local_file is not None and rel_workspace is None)
@@ -181,7 +262,7 @@ class CitationSpec:
                     return SnapshotEvidence(
                         source_id=self.target,
                         anchor=self.anchor,
-                        lines=self.lines,
+                        lines=lines,
                         section=self.section,
                         whole=use_whole,
                         replace=self.replace,
@@ -192,7 +273,7 @@ class CitationSpec:
                 snapshot=snapshot_target,
                 source_id=self.source_id,
                 anchor=self.anchor,
-                lines=self.lines,
+                lines=lines,
                 section=self.section,
                 whole=use_whole,
                 replace=self.replace,
@@ -206,8 +287,8 @@ class CitationSpec:
                 section=self.section,
                 own_words=True if self.own_words else None,
             )
-        if self.lines is not None:
-            return FileEvidence(file=file_label, lines=self.lines)
+        if lines is not None:
+            return FileEvidence(file=file_label, lines=lines)
         if self.anchor is not None:
             return FileEvidence.from_anchor(file_label, self.anchor)
         return FileEvidence(file=file_label, whole=True)
@@ -217,6 +298,7 @@ def cite(
     target: str | Path | CaptureRef,
     *,
     lines: LinesArg | None = None,
+    match: MatchArg | None = None,
     section: SectionArg | None = None,
     anchor: str | None = None,
     whole: bool = False,
@@ -235,6 +317,11 @@ def cite(
     auto-catalogued on write; external paths and snapshot options such as
     ``snapshot=True`` / ``source_id`` / ``media_type`` / ``replace=True``
     resolve to CAS-backed snapshots automatically.
+
+    ``match="exact line"`` selects one complete line or multiline block.
+    ``match={"id": "ADV-007"}`` selects the lines of one JSON object containing
+    those fields. Missing, ambiguous or over-200-line matches refuse. Relative
+    paths are matched when the workspace is known at resolution.
     """
     if isinstance(target, CaptureRef):
         raw_target = target.capture_digest
@@ -293,6 +380,18 @@ def cite(
             norm_lines = (start, end)
             parsed_target = matched["path"]
 
+    if match is not None:
+        if (
+            _CAPTURE_RE.fullmatch(parsed_target)
+            or whole
+            or any(s is not None for s in (norm_lines, norm_section, norm_anchor))
+        ):
+            raise ValueError("match= requires a file and cannot be combined with another selector")
+        local = Path(parsed_target).expanduser()
+        if local.is_absolute():
+            norm_lines = _matching_lines(local, match)
+        if isinstance(match, Mapping):
+            match = dict(match)
     if _CAPTURE_RE.fullmatch(parsed_target):
         if (
             any(
@@ -317,6 +416,7 @@ def cite(
     return CitationSpec(
         target=parsed_target,
         lines=norm_lines,
+        match=match,
         section=norm_section,
         anchor=norm_anchor,
         whole=whole,
