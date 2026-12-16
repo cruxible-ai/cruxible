@@ -83,6 +83,8 @@ from cruxible_core.storage.read_positions import PositionedBodies, positioned_re
 if TYPE_CHECKING:
     import sqlite3
 
+    from cruxible_core.indexes.sqlite import ProjectionHandle
+    from cruxible_core.service.evidence.body_access import CaptureAccessResolver
     from cruxible_core.service.evidence.evidence import ClaimVerdictReadContext
     from cruxible_core.storage.cas import ContentAddressedBodyStore
 
@@ -463,6 +465,8 @@ def materialize_playbill_claim_view(
     contracts: Mapping[str, AcceptedCaptureContract] | None = None,
     envelopes: MutableMapping[str, CaptureEnvelopeAny | None] | None = None,
     superseded_contracts: MutableMapping[str, AcceptedCaptureContract | None] | None = None,
+    projection: ProjectionHandle | None = None,
+    access_resolver: CaptureAccessResolver | None = None,
 ) -> ClaimViewRecord:
     """Shared single/batch admission semantics; binding and selection happen upstream."""
     if law is None:
@@ -494,6 +498,8 @@ def materialize_playbill_claim_view(
             contracts=contracts,
             envelopes=envelopes,
             superseded_contracts=superseded_contracts,
+            projection=projection,
+            access_resolver=access_resolver,
         ),
         statement=claim_statement_card(parsed),
     )
@@ -657,6 +663,8 @@ def _claim_admission_accounts(
     contracts: Mapping[str, AcceptedCaptureContract] | None = None,
     envelopes: MutableMapping[str, CaptureEnvelopeAny | None] | None = None,
     superseded_contracts: MutableMapping[str, AcceptedCaptureContract | None] | None = None,
+    projection: ProjectionHandle | None = None,
+    access_resolver: CaptureAccessResolver | None = None,
 ) -> tuple[CaptureAdmissionAccountV1, ...]:
     from cruxible_core.evidence.attestation_verification import _capture_contracts
 
@@ -708,7 +716,8 @@ def _claim_admission_accounts(
                     coordinate,
                     (citation.capture_digest for citation in citations),
                     access=caller_access,
-                    projection=active_dl,
+                    projection=projection if projection is not None else active_dl,
+                    resolver=access_resolver,
                 )
             )
     for citation in citations:

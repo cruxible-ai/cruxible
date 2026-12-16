@@ -429,7 +429,7 @@ def test_coverage_batches_bindings_pinned_and_cli_parity(
             ["coverage", "resolve", "--root", str(ws), "--file", "docs/a.md", "--json"],
         )
         assert cli_res.exit_code == 0, cli_res.output
-        cli_json = json.loads(cli_res.output)
+        cli_json = json.loads(cli_res.stdout)
         sdk_cov = cx.coverage(Path("docs/a.md"))
         assert sdk_cov.result == cli_json
         assert sdk_cov.health == cli_json["health"]
@@ -488,7 +488,7 @@ def test_file_bundles_compile_check_propose_and_cli_parity(
             ["files", "check", "--root", str(ws), "--json"],
         )
         assert cli_check.exit_code == 0, cli_check.output
-        cli_check_json = json.loads(cli_check.output)
+        cli_check_json = json.loads(cli_check.stdout)
         assert sdk_check.to_dict() == cli_check_json
 
         # 2. Evidence-only entry refuses cleanly via shared resolve_propose_file.
@@ -548,7 +548,7 @@ def test_file_bundles_compile_check_propose_and_cli_parity(
             ],
         )
         assert cli_dry.exit_code == 0, cli_dry.output
-        cli_dry_json = json.loads(cli_dry.output)
+        cli_dry_json = json.loads(cli_dry.stdout)
         assert sdk_dry.inspection.status == cli_dry_json["status"]
 
         # Propose from frozen bundle, approve, and verify aligned!

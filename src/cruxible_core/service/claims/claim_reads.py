@@ -458,6 +458,12 @@ def _execute_read_claim_batch(
             if public_views
             else {}
         )
+        effective_access = access or NO_RESTRICTED_ACCESS
+        access_resolver = (
+            None
+            if effective_access.can_read_restricted or not public_views
+            else capture_access_resolver(instance, coordinate, projection=projection)
+        )
         materialized: list[tuple[ClaimArtifact, CoreClaimViewRecord]] = []
         with artifact_request():
             for public, (path, artifact_digest), cached_claim in zip(
@@ -498,6 +504,8 @@ def _execute_read_claim_batch(
                     contracts=parsed_contracts,
                     envelopes=parsed_envelopes,
                     superseded_contracts=superseded_contracts,
+                    projection=projection,
+                    access_resolver=access_resolver,
                 )
                 materialized.append((effective_claim, view))
         evaluation_time_str = (
@@ -505,7 +513,6 @@ def _execute_read_claim_batch(
             if evaluation_time is not None
             else ""
         )
-        effective_access = access or NO_RESTRICTED_ACCESS
         if effective_access.can_read_restricted or not materialized:
             views.extend(
                 _to_client_claim_view(
@@ -516,7 +523,9 @@ def _execute_read_claim_batch(
         else:
             # One access memo for every view, checked in a single batched pass so
             # clean/unwithheld Claims skip model_dump + model_validate completely.
-            resolver = capture_access_resolver(instance, coordinate, projection=projection)
+            resolver = access_resolver or capture_access_resolver(
+                instance, coordinate, projection=projection
+            )
             view_captures = [
                 _claim_view_capture_digests(parsed_claim, view)
                 for parsed_claim, view in materialized

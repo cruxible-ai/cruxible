@@ -384,6 +384,7 @@ def unindexed_withheld_digests(
     *,
     access: BodyAccessContext | None,
     projection: ProjectionHandle | None = None,
+    resolver: CaptureAccessResolver | None = None,
 ) -> frozenset[str]:
     """Return Capture digests among ``digests`` that fail closed as unindexed-withheld (C14).
 
@@ -396,9 +397,12 @@ def unindexed_withheld_digests(
     wanted = tuple(dict.fromkeys(str(d) for d in digests if d))
     if not wanted:
         return frozenset()
-    withheld_map, _notice = capture_access_resolver(
-        instance, coordinate, projection=projection
-    ).withheld(wanted, effective)
+    active_resolver = (
+        resolver
+        if resolver is not None
+        else capture_access_resolver(instance, coordinate, projection=projection)
+    )
+    withheld_map, _notice = active_resolver.withheld(wanted, effective)
     return frozenset(
         digest
         for digest, item in withheld_map.items()
