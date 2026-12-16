@@ -135,6 +135,16 @@ def test_skill_python_snippets_import_the_sdk_names_they_use(skill: str) -> None
         assert not missing, f"{path}: missing SDK imports {sorted(missing)}"
 
 
+def test_automation_reducer_can_be_staged_as_a_single_file() -> None:
+    from cruxible_client.authoring.pipeline_staging import validate_client_cas_python_source
+
+    skill = (SKILLS / "automate-state" / "SKILL.md").read_text(encoding="utf-8")
+    _, reducer = _PYTHON_BLOCK.findall(skill)[0]
+    assert (
+        validate_client_cas_python_source(reducer.encode(), filename="reducer.py") == "sync_batch"
+    )
+
+
 def test_skills_are_free_of_benchmark_identifiers() -> None:
     forbidden = (
         "ADV-",

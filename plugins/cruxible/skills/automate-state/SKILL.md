@@ -9,10 +9,11 @@ Start with `cruxible orient`, `cruxible next` and `.cruxible/floor/ontology/{lin
 
 ## Test and stage a pipeline
 
+Save the standalone reducer as `reducer.py`.
+
 ```python
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from cruxible_client import Cruxible, Emit
 from cruxible_provider_runtime import decline  # plain sync reducer; no @derive
 
 if TYPE_CHECKING:
@@ -33,8 +34,14 @@ def sync_batch(feed, policy) -> list[PartRow]:
     ):
         raise decline("coverage_uncertain", "Outside routine coverage")
     return [{"id": r["id"], "state": "available", "tags": []} for r in items]
+```
 
-from schema import Part, SyncPolicy  # authoring script import (outside reducer module)
+Keep SDK imports in a separate registration script.
+
+```python
+from cruxible_client import Cruxible, Emit
+from reducer import sync_batch
+from schema import Part, SyncPolicy
 
 with Cruxible.connect() as cx:
     pipe = cx.pipeline(
