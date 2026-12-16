@@ -116,6 +116,12 @@ class PlaybillProposalListEntryV1(_StrictOperationalReadModel):
     terminal_reason: ProposalTerminalReason | None = None
     incomplete_reasons: tuple[ProposalIncompleteReason, ...] = ()
     withdrawal_present: bool = False
+    #: Distinct Subjects of indexed Claim members on open and awaiting-readmit
+    #: proposals. Omitted where no active subject index is maintained.
+    affected_subject_count: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
+    affected_subject_kinds: tuple[str, ...] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     #: ``awaiting_readmit`` only: the paths changed since its base that its change
     #: set touches or is judged under, sorted.
     stale_paths: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
@@ -326,7 +332,7 @@ def service_list_playbill_proposals(
         coordinate=coordinate,
         status_filter=status,
         # Closing details for this page's rows only, after the cursor's digest.
-        entries=_with_closing_details(instance, tuple(page)),
+        entries=_with_closing_details(instance, _with_subject_counts(instance, tuple(page))),
         truncated=truncated,
         next_cursor=(
             encode_list_cursor(
@@ -573,6 +579,48 @@ def _proposal_entries(
             )
         )
     return tuple(entries)
+
+
+def _with_subject_counts(
+    instance: PlaybillInstance,
+    entries: tuple[PlaybillProposalListEntryV1, ...],
+) -> tuple[PlaybillProposalListEntryV1, ...]:
+    """Seek only this page's open Claim slots, after pagination and cursor hashing.
+
+    The index drops these slots on settlement. A closed card must not claim
+    zero affected Subjects. No candidate loads, approval folds or review builds.
+    """
+    from cruxible_core.indexes.subject_identity import subject_kind_of
+
+    pending = [entry.proposal_id for entry in entries if entry.status in _UNSETTLED_STATUSES]
+    if not pending:
+        return entries
+    evidence = instance.proposal_evidence()
+    assert evidence.index is not None
+    kinds: dict[str, set[str]] = {key: set() for key in pending}
+    counts: dict[str, int] = defaultdict(int)
+    with evidence.index.read(evidence) as connection:
+        for start in range(0, len(pending), 500):
+            keys = pending[start : start + 500]
+            marks = ",".join("?" for _ in keys)
+            for proposal, path in connection.execute(
+                "SELECT DISTINCT proposal_id,subject_path FROM proposal_subjects "
+                f"INDEXED BY proposal_subjects_by_proposal WHERE proposal_id IN ({marks})",
+                keys,
+            ):
+                kinds[proposal].add(subject_kind_of(path)[0])
+                counts[proposal] += 1
+    return tuple(
+        entry.model_copy(
+            update={
+                "affected_subject_count": counts[entry.proposal_id],
+                "affected_subject_kinds": tuple(sorted(kinds[entry.proposal_id])),
+            }
+        )
+        if entry.proposal_id in kinds
+        else entry
+        for entry in entries
+    )
 
 
 def _with_closing_details(
