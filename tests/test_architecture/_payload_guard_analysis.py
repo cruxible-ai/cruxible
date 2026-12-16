@@ -529,6 +529,8 @@ def _returning(corpus: Corpus) -> set[str]:
             if function.qualname == "<module>" or function.site in returning:
                 continue
             material = _material_calls(function, corpus, returning)
+            if not material:
+                continue
             names = _tainted(function, set(), material)
             if any(
                 isinstance(node, ast.Return)
