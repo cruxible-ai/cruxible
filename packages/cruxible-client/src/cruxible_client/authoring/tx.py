@@ -746,6 +746,9 @@ class Tx:
         self._label_counter = 0
         self._active_labels: set[str] = set()
         self._created_labels: dict[tuple[str, str], str] = {}
+        # A slug is a convenience for note links, never proof that a raw key
+        # identifies a particular Subject for updates. None denotes a collision.
+        self._note_slugs: dict[tuple[str, str], str | None] = {}
         self._created_key_labels: dict[tuple[str, str, type[Any], Any], str] = {}
         self._existing_label_targets: dict[str, str] = {}
         self._freshly_created: set[tuple[str, str]] = set()
@@ -1808,6 +1811,7 @@ class Tx:
             target: SubjectTarget
             returned_ref: Ref[S]
             resolved_sid: str | None = record.id or None
+            note_slug: tuple[str, str] | None = None
             default_key: str | int | bool | None = None
             if not key_infos and not is_minted:
                 authored_key = record.key
@@ -1903,6 +1907,11 @@ class Tx:
                         ):
                             self._created_labels[(kind, key_value)] = label
                             self._freshly_created.add((kind, key_value))
+                            from cruxible_client.contracts.subject_kinds import render_key_slug
+
+                            slug = render_key_slug((key_value,))
+                            if slug == key_value or not self._existing_claims(kind, slug):
+                                note_slug = (kind, slug)
                         self._pending_refs[label] = created_target
                 target = created_target
                 skip_key_preds.add(key_pred)
@@ -1987,6 +1996,9 @@ class Tx:
                 pending_snapshot=pending_snapshot,
                 label_counter=label_counter,
             )
+            # Publish aliases only after all potentially failing put checks.
+            if note_slug is not None:
+                self._note_slugs[note_slug] = None if note_slug in self._note_slugs else label
             return returned_ref
         except BaseException:
             self._restore_mutation_snapshot(
@@ -3397,7 +3409,17 @@ class Tx:
                     if pending is not None:
                         targets.append(pending)
                         continue
-                    created_label = self._created_labels.get((t_kind, t_sid))
+                    from cruxible_client.contracts.subject_kinds import render_key_slug
+
+                    slug_key = (t_kind, render_key_slug((t_sid,)))
+                    if slug_key in self._note_slugs and self._note_slugs[slug_key] is None:
+                        raise ValueError(
+                            f"ambiguous same-transaction Subject {raw_target!r}: multiple keys "
+                            "render to this slug. Pass the Ref returned by tx.put() in about=."
+                        )
+                    created_label = self._created_labels.get(
+                        (t_kind, t_sid)
+                    ) or self._note_slugs.get(slug_key)
                     if created_label is not None and created_label in self._active_labels:
                         targets.append(CreatedSubject(created=created_label))
                         continue
