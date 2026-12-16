@@ -2518,7 +2518,7 @@ class Sources:
         path: str | None = None,
         limit: int = 200,
         cursor: str | None = None,
-        at: AcceptedCoordinate | GetCoordinate | str | None = None,
+        at: AcceptedCoordinate | GetCoordinate | Mapping[str, Any] | str | None = None,
     ) -> SourceListResponse:
         """List governed SourceRegistrations at this context's coordinate (or ``at``)."""
 
@@ -2542,7 +2542,7 @@ class Sources:
         source_id: str,
         *,
         detail: Literal["summary", "history", "proof"] = "summary",
-        at: AcceptedCoordinate | GetCoordinate | str | None = None,
+        at: AcceptedCoordinate | GetCoordinate | Mapping[str, Any] | str | None = None,
     ) -> Any:
         """Read one governed SourceRegistration (`Source:<source_id>`)."""
 
@@ -2554,7 +2554,7 @@ class Sources:
         path: str | Path | None = None,
         *,
         force: bool = False,
-        at: AcceptedCoordinate | GetCoordinate | str | None = None,
+        at: AcceptedCoordinate | GetCoordinate | Mapping[str, Any] | str | None = None,
     ) -> SourceExportResult:
         """Export governed sources to ``.cruxible/files.yaml`` (or ``path``)."""
 
@@ -2576,7 +2576,7 @@ class Sources:
         self,
         path: str | Path | None = None,
         *,
-        at: AcceptedCoordinate | GetCoordinate | str | None = None,
+        at: AcceptedCoordinate | GetCoordinate | Mapping[str, Any] | str | None = None,
     ) -> SourcePlan:
         """Preview what applying ``.cruxible/files.yaml`` (or ``path``) would change."""
 

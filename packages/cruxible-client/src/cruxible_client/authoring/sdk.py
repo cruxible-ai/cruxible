@@ -877,6 +877,7 @@ class _Unset(Enum):
 
 
 _UNSET = _Unset.TOKEN
+ReadAt: TypeAlias = AcceptedCoordinate | GetCoordinate | Mapping[str, Any] | str
 WriteAt = AcceptedCoordinate | api.AcceptedCoordinate | str | None
 
 
@@ -1364,7 +1365,7 @@ class Cruxible:
         principal_id: str | None = None,
         workspace: Path | None = None,
         access_profile: AccessProfile | None = None,
-        at: AcceptedCoordinate | api.AcceptedCoordinate | None = None,
+        at: ReadAt | None = None,
     ) -> Cruxible:
         """Open a connection to one instance on a daemon.
 
@@ -1489,7 +1490,7 @@ class Cruxible:
                     client.whoami(resolved.instance_id).coordinate.model_dump(mode="json")
                 )
             else:
-                result._coordinate = AcceptedCoordinate.model_validate(at.model_dump(mode="json"))
+                result._coordinate = result._read_coordinate(at)
                 result._pinned = True
         except BaseException:
             client.close()
@@ -1588,8 +1589,11 @@ class Cruxible:
     _GEN_NUMBER_RE = re.compile(r"^[0-9]{1,11}$")
     _QUERY_CURSOR_OID_RE = re.compile(r"^[0-9a-f]{16}$")
 
-    def at(self, coordinate: AcceptedCoordinate | api.AcceptedCoordinate) -> Cruxible:
-        """Borrow an explicitly pinned reading/authoring context, without I/O.
+    def at(self, coordinate: ReadAt) -> Cruxible:
+        """Borrow a pinned context from a coordinate, its dict, or a Git OID.
+
+        Full coordinates need no I/O. Short references resolve through head
+        so an unknown or ambiguous Git OID cannot silently select a generation.
 
         Accepted reads, including World construction, stay at this coordinate.
         Writes still undergo current daemon admission and may reject stale input.
@@ -1600,9 +1604,7 @@ class Cruxible:
 
         Next: any read on the returned context, e.g. ``cx.at(coordinate).get(ref)``.
         """
-        target = AcceptedCoordinate.model_validate(coordinate.model_dump(mode="json"))
-        if self._pinned:
-            self._assert_coordinate(target, source="repin")
+        target = self._read_coordinate(coordinate)
         result = Cruxible(
             client=self._client,
             instance_id=self._instance_id,
@@ -1698,7 +1700,7 @@ class Cruxible:
 
     def _resolve_read_selector(
         self,
-        at: AcceptedCoordinate | api.AcceptedCoordinate | GetCoordinate | str | None = None,
+        at: ReadAt | None = None,
         *,
         ref_coordinate: AcceptedCoordinate | None = None,
         source: Literal["request", "reference"] = "request",
@@ -1711,6 +1713,18 @@ class Cruxible:
         numbers, and typed references) and refuses conflicting selectors before
         issuing any read.
         """
+        if isinstance(at, Mapping):
+            if set(at) == {"git_oid"}:
+                oid = at["git_oid"]
+                if not isinstance(oid, str) or not self._OID_PREFIX_RE.fullmatch(oid):
+                    raise ValueError("git_oid must be a Git OID or an unambiguous 12+ hex prefix")
+                if not self._pinned:
+                    return self._client.head(self._instance_id, at=oid).coordinate, None
+                at = oid
+            elif set(at) == {"git_oid", "generation"}:
+                at = GetCoordinate.model_validate(at)
+            else:
+                at = AcceptedCoordinate.model_validate(at)
         if self._pinned:
             pin = self.coordinate
             pin_api = _api_coordinate(pin)
@@ -1780,26 +1794,30 @@ class Cruxible:
         if self._is_full_coordinate(at):
             return _api_coordinate(_coordinate(cast(api.AcceptedCoordinate, at))), None
         if isinstance(at, GetCoordinate):
-            return None, at.git_oid
+            head = self._client.head(self._instance_id, at=at.git_oid)
+            if head.generation != at.generation:
+                raise ValueError(
+                    f"Git OID {at.git_oid} resolves to generation {head.generation}, "
+                    f"expected {at.generation}"
+                )
+            return head.coordinate, None
         if isinstance(at, str):
             return None, at
         raise TypeError(f"unsupported at= coordinate selector: {type(at).__name__}")
 
-    def _read_coordinate(self, at: AcceptedCoordinate | GetCoordinate | str) -> AcceptedCoordinate:
+    def _read_coordinate(self, at: ReadAt) -> AcceptedCoordinate:
         expected, selector = self._resolve_read_selector(at)
         if expected is not None:
             return _coordinate(expected)
-        assert selector is not None
-        head = self._client.head(self._instance_id, at=selector)
-        if isinstance(at, GetCoordinate) and head.generation != at.generation:
-            raise ValueError(
-                f"Git OID {selector} resolves to generation {head.generation}, expected {at.generation}"
-            )
-        return _coordinate(head.coordinate)
+        if selector is None or not (
+            self._OID_PREFIX_RE.fullmatch(selector) or self._GEN_NUMBER_RE.fullmatch(selector)
+        ):
+            raise ValueError("expected a Git OID, unambiguous 12+ hex prefix, or generation number")
+        return _coordinate(self._client.head(self._instance_id, at=selector).coordinate)
 
     def _resolve_source_at(
         self,
-        at: AcceptedCoordinate | api.AcceptedCoordinate | GetCoordinate | str | None = None,
+        at: ReadAt | None = None,
     ) -> str | None:
         expected, at_text = self._resolve_read_selector(at)
         if self._pinned:
@@ -2016,7 +2034,7 @@ class Cruxible:
         capture: str | CaptureRef,
         *,
         max_bytes: int = 4 * 1024 * 1024,
-        at: AcceptedCoordinate | GetCoordinate | str | None = None,
+        at: ReadAt | None = None,
     ) -> CaptureView:
         """Open retained evidence at this SDK coordinate, without refetching it.
 
@@ -2029,7 +2047,8 @@ class Cruxible:
             if at is None or self._pinned:
                 self._assert_coordinate(capture.coordinate)
             raise ValueError(
-                "CaptureRef coordinate differs from at=; pass its digest to read at another coordinate"
+                "CaptureRef coordinate differs from at=. Pass its digest to read "
+                "at another coordinate"
             )
         result = self._client.read_capture(
             self._instance_id,
@@ -2167,7 +2186,7 @@ class Cruxible:
     def refresh_workspace(
         self,
         *,
-        at: AcceptedCoordinate | api.AcceptedCoordinate | None = None,
+        at: ReadAt | None = None,
     ) -> api.FloorRefreshResult:
         """Pull the configured floor, at the accepted head unless ``at`` pins one.
 
@@ -2182,7 +2201,7 @@ class Cruxible:
         Next: grep ``.cruxible/floor/current/`` for what it wrote.
         """
 
-        coordinate, _ = self._resolve_read_selector(at)
+        coordinate = self._read_at() if at is None else self._read_coordinate(at)
         return refresh_workspace_floor(
             self._client, self._instance_id, workspace=self._workspace_root, at=coordinate
         )
@@ -2368,7 +2387,7 @@ class Cruxible:
         *targets: CoverageTarget,
         bindings: Mapping[str, str] | None = None,
         all_files: bool = False,
-        at: AcceptedCoordinate | str | None = None,
+        at: ReadAt | None = None,
         only_observed_sources: bool = True,
     ) -> CoverageReport:
         """Resolve which accepted Claims govern workspace files or file selections.
@@ -2384,6 +2403,8 @@ class Cruxible:
         """
         from cruxible_client.authoring.coverage_sdk import resolve_sdk_coverage
 
+        if isinstance(at, (Mapping, GetCoordinate)):
+            at = self._read_coordinate(at)
         return resolve_sdk_coverage(
             self,
             *targets,
@@ -3584,7 +3605,7 @@ class Cruxible:
         params: Sequence[api.SqlParam] = (),
         *,
         limit: int = api.SQL_DEFAULT_LIMIT,
-        at: AcceptedCoordinate | GetCoordinate | str | None = None,
+        at: ReadAt | None = None,
         timeout_ms: int = api.SQL_DEFAULT_TIMEOUT_MS,
     ) -> api.SqlReadResponse:
         """Run one bounded, CTE-safe read-only SQL ``SELECT`` over logical projection views.
@@ -3636,7 +3657,7 @@ class Cruxible:
         spec: QueryDefinitionSpec | None = None,
         name: str | QueryRef | None = None,
         params: Mapping[str, object] | None = None,
-        at: AcceptedCoordinate | GetCoordinate | str | None = None,
+        at: ReadAt | None = None,
         evaluation_time: datetime | str | None = None,
         status: Sequence[QueryClaimStatus] = ("live",),
         claims: bool = False,
@@ -3709,7 +3730,7 @@ class Cruxible:
         self,
         request: api.QueryRequest,
         *,
-        at: AcceptedCoordinate | GetCoordinate | str | None = None,
+        at: ReadAt | None = None,
         ref_coordinate: AcceptedCoordinate | None = None,
         evaluation_time: datetime | str | None = None,
     ) -> QueryResult:
@@ -3950,7 +3971,7 @@ class Cruxible:
             *,
             where: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
             limit: int = 100,
-            at: AcceptedCoordinate | GetCoordinate | str | None = None,
+            at: ReadAt | None = None,
             include_retired: bool = False,
             **filters: Any,
         ) -> builtins.list[SubjectT]: ...
@@ -3962,7 +3983,7 @@ class Cruxible:
             *,
             where: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
             limit: int = 100,
-            at: AcceptedCoordinate | GetCoordinate | str | None = None,
+            at: ReadAt | None = None,
             include_retired: bool = False,
             **filters: Any,
         ) -> builtins.list[dict[str, Any]]: ...
@@ -3973,7 +3994,7 @@ class Cruxible:
         *,
         where: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
         limit: int = 100,
-        at: AcceptedCoordinate | GetCoordinate | str | None = None,
+        at: ReadAt | None = None,
         include_retired: bool = False,
         **filters: Any,
     ) -> builtins.list[SubjectT] | builtins.list[dict[str, Any]]:
@@ -4053,7 +4074,7 @@ class Cruxible:
             ref: type[SubjectT],
             subject_id: str | Ref[SubjectT],
             *,
-            at: AcceptedCoordinate | GetCoordinate | str | None = None,
+            at: ReadAt | None = None,
         ) -> SubjectT: ...
 
         @overload
@@ -4065,7 +4086,7 @@ class Cruxible:
             detail: GetDetail | Literal["proof-full", "proof_full", "full"] = "summary",
             range: tuple[int, int] | str | None = None,
             field: str | ClaimTypeRef | None = None,
-            at: AcceptedCoordinate | GetCoordinate | str | None = None,
+            at: ReadAt | None = None,
         ) -> KnowledgeCard: ...
 
     def get(
@@ -4076,7 +4097,7 @@ class Cruxible:
         detail: GetDetail | Literal["proof-full", "proof_full", "full"] = "summary",
         range: tuple[int, int] | str | None = None,
         field: str | ClaimTypeRef | None = None,
-        at: AcceptedCoordinate | GetCoordinate | str | None = None,
+        at: ReadAt | None = None,
     ) -> Any:
         """Read one thing by reference, resolved directly by the daemon.
 

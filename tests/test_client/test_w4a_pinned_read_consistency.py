@@ -1614,3 +1614,52 @@ def test_r1_default_tx_reconciles_single_generation_after_head_moves(
     ), seen_claim_batch_at
     # Reconciling at gen A must see maint-b and stage its retirement (gen B only had maint-a).
     assert any(isinstance(ch, RetireChange) for ch in tx._changes)
+
+
+def test_stored_coordinate_selectors(
+    two_gen_world: _TwoGenWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = two_gen_world
+    cx = w.cx
+    coord = w.coord_a.model_dump(mode="json")
+    short = GetCoordinate(git_oid=w.coord_a.git_oid[:12], generation=w.gen_a)
+    for selector in (
+        w.coord_a.git_oid,
+        coord,
+        {"git_oid": w.coord_a.git_oid},
+        short,
+        short.model_dump(),
+    ):
+        with cx.at(selector) as historical:
+            assert historical.coordinate == w.coord_a
+            assert historical.get(Waiver, "adv-1").status == "active"
+            assert historical.list(Waiver, at=coord)[0].status == "active"
+            with pytest.raises(ValueError, match="pinned"):
+                historical.at(w.coord_b.model_dump())
+        assert cx.list(Waiver, at=selector)[0].status == "active"
+        assert cx.get(Waiver, "adv-1").status == "revoked"
+        assert cx.coordinate == w.coord_b
+
+    for invalid in (
+        {},
+        {"git_oid": ""},
+        {"git_oid": w.coord_a.git_oid, "semantic_root": "bad"},
+        "bad",
+    ):
+        with pytest.raises(ValueError, match="git_oid|Git OID|coordinate"):
+            cx.at(invalid)
+    with pytest.raises(ValueError, match="generation"):
+        cx.at(short.model_copy(update={"generation": w.gen_b}))
+    with pytest.raises(CoreError):
+        cx.at("f" * 40)
+
+    def ambiguous(instance_id: str, *, at: str) -> None:
+        assert at == short.git_oid
+        raise ValueError("ambiguous Git OID")
+
+    monkeypatch.setattr(cx._client, "head", ambiguous)
+    with pytest.raises(ValueError, match="ambiguous"):
+        cx.at({"git_oid": short.git_oid})
+    with pytest.raises(ValueError, match="ambiguous"):
+        cx.list(Waiver, at={"git_oid": short.git_oid})
+    assert cx.coordinate == w.coord_b
