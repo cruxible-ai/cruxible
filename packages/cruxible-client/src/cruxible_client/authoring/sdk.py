@@ -1785,6 +1785,18 @@ class Cruxible:
             return None, at
         raise TypeError(f"unsupported at= coordinate selector: {type(at).__name__}")
 
+    def _read_coordinate(self, at: AcceptedCoordinate | GetCoordinate | str) -> AcceptedCoordinate:
+        expected, selector = self._resolve_read_selector(at)
+        if expected is not None:
+            return _coordinate(expected)
+        assert selector is not None
+        head = self._client.head(self._instance_id, at=selector)
+        if isinstance(at, GetCoordinate) and head.generation != at.generation:
+            raise ValueError(
+                f"Git OID {selector} resolves to generation {head.generation}, expected {at.generation}"
+            )
+        return _coordinate(head.coordinate)
+
     def _resolve_source_at(
         self,
         at: AcceptedCoordinate | api.AcceptedCoordinate | GetCoordinate | str | None = None,
@@ -1900,10 +1912,11 @@ class Cruxible:
         coordinate: AcceptedCoordinate,
         *,
         expected: api.AcceptedCoordinate | None,
+        historical: bool = False,
     ) -> None:
         if expected is not None and coordinate != _coordinate(expected):
             raise ValueError("accepted read returned a different requested coordinate")
-        if not self._pinned:
+        if not self._pinned and not historical:
             self._coordinate = coordinate
 
     @property
@@ -1999,7 +2012,11 @@ class Cruxible:
         )
 
     def capture(
-        self, capture: str | CaptureRef, *, max_bytes: int = 4 * 1024 * 1024
+        self,
+        capture: str | CaptureRef,
+        *,
+        max_bytes: int = 4 * 1024 * 1024,
+        at: AcceptedCoordinate | GetCoordinate | str | None = None,
     ) -> CaptureView:
         """Open retained evidence at this SDK coordinate, without refetching it.
 
@@ -2007,18 +2024,24 @@ class Cruxible:
         ``view.text`` or ``view.json()`` for the material, or pass ``view.ref`` as
         ``supported_by=``.
         """
-        if isinstance(capture, CaptureRef):
-            self._assert_coordinate(capture.coordinate)
+        target = self.coordinate if at is None else self._read_coordinate(at)
+        if isinstance(capture, CaptureRef) and capture.coordinate != target:
+            if at is None or self._pinned:
+                self._assert_coordinate(capture.coordinate)
+            raise ValueError(
+                "CaptureRef coordinate differs from at=; pass its digest to read at another coordinate"
+            )
         result = self._client.read_capture(
             self._instance_id,
             CaptureReadRequest(
                 capture_digest=capture.capture_digest
                 if isinstance(capture, CaptureRef)
                 else capture,
-                at=self.coordinate,
+                at=target,
                 max_bytes=max_bytes,
             ),
         )
+        self._observe_read(result.coordinate, expected=_api_coordinate(target), historical=True)
         return CaptureView(result=result)
 
     def erase_capture(
@@ -3590,7 +3613,7 @@ class Cruxible:
         )
         result = self._client.sql(self._instance_id, request=request)
         coordinate = AcceptedCoordinate.model_validate(result.coordinate.model_dump(mode="json"))
-        self._observe_read(coordinate, expected=expected)
+        self._observe_read(coordinate, expected=expected, historical=at is not None)
         return result
 
     def query(
@@ -3719,7 +3742,9 @@ class Cruxible:
         coordinate = AcceptedCoordinate.model_validate(
             page.receipt.coordinate.model_dump(mode="json")
         )
-        self._observe_read(coordinate, expected=expected)
+        self._observe_read(
+            coordinate, expected=expected, historical=at is not None or ref_coordinate is not None
+        )
 
         def fetch(next_cursor: str) -> QueryResult:
             return self._run_query_request(
@@ -4490,7 +4515,11 @@ class Cruxible:
             full_coordinate=True,
         )
         result = self._client.get(self._instance_id, request=request)
-        self._observe_read(_get_coordinate(result), expected=requested)
+        self._observe_read(
+            _get_coordinate(result),
+            expected=requested,
+            historical=coordinate is not None or at_text is not None,
+        )
         if result.history is not None:
             # History pages newest first; the SDK reads every page, pinned to
             # the first page's coordinate by the cursor, so it never answers
@@ -5904,7 +5933,9 @@ class Procedure:
             self._name,
             at=requested,
         )
-        self._playbill._observe_read(_coordinate(result.coordinate), expected=requested)
+        self._playbill._observe_read(
+            _coordinate(result.coordinate), expected=requested, historical=requested is not None
+        )
         return result
 
     def run(
@@ -6008,7 +6039,9 @@ class Procedure:
                 at=None if requested is None else _coordinate(requested),
             ),
         )
-        self._playbill._observe_read(result.observation_coordinate, expected=requested)
+        self._playbill._observe_read(
+            result.observation_coordinate, expected=requested, historical=requested is not None
+        )
         return _measurement_batch(result)
 
     def dispose_resolution(
@@ -6077,7 +6110,9 @@ class Procedure:
                 cursor=cursor,
             ),
         )
-        self._playbill._observe_read(result.observation_coordinate, expected=requested)
+        self._playbill._observe_read(
+            result.observation_coordinate, expected=requested, historical=requested is not None
+        )
         return result
 
 

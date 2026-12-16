@@ -236,7 +236,8 @@ def two_gen_world(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_TwoGenW
                         status="contested",
                         summary="added-at-b",
                         tags=["gen-b"],
-                    )
+                    ),
+                    cite="docs/gamma.md",
                 )
                 tx.note(
                     "notes.md",
@@ -667,6 +668,20 @@ def test_unpinned_historical_reads_continue_working(two_gen_world: _TwoGenWorld)
     assert {item.id for item in cx.list(Advisory)} == {"adv-1", "adv-2", "adv-3", "adv-4"}
     assert w.source_id_b in {item.source.source_id for item in cx.sources.list().items}
 
+    evidence = cx.get("w4a.advisory/adv-4", detail="evidence").value
+    digest = next(c.digest for c in evidence.captures if c.origin == "independent")
+    assert cx.coordinate == w.coord_b
+    assert len(cx.list(Advisory.kind, at=w.coord_a.git_oid)) == 3
+    assert cx.coordinate == w.coord_b
+    view = cx.capture(digest)
+    assert view.result.status == "verified" and view.coordinate is not None
+    assert view.accepted_coordinate == w.coord_b
+    assert cx.capture(digest, at=w.coord_b.git_oid).content == view.content
+    assert cx.capture(digest, at=w.coord_a).accepted_coordinate == w.coord_a
+    assert cx.coordinate == w.coord_b
+    assert cx.get(w.waiver_ref_a).coordinate == w.coord_a
+    assert cx.coordinate == w.coord_b
+
     # Unpinned historical reads with typed coordinates and string OIDs return coord_a cleanly.
     assert cx.get(Waiver, "adv-1", at=w.coord_a).status == "active"
     assert cx.get(Waiver, "adv-1", at=w.coord_a.git_oid).status == "active"
@@ -690,6 +705,7 @@ def test_unpinned_historical_reads_continue_working(two_gen_world: _TwoGenWorld)
         "WHERE predicate = 'w4a.waiver.status' ORDER BY subject_id",
         at=w.coord_a.git_oid,
     )
+    assert cx.coordinate == w.coord_b
     assert sql_hist.coordinate == w.coord_a
     assert sql_hist.rows == ({"subject_id": "adv-1", "value": "active"},)
 
