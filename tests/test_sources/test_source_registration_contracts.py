@@ -49,7 +49,7 @@ from cruxible_core.compiler.compiler import (
 )
 from cruxible_core.compiler.upgrades import supported_upgrade_targets, upgrade_law
 from cruxible_core.proposals.proposals import AuthenticatedActor
-from cruxible_core.service.authoring.landing import service_land_authoring_submit
+from cruxible_core.service.authoring.landing import land_proposal
 from cruxible_core.service.discovery.get import service_playbill_get
 from cruxible_core.service.discovery.source_reads import (
     list_registered_sources,
@@ -234,19 +234,44 @@ def test_source_registration_end_to_end_authoring_projection_and_get(tmp_path: P
     coordinator = AuthoringIntentCoordinator.for_instance(instance)
     access = BodyAccessContext(principal_id="owner", can_read_body=True)
 
-    def _submit(authoring_input: ChangeSetInput | SourceInput):
+    from types import SimpleNamespace
+
+    def _submit(authoring_input: ChangeSetInput | SourceInput) -> SimpleNamespace:
         intent = coordinator.create_input(
             actor=actor,
             input=authoring_input,
             canonical_timestamp="2026-12-02T12:00:00.000000Z",
         ).intent
         submitted = coordinator.submit(actor=actor, intent_id=intent.intent_id)
-        return service_land_authoring_submit(
-            coordinator,
-            actor=actor,
-            submitted=submitted,
-            accept="if_allowed",
-            may_activate=True,
+        if submitted.status.state == "preflight_refused":
+            return SimpleNamespace(
+                intent=submitted.intent.model_dump(mode="json"),
+                status=submitted.status,
+                outcome=AuthoringRefused(
+                    message="refused",
+                    next="cruxible write",
+                    next_repair=None,
+                ),
+            )
+        if submitted.status.state == "accepted":
+            assert submitted.status.accepted_generation is not None
+            return SimpleNamespace(
+                intent=submitted.intent.model_dump(mode="json"),
+                status=submitted.status,
+                outcome=AuthoringLanded(
+                    proposal_id=submitted.status.proposal_id,
+                    accepted_coordinate=submitted.status.accepted_generation,
+                    unchanged=submitted.status.proposal_id is None,
+                ),
+            )
+        assert submitted.status.proposal_id is not None, submitted
+        _receipt, outcome = land_proposal(
+            instance, proposal_id=submitted.status.proposal_id, actor_id=actor.actor_id
+        )
+        return SimpleNamespace(
+            intent=submitted.intent.model_dump(mode="json"),
+            status=submitted.status,
+            outcome=outcome,
         )
 
     snap_bytes = b"External ruling: policy X applies immediately.\n"
@@ -279,7 +304,6 @@ def test_source_registration_end_to_end_authoring_projection_and_get(tmp_path: P
         ChangeSetInput(kind="change_set", members=(ws_input, remote_input, snap_input))
     )
     assert isinstance(submit.outcome, AuthoringLanded)
-    assert submit.status.state == "accepted"
 
     coord = instance.accepted_coordinate()
     items, cursor = list_registered_sources(instance, coord)

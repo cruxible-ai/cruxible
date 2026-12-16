@@ -167,11 +167,11 @@ def test_claim_type_edit_preserves_expanded_contract_source_admission(sources):
 
 
 def test_contract_proposal_lowers_against_exact_base(tmp_path):
-    from cruxible_core.service.evidence.capture_contracts import service_propose_capture_contract
+    from tests.core_support._definition_proposal_support import propose_capture_contract_fixture
     from tests.core_support._support import initialize_local
 
     instance, _owner = initialize_local(tmp_path)
-    result = service_propose_capture_contract(
+    result = propose_capture_contract_fixture(
         instance,
         input=CaptureContractInputRecord(name="test.http", shape="http_response"),
         actor_id="owner",
@@ -440,14 +440,14 @@ def test_reserved_coordinator_profile_requires_live_lifecycle(contract):
 
 
 def test_capture_contract_proposal_cannot_retire_reserved_coordinator(tmp_path):
-    from cruxible_core.service.evidence.capture_contracts import service_propose_capture_contract
+    from tests.core_support._definition_proposal_support import propose_capture_contract_fixture
     from tests.core_support._support import initialize_local
     from tests.core_support._write_support import KIND, seed_write_vocabulary
     from tests.test_service.test_write_verbs import _set, _write
 
     instance, _owner = initialize_local(tmp_path)
     seed_write_vocabulary(instance)
-    result = service_propose_capture_contract(
+    result = propose_capture_contract_fixture(
         instance,
         input=CaptureContractInputRecord(
             name=COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT.identity.name, lifecycle="retired"

@@ -1899,7 +1899,7 @@ def submit_line_repair(instance: Any, row: Any) -> Any:
     from cruxible_client.contracts.authoring.inputs import AuthoringInput
     from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
     from cruxible_core.proposals.proposals import AuthenticatedActor
-    from cruxible_core.service.authoring.landing import service_land_authoring_submit
+    from cruxible_core.service.authoring.landing import land_proposal
 
     payload = TypeAdapter(AuthoringInput).validate_python(row.repair.arguments["definitions"][0])
     coordinator = AuthoringIntentCoordinator.for_instance(instance)
@@ -1907,11 +1907,12 @@ def submit_line_repair(instance: Any, row: Any) -> Any:
     submitted = coordinator.submit_input(
         actor=actor, input=payload, canonical_timestamp="2026-09-12T12:30:00.000000Z"
     )
-    landed = service_land_authoring_submit(
-        coordinator, actor=actor, submitted=submitted, accept="if_allowed", may_activate=True
+    assert submitted.status.proposal_id is not None, submitted
+    _receipt, outcome = land_proposal(
+        instance, proposal_id=submitted.status.proposal_id, actor_id=actor.actor_id
     )
-    assert isinstance(landed.outcome, contracts.AuthoringLanded), landed
-    return landed
+    assert isinstance(outcome, contracts.AuthoringLanded), outcome
+    return outcome
 
 
 def test_demoting_the_line_closes_its_row(tmp_path: Path) -> None:

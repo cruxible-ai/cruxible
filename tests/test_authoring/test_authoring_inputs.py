@@ -44,10 +44,10 @@ from cruxible_core.claims.claim_type_inputs import (
 )
 from cruxible_core.proposals.proposals import AuthenticatedActor
 from cruxible_core.service.authoring.documents import service_inspect_playbill_proposal
-from cruxible_core.service.claims.claim_types import service_propose_playbill_claim_type_input
 from cruxible_core.service.evidence.evidence import service_evaluate_playbill_claim_verdict
 from tests.core_support._candidate_support import submit_subject_candidate
 from tests.core_support._claim_type_support import claim_type_input_example
+from tests.core_support._definition_proposal_support import propose_claim_type_input_fixture
 from tests.core_support._knowledge_loop_support import accept_proposal
 from tests.core_support._retirement_support import retire_claim
 from tests.core_support._support import initialize_local
@@ -297,7 +297,7 @@ def test_claim_type_template_proposes_without_policy_lint_in_a_fresh_world(
 ) -> None:
     instance, _owner = initialize_local(tmp_path)
 
-    result = service_propose_playbill_claim_type_input(
+    result = propose_claim_type_input_fixture(
         instance,
         input=claim_type_input_template(),
         actor_id="owner",
@@ -362,7 +362,7 @@ def test_fresh_template_claim_reaches_supported_through_flow_a(
     template = claim_type_input_template().model_copy(
         update={"permitted_roles": ("normative", "observation")}
     )
-    claim_type_proposal = service_propose_playbill_claim_type_input(
+    claim_type_proposal = propose_claim_type_input_fixture(
         instance,
         input=template,
         actor_id="owner",
@@ -620,7 +620,7 @@ def test_a_zero_attestation_threshold_lints_as_a_disabled_rule(tmp_path: Path) -
         }
     )
 
-    result = service_propose_playbill_claim_type_input(
+    result = propose_claim_type_input_fixture(
         instance,
         input=value,
         actor_id="owner",

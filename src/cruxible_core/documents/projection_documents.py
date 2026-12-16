@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -11,17 +11,9 @@ from cruxible_client.contracts.errors import ProjectionCoordinateError
 from cruxible_client.contracts.projection_extensions import (
     ProjectionFact,
 )
-from cruxible_core.compiler.projection_artifacts import (
-    ArtifactEnvelopeRow,
-    ParsedProjectionTree,
-    parse_projection_tree,
-)
-from cruxible_core.indexes.projection import (
-    AcceptedProjectionCoordinate,
-    ProvisionalProjectionCoordinate,
-    verify_provisional_tree,
-)
-from cruxible_core.storage.cas import BodyAccessContext, BodyProjectionProtocol
+from cruxible_core.compiler.projection_artifacts import ArtifactEnvelopeRow
+from cruxible_core.indexes.projection import AcceptedProjectionCoordinate
+from cruxible_core.storage.cas import BodyAccessContext
 
 _PROTECTED_DOCUMENT_SCHEMAS = frozenset({"cruxible.document.source_mapping"})
 
@@ -51,8 +43,8 @@ class DocumentProjectionView(_StrictDocumentProjectionModel):
     """A deterministic Document view that always discloses its read coordinate."""
 
     tag: Literal["playbill-document-projection-v1"] = "playbill-document-projection-v1"
-    coordinate_kind: Literal["canonical", "provisional"]
-    coordinate: AcceptedProjectionCoordinate | ProvisionalProjectionCoordinate
+    coordinate_kind: Literal["canonical"]
+    coordinate: AcceptedProjectionCoordinate
     envelope: ProjectedDocumentEnvelope
     facts: tuple[ProjectedDocumentFact, ...]
 
@@ -61,7 +53,7 @@ def document_projection_view(
     envelope: ArtifactEnvelopeRow,
     facts: Iterable[ProjectionFact],
     *,
-    coordinate: AcceptedProjectionCoordinate | ProvisionalProjectionCoordinate,
+    coordinate: AcceptedProjectionCoordinate,
     access: BodyAccessContext,
 ) -> DocumentProjectionView:
     """Apply the protected-body metadata boundary to normalized compiler facts."""
@@ -79,11 +71,7 @@ def document_projection_view(
         if access.can_read_body or fact.schema_id not in _PROTECTED_DOCUMENT_SCHEMAS
     )
     return DocumentProjectionView(
-        coordinate_kind=(
-            "provisional"
-            if isinstance(coordinate, ProvisionalProjectionCoordinate)
-            else "canonical"
-        ),
+        coordinate_kind="canonical",
         coordinate=coordinate,
         envelope=ProjectedDocumentEnvelope(
             identity=envelope.identity,
@@ -98,80 +86,9 @@ def document_projection_view(
     )
 
 
-class ProvisionalDocumentProjection:
-    """In-memory candidate projection; it cannot be bound through a canonical API."""
-
-    def __init__(
-        self,
-        *,
-        coordinate: ProvisionalProjectionCoordinate,
-        parsed: ParsedProjectionTree,
-    ) -> None:
-        self.coordinate = coordinate
-        self._parsed = parsed
-
-    def document(
-        self,
-        identity: str,
-        *,
-        access: BodyAccessContext,
-    ) -> DocumentProjectionView | None:
-        envelope = next(
-            (
-                row
-                for row in self._parsed.envelopes
-                if row.kind == "document" and row.identity == identity
-            ),
-            None,
-        )
-        if envelope is None:
-            return None
-        facts = tuple(
-            fact for fact in self._parsed.semantic_facts if fact.subject_identity == identity
-        )
-        return document_projection_view(
-            envelope,
-            facts,
-            coordinate=self.coordinate,
-            access=access,
-        )
-
-    def list_documents(
-        self,
-        *,
-        access: BodyAccessContext,
-    ) -> tuple[DocumentProjectionView, ...]:
-        return tuple(
-            view
-            for identity in sorted(
-                (row.identity for row in self._parsed.envelopes if row.kind == "document"),
-                key=lambda value: value.encode("utf-8"),
-            )
-            if (view := self.document(identity, access=access)) is not None
-        )
-
-
-def compile_provisional_document_projection(
-    tree: Mapping[str, bytes],
-    *,
-    coordinate: ProvisionalProjectionCoordinate,
-    bodies: BodyProjectionProtocol,
-) -> ProvisionalDocumentProjection:
-    """Compile an exact candidate projection without publishing serving state."""
-
-    verify_provisional_tree(tree, coordinate=coordinate)
-    parsed = parse_projection_tree(
-        dict(tree),
-        bodies=bodies,
-    )
-    return ProvisionalDocumentProjection(coordinate=coordinate, parsed=parsed)
-
-
 __all__ = [
     "DocumentProjectionView",
     "ProjectedDocumentEnvelope",
     "ProjectedDocumentFact",
-    "ProvisionalDocumentProjection",
-    "compile_provisional_document_projection",
     "document_projection_view",
 ]

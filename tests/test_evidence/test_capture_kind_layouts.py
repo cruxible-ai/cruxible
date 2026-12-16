@@ -221,11 +221,11 @@ def test_the_layout_law_refuses_with_a_typed_diagnostic(
 
 
 def test_the_refusal_reaches_the_author_through_kind_authoring(tmp_path: Path) -> None:
-    from cruxible_core.service.evidence.capture_contracts import service_propose_capture_contract
+    from tests.core_support._definition_proposal_support import propose_capture_contract_fixture
 
     instance, _owner = initialize_local(tmp_path)
     row = _row()
-    inspection = service_propose_capture_contract(
+    inspection = propose_capture_contract_fixture(
         instance,
         input=CaptureContractInputRecord.model_validate(
             {"name": KIND, "shape": "http_response", "decoding": JSON, "layout": _layout(row)}
@@ -313,14 +313,14 @@ def test_a_successor_that_changes_an_entry_is_refused_naming_it(
 
 
 def test_an_accepted_kind_without_a_layout_grows_one_by_kind_authoring(tmp_path: Path) -> None:
-    from cruxible_core.service.evidence.capture_contracts import service_propose_capture_contract
+    from tests.core_support._definition_proposal_support import propose_capture_contract_fixture
 
     instance, owner = initialize_local(tmp_path)
     row = _row()
     bare = _kind(None)
     accept_proposal(instance, owner, _submit(instance, _members(bare, row), "bare"))
 
-    inspection = service_propose_capture_contract(
+    inspection = propose_capture_contract_fixture(
         instance,
         input=CaptureContractInputRecord.model_validate({"name": KIND, "layout": _layout(row)}),
         actor_id="owner",

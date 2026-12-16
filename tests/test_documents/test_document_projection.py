@@ -6,11 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from cruxible_client.contracts.candidates import SemanticCandidate, candidate_digest
 from cruxible_client.contracts.canonical import (
     canonical_bytes,
     canonical_digest,
-    semantic_diff,
 )
 from cruxible_client.contracts.documents import (
     DocumentAuthority,
@@ -21,17 +19,15 @@ from cruxible_client.contracts.documents import (
     render_document,
 )
 from cruxible_client.contracts.errors import (
-    ProjectionCoordinateError,
     ReseedRequired,
 )
-from cruxible_client.contracts.merkle import merkle_manifest_root
 from cruxible_client.contracts.types import CompilerCoordinate
 from cruxible_core.compiler.assembler import ProjectionAssembler
+from cruxible_core.compiler.projection_artifacts import parse_projection_tree
 from cruxible_core.documents.projection_documents import (
     DocumentProjectionView,
-    compile_provisional_document_projection,
+    document_projection_view,
 )
-from cruxible_core.indexes.projection import ProvisionalProjectionCoordinate
 from cruxible_core.indexes.sqlite import bind_projection
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.storage.cas import BodyAccessContext, ContentAddressedBodyStore
@@ -78,29 +74,6 @@ def _shell(body_digest: str) -> DocumentShell:
 
 def _render(shell: DocumentShell) -> bytes:
     return render_document(shell)
-
-
-def _candidate_coordinate(
-    repository: MemoryLedger,
-    tree: dict[str, bytes],
-) -> ProvisionalProjectionCoordinate:
-    from cruxible_core.compiler.compiler import merkle_domains_for_compiler
-
-    canonical = accepted_coordinate(repository)
-    domains = merkle_domains_for_compiler(canonical.compiler)
-    difference, scope = semantic_diff({}, tree)
-    candidate = SemanticCandidate(
-        parent_semantic_root=canonical.semantic_root,
-        candidate_manifest_root=merkle_manifest_root(tree, domains=domains).tagged,
-        semantic_diff_digest=difference.tagged,
-        scope=scope,
-        timestamp=TIMESTAMP,
-    )
-    return ProvisionalProjectionCoordinate(
-        canonical=canonical,
-        candidate=candidate,
-        candidate_digest=candidate_digest(candidate).tagged,
-    )
 
 
 def _fact(view: DocumentProjectionView, schema_id: str) -> object:
@@ -177,80 +150,34 @@ def test_document_compiler_emits_reproducible_facts_and_protected_exact_span(
         assert "end_byte" not in str(denied_payload)
 
 
-def test_canonical_query_ignores_candidate_projection_and_provisional_read_names_both_coordinates(
-    tmp_path: Path,
-) -> None:
-    bodies = _store(tmp_path)
-    body = bodies.store(b"candidate only")
-    canonical_repository = MemoryLedger(tmp_path / "repository", {})
-    canonical = accepted_coordinate(canonical_repository)
-    publication = tmp_path / "published"
-    publication.mkdir()
-    assembler = ProjectionAssembler(
-        canonical_repository,
-        accepted=canonical,
-        publication_directory=publication,
-        bodies=bodies,
-    )
-    result = assembler.assemble(
-        assembler.request(output_staging_directory=publication / ".stage-canonical")
-    )
-    tree = {DOCUMENT_PATH: _render(_shell(body.digest))}
-    provisional_coordinate = _candidate_coordinate(canonical_repository, tree)
-    provisional = compile_provisional_document_projection(
-        tree,
-        coordinate=provisional_coordinate,
-        bodies=bodies,
-    )
-
-    access = BodyAccessContext(principal_id="owner", can_read_body=True)
-    with bind_projection(Path(result.manifest_path), expected=canonical) as handle:
-        assert handle.document("document:playbill-design", access=access) is None
-        assert handle.list_documents(access=access) == ()
-
-    view = provisional.document("document:playbill-design", access=access)
-    assert view is not None
-    assert view.coordinate_kind == "provisional"
-    assert view.coordinate == provisional_coordinate
-    assert provisional_coordinate.canonical == canonical
-    from cruxible_core.compiler.compiler import merkle_domains_for_compiler
-
-    assert provisional_coordinate.candidate.candidate_manifest_root == (
-        merkle_manifest_root(tree, domains=merkle_domains_for_compiler(canonical.compiler)).tagged
-    )
-
-    altered = {DOCUMENT_PATH: tree[DOCUMENT_PATH] + b" "}
-    with pytest.raises(ProjectionCoordinateError, match="candidate manifest"):
-        compile_provisional_document_projection(
-            altered,
-            coordinate=provisional_coordinate,
-            bodies=bodies,
-        )
-
-
 def test_whole_document_subject_survives_line_movement_while_byte_span_changes(
     tmp_path: Path,
 ) -> None:
     bodies = _store(tmp_path)
-    repository = MemoryLedger(tmp_path / "repository", {})
     views: list[DocumentProjectionView] = []
     for index, content in enumerate(("# Café\n", "\n\n# Café\n")):
         metadata = bodies.store(content.encode())
         tree = {DOCUMENT_PATH: _render(_shell(metadata.digest))}
-        coordinate = _candidate_coordinate(repository, tree)
-        projection = compile_provisional_document_projection(
-            tree,
-            coordinate=coordinate,
-            bodies=bodies,
+        repository = MemoryLedger(tmp_path / f"repository-{index}", tree)
+        coordinate = accepted_coordinate(repository)
+        parsed = parse_projection_tree(tree, bodies=bodies)
+        envelope = next(
+            row
+            for row in parsed.envelopes
+            if row.kind == "document" and row.identity == "document:playbill-design"
         )
-        view = projection.document(
-            "document:playbill-design",
+        facts = tuple(
+            fact for fact in parsed.semantic_facts if fact.subject_identity == envelope.identity
+        )
+        view = document_projection_view(
+            envelope,
+            facts,
+            coordinate=coordinate,
             access=BodyAccessContext(
                 principal_id=f"reader-{index}",
                 can_read_body=True,
             ),
         )
-        assert view is not None
         views.append(view)
 
     first_subject = _fact(views[0], "cruxible.document.subject")["address"]  # type: ignore[index]

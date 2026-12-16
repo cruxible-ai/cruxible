@@ -18,9 +18,7 @@ from cruxible_client.contracts.canonical import Sha256Value, canonical_bytes
 from cruxible_client.contracts.claim_types import claim_type_path
 from cruxible_client.contracts.claims import LiteralClaimObject
 from cruxible_client.contracts.discovery import (
-    DiscoveryBudget,
     DiscoveryMatchBasisKind,
-    DiscoveryRequest,
 )
 from cruxible_client.contracts.query.definitions import (
     query_definition_path,
@@ -44,9 +42,7 @@ from cruxible_core.query.dereference import dereference_source_handle
 from cruxible_core.query.semantic_discovery import (
     MATCH_BASIS_PRIORITY,
     MATCH_BASIS_RESOLVES_EQUIVALENCE,
-    DiscoveryError,
     build_discovery_vocabulary,
-    discover,
     discovery_vocabulary_digest,
 )
 from cruxible_core.storage.cas import BodyAccessContext
@@ -124,60 +120,24 @@ def _vocabulary(fact_rows=None):
     )
 
 
-def _request(**overrides: object) -> DiscoveryRequest:
-    fields: dict[str, object] = {
-        "at": AcceptedCoordinate.from_internal(coordinate()),
-        "evaluation_time": EVALUATION_TIME,
-        "profile": "all",
-    }
-    fields.update(overrides)
-    return DiscoveryRequest(**fields)  # type: ignore[arg-type]
+# -- named entrypoints and vocabulary determinism -------------------------
 
 
-# -- named entrypoints and compact handles --------------------------------
-
-
-def test_accepted_query_definitions_are_discoverable_by_name_and_kind() -> None:
+def test_accepted_query_definitions_are_in_discovery_vocabulary() -> None:
     vocabulary = _vocabulary()
 
     assert tuple(item.entrypoint_name for item in vocabulary.entrypoints()) == (
         "project.active_work",
         "project.work_item_status",
     )
-    assert vocabulary.entrypoint("project.active_work") is not None
+    entry = vocabulary.entrypoint("project.active_work")
+    assert entry is not None
     assert vocabulary.entrypoint("project.absent") is None
-
-    page = discover(_request(entrypoint="project.active_work"), vocabulary=vocabulary)
-    assert tuple(hit.address.artifact_path for hit in page.hits) == (
-        query_definition_path("project.active_work"),
-    )
-    hit = page.hits[0]
-    assert tuple(item.basis for item in hit.match_basis) == ("named_entrypoint",)
-    # A handle is a compact interface, never an expansion: no body, no evidence,
-    # and no verdict, because nothing here was evaluated at a time.
-    assert hit.verdict is None
-    assert hit.currency == "not_applicable"
-    assert hit.source_handles == ()
+    assert entry.address.artifact_path == query_definition_path("project.active_work")
     assert claim_type_path(STATUS_PREDICATE) in {
-        item.artifact_path for item in hit.dependency_addresses
+        item.artifact_path for item in entry.dependency_addresses
     }
-
-    interfaces = discover(
-        _request(query="project.active_work", profile="interfaces"),
-        vocabulary=vocabulary,
-    )
-    subjects = discover(
-        _request(query="project.active_work", profile="subjects"),
-        vocabulary=vocabulary,
-    )
-    assert {hit.kind for hit in interfaces.hits} <= {
-        "ClaimType",
-        "LineSpec",
-        "Procedure",
-        "QueryDefinition",
-    }
-    assert subjects.hits == ()
-    assert subjects.coverage.requested_facets == ("Subject",)
+    assert discovery_vocabulary_digest(vocabulary) == discovery_vocabulary_digest(_vocabulary())
 
 
 # -- the closed match-basis set -------------------------------------------
@@ -251,88 +211,6 @@ def test_a_content_equivalent_match_never_resolves_equivalence() -> None:
     )
 
 
-# -- ordering, ambiguity, and determinism ---------------------------------
-
-
-def test_hits_are_ordered_by_basis_priority_then_kind_qualified_address_bytes() -> None:
-    vocabulary = _vocabulary()
-    page = discover(_request(query="Ready Queue"), vocabulary=vocabulary)
-
-    assert [hit.address.artifact_path for hit in page.hits] == [WI1_PATH, WI2_PATH]
-    assert all(
-        tuple(item.basis for item in hit.match_basis) == ("exact_alias", "lexical")
-        for hit in page.hits
-    )
-    # An alias that validly names several subjects is an ambiguity to surface,
-    # never a choice the server makes silently.
-    assert "alias_ambiguous" in page.coverage.reason_codes
-
-    tagged = discover(_request(query="triage"), vocabulary=vocabulary)
-    assert tuple(item.basis for item in tagged.hits[0].match_basis) == ("tag", "lexical")
-    assert MATCH_BASIS_PRIORITY["tag"] > MATCH_BASIS_PRIORITY["exact_alias"]
-    assert MATCH_BASIS_PRIORITY["lexical"] > MATCH_BASIS_PRIORITY["exact_address"]
-
-
-def test_the_same_coordinate_and_request_yield_byte_identical_pages() -> None:
-    vocabulary = _vocabulary()
-    request = _request(query="project.work_item.status")
-
-    first = discover(request, vocabulary=vocabulary)
-    second = discover(request, vocabulary=_vocabulary())
-    assert canonical_bytes(first.model_dump(mode="json")) == canonical_bytes(
-        second.model_dump(mode="json")
-    )
-    assert first.selection_basis_digest == second.selection_basis_digest
-    assert discovery_vocabulary_digest(vocabulary) == discovery_vocabulary_digest(_vocabulary())
-
-
-def test_an_exact_address_outranks_every_lexical_and_tag_match() -> None:
-    vocabulary = _vocabulary()
-    page = discover(_request(query=WI1_PATH), vocabulary=vocabulary)
-
-    assert page.hits[0].address.artifact_path == WI1_PATH
-    assert page.hits[0].match_basis[0].basis == "exact_address"
-    for hit in page.hits[1:]:
-        assert MATCH_BASIS_PRIORITY[hit.match_basis[0].basis] > 0
-
-
-def test_discovery_refuses_foreign_coordinates_blank_queries_and_locator_text() -> None:
-    vocabulary = _vocabulary()
-    foreign = AcceptedCoordinate.from_internal(coordinate(generation="33"))
-
-    with pytest.raises(DiscoveryError, match="differs from the built vocabulary"):
-        discover(_request(query="wi-1", at=foreign), vocabulary=vocabulary)
-    with pytest.raises(DiscoveryError, match="blank discovery query"):
-        discover(_request(query="   "), vocabulary=vocabulary)
-    with pytest.raises(ValueError, match="forbidden locator"):
-        discover(_request(query="https://internal.example/wi-1"), vocabulary=vocabulary)
-
-
-# -- budgets --------------------------------------------------------------
-
-
-def test_budgets_clip_the_low_priority_tail_and_always_state_the_clip() -> None:
-    vocabulary = _vocabulary()
-    full = discover(_request(query="Ready Queue"), vocabulary=vocabulary)
-    assert len(full.hits) == 2
-
-    clipped = discover(
-        _request(query="Ready Queue", budget=DiscoveryBudget(max_hits=1)),
-        vocabulary=vocabulary,
-    )
-    assert [hit.address.artifact_path for hit in clipped.hits] == [WI1_PATH]
-    assert clipped.coverage.truncated_facets == ("hits",)
-    assert "hit_budget_exceeded" in clipped.coverage.reason_codes
-
-    starved = discover(
-        _request(query="Ready Queue", budget=DiscoveryBudget(max_bytes=1)),
-        vocabulary=vocabulary,
-    )
-    assert starved.hits == ()
-    assert starved.coverage.truncated_facets == ("hits",)
-    assert "byte_budget_exceeded" in starved.coverage.reason_codes
-
-
 # -- the F3 exclusion law -------------------------------------------------
 
 
@@ -363,7 +241,6 @@ def test_discovery_counts_claims_the_materialized_view_deliberately_omits() -> N
 
     vocabulary = build_discovery_vocabulary(view=view, facts=with_orphan)
     assert vocabulary.excluded_claim_count == 1
-    assert not discover(_request(query="Orphaned"), vocabulary=vocabulary).hits
 
 
 # -- dereference ----------------------------------------------------------

@@ -63,7 +63,6 @@ from cruxible_client.contracts.authoring.models import (
 from cruxible_client.contracts.candidates import canonical_candidate_timestamp
 from cruxible_client.contracts.canonical import Sha256Value, canonical_bytes, typed_digest
 from cruxible_client.contracts.captures import (
-    CaptureEnvelopeAny,
     classify_capture_reuse,
     parse_capture_envelope,
 )
@@ -119,7 +118,6 @@ from cruxible_core.authoring.lowering import (
     subject_creation_paths,
 )
 from cruxible_core.evidence.claim_reobservations import (
-    ClaimReobservationRefused,
     ClaimReobservationStore,
     ReobservationRequest,
 )
@@ -2447,34 +2445,6 @@ class ProposalTerminalEgressSink:
             .items()
         ):
             refused[keys[index]] = exc.reason
-        return refused
-        store = ClaimReobservationStore(self.instance)
-        cited_envelopes: dict[str, CaptureEnvelopeAny] = {}
-        verified_witnesses: dict[object, None] = {}
-        for child in unchanged:
-            if not isinstance(child, TerminalEgressChildReceiptV3):
-                continue  # a reused Subject observes nothing
-            claim_id = PurePosixPath(child.path).stem
-            try:
-                store.record(
-                    claim_id=claim_id,
-                    capture_digest=child.reobserving_capture_digest,
-                    actor_id=request.actor_context.actor_id,
-                    extraction=request.claims_evidence.get(child.item_key),
-                    cited_envelopes=cited_envelopes,
-                    verified_witnesses=verified_witnesses,
-                    call=request.observation_calls.get(child.reobserving_capture_digest),
-                    extracted_value=(
-                        change.value
-                        if isinstance(
-                            (change := request.claims_changes.get(child.item_key)),
-                            CoreReobservationChange,
-                        )
-                        else None
-                    ),
-                )
-            except ClaimReobservationRefused as exc:
-                refused[child.item_key] = exc.reason
         return refused
 
     def recover_existing(

@@ -39,12 +39,7 @@ from cruxible_core.claims.claim_type_inputs import (
     lint_claim_type_input,
     lower_claim_type_input,
 )
-from cruxible_core.service.claims.claim_types import (
-    BuiltinClaimTypeAlreadyAdopted,
-    BuiltinClaimTypeSuperseded,
-    service_propose_playbill_builtin_claim_type,
-    service_propose_playbill_claim_type_input,
-)
+from tests.core_support._definition_proposal_support import propose_claim_type_input_fixture
 from tests.core_support._support import initialize_local
 from tests.test_authoring.test_authoring_preflight import TIMESTAMP
 from tests.test_claims.test_claim_type_migrations import _accepted_claim_world, _claim_type
@@ -294,33 +289,10 @@ def test_lint_does_not_warn_when_a_family_rule_covers_an_anticipated_source(
     assert "cruxible.claim_type.anticipated_source_contract_omitted" not in codes
 
 
-def test_adopting_a_builtin_the_instance_holds_refuses_with_the_read(tmp_path: Path) -> None:
-    instance, _owner = initialize_local(tmp_path)
-    tree = instance.tree_at(instance.accepted_coordinate().git_oid)
-    path = claim_type_path(SEMANTIC_ALIAS_CLAIM_TYPE.predicate)
-    if path not in tree:
-        pytest.skip("this genesis seeds no semantic.alias")
-    held = parse_claim_type(tree[path], path=path)
-    error = (
-        BuiltinClaimTypeAlreadyAdopted
-        if held == SEMANTIC_ALIAS_CLAIM_TYPE
-        else BuiltinClaimTypeSuperseded
-    )
-
-    with pytest.raises(error, match="cruxible get ClaimType:semantic.alias"):
-        service_propose_playbill_builtin_claim_type(
-            instance,
-            builtin="semantic.alias",
-            actor_id="owner",
-            proposal_name="adopt-alias",
-            timestamp=TIMESTAMP,
-        )
-
-
 def test_an_edit_of_a_claim_type_with_live_claims_carries_them(tmp_path: Path) -> None:
     instance, claim_identity, _owner = _accepted_claim_world(tmp_path)
 
-    result = service_propose_playbill_claim_type_input(
+    result = propose_claim_type_input_fixture(
         instance,
         input=ClaimTypeInputRecord.model_validate(
             {"predicate": _claim_type().predicate, "description": "Where the item stands."}
@@ -938,7 +910,7 @@ def test_lint_inherits_an_omitted_description_and_null_clears_it(tmp_path: Path)
     from tests.core_support._knowledge_loop_support import accept_proposal
 
     instance, owner = initialize_local(tmp_path)
-    result = service_propose_playbill_claim_type_input(
+    result = propose_claim_type_input_fixture(
         instance,
         input=ClaimTypeInputRecord.model_validate({**_MINIMAL, "description": "Price in cents."}),
         actor_id="owner",

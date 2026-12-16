@@ -15,10 +15,8 @@ from cruxible_client.contracts.claim_types import (
 from cruxible_client.contracts.errors import ClaimNotFoundError
 from cruxible_client.contracts.policies import ClaimEvidenceAdmissionPolicy
 from cruxible_core.service.authoring.documents import AcceptedCoordinate
-from cruxible_core.service.claims.claim_types import (
-    service_get_playbill_claim_type,
-    service_propose_playbill_claim_type,
-)
+from cruxible_core.service.claims.claim_types import service_get_playbill_claim_type
+from tests.core_support._definition_proposal_support import propose_claim_type_fixture
 from tests.core_support._knowledge_loop_support import (
     PREDICATE,
     TIMESTAMP,
@@ -67,7 +65,7 @@ def test_new_claim_type_preserves_but_does_not_enforce_authority_bytes(tmp_path:
         }
     )
 
-    proposed = service_propose_playbill_claim_type(
+    proposed = propose_claim_type_fixture(
         instance,
         claim_type=delegated,
         actor_id="owner",

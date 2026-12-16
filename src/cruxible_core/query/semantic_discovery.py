@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from typing import Literal, cast
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
@@ -30,13 +30,7 @@ from cruxible_client.contracts.claim_type_structure import claim_type_structural
 from cruxible_client.contracts.claim_types import ClaimType, claim_type_path
 from cruxible_client.contracts.claims import LiteralClaimObject, SubjectClaimObject
 from cruxible_client.contracts.discovery import (
-    DiscoveryHit,
-    DiscoveryMatchBasis,
-    DiscoveryMatchBasisKind,
-    DiscoveryPage,
-    DiscoveryRequest,
     normalize_discovery_term,
-    reject_locator_or_secret,
 )
 from cruxible_client.contracts.errors import CruxibleError
 from cruxible_client.contracts.procedures.artifacts import AcceptedProcedure
@@ -44,14 +38,11 @@ from cruxible_client.contracts.procedures.line_specs import AcceptedLineSpec
 from cruxible_client.contracts.query.definitions import AcceptedQueryDefinition
 from cruxible_client.contracts.query.grammar import byte_sorted
 from cruxible_client.contracts.semantic import SemanticAddress
-from cruxible_client.contracts.source_references import CoverageDescriptor
 from cruxible_client.contracts.subjects import subject_reuse_signature
 from cruxible_core.indexes.projection import AcceptedCoordinate
 from cruxible_core.query.backends import ClaimQueryFactsV1, SubjectQueryViewV1
 
 VOCABULARY_DIGEST_DOMAIN = "playbill-discovery-vocabulary-v1"
-SELECTION_BASIS_DIGEST_DOMAIN = "playbill-discovery-selection-basis-v1"
-PAGE_RECEIPT_DIGEST_DOMAIN = "playbill-discovery-page-receipt-v1"
 
 DISCOVERY_ENTRY_KINDS: tuple[str, ...] = (
     "ClaimType",
@@ -60,12 +51,6 @@ DISCOVERY_ENTRY_KINDS: tuple[str, ...] = (
     "QueryDefinition",
     "Subject",
 )
-
-DISCOVERY_PROFILE_KINDS: Mapping[str, tuple[str, ...]] = {
-    "all": DISCOVERY_ENTRY_KINDS,
-    "interfaces": ("ClaimType", "LineSpec", "Procedure", "QueryDefinition"),
-    "subjects": ("Subject",),
-}
 
 MATCH_BASIS_PRIORITY: Mapping[str, int] = {
     "exact_address": 0,
@@ -483,256 +468,16 @@ def _with_reverse_dependencies(
     )
 
 
-# -- matching -------------------------------------------------------------
-
-
-def _basis(basis: str, matched_text: str | None) -> DiscoveryMatchBasis:
-    return DiscoveryMatchBasis(
-        basis=cast(DiscoveryMatchBasisKind, basis),
-        matched_text=matched_text,
-    )
-
-
-def _direct_bases(
-    entry: DiscoveryEntryV1,
-    *,
-    query: str,
-    entrypoint: str | None,
-) -> tuple[DiscoveryMatchBasis, ...]:
-    found: dict[tuple[str, str | None], DiscoveryMatchBasis] = {}
-
-    def add(basis: str, matched_text: str | None) -> None:
-        found[(basis, matched_text)] = _basis(basis, matched_text)
-
-    if entrypoint is not None:
-        if entry.entrypoint_name == entrypoint:
-            add("named_entrypoint", entrypoint)
-        return tuple(found.values())
-    normalized = normalize_discovery_term(query)
-    if query in {entry.address.artifact_path, entry.identity}:
-        add("exact_address", query)
-    if entry.entrypoint_name is not None and normalized == normalize_discovery_term(
-        entry.entrypoint_name
-    ):
-        add("named_entrypoint", entry.entrypoint_name)
-    if normalized in entry.normalized_aliases:
-        add("exact_alias", normalized)
-    if entry.structural_signature_digest is not None and query == entry.structural_signature_digest:
-        add("structural_signature", query)
-    if normalized in entry.normalized_tags:
-        add("tag", normalized)
-    tokens = discovery_tokens(query)
-    if tokens and set(tokens).issubset(entry.token_set):
-        add("lexical", normalized)
-    return tuple(
-        sorted(
-            found.values(),
-            key=lambda item: (
-                MATCH_BASIS_PRIORITY[item.basis],
-                (item.matched_text or "").encode("utf-8"),
-            ),
-        )
-    )
-
-
-def _hit_priority(bases: tuple[DiscoveryMatchBasis, ...]) -> int:
-    return min(MATCH_BASIS_PRIORITY[item.basis] for item in bases)
-
-
-def _match_entries(
-    vocabulary: DiscoveryVocabularyV1,
-    *,
-    query: str,
-    entrypoint: str | None,
-    kinds: frozenset[str],
-) -> tuple[tuple[DiscoveryEntryV1, tuple[DiscoveryMatchBasis, ...]], ...]:
-    direct: dict[bytes, tuple[DiscoveryEntryV1, list[DiscoveryMatchBasis]]] = {}
-    for entry in vocabulary.entries:
-        bases = _direct_bases(entry, query=query, entrypoint=entrypoint)
-        if not bases:
-            continue
-        direct[canonical_bytes(entry.address.model_dump(mode="json"))] = (entry, list(bases))
-
-    # One deterministic hop from an exactly addressed item: it advertises what it
-    # depends on and what depends on it, so the next read is never a guess. A
-    # named entrypoint does not seed the walk -- its handle already carries the
-    # dependency addresses, and re-listing them as hits would spend the budget on
-    # material the caller already holds.
-    walked: set[bytes] = set()
-    for entry, matched in tuple(direct.values()):
-        if not any(item.basis == "exact_address" for item in matched):
-            continue
-        for address in (*entry.dependency_addresses, *entry.dependent_addresses):
-            walked.add(canonical_bytes(address.model_dump(mode="json")))
-    for candidate in vocabulary.entries:
-        key = canonical_bytes(candidate.address.model_dump(mode="json"))
-        if key not in walked:
-            continue
-        existing = direct.get(key)
-        if existing is None:
-            direct[key] = (candidate, [_basis("dependency_walk", None)])
-        else:
-            existing[1].append(_basis("dependency_walk", None))
-
-    hits = [
-        (entry, tuple(sorted(bases, key=lambda item: MATCH_BASIS_PRIORITY[item.basis])))
-        for entry, bases in direct.values()
-        if entry.kind in kinds
-    ]
-    return tuple(
-        sorted(
-            hits,
-            key=lambda item: (_hit_priority(item[1]), *item[0].order_key),
-        )
-    )
-
-
-# -- the discovery page ---------------------------------------------------
-
-
-def _selection_basis_digest(
-    request: DiscoveryRequest,
-    *,
-    vocabulary_digest: str,
-) -> str:
-    return typed_digest(
-        Sha256Value,
-        SELECTION_BASIS_DIGEST_DOMAIN,
-        {
-            "at": request.at.model_dump(mode="json"),
-            "budget": request.budget.model_dump(mode="json"),
-            "entrypoint": request.entrypoint,
-            "evaluation_time": request.evaluation_time,
-            "profile": request.profile,
-            "query": request.query,
-            "vocabulary_digest": vocabulary_digest,
-        },
-    ).tagged
-
-
-def _hit(
-    entry: DiscoveryEntryV1,
-    bases: tuple[DiscoveryMatchBasis, ...],
-    *,
-    at: AcceptedCoordinate,
-) -> DiscoveryHit:
-    return DiscoveryHit(
-        address=entry.address,
-        at=at,
-        kind=entry.kind,
-        label=entry.label,
-        aliases=entry.aliases,
-        tags=entry.tags,
-        match_basis=bases,
-        role=None,
-        verdict=None,
-        currency="not_applicable",
-        dependency_addresses=entry.dependency_addresses,
-        dependent_addresses=entry.dependent_addresses,
-    )
-
-
-def _hit_bytes(hits: tuple[DiscoveryHit, ...]) -> int:
-    return len(canonical_bytes([item.model_dump(mode="json") for item in hits]))
-
-
-def discover(
-    request: DiscoveryRequest,
-    *,
-    vocabulary: DiscoveryVocabularyV1,
-) -> DiscoveryPage:
-    """Answer one exact/lexical discovery request without writing anything.
-
-    The page is a pure function of the request and the accepted vocabulary
-    digest, so the same coordinate always yields byte-identical hits. Budgets
-    clip only from the low-priority tail, and every clip is stated: a silently
-    narrowed page is unrepresentable.
-    """
-
-    if not isinstance(request.at, AcceptedCoordinate):
-        raise DiscoveryError("PC-F discovery accepts only verified accepted coordinates")
-    if request.at != vocabulary.at:
-        raise DiscoveryError("discovery request coordinate differs from the built vocabulary")
-    if request.query is not None and not request.query.strip():
-        raise DiscoveryError("a blank discovery query is refused; list entrypoints explicitly")
-    if request.entrypoint is not None:
-        reject_locator_or_secret(request.entrypoint, label="discovery entrypoint")
-    if request.query is not None:
-        reject_locator_or_secret(request.query, label="discovery query")
-
-    kinds = frozenset(DISCOVERY_PROFILE_KINDS[request.profile])
-    matched = _match_entries(
-        vocabulary,
-        query=request.query or "",
-        entrypoint=request.entrypoint,
-        kinds=kinds,
-    )
-    hits = tuple(_hit(entry, bases, at=request.at) for entry, bases in matched)
-
-    truncated: set[str] = set()
-    reasons: set[str] = set()
-    if len(hits) > request.budget.max_hits:
-        hits = hits[: request.budget.max_hits]
-        truncated.add("hits")
-        reasons.add("hit_budget_exceeded")
-    while hits and _hit_bytes(hits) > request.budget.max_bytes:
-        hits = hits[:-1]
-        truncated.add("hits")
-        reasons.add("byte_budget_exceeded")
-
-    alias_targets = tuple(
-        entry for entry, bases in matched if any(item.basis == "exact_alias" for item in bases)
-    )
-    if len(alias_targets) > 1:
-        # An alias that validly names several subjects is an ambiguity to show,
-        # never a choice for the server to make.
-        reasons.add("alias_ambiguous")
-
-    available = byte_sorted(tuple({hit.kind for hit in hits}))
-    coverage = CoverageDescriptor(
-        requested_facets=byte_sorted(DISCOVERY_PROFILE_KINDS[request.profile]),
-        available_facets=available,
-        truncated_facets=byte_sorted(tuple(truncated)),
-        reason_codes=byte_sorted(tuple(reasons)),
-    )
-    selection_basis_digest = _selection_basis_digest(
-        request,
-        vocabulary_digest=discovery_vocabulary_digest(vocabulary),
-    )
-    receipt_digest = typed_digest(
-        Sha256Value,
-        PAGE_RECEIPT_DIGEST_DOMAIN,
-        {
-            "coverage": coverage.model_dump(mode="json"),
-            "hits": [item.model_dump(mode="json") for item in hits],
-            "selection_basis_digest": selection_basis_digest,
-        },
-    ).tagged
-    return DiscoveryPage(
-        coordinate_kind="accepted",
-        at=request.at,
-        evaluation_time=request.evaluation_time,
-        hits=hits,
-        selection_basis_digest=selection_basis_digest,
-        receipt_digest=receipt_digest,
-        coverage=coverage,
-    )
-
-
 __all__ = [
     "DISCOVERY_ENTRY_KINDS",
-    "DISCOVERY_PROFILE_KINDS",
     "MATCH_BASIS_PRIORITY",
     "MATCH_BASIS_RESOLVES_EQUIVALENCE",
-    "PAGE_RECEIPT_DIGEST_DOMAIN",
-    "SELECTION_BASIS_DIGEST_DOMAIN",
     "VOCABULARY_DIGEST_DOMAIN",
     "DiscoveryEntryV1",
     "DiscoveryError",
     "DiscoveryVocabularyV1",
     "build_discovery_vocabulary",
     "byte_sorted_addresses",
-    "discover",
     "discovery_tokens",
     "discovery_vocabulary_digest",
 ]

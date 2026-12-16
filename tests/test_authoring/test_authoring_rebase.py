@@ -188,9 +188,9 @@ def test_stale_intent_slot_unfilled_rebases_after_provider_install_and_dry_run(
 ) -> None:
     """B5: submit before install (refused) -> install provider -> dry-run -> resubmit succeeds."""
 
-    from cruxible_client.contracts.authoring_landing import AuthoringLanded, AuthoringRefused
+    from cruxible_client.contracts.authoring_landing import AuthoringLanded
     from cruxible_client.contracts.procedures.line_specs import line_spec_path, parse_line_spec
-    from cruxible_core.service.authoring.landing import service_land_authoring_submit
+    from cruxible_core.service.authoring.landing import land_proposal
     from tests.core_support._identity_support import accept_tree
     from tests.support.operation_world import build_files, operation_build
 
@@ -207,14 +207,6 @@ def test_stale_intent_slot_unfilled_rebases_after_provider_install_and_dry_run(
         input=payload,  # type: ignore[arg-type]
         canonical_timestamp=TIMESTAMP,
     )
-    first_landed = service_land_authoring_submit(
-        coordinator,
-        actor=actor,
-        submitted=first,
-        accept="if_allowed",
-        may_activate=True,
-    )
-    assert isinstance(first_landed.outcome, AuthoringRefused)
     assert first.status.state == "preflight_refused"
     assert first.status.proposal_id is None
     assert first.intent.base_coordinate == pre_install_head
@@ -257,14 +249,12 @@ def test_stale_intent_slot_unfilled_rebases_after_provider_install_and_dry_run(
     assert resubmitted.status.proposal_id is not None
     assert resubmitted.status.state == "ready_to_activate"
 
-    landed = service_land_authoring_submit(
-        coordinator,
-        actor=actor,
-        submitted=resubmitted,
-        accept="if_allowed",
-        may_activate=True,
+    _receipt, outcome = land_proposal(
+        instance,
+        proposal_id=resubmitted.status.proposal_id,
+        actor_id=actor.actor_id,
     )
-    assert isinstance(landed.outcome, AuthoringLanded)
+    assert isinstance(outcome, AuthoringLanded)
     tree = instance.tree_at(instance.accepted_coordinate().git_oid)
     line = parse_line_spec(
         tree[line_spec_path("test.slotted-line")],
