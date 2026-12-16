@@ -269,6 +269,7 @@ def handle_playbill_review(
     item_reasons_after: str | None = None,
     item_reasons_limit: int | None = None,
     detail: bool = False,
+    evidence_only: bool = False,
     summary_after: str | None = None,
     summary_group: str | None = None,
     rows_after: str | None = None,
@@ -286,6 +287,8 @@ def handle_playbill_review(
         extra_limit: dict[str, Any] = (
             {} if changes_limit is None else {"changes_limit": changes_limit}
         )
+        if evidence_only:
+            extra_limit["evidence_only"] = True
         if include_changes and include_blast_radius:
             return client.review_proposal(
                 instance_id,

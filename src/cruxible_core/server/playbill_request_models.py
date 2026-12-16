@@ -167,6 +167,7 @@ class ActivateProposalRequest(_StrictPlaybillRequest):
 
 
 class ReviewRequest(_StrictPlaybillRequest):
+    evidence_only: bool = False
     detail: bool = False
     summary_after: str | None = None
     summary_group: str | None = None

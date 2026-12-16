@@ -563,6 +563,7 @@ def service_review_playbill_proposal(
     item_reasons_limit: int | None = None,
     include_body: bool | None = None,
     detail: bool = False,
+    evidence_only: bool = False,
     summary_after: str | None = None,
     summary_group: str | None = None,
     rows_after: str | None = None,
@@ -600,6 +601,7 @@ def service_review_playbill_proposal(
             instance,
             proposal_id=proposal_id,
             after=summary_after,
+            evidence_only=evidence_only,
             group=summary_group,
             rows_after=rows_after,
             limit=rows_limit,
@@ -665,7 +667,7 @@ def service_review_playbill_proposal(
         )
     )
     evidence_store = instance.proposal_evidence()
-    operation = evidence_store.item_reason_operation(proposal.admission)
+    operation = None if evidence_only else evidence_store.item_reason_operation(proposal.admission)
     item_reasons, item_reason_count, item_reasons_next_cursor = (
         ((), 0, None)
         if operation is None
@@ -728,7 +730,7 @@ def service_review_playbill_proposal(
             "source_compilation_digest": proposal.admission.source_compilation_digest,
         },
         originating_line=proposal.admission.originating_line,
-        rationale=proposal.admission.rationale,
+        rationale=None if evidence_only else proposal.admission.rationale,
         item_reasons=item_reasons,
         item_reason_count=item_reason_count,
         item_reasons_next_cursor=item_reasons_next_cursor,

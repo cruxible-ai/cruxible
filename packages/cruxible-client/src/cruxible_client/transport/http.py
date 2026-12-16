@@ -1256,6 +1256,7 @@ class CruxibleClient:
         item_reasons_after: str | None = None,
         item_reasons_limit: int | None = None,
         detail: bool = False,
+        evidence_only: bool = False,
         summary_after: str | None = None,
         summary_group: str | None = None,
         rows_after: str | None = None,
@@ -1287,6 +1288,8 @@ class CruxibleClient:
             "item_reasons_after": item_reasons_after,
             "item_reasons_limit": item_reasons_limit,
         }
+        if evidence_only:
+            payload["evidence_only"] = True
         if changes_limit is not None:
             from cruxible_client.contracts.proposal_summary import REVIEW_CHANGES_PAGE
 

@@ -425,6 +425,7 @@ def register_tools(
         item_reasons_after: str | None = None,
         item_reasons_limit: int | None = None,
         detail: bool = False,
+        evidence_only: bool = False,
         summary_after: str | None = None,
         summary_group: str | None = None,
         rows_after: str | None = None,
@@ -440,6 +441,7 @@ def register_tools(
     ) -> contracts.ProposalReviewResponse:
         """Proposal review: value changes with citations and definitions.
 
+        evidence_only=true hides author rationale and self-source text.
         Page via changes_from/changes_limit (default 50, max 200) and
         definitions_from (*_next); groups=true adds grouped fields;
         include_changes/include_blast_radius=false trims lists; detail=true is full.
@@ -449,6 +451,7 @@ def register_tools(
             proposal_id,
             include_body=include_body,
             detail=detail,
+            evidence_only=evidence_only,
             changes_from=changes_from,
             changes_limit=changes_limit,
             definitions_from=definitions_from,

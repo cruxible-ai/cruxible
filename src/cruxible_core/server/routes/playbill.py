@@ -659,6 +659,7 @@ def review_proposal(
         proposal_id,
         include_body=req.include_body,
         detail=req.detail,
+        evidence_only=req.evidence_only,
         summary_after=req.summary_after,
         summary_group=req.summary_group,
         rows_after=req.rows_after,

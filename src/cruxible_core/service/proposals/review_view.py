@@ -479,6 +479,7 @@ class CitedText:
         access: BodyAccessContext,
         *,
         withheld: bool,
+        evidence_only: bool = False,
         budget_guard: Any = None,
     ) -> None:
         from cruxible_core.runtime.direct_ledger import active_direct_ledger_guard
@@ -487,6 +488,7 @@ class CitedText:
         self._bodies = instance.body_store()
         self._access = access
         self._withheld = withheld
+        self._evidence_only = evidence_only
         self._budget_guard = (
             budget_guard if budget_guard is not None else active_direct_ledger_guard()
         )
@@ -570,6 +572,8 @@ class CitedText:
         # answers, without reading the body.
         if commitment is not None and body_present(self._bodies, str(commitment)) is False:
             return ReviewCitation(**common, unavailable=True)
+        if self._evidence_only and origin == "self_source":
+            return ReviewCitation(**common)
         if not ranges or commitment is None:
             return ReviewCitation(**common)
         if not self._access.can_read_body:

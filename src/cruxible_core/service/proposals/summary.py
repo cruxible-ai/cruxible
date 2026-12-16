@@ -876,6 +876,7 @@ def service_review_summary(
     instance: PlaybillInstance,
     *,
     proposal_id: str,
+    evidence_only: bool = False,
     after: str | None = None,
     group: str | None = None,
     rows_after: str | None = None,
@@ -1363,6 +1364,9 @@ def service_review_summary(
         reasons_truncated = len(reason_counts) > MAX_GROUPS
         if reasons_truncated:
             reason_counts.popitem()
+        if evidence_only:
+            # Leave cached, shared metadata untouched for subsequent full reviews.
+            metadata = {**metadata, "item_reasons": [], "item_reason_count": 0}
         summary = ProposalReviewSummary(
             rejection_reason_counts=reason_counts,
             rejection_reason_counts_truncated=reasons_truncated,
@@ -1372,7 +1376,9 @@ def service_review_summary(
                 instance.coordinate_for_oid(evaluation.evaluated_base_oid)
             ),
             originating_line=admission.originating_line,
-            rationale=None if admission.rationale is None else _value(admission.rationale),
+            rationale=None
+            if evidence_only or admission.rationale is None
+            else _value(admission.rationale),
             counts=ReviewSummaryCounts.model_validate_json(built[0]),
             subject_kinds=kinds,
             subject_kinds_truncated=metadata["subject_kind_count"] > len(kinds),
@@ -1438,6 +1444,7 @@ def service_review_summary(
         admission,
         [json.loads(data) for _, data in change_records[:changes_limit]],
         access,
+        evidence_only=evidence_only,
     )
 
 
@@ -1447,6 +1454,8 @@ def _with_changes(
     admission: Any,
     rows: list[dict[str, Any]],
     access: BodyAccessContext | None,
+    *,
+    evidence_only: bool,
 ) -> ProposalReviewSummary:
     """The page's value changes, each with its citations and item reason.
 
@@ -1459,7 +1468,7 @@ def _with_changes(
         return summary
     withheld = summary.withheld is not None
     evidence = instance.proposal_evidence()
-    operation = None if withheld else evidence.item_reason_operation(admission)
+    operation = None if evidence_only or withheld else evidence.item_reason_operation(admission)
     loaded_reasons = (
         {}
         if operation is None
@@ -1477,6 +1486,7 @@ def _with_changes(
         instance,
         access or BodyAccessContext(principal_id="anonymous"),
         withheld=withheld,
+        evidence_only=evidence_only,
     )
     built_changes = [
         review_change(row, cited=cited, reason=reason, withheld=withheld) for row in rows
