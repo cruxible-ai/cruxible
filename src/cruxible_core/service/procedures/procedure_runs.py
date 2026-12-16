@@ -710,6 +710,8 @@ class ProcedureRunStateV2(_StrictProcedureSurfaceModel):
     trigger_binding: LineTriggerBinding | None = None
     tag: Literal["playbill-procedure-run-state-v2"] = "playbill-procedure-run-state-v2"
     run_id: str | None
+    #: The authorizing mandate at the run's coordinate, when uniquely identifiable.
+    mandate_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
     procedure_identity: ArtifactIdentity
     procedure_artifact_digest: str
     bound_coordinate: AcceptedCoordinate
@@ -2562,6 +2564,66 @@ def _selected_captures(
     return selected
 
 
+def _run_mandate_name(
+    instance: PlaybillInstance,
+    admission: ProcedureRunAdmission,
+    terminals: Iterable[ProcedureTerminalEgress],
+) -> str | None:
+    """Resolve the selected grant without changing receipts or rebuilding old projections.
+
+    The admission digest binds a *set*, not a mandate. A proposal terminal
+    names its precise grant. Without one, only a matching singleton is unambiguous.
+    """
+    if admission.line_identity is None or admission.mandate_coordinate_digest is None:
+        return None
+    selected = {
+        item.procedure_mandate_digest for item in terminals if item.procedure_mandate_digest
+    }
+    if len(selected) > 1:
+        return None
+    try:
+        coordinate = instance.coordinate_for_oid(admission.accepted_coordinate.git_oid)
+        with instance.bind_retained_accepted_projection(coordinate) as projection:
+            instant = utc_microseconds(admission.admitted_at)
+            rows = projection.typed.connection.execute(
+                "SELECT identity,artifact_digest FROM procedure_mandates "
+                "WHERE line_identity=? AND line_digest=? AND lifecycle='live' "
+                "AND valid_from_us<=? AND expires_at_us>? "
+                + ("AND artifact_digest=? " if selected else "")
+                + "LIMIT 2",
+                (
+                    admission.line_identity.qualified,
+                    admission.line_spec_digest,
+                    instant,
+                    instant,
+                    *selected,
+                ),
+            ).fetchall()
+            if len(rows) != 1:
+                return None
+            identity, digest = rows[0]
+            if (
+                not selected
+                and typed_digest(
+                    Sha256Value,
+                    "playbill-line-mandate-coordinate-v1",
+                    {
+                        "accepted_coordinate": admission.accepted_coordinate.model_dump(
+                            mode="json"
+                        ),
+                        "mandates": [digest],
+                    },
+                ).tagged
+                != admission.mandate_coordinate_digest
+            ):
+                return None
+            mandate = projection.typed.source(identity)
+            return mandate.identity.name if isinstance(mandate, ProcedureMandate) else None
+    except (CruxibleError, OSError, sqlite3.Error):
+        # The operational lookup is optional. A receipt remains verifiable after eviction.
+        return None
+
+
 def _state_from_records(
     instance: PlaybillInstance,
     *,
@@ -3260,6 +3322,7 @@ def _state_from_records(
         if item.claims_diagnostics_inbox_truncation is not None
     )
     return ProcedureRunStateV2(
+        mandate_name=_run_mandate_name(instance, admission, terminal_egress.values()),
         counts=(
             None
             if status == "running"

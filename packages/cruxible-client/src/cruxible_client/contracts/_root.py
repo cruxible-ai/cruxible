@@ -1087,6 +1087,8 @@ class ProcedureRunState(_StrictContractModel):
 
     tag: Literal["playbill-procedure-run-state-v2"] = "playbill-procedure-run-state-v2"
     run_id: str | None
+    #: The authorizing mandate at the run's coordinate, when uniquely identifiable.
+    mandate_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
     procedure_identity: dict[str, Any]
     procedure_artifact_digest: str
     bound_coordinate: AcceptedCoordinate

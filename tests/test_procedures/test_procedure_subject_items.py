@@ -1132,3 +1132,40 @@ def test_reducer_must_emit_the_authored_key_not_the_rendered_slug(tmp_path: Path
     )
     assert not any(path.startswith("subjects/") for path in egress.target_paths)
     assert _holder(instance, "ATT-YAML") == f"subjects/{KIND}/att-yaml.json"
+
+
+def test_run_state_resolves_mandate_outside_the_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_client.contracts import ProcedureRunState
+    from cruxible_client.contracts.canonical import Sha256Value, canonical_bytes, typed_digest
+    from cruxible_core.indexes.sqlite import ProjectionEvicted
+    from cruxible_core.procedures.execution import PROCEDURE_RUN_RECEIPT_DOMAIN
+    from cruxible_core.runtime.playbill_api import _compact_run_state
+    from cruxible_core.service.procedures.procedure_runs import service_get_playbill_procedure_run
+
+    instance, _, root, line = subject_world(tmp_path, (subject_item(), keyed_claim_item()))
+    state = delivery.run_line(instance, root, line)
+    assert state.mandate_name == "advisory-line-mandate"
+    assert state.run_id and state.receipt and state.receipt_digest
+    public = ProcedureRunState.model_validate(state.model_dump(mode="json"))
+    assert _compact_run_state(public).mandate_name == state.mandate_name
+    original = state.receipt.model_dump(mode="json")
+    assert "mandate_name" not in original
+    assert (
+        typed_digest(Sha256Value, PROCEDURE_RUN_RECEIPT_DOMAIN, {"receipt": original}).tagged
+        == state.receipt_digest
+    )
+    again = service_get_playbill_procedure_run(instance, run_id=state.run_id)
+    assert again.mandate_name == state.mandate_name
+
+    def unavailable(_coordinate: object) -> None:
+        raise ProjectionEvicted("the historical projection is gone")
+
+    monkeypatch.setattr(instance, "bind_retained_accepted_projection", unavailable)
+    unlabelled = service_get_playbill_procedure_run(instance, run_id=state.run_id)
+    assert "mandate_name" not in unlabelled.model_dump(mode="json")
+    assert unlabelled.receipt and canonical_bytes(
+        unlabelled.receipt.model_dump(mode="json")
+    ) == canonical_bytes(original)
+    assert unlabelled.receipt_digest == state.receipt_digest
