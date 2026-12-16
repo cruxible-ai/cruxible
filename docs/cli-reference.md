@@ -14,9 +14,13 @@ give machine-readable output.
 --env-file TEXT
 --no-workspace
 --no-autostart
+--quiet
 --json-compact
 --version
 ~~~
+
+Writes normally print their target on stderr. Pass `--quiet` before the command
+to suppress that line. Commands with `--json` suppress it automatically.
 
 `--env-file PATH` (or `CRUXIBLE_ENV_FILE=PATH`) loads allowlisted `CRUXIBLE_*`
 variables from a file such as `DIR/cruxible.env` before target and principal
@@ -2546,6 +2550,11 @@ Document may take a receipt's path (`documents/kit-<id>.json`). Documents have
 no retired state, so `kit remove` and a release that drops one leave it
 accepted, as an immutable Contract version is; the plan's `keep` line says so.
 
+## list
+
+`cruxible list KIND --json` is an alias for `cruxible query KIND --json`.
+It accepts all [query](#query) options, including filters and pagination.
+
 ## query
 
 ~~~text
@@ -4738,6 +4747,12 @@ only a retired ClaimType ends in refuses `cruxible.get.ref_not_found`, and when
 a live and a retired predicate share a tail it names the live one. The exact
 predicate, bare or `ClaimType:<predicate>`, reads the definition whatever its
 lifecycle.
+
+## status
+
+`cruxible status` is an alias for [orient](#orient). Use `cruxible status --json`
+for the accepted generation and its attention summary. Run `cruxible next --json`
+for individual findings and blocking status.
 
 ## orient
 

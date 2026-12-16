@@ -105,13 +105,6 @@ def live_world(
     reset_permissions()
 
 
-def _non_target_stderr(res: Any) -> str:
-    """Return stderr minus the intentional `target: ...` visibility banner."""
-    return "\n".join(
-        line for line in res.stderr.splitlines() if not line.startswith("target: ")
-    ).strip()
-
-
 def _invoke_cli(
     http: TestClient,
     instance_id: str,
@@ -747,7 +740,7 @@ def test_claim_type_retire_exits_nonzero_on_refusal_and_succeeds_when_valid(
             again.output,
         )
         if "--json" in extra_flags:
-            assert _non_target_stderr(again) == "", (extra_flags, again.stderr)
+            assert again.stderr == "", (extra_flags, again.stderr)
             payload = json.loads(again.stdout)
             assert payload["status"] in ("refused", "would_refuse")
             assert payload.get("frontier") or payload.get("refusal") or payload.get("error_code")
@@ -871,7 +864,7 @@ def test_claim_type_migrate_dry_run_writes_nothing_and_refusals_exit_nonzero(
         http, instance_id, monkeypatch, "claim-type", "migrate", str(valid_req_path), "--json"
     )
     assert refused_live_json.exit_code == 1, refused_live_json.output
-    assert _non_target_stderr(refused_live_json) == "", repr(refused_live_json.stderr)
+    assert refused_live_json.stderr == "", repr(refused_live_json.stderr)
     live_err = json.loads(refused_live_json.stdout)
     assert live_err["status"] == "refused"
     assert live_err["refused"] is True
@@ -905,7 +898,7 @@ def test_claim_type_migrate_dry_run_writes_nothing_and_refusals_exit_nonzero(
         )
         assert bad.exit_code == 1, (extra, bad.output)
         if "--json" in extra:
-            assert _non_target_stderr(bad) == "", (extra, bad.stderr)
+            assert bad.stderr == "", (extra, bad.stderr)
             err_payload = json.loads(bad.stdout)
             assert err_payload["status"] == "refused"
             assert err_payload["refused"] is True
@@ -1366,7 +1359,7 @@ def test_audited_cli_handlers_exit_nonzero_on_refused_and_blocked_outcomes(
         assert "AttributeError" not in pub_res.output, (flag, pub_res.output)
         assert "This is not a refusal Cruxible names" not in pub_res.output, (flag, pub_res.output)
         if flag:
-            assert _non_target_stderr(pub_res) == "", repr(pub_res.stderr)
+            assert pub_res.stderr == "", repr(pub_res.stderr)
             pub_payload = json.loads(pub_res.stdout)
             assert pub_payload["install"]["status"] == "blocked"
             assert pub_payload["package"]["distribution"] == "demo"
@@ -1644,7 +1637,7 @@ def test_principal_add_refused_skips_approval_and_settings_with_and_without_sign
             assert not (key_dir / "cruxible.env").exists()
             assert not ctx_path.exists()
             if flag:
-                assert _non_target_stderr(res) == "", (signer_flags, res.stderr)
+                assert res.stderr == "", (signer_flags, res.stderr)
                 payload = json.loads(res.stdout)
                 assert payload["status"] == "refused"
                 assert payload["refused"] is True
@@ -1702,7 +1695,7 @@ def test_json_raised_client_and_validation_errors_emit_structured_refusals(
         "--json",
     )
     assert empty_because.exit_code == 1, empty_because.output
-    assert _non_target_stderr(empty_because) == "", repr(empty_because.stderr)
+    assert empty_because.stderr == "", repr(empty_because.stderr)
     retire_err = json.loads(empty_because.stdout)
     assert retire_err["status"] == "refused"
     assert retire_err["refused"] is True
@@ -1820,7 +1813,7 @@ def test_json_raised_client_and_validation_errors_emit_structured_refusals(
 
     readmit_res = runner.invoke(cli, [*base, "proposal", "readmit", prop_id, "--json"])
     assert readmit_res.exit_code == 1, readmit_res.output
-    assert _non_target_stderr(readmit_res) == "", repr(readmit_res.stderr)
+    assert readmit_res.stderr == "", repr(readmit_res.stderr)
     readmit_err = json.loads(readmit_res.stdout)
     assert readmit_err["status"] == "refused"
     assert readmit_err["refused"] is True
@@ -1832,7 +1825,7 @@ def test_json_raised_client_and_validation_errors_emit_structured_refusals(
         cli, [*base, "compiler", "upgrade", "--no-accept", "--commit", "--json"]
     )
     assert upgrade_res.exit_code == 1, upgrade_res.output
-    assert _non_target_stderr(upgrade_res) == "", repr(upgrade_res.stderr)
+    assert upgrade_res.stderr == "", repr(upgrade_res.stderr)
     upgrade_err = json.loads(upgrade_res.stdout)
     assert upgrade_err["status"] == "refused"
     assert upgrade_err["refused"] is True

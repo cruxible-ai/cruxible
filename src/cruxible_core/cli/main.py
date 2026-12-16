@@ -679,9 +679,11 @@ _ROOT_HELP_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "init",
             "orient",
+            "status",
             "next",
             "get",
             "query",
+            "list",
             "sql",
             "python",
             "stub",
@@ -1156,6 +1158,7 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         "query_group",
         "Query accepted state: values with flags, a spec, or a named query.",
     ),
+    "list": _command("read_commands", "query_group", "List accepted values (alias for query)."),
     "sql": _command(
         "read_commands",
         "sql",
@@ -1313,6 +1316,9 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
     "since": _command("read_commands", "since", "Read accepted ChangeSet history."),
     "orient": _command(
         "read_commands", "orient", "Map accepted state: kinds, attention and next commands."
+    ),
+    "status": _command(
+        "read_commands", "orient", "Show accepted state and queue attention (alias for orient)."
     ),
     "stub": _command(
         "playbill",
@@ -1597,6 +1603,7 @@ def _print_version(ctx: click.Context, _param: click.Parameter, value: bool) -> 
     callback=_print_version,
     help="Show the version, its contract digest (and a checkout's commit) and exit.",
 )
+@click.option("--quiet", is_flag=True, help="Suppress the write target on stderr.")
 @click.option("--server-url", default=None, help="Remote Cruxible server base URL.")
 @click.option(
     "--server-socket",
@@ -1668,6 +1675,7 @@ def _print_version(ctx: click.Context, _param: click.Parameter, value: bool) -> 
 @click.pass_context
 def cli(
     ctx: click.Context,
+    quiet: bool,
     server_url: str | None,
     server_socket: str | None,
     instance_id: str | None,
@@ -1804,6 +1812,7 @@ def cli(
             "instance_id": resolved.instance_id,
             "principal_id": (principal_id or "").strip() or None,
             "require_server": settings.require_server,
+            "quiet": quiet,
             "json_compact": json_compact,
             "json_pretty": json_pretty,
             "cli_inline": cli_inline,

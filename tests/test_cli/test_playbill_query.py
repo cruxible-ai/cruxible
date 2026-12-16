@@ -128,6 +128,16 @@ def test_compact_query_prints_a_table_of_values_flags_and_the_next_command(
     assert lines[-1].endswith("--cursor CURSOR")
 
 
+def test_list_is_a_quiet_json_alias_for_query(stub: _StubClient) -> None:
+    args = ["dev.roadmap_item", "--json"]
+    query = _run(*args)
+    listed = CliRunner().invoke(cli, [*PREFIX, "list", *args])
+    assert query.exit_code == listed.exit_code == 0, (query.output, listed.output)
+    assert query.stderr == listed.stderr == ""
+    assert json.loads(listed.stdout) == json.loads(query.stdout)
+    assert stub.requests[0] == stub.requests[1]
+
+
 def test_json_gives_the_full_structured_answer(stub: _StubClient) -> None:
     result = _run("--contains", "OSS v1", "--json")
 
