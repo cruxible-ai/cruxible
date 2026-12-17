@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal
@@ -194,7 +195,10 @@ def test_source_summary_matches_c14_disclosure_across_real_http_routes(
         def _spy_store_read(
             self: ContentAddressedBodyStore, digest: str, *, access: BodyAccessContext
         ) -> bytes:
-            storage_reads.append(digest)
+            # Exclude asynchronous background consumer catch-up (next/facts, next/evidence)
+            # so this spy observes strictly the HTTP request path under test.
+            if not threading.current_thread().name.startswith("cruxible-consumer-"):
+                storage_reads.append(digest)
             return orig_store_read(self, digest, access=access)
 
         monkeypatch.setattr(ContentAddressedBodyStore, "read", _spy_store_read)
@@ -465,7 +469,8 @@ def test_source_capture_history_keysets_and_disclosure(
         def spy(
             self: ContentAddressedBodyStore, digest: str, *, access: BodyAccessContext
         ) -> bytes:
-            reads.append(digest)
+            if not threading.current_thread().name.startswith("cruxible-consumer-"):
+                reads.append(digest)
             return original(self, digest, access=access)
 
         monkeypatch.setattr(ContentAddressedBodyStore, "read", spy)
