@@ -186,6 +186,9 @@ def test_automate_state_skill_and_routine_coverage_example_guardrails(tmp_path: 
             }
         )
 
+    def _json_capture_view(payload: dict[str, Any]) -> CaptureView:
+        return _raw_capture_view(json.dumps(payload).encode())
+
     skill_text = SKILL_PATH.read_text(encoding="utf-8")
     example_text = EXAMPLE_PATH.read_text(encoding="utf-8")
 
@@ -212,23 +215,24 @@ def test_automate_state_skill_and_routine_coverage_example_guardrails(tmp_path: 
     _path, mod = _load_source_module(tmp_path, module_name, _extract_skill_sync_batch_source())
     try:
         ok_policy = {"subject": "catalog.sync_policy/default", "value": False}
-        assert mod.sync_batch({"items": [{"id": "p1"}]}, ok_policy) == [
+        valid_feed = _json_capture_view({"items": [{"id": "p1"}]})
+        assert mod.sync_batch(valid_feed, ok_policy) == [
             {"id": "p1", "state": "available", "tags": []}
         ]
 
         with pytest.raises(Declined) as paused_exc:
-            mod.sync_batch({"items": [{"id": "p1"}]}, {"subject": "s", "value": True})
+            mod.sync_batch(valid_feed, {"subject": "s", "value": True})
         assert paused_exc.value.refusal.code == "sync_paused"
 
         for bad_feed, bad_policy in (
-            ({"items": [{"id": "p1"}]}, {}),
-            ({"items": [{"id": "p1"}]}, {"value": "no"}),
+            (valid_feed, {}),
+            (valid_feed, {"value": "no"}),
             (_raw_capture_view(b""), ok_policy),
             (_raw_capture_view(b"{not valid json"), ok_policy),
-            ({"items": []}, ok_policy),
-            ({"items": [{"id": "p1"}], "extra": 1}, ok_policy),
-            ({"items": [{"id": "p1", "extra": 1}]}, ok_policy),
-            ({"items": [{"id": "   "}]}, ok_policy),
+            (_json_capture_view({"items": []}), ok_policy),
+            (_json_capture_view({"items": [{"id": "p1"}], "extra": 1}), ok_policy),
+            (_json_capture_view({"items": [{"id": "p1", "extra": 1}]}), ok_policy),
+            (_json_capture_view({"items": [{"id": "   "}]}), ok_policy),
         ):
             with pytest.raises(Declined) as held_exc:
                 mod.sync_batch(bad_feed, bad_policy)
