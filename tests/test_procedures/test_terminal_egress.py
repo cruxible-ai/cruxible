@@ -21,6 +21,7 @@ from cruxible_core.procedures.egress import (
     compute_effective_rung,
 )
 from cruxible_core.procedures.execution import ProcedureExecutor
+from cruxible_core.procedures.terminal_payloads import _decode_compact_body
 from cruxible_core.procedures.terminal_services import ProposalDeliveryRefused
 from cruxible_core.storage.cas import BodyAccessContext
 from tests.support.inbox import inbox_node
@@ -486,12 +487,14 @@ def _record_items_over_a_capture_list(  # type: ignore[no-untyped-def]
     assert len(journaled) == repeat  # one grouped record per terminal pass
     payload = _payload(fixture, journaled[-1].record.payload_digest)
     assert isinstance(payload, dict)
-    assert payload["tag"] == "playbill-terminal-items-v1"
+    assert payload["tag"] == "playbill-terminal-items-v2"
     assert bound.items_record_digest == journaled[-1].record_digest
     restored = resolve_terminal_items(payload, read)
     sizes = []
     chunk_entries = [
-        entry for chunk in payload["chunks"] for entry in json.loads(read(chunk))["entries"]
+        entry
+        for chunk in payload["chunks"]
+        for entry in json.loads(_decode_compact_body(read(chunk)))["entries"]
     ]
     for (manifest, derived), child, entry in zip(
         restored, bound.children, chunk_entries, strict=True

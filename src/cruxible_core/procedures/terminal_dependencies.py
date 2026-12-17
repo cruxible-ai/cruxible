@@ -26,6 +26,11 @@ from cruxible_client.contracts.claim_verdicts import (
     EvidenceEpistemicGrade,
     EvidenceProvenanceGrade,
 )
+from cruxible_core.procedures.terminal_payloads import (
+    encode_terminal_body,
+    read_terminal_body,
+    terminal_record_overflow,
+)
 
 TerminalDependencySlotV1 = Literal[
     "accepted_state",
@@ -418,7 +423,7 @@ TerminalItemDerivedFacts = TerminalItemDerivedFactsV1 | TerminalItemDerivedFacts
 #: The per-item ``item_dependencies`` journal payloads of 0.5.0 development
 #: builds: v1 carries the whole closure inline, v2 cites its terminal's shared
 #: set. Both are still read (``resolve_item_dependencies``), never written: a
-#: terminal now journals one grouped record (``TERMINAL_ITEMS_RECORD_V1``).
+#: terminal now journals one grouped record.
 ITEM_DEPENDENCIES_RECORD_V1 = "playbill-procedure-item-dependencies-v1"
 ITEM_DEPENDENCIES_RECORD_V2 = "playbill-procedure-item-dependencies-v2"
 
@@ -571,7 +576,7 @@ def shared_terminal_dependencies(
 
 
 def render_shared_terminal_dependencies(shared: TerminalSharedDependenciesV1) -> bytes:
-    """The exact CAS bytes an item record's ``shared_digest`` names."""
+    """The exact CAS bytes a legacy item record's ``shared_digest`` names."""
 
     return canonical_bytes(shared.model_dump(mode="json"))
 
@@ -583,6 +588,14 @@ ITEM_DEPENDENCIES_BODY_V3 = "playbill-procedure-item-dependencies-v3"
 #: An ordered run of up to ``TERMINAL_ITEM_CHUNK_SIZE`` item entries.
 TERMINAL_ITEM_CHUNK_V1 = "playbill-terminal-item-chunk-v1"
 TERMINAL_ITEM_CHUNK_SIZE = 64
+
+# A v2 record cites only compact-capable bodies. Its ordered chunk list can
+# itself outgrow the inline budget, in which case the journal cites it by digest.
+TERMINAL_ITEMS_RECORD_V2 = "playbill-terminal-items-v2"
+TERMINAL_ITEMS_REF_V1 = "playbill-terminal-items-ref-v1"
+TERMINAL_SHARED_DEPENDENCIES_V2 = "playbill-terminal-shared-dependencies-v2"
+ITEM_DEPENDENCIES_BODY_V4 = "playbill-procedure-item-dependencies-v4"
+TERMINAL_ITEM_CHUNK_V2 = "playbill-terminal-item-chunk-v2"
 
 
 @dataclass(frozen=True)
@@ -624,7 +637,9 @@ def build_terminal_items(
     held = {field: frozenset(getattr(shared.digests, field)) for field in _SLOT_FIELDS.values()}
     common = {item.input_name: frozenset(item.capture_digests) for item in shared.coverage}
     empty: frozenset[str] = frozenset()
-    shared_bytes = render_shared_terminal_dependencies(shared)
+    shared_bytes = encode_terminal_body(
+        {**shared.model_dump(mode="json"), "tag": TERMINAL_SHARED_DEPENDENCIES_V2}
+    )
     shared_digest = digest(shared_bytes)
     bodies: dict[str, bytes] = {shared_digest: shared_bytes}
     entries: list[list[str]] = []
@@ -635,9 +650,9 @@ def build_terminal_items(
             or facts.child_index != index
         ):
             raise ValueError("terminal items must be one terminal's items in child order")
-        body = canonical_bytes(
+        body = encode_terminal_body(
             {
-                "tag": ITEM_DEPENDENCIES_BODY_V3,
+                "tag": ITEM_DEPENDENCIES_BODY_V4,
                 "own": {
                     field: [value for value in getattr(manifest, field) if value not in held[field]]
                     for field in _SLOT_FIELDS.values()
@@ -667,25 +682,28 @@ def build_terminal_items(
         entries.append([manifest.item_key, body_digest, facts.manifest_digest])
     chunks: list[str] = []
     for start in range(0, len(entries), TERMINAL_ITEM_CHUNK_SIZE):
-        chunk = canonical_bytes(
+        chunk = encode_terminal_body(
             {
-                "tag": TERMINAL_ITEM_CHUNK_V1,
+                "tag": TERMINAL_ITEM_CHUNK_V2,
                 "entries": entries[start : start + TERMINAL_ITEM_CHUNK_SIZE],
             }
         )
         chunk_digest = digest(chunk)
         bodies.setdefault(chunk_digest, chunk)
         chunks.append(chunk_digest)
-    return TerminalItemsBuildV1(
-        bodies=tuple(bodies.values()),
-        payload={
-            "tag": TERMINAL_ITEMS_RECORD_V1,
-            "terminal_node_id": terminal_node_id,
-            "shared_digest": shared_digest,
-            "count": len(entries),
-            "chunks": chunks,
-        },
-    )
+    payload: dict[str, object] = {
+        "tag": TERMINAL_ITEMS_RECORD_V2,
+        "terminal_node_id": terminal_node_id,
+        "shared_digest": shared_digest,
+        "count": len(entries),
+        "chunks": chunks,
+    }
+    encoded = terminal_record_overflow(payload)
+    if encoded is not None:
+        record_digest = digest(encoded)
+        bodies[record_digest] = encoded
+        payload = {"tag": TERMINAL_ITEMS_REF_V1, "items_digest": record_digest}
+    return TerminalItemsBuildV1(bodies=tuple(bodies.values()), payload=payload)
 
 
 class _ItemFactsBodyV3(_StrictDependencyModel):
@@ -735,6 +753,18 @@ class TerminalItemsRecordV1(_StrictDependencyModel):
         return value
 
 
+class TerminalItemsRefV1(_StrictDependencyModel):
+    """A journal reference to a compact-capable v2 items record."""
+
+    tag: Literal["playbill-terminal-items-ref-v1"]
+    items_digest: str
+
+    @field_validator("items_digest")
+    @classmethod
+    def _digest(cls, value: str) -> str:
+        return _tagged(value, label="terminal items digest")
+
+
 def _canonical_body(read_body: Callable[[str], bytes], digest: str, *, label: str) -> object:
     content = read_body(digest)
     value = json.loads(content)
@@ -754,21 +784,48 @@ def resolve_terminal_items(
     must reproduce the manifest digest its chunk entry names.
     """
 
+    # Only a v2 group can opt into compact encoding. Verify its exact wire
+    # tags before validating the unchanged fields with the original models.
+    # The v1 path continues to validate raw, unmodified JSON including tags.
+    tag = payload.get("tag") if isinstance(payload, Mapping) else None
+    compact = tag in (TERMINAL_ITEMS_REF_V1, TERMINAL_ITEMS_RECORD_V2)
+    if tag == TERMINAL_ITEMS_REF_V1:
+        ref = TerminalItemsRefV1.model_validate(payload)
+        _, payload = read_terminal_body(read_body, ref.items_digest, tag=TERMINAL_ITEMS_RECORD_V2)
+    elif isinstance(payload, Mapping) and tag == TERMINAL_ITEMS_RECORD_V2:
+        payload = {key: value for key, value in payload.items() if key != "tag"}
     record = TerminalItemsRecordV1.model_validate(payload)
-    shared_value = _canonical_body(read_body, record.shared_digest, label="shared dependency set")
-    shared = TerminalSharedDependenciesV1.model_validate(shared_value)
+
+    def fields_for(digest: str, *, compact_tag: str, label: str) -> object:
+        if not compact:
+            return _canonical_body(read_body, digest, label=label)
+        return read_terminal_body(read_body, digest, tag=compact_tag)[1]
+
+    shared = TerminalSharedDependenciesV1.model_validate(
+        fields_for(
+            record.shared_digest,
+            compact_tag=TERMINAL_SHARED_DEPENDENCIES_V2,
+            label="shared dependency set",
+        )
+    )
     common_coverage = {item.input_name: item.capture_digests for item in shared.coverage}
     restored: list[tuple[TerminalItemDependencyManifestV2, TerminalItemDerivedFactsV2]] = []
     bodies: dict[str, TerminalItemDependencyBodyV3] = {}
     for chunk_digest in record.chunks:
         chunk = TerminalItemChunkV1.model_validate(
-            _canonical_body(read_body, chunk_digest, label="terminal item chunk")
+            fields_for(
+                chunk_digest, compact_tag=TERMINAL_ITEM_CHUNK_V2, label="terminal item chunk"
+            )
         )
         for item_key, body_digest, manifest_digest in chunk.entries:
             body = bodies.get(body_digest)
             if body is None:
                 body = TerminalItemDependencyBodyV3.model_validate(
-                    _canonical_body(read_body, body_digest, label="terminal item body")
+                    fields_for(
+                        body_digest,
+                        compact_tag=ITEM_DEPENDENCIES_BODY_V4,
+                        label="terminal item body",
+                    )
                 )
                 bodies[body_digest] = body
             fields: dict[str, tuple[str, ...]] = {}
@@ -1241,6 +1298,11 @@ __all__ = [
     "TERMINAL_ITEM_CHUNK_SIZE",
     "TERMINAL_ITEM_CHUNK_V1",
     "TERMINAL_ITEMS_RECORD_V1",
+    "TERMINAL_ITEMS_RECORD_V2",
+    "TERMINAL_ITEMS_REF_V1",
+    "TERMINAL_SHARED_DEPENDENCIES_V2",
+    "ITEM_DEPENDENCIES_BODY_V4",
+    "TERMINAL_ITEM_CHUNK_V2",
     "TerminalItemChunkV1",
     "TerminalItemDependencyBodyV3",
     "TerminalItemDependencyManifest",
@@ -1249,6 +1311,7 @@ __all__ = [
     "TerminalItemDerivedFactsV2",
     "TerminalItemsBuildV1",
     "TerminalItemsRecordV1",
+    "TerminalItemsRefV1",
     "build_terminal_item_manifest_v2",
     "build_terminal_items",
     "resolve_terminal_items",

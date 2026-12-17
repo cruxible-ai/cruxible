@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import zlib
 from typing import Any
 
 import pytest
@@ -13,19 +14,20 @@ from cruxible_client.contracts.cas_contracts import BodyAccessContext
 from cruxible_client.contracts.errors import CasError
 from cruxible_core.exhaust.payloads import UnavailablePayload
 from cruxible_core.procedures.terminal_payloads import (
-    TERMINAL_CAPTURE_TABLE_V1,
+    TERMINAL_CAPTURE_TABLE_V2,
     TERMINAL_CHILDREN_V1,
-    TERMINAL_CHILDREN_V2,
+    TERMINAL_CHILDREN_V3,
     TERMINAL_EVIDENCE_V1,
-    TERMINAL_EVIDENCE_V2,
+    TERMINAL_EVIDENCE_V3,
     TERMINAL_PREPARED_ITEMS_V1,
-    TERMINAL_PREPARED_ITEMS_V2,
+    TERMINAL_PREPARED_ITEMS_V3,
     TERMINAL_RECEIPT_CHILDREN_V1,
-    TERMINAL_RECEIPT_CHILDREN_V2,
+    TERMINAL_RECEIPT_CHILDREN_V3,
     TERMINAL_REQUEST_ITEMS_V1,
     TERMINAL_REQUEST_ITEMS_V2,
-    TERMINAL_REQUEST_ITEMS_V3,
+    TERMINAL_REQUEST_ITEMS_V4,
     TerminalPayloadError,
+    _decode_compact_body,
     join_terminal_egress_payload,
     join_terminal_egress_read,
     split_terminal_egress_payload,
@@ -114,8 +116,8 @@ def test_split_then_join_restores_the_exact_record_and_shares_unchanged_bodies()
     # Only the Subject item's Capture is kept: the rest are its receipt's. The
     # item list and that override are one run-free body, not inline.
     assert "evidence_items" not in split and "evidence_overrides" not in split
-    evidence = json.loads(store.held[split["evidence_digest"]])
-    assert evidence["tag"] == TERMINAL_EVIDENCE_V2
+    evidence = json.loads(_decode_compact_body(store.held[split["evidence_digest"]]))
+    assert evidence["tag"] == TERMINAL_EVIDENCE_V3
     assert list(evidence["overrides"]) == [original["children"][-1]["item_key"]]
     assert evidence["items"] == sorted(original["evidence"])
     assert join_terminal_egress_payload(split, store.read) == original
@@ -127,7 +129,8 @@ def test_split_then_join_restores_the_exact_record_and_shares_unchanged_bodies()
     assert again["evidence_digest"] == split["evidence_digest"]
     # The run header stays inline, run-specific.
     assert again["request"]["run_id"] == "run-2"
-    for body in store.held.values():
+    for stored in store.held.values():
+        body = _decode_compact_body(stored)
         assert b"run-1" not in body and b"run-2" not in body
     # A delivered record's receipt children are a body too; its child list is
     # the same body as the prepared record's.
@@ -170,8 +173,8 @@ def test_absence_receipts_are_held_once_without_the_run_id_and_restore_exactly()
     first = absence_record("run-1", capture_label="root-1")
     split = split_terminal_egress_payload(first, store=store.store)
     assert join_terminal_egress_payload(split, store.read) == first
-    body = json.loads(store.held[split["request"]["items_digest"]])
-    assert body["tag"] == TERMINAL_REQUEST_ITEMS_V3
+    body = json.loads(_decode_compact_body(store.held[split["request"]["items_digest"]]))
+    assert body["tag"] == TERMINAL_REQUEST_ITEMS_V4
     assert len(body["receipts"]) == 1 and "run_id" not in body["receipts"][0]["absence"]
     assert body["receipts"][0]["absence"]["capture_slot"] == 0
     assert body["receipts"][0]["value"]["capture_slot"] == 0
@@ -300,23 +303,29 @@ def test_fresh_capture_and_reobserved_at_reuse_all_per_item_terminal_cas_blobs()
     assert join_terminal_egress_payload(split_prep1, store.read) == prep1
     assert join_terminal_egress_payload(split_deliv1, store.read) == deliv1
 
-    # Inspect v3 / v2 body tags.
+    # Inspect the compact-capable body tags.
     assert (
-        json.loads(store.held[split_prep1["request"]["items_digest"]])["tag"]
-        == TERMINAL_REQUEST_ITEMS_V3
+        json.loads(_decode_compact_body(store.held[split_prep1["request"]["items_digest"]]))["tag"]
+        == TERMINAL_REQUEST_ITEMS_V4
     )
     assert (
-        json.loads(store.held[split_prep1["prepared"]["items_digest"]])["tag"]
-        == TERMINAL_PREPARED_ITEMS_V2
+        json.loads(_decode_compact_body(store.held[split_prep1["prepared"]["items_digest"]]))["tag"]
+        == TERMINAL_PREPARED_ITEMS_V3
     )
-    assert json.loads(store.held[split_prep1["children_digest"]])["tag"] == TERMINAL_CHILDREN_V2
     assert (
-        json.loads(store.held[split_deliv1["receipt"]["children_digest"]])["tag"]
-        == TERMINAL_RECEIPT_CHILDREN_V2
+        json.loads(_decode_compact_body(store.held[split_prep1["children_digest"]]))["tag"]
+        == TERMINAL_CHILDREN_V3
+    )
+    assert (
+        json.loads(_decode_compact_body(store.held[split_deliv1["receipt"]["children_digest"]]))[
+            "tag"
+        ]
+        == TERMINAL_RECEIPT_CHILDREN_V3
     )
     assert split_prep1["capture_digests"] == [_digest("cap-run-1")]
     assert split_prep1["reobserved_ats"] == ["2026-12-10T10:00:00Z"]
-    for blob in store.held.values():
+    for stored in store.held.values():
+        blob = _decode_compact_body(stored)
         assert _digest("cap-run-1").encode() not in blob
         assert b"2026-12-10T10:00:00Z" not in blob
 
@@ -440,6 +449,19 @@ def test_frozen_v1_and_v2_terminal_payload_bodies_remain_readable() -> None:
         assert joined_v2["evidence"][child["item_key"]] == _digest("cap-v2")
     assert joined_v2["receipt"]["children"] == original["children"]
 
+    for legacy in (legacy_v1_record, legacy_v2_record):
+        read_digests: set[str] = set()
+
+        def remember(key: str) -> bytes:
+            read_digests.add(key)
+            return store.read(key)
+
+        join_terminal_egress_payload(legacy, remember)
+        for key in read_digests:
+            wrapped = b"cruxible-z1\n" + zlib.compress(store.read(key))
+            with pytest.raises(TerminalPayloadError):
+                join_terminal_egress_payload(legacy, {**store.held, key: wrapped}.__getitem__)
+
 
 def test_out_of_range_capture_or_reobserved_slot_fails_closed() -> None:
     store = _Store()
@@ -471,8 +493,8 @@ def test_an_unchanged_terminal_record_does_not_grow_with_its_items() -> None:
     many_captures = split_terminal_egress_payload(_prepared(500), store=store.store)
     assert "capture_digests_digest" in many_captures
     assert (
-        json.loads(store.held[many_captures["capture_digests_digest"]])["tag"]
-        == TERMINAL_CAPTURE_TABLE_V1
+        json.loads(_decode_compact_body(store.held[many_captures["capture_digests_digest"]]))["tag"]
+        == TERMINAL_CAPTURE_TABLE_V2
     )
     assert len(canonical_bytes(many_captures)) < 2048
     assert join_terminal_egress_payload(many_captures, store.read) == _prepared(500)
