@@ -74,7 +74,42 @@ def test_typed_slots_across_transaction_boundary(
     cx.set(ref, "title", "Revised", because="Revise caption")
     cx.add(ref, (Entry, "labels"), "new", because="Classify", based_on=(memo, "heading"))
     result = cx.get(Entry, ref)
+    memo_read = cx.get(Memo, memo)
     assert result.title == "Revised" and result.labels == ["new"]
+
+    # (SubjectInstance, field) works identically to (Ref, field) across tx.put, tx.update,
+    # cx.set, and cx.add, resolving custom Field(predicate=...) and refusing unknown fields
+    # or unpersisted Subjects without an id.
+    tx_inst = cx.tx(because="Pin from read Subject instances")
+    tx_inst.put(Entry(id="five", title="Fifth"), based_on=[(memo_read, "heading")])
+    assert tx_inst._changes[-1].based_on == (f"{memo.canonical}#slot.caption",)
+    tx_inst.update(Entry, "one", {"title": "Updated"}, based_on=(memo_read, "heading"))
+    assert tx_inst._changes[-1].based_on == (f"{memo.canonical}#slot.caption",)
+    with pytest.raises(TypeError, match="Memo.*missing.*available fields"):
+        tx_inst.put(Entry(id="bad2", title="Bad"), based_on=(memo_read, "missing"))
+    with pytest.raises(ValueError, match="no id yet"):
+        tx_inst.put(Entry(id="bad3", title="Bad"), based_on=(Memo(heading="Unsaved"), "heading"))
+    with pytest.raises(ValueError, match="bare Memo"):
+        tx_inst.put(Entry(id="bad4", title="Bad"), based_on=memo_read)
+    with pytest.raises(TypeError, match="str"):
+        tx_inst.put(Entry(id="bad5", title="Bad"), based_on=(memo_read, 42))
+
+    cx.set(
+        ref, "title", "FromSubject", based_on=[(memo_read, "heading")], because="Set via Subject"
+    )
+    cx.add(ref, "labels", "subj-pin", based_on=(memo_read, "heading"), because="Add via Subject")
+    updated = cx.get(Entry, ref)
+    assert updated.title == "FromSubject" and "subj-pin" in updated.labels
+    with pytest.raises(TypeError, match="Memo.*missing.*available fields"):
+        cx.set(ref, "title", "Nope", based_on=(memo_read, "missing"), because="Reject unknown")
+    with pytest.raises(ValueError, match="no id yet"):
+        cx.set(
+            ref,
+            "title",
+            "Nope",
+            based_on=[(Memo(heading="Unsaved"), "heading")],
+            because="Reject unsaved",
+        )
 
     with pytest.raises(TypeError, match="Entry.*missing"):
         tx.retire(Entry, "one", "missing")

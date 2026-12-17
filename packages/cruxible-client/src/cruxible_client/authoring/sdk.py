@@ -1062,7 +1062,9 @@ def _write_expect(expect: WriteExpect | None) -> ExpectedValue | None:
     return tuple(_expected_value(item) for item in expect)
 
 
-_BasedOn: TypeAlias = Sequence[str | ClaimRef | tuple[Ref[Any], str]] | tuple[Ref[Any], str]
+_BasedOn: TypeAlias = (
+    Sequence[str | ClaimRef | tuple[Ref[Any] | Subject, str]] | tuple[Ref[Any] | Subject, str]
+)
 
 
 def _based_on(claims: _BasedOn | None) -> tuple[str, ...] | None:
@@ -1076,23 +1078,28 @@ def _based_on(claims: _BasedOn | None) -> tuple[str, ...] | None:
     if (
         isinstance(claims, tuple)
         and len(claims) == 2
-        and isinstance(claims[0], Ref)
+        and isinstance(claims[0], (Ref, Subject))
         and isinstance(claims[1], str)
     ):
         claims = (claims,)
     pins = []
     for item in claims:
         if isinstance(item, tuple):
-            if len(item) != 2 or not isinstance(item[0], Ref) or not isinstance(item[1], str):
-                raise TypeError("based_on requires a Claim or (Ref, field)")
-            ref, name = item
+            if (
+                len(item) != 2
+                or not isinstance(item[0], (Ref, Subject))
+                or not isinstance(item[1], str)
+            ):
+                raise TypeError("based_on requires a Claim, (Ref, field), or (Subject, field)")
+            target, name = item
+            ref = target.ref if isinstance(target, Subject) else target
             pins.append(f"{_write_subject(ref)}#{_ref_predicate(ref, name)}")
         elif isinstance(item, ClaimRef):
             pins.append(item.address)
         elif isinstance(item, str):
             pins.append(item.removeprefix("Claim:"))
         else:
-            raise TypeError("based_on requires a Claim or (Ref, field)")
+            raise TypeError("based_on requires a Claim, (Ref, field), or (Subject, field)")
     return tuple(pins)
 
 

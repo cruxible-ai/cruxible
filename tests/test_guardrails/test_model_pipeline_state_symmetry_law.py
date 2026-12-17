@@ -298,6 +298,23 @@ def test_equivalent_requests(cx: Cruxible) -> None:
             "set",
             dict(
                 subject="sample.record/one",
+                field="sample.caption",
+                value="a",
+                based_on=["sample.other/two#sample.caption"],
+                because="Change title",
+            ),
+            dict(
+                subject=typed,
+                field="title",
+                value="a",
+                based_on=[(Other(id="two", label="x"), "label")],
+                because="Change title",
+            ),
+        ),
+        (
+            "set",
+            dict(
+                subject="sample.record/one",
                 field="sample.contact",
                 value=["sample.other/two"],
                 expect="sample.other/one",
@@ -484,6 +501,9 @@ class Note(Subject):
 
 def use(cx: Cruxible, tx: Tx) -> None:
     item: Ref[Item] = tx.put(Item(id="a", state="open"), cite_by_field={"state": None})
+    loaded: Item = cx.get(Item, "a")
+    tx.put(Item(id="b", state="done"), based_on=[(loaded, "state")])
+    tx.update(Item, "b", fields={"state": "open"}, based_on=(loaded, "state"))
     tx.migrate_claim_type(Item, "state", from_model=Item, allowed_subject_kinds=[Item])
     tx.migrate_claim_type((Item, "state"), members=["open", "done"])
     tx.migrate_claim_type("test.status", members=["open"])
@@ -505,7 +525,8 @@ def use(cx: Cruxible, tx: Tx) -> None:
     cx.duplicates(Item)
     cx.set(item, "state", item, expect=item, based_on=(item, "state"), because="Finish")
     cx.set(item, "state", [item], because="List refs")
-    cx.add(item, (Item, "state"), "done", because="Finish")
+    cx.set(item, "state", "done", based_on=[(loaded, "state")], because="From read")
+    cx.add(item, (Item, "state"), "done", based_on=(loaded, "state"), because="Finish")
     cx.note("notes.md", heading="H", text="Body", about=[item], because="Note")
     cx.link("notes.md#H", about=[item], because="Link")
     cx.link("guide.md", guides=[(Item, "state")])

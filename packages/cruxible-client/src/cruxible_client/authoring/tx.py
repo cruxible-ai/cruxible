@@ -245,12 +245,12 @@ def _normalize_based_on(
     labels = created_labels or {}
     items = (
         (value,)
-        if isinstance(value, (str, Ref))
+        if isinstance(value, (str, Ref, Subject))
         or (
             isinstance(value, tuple)
             and len(value) == 2
-            and isinstance(value[0], Ref)
-            and isinstance(value[1], str)
+            and isinstance(value[0], (Ref, Subject))
+            and not isinstance(value[1], (Ref, Subject))
         )
         or not isinstance(value, Iterable)
         else tuple(value)
@@ -260,10 +260,11 @@ def _normalize_based_on(
         if (
             isinstance(item, tuple)
             and len(item) == 2
-            and isinstance(item[0], Ref)
+            and isinstance(item[0], (Ref, Subject))
             and isinstance(item[1], str)
         ):
-            ref_obj, field_name = item
+            target_obj, field_name = item
+            ref_obj = target_obj.ref if isinstance(target_obj, Subject) else target_obj
             _assert_ref_owned(ref_obj, owner_tx_id=owner_tx_id)
             field_name = _ref_predicate(ref_obj, field_name)
             if (
@@ -278,6 +279,13 @@ def _normalize_based_on(
                 out.append(f"{labels[(ref_obj.kind, ref_obj.id)]}#{field_name}")
             else:
                 out.append(f"{ref_obj.canonical}#{field_name}")
+        elif isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], (Ref, Subject)):
+            raise TypeError(f"based_on slot field name must be a str, got {type(item[1]).__name__}")
+        elif isinstance(item, Subject):
+            raise ValueError(
+                "based_on needs a Claim id or (Subject, field) slot, "
+                f"not bare {type(item).__name__} instance"
+            )
         elif isinstance(item, Ref):
             _assert_ref_owned(item, owner_tx_id=owner_tx_id)
             if item._pending_key is not None and item._pending_key in pending_refs:
