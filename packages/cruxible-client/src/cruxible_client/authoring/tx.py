@@ -1779,10 +1779,16 @@ class Tx:
         record: S,
         *,
         cite: CiteInput | Sequence[CiteInput] | None = None,
+        cite_by_field: Mapping[str, CiteInput | Sequence[CiteInput] | None] | None = None,
         based_on: Any = None,
         role: WriteRole | None = None,
     ) -> Ref[S]:
-        """Create or replace all fields of a typed ``Subject`` record; returns typed ``Ref[S]``."""
+        """Create or replace all fields of a typed ``Subject`` record; returns typed ``Ref[S]``.
+
+        ``cite_by_field`` overrides ``cite`` by Python field name. An explicit None
+        supplies no evidence. Keys, unset fields and empty many-valued fields
+        cannot receive citations because they emit no value changes.
+        """
         self._ensure_open()
         start_len = len(self._changes)
         docs_len = len(self._docs)
@@ -1803,9 +1809,37 @@ class Tx:
             for fname in fields:
                 _assert_refs_owned_in_value(getattr(record, fname), owner_tx_id=self._tx_id)
             key_infos = model.key_fields()
+            overrides = {} if cite_by_field is None else cite_by_field
+            key_names = {info.name for info in key_infos}
+            citable = (
+                {
+                    name
+                    for name, info in fields.items()
+                    if name not in key_names
+                    and (val := getattr(record, name)) is not None
+                    and (info.cardinality != "many" or val)
+                }
+                if overrides
+                else set()
+            )
+            for name in overrides:
+                if name not in fields:
+                    raise TypeError(
+                        f"{model.__name__} has no field {name!r} in cite_by_field; "
+                        f"available fields: {', '.join(fields)}"
+                    )
+                if name not in citable:
+                    raise ValueError(
+                        f"cite_by_field cannot cite {model.__name__}.{name}: "
+                        "omit key fields, unset fields and empty collections"
+                    )
+            evidence_by_field = {
+                name: self._resolve_evidence(source) for name, source in overrides.items()
+            }
+            use_default = not overrides or not citable.issubset(overrides)
+            default_evidence = self._resolve_evidence(cite) if use_default else None
             kind_info = self._kind_info(kind)
             is_minted = model.minted or (kind_info is not None and kind_info.rule == "minted")
-            evidence = self._resolve_evidence(cite)
             pins = _normalize_based_on(
                 based_on,
                 pending_refs=self._pending_refs,
@@ -1954,6 +1988,7 @@ class Tx:
                 if info.predicate in skip_key_preds:
                     continue
                 val = getattr(record, name)
+                evidence = evidence_by_field.get(name, default_evidence)
                 raw_role = role if role is not None else info.spec.effective_role
                 effective_role: WriteRole | None = None if raw_role == "derivation" else raw_role
                 if info.cardinality == "many":
