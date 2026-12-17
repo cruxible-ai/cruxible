@@ -37,12 +37,7 @@ from cruxible_client.authoring.blocks import (
 
 if TYPE_CHECKING:
     from cruxible_client.authoring.resolved_output import ResolvedReviewedProposal
-    from cruxible_client.authoring.schema import Ref, Subject
     from cruxible_client.authoring.tx import Tx
-
-    SubjectT = TypeVar("SubjectT", bound=Subject)
-else:
-    SubjectT = TypeVar("SubjectT")
 
 from cruxible_client.authoring.compact_query import QueryResult, filters_from_mappings
 from cruxible_client.authoring.context import (
@@ -71,6 +66,15 @@ from cruxible_client.authoring.principal_settings import (
 )
 from cruxible_client.authoring.procedures import procedure_record_constructor
 from cruxible_client.authoring.refusals import Refusals
+from cruxible_client.authoring.schema import (
+    Ref,
+    Subject,
+    _kind_name,
+    _KindSelector,
+    _predicate_name,
+    _PredicateSelector,
+    _ref_predicate,
+)
 from cruxible_client.authoring.sdk_types import (
     AccessProfile,
     CaptureRef,
@@ -262,6 +266,9 @@ def _subject_parts(value: str) -> tuple[str, str]:
     if match is None:
         raise ValueError("subject must use canonical <subject-kind>/<subject-id> shorthand")
     return match["kind"], match["identifier"]
+
+
+SubjectT = TypeVar("SubjectT", bound=Subject)
 
 
 def _address(value: str | TypedRef, expected: RefKind) -> str:
@@ -912,15 +919,34 @@ def _note_append(
     return AppendSection(id=id, file=file, under=_under(under), text=text, heading=heading)
 
 
-def _write_subject(subject: str | SubjectRef) -> str:
+def _write_subject(subject: str | SubjectRef | Ref[Any]) -> str:
+    if isinstance(subject, Ref):
+        if subject.pending or subject._target is not None:
+            raise ValueError("Commit the pending Ref before using it outside its transaction")
+        return subject.canonical
     return subject.address if isinstance(subject, SubjectRef) else subject
 
 
-def _write_field(field_name: str | ClaimTypeRef) -> str:
-    return field_name.address if isinstance(field_name, ClaimTypeRef) else field_name
+def _write_field(
+    subject: str | SubjectRef | Ref[Any], field_name: _PredicateSelector | ClaimTypeRef
+) -> str:
+    if isinstance(field_name, ClaimTypeRef):
+        return field_name.address
+    if isinstance(subject, Ref) and isinstance(field_name, str):
+        return _ref_predicate(subject, field_name)
+    return _predicate_name(field_name)
+
+
+def _query_field(item: dict[str, Any]) -> dict[str, Any]:
+    """Normalize just the selector, leaving filter operands and follow aliases untouched."""
+    if isinstance(item.get("field"), tuple):
+        item["field"] = _predicate_name(item["field"])
+    return item
 
 
 def _write_collection_item(value: object) -> ClaimValue:
+    if isinstance(value, Ref):
+        return _write_subject(value)
     if isinstance(value, SubjectRef):
         return value.address
     if isinstance(value, LiteralValue):
@@ -957,9 +983,22 @@ def _write_literal_value(value: object) -> ClaimValue:
     raise ValueError("the write verbs take a scalar or list value; this literal is structured")
 
 
+_WriteValueInput: TypeAlias = (
+    ClaimValue
+    | date
+    | SubjectRef
+    | Ref[Any]
+    | LiteralValue
+    | NoneValue
+    | Sequence[ClaimValue | date | SubjectRef | Ref[Any] | LiteralValue]
+)
+
+
 def _write_value(
-    value: ClaimValue | date | SubjectRef | LiteralValue | NoneValue | tuple[Any, ...],
+    value: _WriteValueInput,
 ) -> WriteValue:
+    if isinstance(value, Ref):
+        return _write_subject(value)
     if isinstance(value, NoneValue):
         return value
     if isinstance(value, SubjectRef):
@@ -996,12 +1035,15 @@ WriteExpect = (
     ClaimValue
     | date
     | SubjectRef
+    | Ref[Any]
     | LiteralValue
-    | Sequence[ClaimValue | date | SubjectRef | LiteralValue]
+    | Sequence[ClaimValue | date | SubjectRef | Ref[Any] | LiteralValue]
 )
 
 
-def _expected_value(value: ClaimValue | date | SubjectRef | LiteralValue) -> ClaimValue:
+def _expected_value(
+    value: ClaimValue | date | SubjectRef | Ref[Any] | LiteralValue,
+) -> ClaimValue:
     written = _write_value(value)
     assert not isinstance(written, NoneValue)
     return written
@@ -1012,7 +1054,7 @@ def _write_expect(expect: WriteExpect | None) -> ExpectedValue | None:
 
     if expect is None:
         return None
-    if isinstance(expect, bool | int | float | str | date | SubjectRef | LiteralValue):
+    if isinstance(expect, bool | int | float | str | date | SubjectRef | Ref | LiteralValue):
         written = _expected_value(expect)
         if isinstance(written, list):
             return (written,)
@@ -1020,37 +1062,92 @@ def _write_expect(expect: WriteExpect | None) -> ExpectedValue | None:
     return tuple(_expected_value(item) for item in expect)
 
 
-def _based_on(claims: Sequence[str | ClaimRef] | None) -> tuple[str, ...] | None:
+_BasedOn: TypeAlias = (
+    Sequence[str | ClaimRef | tuple[Ref[Any] | Subject, str]] | tuple[Ref[Any] | Subject, str]
+)
+
+
+def _based_on(claims: _BasedOn | None) -> tuple[str, ...] | None:
     """Claims for ``based_on`` (``CLM-...``, or ``kind/id#field`` for that field's one
     live Claim, resolved by the write); ``None`` keeps a revision's pins as they are."""
 
     if claims is None:
         return None
+    if isinstance(claims, (Ref, Subject)):
+        raise TypeError("based_on requires a Claim, (Ref, field), or (Subject, field)")
     if isinstance(claims, str | ClaimRef):
         claims = (claims,)
-    return tuple(
-        item.address if isinstance(item, ClaimRef) else item.removeprefix("Claim:")
-        for item in claims
-    )
+    if (
+        isinstance(claims, tuple)
+        and len(claims) == 2
+        and isinstance(claims[0], (Ref, Subject))
+        and isinstance(claims[1], str)
+    ):
+        claims = (claims,)
+    pins = []
+    for item in claims:
+        if isinstance(item, tuple):
+            if (
+                len(item) != 2
+                or not isinstance(item[0], (Ref, Subject))
+                or not isinstance(item[1], str)
+            ):
+                raise TypeError("based_on requires a Claim, (Ref, field), or (Subject, field)")
+            target, name = item
+            ref = target.ref if isinstance(target, Subject) else target
+            pins.append(f"{_write_subject(ref)}#{_ref_predicate(ref, name)}")
+        elif isinstance(item, ClaimRef):
+            pins.append(item.address)
+        elif isinstance(item, str):
+            pins.append(item.removeprefix("Claim:"))
+        else:
+            raise TypeError("based_on requires a Claim, (Ref, field), or (Subject, field)")
+    return tuple(pins)
 
 
-def _write_target(target: str | ClaimRef | SubjectRef | SlotRef) -> str | SlotRef:
+def _slot_target_ref(target: tuple[Any, ...], *, op: str) -> str:
+    if len(target) != 2 or not isinstance(target[0], Ref) or not isinstance(target[1], str):
+        raise TypeError(f"{op} slot target must be (Ref, field)")
+    return f"{_write_subject(target[0])}#{_ref_predicate(target[0], target[1])}"
+
+
+def _rebind_target(
+    claim: str | ClaimRef | SlotRef | tuple[Ref[Any], str] | None,
+) -> str | SlotRef | None:
+    if claim is None:
+        return None
+    if isinstance(claim, ClaimRef):
+        return claim.address
+    if isinstance(claim, tuple):
+        return _slot_target_ref(claim, op="rebind")
+    return claim
+
+
+def _write_target(
+    target: str | ClaimRef | SubjectRef | SlotRef | Ref[Any] | tuple[Ref[Any], str],
+) -> str | SlotRef:
     if isinstance(target, ClaimRef):
         return target.address
-    if isinstance(target, SubjectRef):
+    if isinstance(target, (SubjectRef, Ref)):
         return _write_subject(target)
+    if isinstance(target, tuple):
+        return _slot_target_ref(target, op="retire")
     return target
 
 
-def _repin_target(target: str | ClaimRef | SubjectRef | SlotRef) -> str:
+def _repin_target(
+    target: str | ClaimRef | SubjectRef | SlotRef | Ref[Any] | tuple[Ref[Any], str],
+) -> str:
     if isinstance(target, ClaimRef):
         return target.address
-    if isinstance(target, SubjectRef):
+    if isinstance(target, (SubjectRef, Ref)):
         return _write_subject(target)
     if isinstance(target, SlotRef):
         if not target.subject:
             raise ValueError("SlotRef target for repin requires subject")
         return f"{target.subject}#{target.field}"
+    if isinstance(target, tuple):
+        return _slot_target_ref(target, op="repin")
     return target
 
 
@@ -2800,12 +2897,12 @@ class Cruxible:
         name: str = "state",
         *,
         query: str | None = None,
-        claim_type: str | None = None,
+        claim_type: _PredicateSelector | None = None,
         model: type[Any] | None = None,
         field: str | None = None,
         fields: Sequence[str] | None = None,
         subject: str | Ref[Any] | None = None,
-        subject_kind: str | None = None,
+        subject_kind: _KindSelector | None = None,
         subject_param: str | None = None,
         params: Mapping[str, str] | None = None,
         all: int | None = None,
@@ -2832,7 +2929,8 @@ class Cruxible:
             )
         resolved_all = max_rows if max_rows is not None else all
 
-        resolved_claim_type = claim_type
+        resolved_claim_type = None if claim_type is None else _predicate_name(claim_type)
+        subject_kind = None if subject_kind is None else _kind_name(subject_kind)
         resolved_kind = subject_kind
         resolved_model: type[Any] | None = None
         resolved_fields: tuple[str, ...] | None = None
@@ -3166,7 +3264,7 @@ class Cruxible:
         file: str,
         *,
         text: str,
-        about: Sequence[str | SubjectRef],
+        about: Sequence[str | SubjectRef | Ref[Any]],
         because: str,
         under: str | tuple[str, ...] | None = None,
         heading: str | None = None,
@@ -3204,8 +3302,8 @@ class Cruxible:
         self,
         source: str,
         *,
-        about: Sequence[str | SubjectRef] = (),
-        guides: Sequence[str | ClaimTypeRef] = (),
+        about: Sequence[str | SubjectRef | Ref[Any]] = (),
+        guides: Sequence[_PredicateSelector | ClaimTypeRef] = (),
         unlink: bool = False,
         because: str | None = None,
         proposal_name: str | None = None,
@@ -3262,7 +3360,9 @@ class Cruxible:
             workspace=self._workspace_root,
             source=source,
             guides=tuple(
-                f"ClaimType:{item.address}" if isinstance(item, ClaimTypeRef) else item
+                f"ClaimType:{item.address}"
+                if isinstance(item, ClaimTypeRef)
+                else (f"ClaimType:{_predicate_name(item)}" if isinstance(item, tuple) else item)
                 for item in guides
             ),
             unlink=unlink,
@@ -3350,16 +3450,16 @@ class Cruxible:
 
     def set(
         self,
-        subject: str | SubjectRef,
-        field: str | ClaimTypeRef,
-        value: ClaimValue | date | SubjectRef | LiteralValue | NoneValue,
+        subject: str | SubjectRef | Ref[Any],
+        field: _PredicateSelector | ClaimTypeRef,
+        value: _WriteValueInput,
         *,
         because: str,
         evidence: _WriteEvidence | None = None,
         role: WriteRole | None = None,
         contend: bool = False,
         expect: WriteExpect | None = None,
-        based_on: Sequence[str | ClaimRef] | None = None,
+        based_on: _BasedOn | None = None,
         dry_run: bool = False,
         accept: WriteAccept = "if_allowed",
         at: WriteAt | _Unset = _UNSET,
@@ -3394,7 +3494,7 @@ class Cruxible:
                     changes=(
                         SetChange(
                             subject=_write_subject(subject),
-                            field=_write_field(field),
+                            field=_write_field(subject, field),
                             value=_write_value(value),
                             evidence=wire_evidence,
                             role=role,
@@ -3412,7 +3512,7 @@ class Cruxible:
             )
         request = SetRequest(
             subject=_write_subject(subject),
-            field=_write_field(field),
+            field=_write_field(subject, field),
             value=_write_value(value),
             because=because,
             evidence=wire_evidence,
@@ -3436,15 +3536,15 @@ class Cruxible:
 
     def add(
         self,
-        subject: str | SubjectRef,
-        field: str | ClaimTypeRef,
-        value: ClaimValue | date | SubjectRef | LiteralValue | NoneValue,
+        subject: str | SubjectRef | Ref[Any],
+        field: _PredicateSelector | ClaimTypeRef,
+        value: _WriteValueInput,
         *,
         because: str,
         evidence: _WriteEvidence | None = None,
         role: WriteRole | None = None,
         expect_absent: bool = False,
-        based_on: Sequence[str | ClaimRef] | None = None,
+        based_on: _BasedOn | None = None,
         dry_run: bool = False,
         accept: WriteAccept = "if_allowed",
         at: WriteAt | _Unset = _UNSET,
@@ -3469,7 +3569,7 @@ class Cruxible:
             changes=(
                 AddChange(
                     subject=_write_subject(subject),
-                    field=_write_field(field),
+                    field=_write_field(subject, field),
                     value=_write_value(value),
                     evidence=wire_evidence,
                     role=role,
@@ -3489,7 +3589,7 @@ class Cruxible:
 
     def rebind(
         self,
-        claim: str | ClaimRef | SlotRef | None = None,
+        claim: str | ClaimRef | SlotRef | tuple[Ref[Any], str] | None = None,
         *,
         because: str,
         file: str | None = None,
@@ -3524,7 +3624,7 @@ class Cruxible:
         """
 
         change = RebindChange(
-            target=claim.address if isinstance(claim, ClaimRef) else claim,
+            target=_rebind_target(claim),
             from_capture=(
                 from_capture.capture_digest
                 if isinstance(from_capture, CaptureRef)
@@ -3560,11 +3660,13 @@ class Cruxible:
         | ClaimRef
         | SubjectRef
         | SlotRef
-        | Sequence[str | ClaimRef | SubjectRef | SlotRef]
+        | Ref[Any]
+        | tuple[Ref[Any], str]
+        | Sequence[str | ClaimRef | SubjectRef | SlotRef | Ref[Any] | tuple[Ref[Any], str]]
         | None = None,
         *,
         all_stale: bool = False,
-        from_upstream: str | ClaimRef | SlotRef | None = None,
+        from_upstream: str | ClaimRef | SlotRef | tuple[Ref[Any], str] | None = None,
         allow_value_changed: bool = False,
         because: str,
         dry_run: bool = False,
@@ -3599,8 +3701,15 @@ class Cruxible:
         normalized_targets: tuple[str, ...]
         if targets is None:
             normalized_targets = ()
-        elif isinstance(targets, (str, ClaimRef, SubjectRef, SlotRef)):
+        elif isinstance(targets, (str, ClaimRef, SubjectRef, SlotRef, Ref)):
             normalized_targets = (_repin_target(targets),)
+        elif (
+            isinstance(targets, tuple)
+            and len(targets) == 2
+            and isinstance(targets[0], Ref)
+            and isinstance(targets[1], str)
+        ):
+            normalized_targets = (_repin_target((targets[0], targets[1])),)
         else:
             normalized_targets = tuple(_repin_target(item) for item in targets)
 
@@ -3654,7 +3763,7 @@ class Cruxible:
 
     def retire(
         self,
-        target: str | ClaimRef | SubjectRef | SlotRef,
+        target: str | ClaimRef | SubjectRef | SlotRef | Ref[Any] | tuple[Ref[Any], str],
         *,
         because: str,
         reason: WriteRetireReason = "was-rescinded",
@@ -3733,19 +3842,19 @@ class Cruxible:
 
     def query(
         self,
-        kind: str | None = None,
+        kind: _KindSelector | None = None,
         *,
         where: Sequence[QueryFilter | Mapping[str, object]] | None = None,
         contains: str | None = None,
-        select: Sequence[str] | None = None,
+        select: Sequence[_PredicateSelector] | None = None,
         follow: Sequence[
             QueryFollow
-            | Mapping[str, str]
-            | tuple[str, str]
-            | tuple[str, str, QueryFollowDirection]
+            | Mapping[str, _PredicateSelector]
+            | tuple[_PredicateSelector, str]
+            | tuple[_PredicateSelector, str, QueryFollowDirection]
         ]
         | None = None,
-        order_by: Sequence[str] | None = None,
+        order_by: Sequence[_PredicateSelector] | None = None,
         limit: int = api.QUERY_DEFAULT_LIMIT,
         cursor: str | None = None,
         spec: QueryDefinitionSpec | None = None,
@@ -3791,17 +3900,17 @@ class Cruxible:
         ]
         request = api.QueryRequest.model_validate(
             {
-                "kind": kind,
-                "where": filters_from_mappings(where or ()),
+                "kind": None if kind is None else _kind_name(kind),
+                "where": tuple(_query_field(f) for f in filters_from_mappings(where or ())),
                 "contains": contains,
-                "select": tuple(select or ()),
+                "select": tuple(_predicate_name(f) for f in select or ()),
                 "follow": [
                     item.model_dump(mode="json", by_alias=True)
                     if isinstance(item, QueryFollow)
-                    else dict(item)
+                    else _query_field(dict(item))
                     for item in follows
                 ],
-                "order_by": tuple(order_by or ()),
+                "order_by": tuple(_predicate_name(f) for f in order_by or ()),
                 "limit": limit,
                 "cursor": cursor,
                 "spec": spec,
@@ -4900,7 +5009,7 @@ class Cruxible:
     def orient(
         self,
         *,
-        kind: str | None = None,
+        kind: _KindSelector | None = None,
         section: api.OrientSection | None = None,
         limit: int = api.ORIENT_DEFAULT_LIMIT,
         cursor: str | None = None,
@@ -4942,7 +5051,7 @@ class Cruxible:
         self._assert_pinned_cursor(cursor, kind="list")
         result = self._client.orient(
             self._instance_id,
-            kind=kind,
+            kind=None if kind is None else _kind_name(kind),
             section=section,
             limit=limit,
             cursor=cursor,
@@ -5034,13 +5143,7 @@ class Cruxible:
                 raise ValueError(
                     "cx.attest(Ref(...), ...) requires field=<field_name> naming the Claim slot"
                 )
-            predicate = field.strip()
-            if claim._model is not None:
-                fields = claim._model.subject_fields()
-                if predicate in fields:
-                    predicate = fields[predicate].predicate
-                elif all(info.predicate != predicate for info in fields.values()):
-                    raise TypeError(f"{claim._model.__name__} has no field {field!r}")
+            predicate = _ref_predicate(claim, field.strip())
             identity = f"{claim.canonical}#{predicate}"
             slot_lookup = True
         elif isinstance(claim, str):
@@ -5444,7 +5547,7 @@ class Cruxible:
         return result
 
     def duplicates(
-        self, kind: str, *, limit: int | None = None, cursor: str | None = None
+        self, kind: _KindSelector, *, limit: int | None = None, cursor: str | None = None
     ) -> DuplicatesAuditResult:
         """List possible duplicates of one kind for you to resolve; a pure, bounded read.
 
@@ -5459,6 +5562,7 @@ class Cruxible:
         ``canonical_form``.
         """
 
+        kind = _kind_name(kind)
         self._assert_pinned_cursor(cursor, kind="list")
         if self._pinned:
             pin = self._assert_pinned_is_live_head("cx.duplicates()")
@@ -5475,8 +5579,8 @@ class Cruxible:
     def audit(
         self,
         *,
-        claim_type_identities: tuple[str, ...] = (),
-        subject_kinds: tuple[str, ...] = (),
+        claim_type_identities: tuple[_PredicateSelector, ...] = (),
+        subject_kinds: tuple[_KindSelector, ...] = (),
         max_rows: int = 100,
         max_bytes: int = 65_536,
         cursor: api.AuditCursor | Mapping[str, object] | None = None,
@@ -5494,8 +5598,11 @@ class Cruxible:
             evaluation_time=self._evaluation_time(),
             access_profile=self._access_profile.model_dump(),
             at=requested,
-            claim_type_identities=claim_type_identities,
-            subject_kinds=subject_kinds,
+            claim_type_identities=tuple(
+                item if isinstance(item, str) else f"ClaimType:{_predicate_name(item)}"
+                for item in claim_type_identities
+            ),
+            subject_kinds=tuple(_kind_name(k) for k in subject_kinds),
             max_rows=max_rows,
             max_bytes=max_bytes,
             cursor=cursor,

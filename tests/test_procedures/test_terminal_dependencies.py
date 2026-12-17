@@ -23,6 +23,7 @@ from cruxible_core.procedures.terminal_dependencies import (
     policy_token,
     terminal_item_manifest_digest,
 )
+from cruxible_core.procedures.terminal_payloads import _decode_compact_body
 
 
 def _digest(byte: str) -> str:
@@ -405,13 +406,14 @@ def test_a_terminal_journals_one_grouped_record_that_restores_every_item_exactly
         manifests, derived, terminal_node_id="egress", shared=shared, digest=_cas_digest
     )
     assert again == built
-    for body in built.bodies:
+    for stored in built.bodies:
+        body = _decode_compact_body(stored)
         assert b"run_id" not in body and b"recorded_at" not in body
     # An item body the shared set does not reproduce is refused.
     first_chunk = store[payload["chunks"][0]]  # type: ignore[index]
     import json
 
-    entry = json.loads(first_chunk)["entries"][0]
+    entry = json.loads(_decode_compact_body(first_chunk))["entries"][0]
     body = json.loads(store[entry[1]])
     tampered = canonical_bytes({**body, "own": {**body["own"], "produced_capture_digests": []}})
     with pytest.raises(ValueError, match="manifest digest"):

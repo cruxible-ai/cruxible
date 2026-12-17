@@ -35,7 +35,7 @@ from typing import Any, cast
 
 from cruxible_client.contracts.canonical import CanonicalValue, canonical_bytes
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
-from cruxible_client.contracts.errors import CasError
+from cruxible_client.contracts.errors import CanonicalEncodingError, CasError
 from cruxible_core.exhaust.payloads import UnavailablePayload
 
 TERMINAL_CHILDREN_V1 = "playbill-terminal-children-v1"
@@ -73,8 +73,17 @@ TERMINAL_EVIDENCE_V2 = "playbill-terminal-evidence-v2"
 #: multi-capture runs deduplicate the table body too.
 TERMINAL_CAPTURE_TABLE_V1 = "playbill-terminal-capture-table-v1"
 
+#: These additive versions permit plain or compact canonical JSON. The header
+#: still cites the digest of the exact stored bytes in either case.
+TERMINAL_REQUEST_ITEMS_V4 = "playbill-terminal-request-items-v4"
+TERMINAL_PREPARED_ITEMS_V3 = "playbill-terminal-prepared-items-v3"
+TERMINAL_CHILDREN_V3 = "playbill-terminal-children-v3"
+TERMINAL_RECEIPT_CHILDREN_V3 = "playbill-terminal-receipt-children-v3"
+TERMINAL_EVIDENCE_V3 = "playbill-terminal-evidence-v3"
+TERMINAL_CAPTURE_TABLE_V2 = "playbill-terminal-capture-table-v2"
+
 #: Distinct Capture digests kept inline in the record header before overflowing
-#: into a ``TERMINAL_CAPTURE_TABLE_V1`` body.
+#: into a ``TERMINAL_CAPTURE_TABLE_V2`` body.
 _INLINE_CAPTURE_TABLE_MAX = 32
 
 #: The request fields that grow with the terminal's items.
@@ -235,9 +244,8 @@ def _factor_child_list(
     *,
     captures: _SlotTable,
     reobserved_ats: _SlotTable,
-) -> tuple[list[Any], bool]:
+) -> list[Any]:
     factored: list[Any] = []
-    used_slots = False
     for child in children:
         if not isinstance(child, Mapping):
             factored.append(child)
@@ -247,7 +255,6 @@ def _factor_child_list(
         if not has_cap and not has_at:
             factored.append(dict(child))
             continue
-        used_slots = True
         entry = dict(child)
         if has_cap:
             entry["reobserving_capture_slot"] = captures.intern(
@@ -256,7 +263,7 @@ def _factor_child_list(
         if has_at:
             entry["reobserved_at_slot"] = reobserved_ats.intern(entry.pop("reobserved_at"))
         factored.append(entry)
-    return factored, used_slots
+    return factored
 
 
 def _restore_child_list(
@@ -303,7 +310,7 @@ def split_terminal_egress_payload(
 ) -> dict[str, Any]:
     """Move a claims terminal record's per-item parts into bodies; return the record.
 
-    ``store`` lands canonical bytes and returns their digest. Per-run Capture
+    ``store`` lands the encoded bytes and returns their digest. Per-run Capture
     digests and ``reobserved_at`` timestamps are factored into indexed slot
     tables on the record header so repeated runs with identical reducer output
     bytes reuse the exact existing per-item CAS bodies. A payload that is not a
@@ -330,9 +337,9 @@ def split_terminal_egress_payload(
             original_request["claims_changes"], run_id=run_id, captures=captures
         )
         header["items_digest"] = store(
-            canonical_bytes(
+            encode_terminal_body(
                 {
-                    "tag": TERMINAL_REQUEST_ITEMS_V3,
+                    "tag": TERMINAL_REQUEST_ITEMS_V4,
                     "items": original_request["items"],
                     "claims_changes": factored_changes,
                     **factored_receipts,
@@ -345,19 +352,19 @@ def split_terminal_egress_payload(
     if isinstance(prepared, Mapping) and "item_paths" in prepared:
         header = {key: value for key, value in prepared.items() if key not in _PREPARED_ITEM_FIELDS}
         prepared_body: dict[str, Any] = {
-            "tag": TERMINAL_PREPARED_ITEMS_V2,
+            "tag": TERMINAL_PREPARED_ITEMS_V3,
             "item_paths": prepared["item_paths"],
         }
         if "unchanged" in prepared:
             unchanged = prepared["unchanged"]
             if isinstance(unchanged, list):
-                factored_unchanged, _ = _factor_child_list(
+                factored_unchanged = _factor_child_list(
                     unchanged, captures=captures, reobserved_ats=reobserved_ats
                 )
                 prepared_body["unchanged"] = factored_unchanged
             else:
                 prepared_body["unchanged"] = unchanged
-        header["items_digest"] = store(canonical_bytes(prepared_body))
+        header["items_digest"] = store(encode_terminal_body(prepared_body))
         split["prepared"] = header
 
     evidence = split.pop("evidence", None)
@@ -374,39 +381,30 @@ def split_terminal_egress_payload(
             for key in listed_items
             if _cited_capture(receipts.get(key)) != evidence[key]
         }
-        if raw_overrides and all(isinstance(v, str) for v in raw_overrides.values()):
-            split["evidence_digest"] = store(
-                canonical_bytes(
-                    {
-                        "tag": TERMINAL_EVIDENCE_V2,
-                        "items": listed_items,
-                        "overrides": {
-                            key: captures.intern(str(value)) for key, value in raw_overrides.items()
-                        },
-                    }
-                )
+        if not all(isinstance(value, str) for value in raw_overrides.values()):
+            raise TerminalPayloadError("a terminal evidence override must name a Capture")
+        split["evidence_digest"] = store(
+            encode_terminal_body(
+                {
+                    "tag": TERMINAL_EVIDENCE_V3,
+                    "items": listed_items,
+                    "overrides": {
+                        key: captures.intern(value) for key, value in raw_overrides.items()
+                    },
+                }
             )
-        else:
-            split["evidence_digest"] = store(
-                canonical_bytes(
-                    {
-                        "tag": TERMINAL_EVIDENCE_V1,
-                        "items": listed_items,
-                        "overrides": raw_overrides,
-                    }
-                )
-            )
+        )
 
     receipt = split.get("receipt")
     if isinstance(receipt, Mapping) and isinstance(receipt.get("children"), list):
         header = {key: value for key, value in receipt.items() if key != "children"}
-        factored_receipt_children, _ = _factor_child_list(
+        factored_receipt_children = _factor_child_list(
             receipt["children"], captures=captures, reobserved_ats=reobserved_ats
         )
         header["children_digest"] = store(
-            canonical_bytes(
+            encode_terminal_body(
                 {
-                    "tag": TERMINAL_RECEIPT_CHILDREN_V2,
+                    "tag": TERMINAL_RECEIPT_CHILDREN_V3,
                     "children": factored_receipt_children,
                 }
             )
@@ -415,26 +413,21 @@ def split_terminal_egress_payload(
 
     children = split.pop("children", None)
     if isinstance(children, list):
-        factored_children, used_slots = _factor_child_list(
+        factored_children = _factor_child_list(
             children, captures=captures, reobserved_ats=reobserved_ats
         )
-        if used_slots:
-            split["children_digest"] = store(
-                canonical_bytes({"tag": TERMINAL_CHILDREN_V2, "children": factored_children})
-            )
-        else:
-            split["children_digest"] = store(
-                canonical_bytes({"tag": TERMINAL_CHILDREN_V1, "children": children})
-            )
+        split["children_digest"] = store(
+            encode_terminal_body({"tag": TERMINAL_CHILDREN_V3, "children": factored_children})
+        )
 
     if captures.values:
         if len(captures.values) <= _INLINE_CAPTURE_TABLE_MAX:
             split["capture_digests"] = captures.values
         else:
             split["capture_digests_digest"] = store(
-                canonical_bytes(
+                encode_terminal_body(
                     {
-                        "tag": TERMINAL_CAPTURE_TABLE_V1,
+                        "tag": TERMINAL_CAPTURE_TABLE_V2,
                         "capture_digests": captures.values,
                     }
                 )
@@ -541,7 +534,7 @@ def _restored_receipts_v3(
     return {**body, "claims_evidence": evidence}
 
 
-#: Prefix for zlib-compressed canonical JSON split bodies (additive v2/v12 tags only).
+#: Prefix for zlib-compressed canonical JSON split bodies.
 _COMPRESSED_BODY_MAGIC = b"cruxible-z1\n"
 _COMPRESS_THRESHOLD_BYTES = 4096
 
@@ -582,15 +575,63 @@ def _body(
     return value
 
 
-def _peek_tag(content: bytes) -> str | None:
-    if content[:1] != b"{":
-        return None
+# Bound expansion for new terminal formats only. Larger values remain readable
+# as plain JSON, including records written before compact storage.
+_MAX_TERMINAL_EXPANSION = 128 * 1024 * 1024
+
+
+def encode_terminal_body(value: Mapping[str, Any]) -> bytes:
+    """Encode a compact-capable split body before the CAS computes its digest."""
+
+    return _encode_terminal_bytes(canonical_bytes(value))
+
+
+def terminal_record_overflow(value: Mapping[str, Any]) -> bytes | None:
+    """Keep small records in the journal and encode larger ones for the CAS."""
+
+    raw = canonical_bytes(value)
+    return _encode_terminal_bytes(raw) if len(raw) > _COMPRESS_THRESHOLD_BYTES else None
+
+
+def _encode_terminal_bytes(raw: bytes) -> bytes:
+    return _encode_compact_body(raw) if len(raw) <= _MAX_TERMINAL_EXPANSION else raw
+
+
+def read_terminal_body(
+    read_body: Callable[[str], bytes],
+    digest: object,
+    *,
+    tag: str,
+    frozen: tuple[str, ...] = (),
+) -> tuple[str, dict[str, Any]]:
+    """Verify one body once. Only the current tag permits a single zlib stream."""
+
+    if not isinstance(digest, str):
+        raise TerminalPayloadError(f"a split terminal record names no {tag} body")
+    content = read_body(digest)
+    compressed = content.startswith(_COMPRESSED_BODY_MAGIC)
+    if compressed:
+        stream = zlib.decompressobj()
+        try:
+            content = stream.decompress(
+                content[len(_COMPRESSED_BODY_MAGIC) :], _MAX_TERMINAL_EXPANSION + 1
+            )
+        except zlib.error as exc:
+            raise TerminalPayloadError("compressed terminal body is corrupt") from exc
+        if len(content) > _MAX_TERMINAL_EXPANSION or not stream.eof or stream.unused_data:
+            raise TerminalPayloadError("compressed terminal body is oversized or corrupt")
     try:
-        parsed = json.loads(content)
-    except ValueError:
-        return None
-    tag = parsed.get("tag") if isinstance(parsed, dict) else None
-    return tag if isinstance(tag, str) else None
+        value = json.loads(content)
+        canonical = canonical_bytes(value)
+    except (CanonicalEncodingError, RecursionError, ValueError) as exc:
+        raise TerminalPayloadError(f"a split terminal record's {tag} body is malformed") from exc
+    actual = value.get("tag") if isinstance(value, dict) else None
+    if not isinstance(actual, str) or (actual != tag and (compressed or actual not in frozen)):
+        raise TerminalPayloadError(f"a split terminal record expected a {tag} body")
+    if canonical != content:
+        raise TerminalPayloadError(f"a split terminal record's {tag} body is not canonical")
+    value.pop("tag")
+    return actual, value
 
 
 def join_terminal_egress_payload(
@@ -601,7 +642,7 @@ def join_terminal_egress_payload(
 
     ``read_body`` returns the verified CAS bytes of a digest. An inline record
     (any terminal kind, or one written before the split) is returned as is.
-    Supports frozen v1/v2 bodies as well as slot-factored v2/v3 bodies.
+    Frozen bodies must be plain JSON. Only additive tags allow compression.
     """
 
     if not isinstance(payload, Mapping) or not _is_split(payload):
@@ -617,10 +658,11 @@ def join_terminal_egress_payload(
             raise TerminalPayloadError("a split terminal record's capture_digests is malformed")
         captures = list(raw_captures)
     elif "capture_digests_digest" in joined:
-        table_body = _body(
+        _, table_body = read_terminal_body(
             read_body,
             joined.pop("capture_digests_digest"),
-            tag=TERMINAL_CAPTURE_TABLE_V1,
+            tag=TERMINAL_CAPTURE_TABLE_V2,
+            frozen=(TERMINAL_CAPTURE_TABLE_V1,),
         )
         raw_captures = table_body.get("capture_digests")
         if not isinstance(raw_captures, list) or not all(
@@ -637,81 +679,73 @@ def join_terminal_egress_payload(
         reobserved_ats = list(raw_ats)
 
     if "children_digest" in joined:
-        children_digest = joined.pop("children_digest")
-        if not isinstance(children_digest, str):
-            raise TerminalPayloadError("a split terminal record names no children body")
-        content = read_body(children_digest)
-        tagged = _peek_tag(content)
-        if tagged == TERMINAL_CHILDREN_V2:
-            body = _body(lambda _digest: content, children_digest, tag=TERMINAL_CHILDREN_V2)
-            joined["children"] = _restore_child_list(
+        tagged, body = read_terminal_body(
+            read_body,
+            joined.pop("children_digest"),
+            tag=TERMINAL_CHILDREN_V3,
+            frozen=(TERMINAL_CHILDREN_V1, TERMINAL_CHILDREN_V2),
+        )
+        joined["children"] = (
+            body["children"]
+            if tagged == TERMINAL_CHILDREN_V1
+            else _restore_child_list(
                 body.get("children"), captures=captures, reobserved_ats=reobserved_ats
             )
-        else:
-            joined["children"] = _body(
-                lambda _digest: content, children_digest, tag=TERMINAL_CHILDREN_V1
-            )["children"]
+        )
 
     request = joined.get("request")
     if isinstance(request, Mapping) and "items_digest" in request:
         restored = {key: value for key, value in request.items() if key != "items_digest"}
-        items_digest = request["items_digest"]
-        if not isinstance(items_digest, str):
-            raise TerminalPayloadError("a split terminal record names no request items body")
-        content = read_body(items_digest)
-        tagged = _peek_tag(content)
-        if tagged == TERMINAL_REQUEST_ITEMS_V3:
-            body = _body(lambda _digest: content, items_digest, tag=TERMINAL_REQUEST_ITEMS_V3)
-            restored.update(_restored_receipts_v3(body, restored.get("run_id"), captures=captures))
+        tagged, body = read_terminal_body(
+            read_body,
+            request["items_digest"],
+            tag=TERMINAL_REQUEST_ITEMS_V4,
+            frozen=(
+                TERMINAL_REQUEST_ITEMS_V1,
+                TERMINAL_REQUEST_ITEMS_V2,
+                TERMINAL_REQUEST_ITEMS_V3,
+            ),
+        )
+        if tagged == TERMINAL_REQUEST_ITEMS_V1:
+            restored.update(body)
         elif tagged == TERMINAL_REQUEST_ITEMS_V2:
-            body = _body(lambda _digest: content, items_digest, tag=TERMINAL_REQUEST_ITEMS_V2)
             restored.update(_restored_receipts(body, restored.get("run_id")))
         else:
-            restored.update(
-                _body(lambda _digest: content, items_digest, tag=TERMINAL_REQUEST_ITEMS_V1)
-            )
+            restored.update(_restored_receipts_v3(body, restored.get("run_id"), captures=captures))
         joined["request"] = restored
 
     prepared = joined.get("prepared")
     if isinstance(prepared, Mapping) and "items_digest" in prepared:
         restored = {key: value for key, value in prepared.items() if key != "items_digest"}
-        prepared_digest = prepared["items_digest"]
-        if not isinstance(prepared_digest, str):
-            raise TerminalPayloadError("a split terminal record names no prepared items body")
-        content = read_body(prepared_digest)
-        tagged = _peek_tag(content)
-        if tagged == TERMINAL_PREPARED_ITEMS_V2:
-            body = _body(lambda _digest: content, prepared_digest, tag=TERMINAL_PREPARED_ITEMS_V2)
-            if "unchanged" in body and isinstance(body["unchanged"], list):
-                body["unchanged"] = _restore_child_list(
-                    body["unchanged"], captures=captures, reobserved_ats=reobserved_ats
-                )
-            restored.update(body)
-        else:
-            restored.update(
-                _body(lambda _digest: content, prepared_digest, tag=TERMINAL_PREPARED_ITEMS_V1)
+        tagged, body = read_terminal_body(
+            read_body,
+            prepared["items_digest"],
+            tag=TERMINAL_PREPARED_ITEMS_V3,
+            frozen=(TERMINAL_PREPARED_ITEMS_V1, TERMINAL_PREPARED_ITEMS_V2),
+        )
+        if tagged != TERMINAL_PREPARED_ITEMS_V1 and isinstance(body.get("unchanged"), list):
+            body["unchanged"] = _restore_child_list(
+                body["unchanged"], captures=captures, reobserved_ats=reobserved_ats
             )
+        restored.update(body)
         joined["prepared"] = restored
 
     if "evidence_digest" in joined or "evidence_overrides" in joined:
         if "evidence_digest" in joined:
-            evidence_digest = joined.pop("evidence_digest")
-            if not isinstance(evidence_digest, str):
-                raise TerminalPayloadError("a split terminal record names no evidence body")
-            content = read_body(evidence_digest)
-            tagged = _peek_tag(content)
-            if tagged == TERMINAL_EVIDENCE_V2:
-                body = _body(lambda _digest: content, evidence_digest, tag=TERMINAL_EVIDENCE_V2)
-                raw_overrides, listed = body.get("overrides"), body.get("items")
-                if not isinstance(raw_overrides, Mapping):
+            tagged, body = read_terminal_body(
+                read_body,
+                joined.pop("evidence_digest"),
+                tag=TERMINAL_EVIDENCE_V3,
+                frozen=(TERMINAL_EVIDENCE_V1, TERMINAL_EVIDENCE_V2),
+            )
+            overrides, listed = body.get("overrides"), body.get("items")
+            if tagged != TERMINAL_EVIDENCE_V1:
+                if not isinstance(overrides, Mapping):
                     raise TerminalPayloadError("a split terminal record's evidence is malformed")
-                overrides: Any = {
+                overrides = {
                     key: _slot_value(captures, slot, label="capture")
-                    for key, slot in raw_overrides.items()
+                    for key, slot in overrides.items()
                 }
-            else:
-                body = _body(lambda _digest: content, evidence_digest, tag=TERMINAL_EVIDENCE_V1)
-                overrides, listed = body.get("overrides"), body.get("items")
         else:  # journaled before the evidence body: both inline
             overrides = joined.pop("evidence_overrides")
             listed = joined.pop("evidence_items", None)
@@ -733,20 +767,19 @@ def join_terminal_egress_payload(
     receipt = joined.get("receipt")
     if isinstance(receipt, Mapping) and "children_digest" in receipt:
         restored = {key: value for key, value in receipt.items() if key != "children_digest"}
-        rc_digest = receipt["children_digest"]
-        if not isinstance(rc_digest, str):
-            raise TerminalPayloadError("a split terminal record names no receipt children body")
-        content = read_body(rc_digest)
-        tagged = _peek_tag(content)
-        if tagged == TERMINAL_RECEIPT_CHILDREN_V2:
-            body = _body(lambda _digest: content, rc_digest, tag=TERMINAL_RECEIPT_CHILDREN_V2)
-            restored["children"] = _restore_child_list(
+        tagged, body = read_terminal_body(
+            read_body,
+            receipt["children_digest"],
+            tag=TERMINAL_RECEIPT_CHILDREN_V3,
+            frozen=(TERMINAL_RECEIPT_CHILDREN_V1, TERMINAL_RECEIPT_CHILDREN_V2),
+        )
+        restored["children"] = (
+            body["children"]
+            if tagged == TERMINAL_RECEIPT_CHILDREN_V1
+            else _restore_child_list(
                 body.get("children"), captures=captures, reobserved_ats=reobserved_ats
             )
-        else:
-            restored["children"] = _body(
-                lambda _digest: content, rc_digest, tag=TERMINAL_RECEIPT_CHILDREN_V1
-            )["children"]
+        )
         joined["receipt"] = restored
     return joined
 
@@ -870,6 +903,7 @@ def _is_split(payload: Mapping[str, Any]) -> bool:
 
 #: One invocation's associated (field, Capture) pairs: run-free, cited by digest.
 ASSOCIATION_MEMBERS_BODY_V1 = "playbill-source-capture-association-members-v1"
+ASSOCIATION_MEMBERS_BODY_V2 = "playbill-source-capture-association-members-v2"
 
 
 def split_source_capture_associations(
@@ -893,7 +927,7 @@ def split_source_capture_associations(
             "invocation_receipt_digest": receipt,
             "count": len(members),
             "members_digest": store(
-                canonical_bytes({"tag": ASSOCIATION_MEMBERS_BODY_V1, "members": members})
+                encode_terminal_body({"tag": ASSOCIATION_MEMBERS_BODY_V2, "members": members})
             ),
         }
         for (path, receipt), members in sorted(
@@ -915,7 +949,12 @@ def join_source_capture_associations(
         return list(flat) if isinstance(flat, list) else []
     joined: list[dict[str, Any]] = []
     for group in groups:
-        body = _body(read_body, group["members_digest"], tag=ASSOCIATION_MEMBERS_BODY_V1)
+        _, body = read_terminal_body(
+            read_body,
+            group["members_digest"],
+            tag=ASSOCIATION_MEMBERS_BODY_V2,
+            frozen=(ASSOCIATION_MEMBERS_BODY_V1,),
+        )
         if len(body["members"]) != group["count"]:
             raise TerminalPayloadError("an association group's count differs from its body")
         joined.extend(
@@ -1142,6 +1181,7 @@ __all__ = [
     "ADMISSION_LINE_COMMITMENTS_V1_TAG",
     "ADMISSION_STATIC_COMMITMENTS_V1_TAG",
     "ASSOCIATION_MEMBERS_BODY_V1",
+    "ASSOCIATION_MEMBERS_BODY_V2",
     "join_admission_bound_payload",
     "join_admission_bound_read",
     "split_admission_bound_payload",
@@ -1153,18 +1193,27 @@ __all__ = [
     "join_derived_source_request_read",
     "split_derived_source_request",
     "TERMINAL_CAPTURE_TABLE_V1",
+    "TERMINAL_CAPTURE_TABLE_V2",
     "TERMINAL_CHILDREN_V1",
     "TERMINAL_CHILDREN_V2",
+    "TERMINAL_CHILDREN_V3",
     "TERMINAL_EVIDENCE_V1",
     "TERMINAL_EVIDENCE_V2",
+    "TERMINAL_EVIDENCE_V3",
     "TERMINAL_PREPARED_ITEMS_V1",
     "TERMINAL_PREPARED_ITEMS_V2",
+    "TERMINAL_PREPARED_ITEMS_V3",
     "TERMINAL_RECEIPT_CHILDREN_V1",
     "TERMINAL_RECEIPT_CHILDREN_V2",
+    "TERMINAL_RECEIPT_CHILDREN_V3",
     "TERMINAL_REQUEST_ITEMS_V1",
     "TERMINAL_REQUEST_ITEMS_V2",
     "TERMINAL_REQUEST_ITEMS_V3",
+    "TERMINAL_REQUEST_ITEMS_V4",
     "TerminalPayloadError",
+    "encode_terminal_body",
+    "terminal_record_overflow",
+    "read_terminal_body",
     "join_terminal_egress_payload",
     "join_terminal_egress_read",
     "split_terminal_egress_payload",

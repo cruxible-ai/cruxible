@@ -39,29 +39,18 @@ def _hold(
 
 
 def _member_path(member: Any) -> str:
-    if hasattr(member, "coordinate"):
-        coord = member.coordinate
-        path = coord.get("relative_path") if isinstance(coord, dict) else None
-        if isinstance(path, str) and path:
-            return path
-        _hold("Observed file Capture is missing relative_path metadata.")
-    if isinstance(member, dict):
-        path = member.get("path")
-        if isinstance(path, str) and path:
-            return path
-    _hold("Observed input member has an unrecognized path shape.")
+    path = member.coordinate.get("relative_path")
+    if isinstance(path, str) and path:
+        return path
+    _hold("Observed file Capture is missing relative_path metadata.")
     raise AssertionError("unreachable")
 
 
 def _member_json(member: Any, path: str) -> Any:
-    if hasattr(member, "json"):
-        try:
-            return member.json()
-        except Exception as exc:
-            _hold(f"Observed file {path!r} is not valid JSON: {exc}")
-    if isinstance(member, dict) and "body" in member:
-        return member["body"]
-    _hold(f"Observed file {path!r} has no readable JSON body.")
+    try:
+        return member.json()
+    except ValueError as exc:
+        _hold(f"Observed file {path!r} is not valid JSON: {exc}")
     raise AssertionError("unreachable")
 
 
@@ -164,9 +153,9 @@ def reduce_catalog_batch(incoming: list[Any], policy: Any) -> list[PartRow]:
 ## 2. Pipeline wiring, offline `pipe.test`, and retained evidence
 
 ```python
-from cruxible_client import Cruxible
+from cruxible_client import Cruxible, Emit
 from routine_coverage_reducer import reduce_catalog_batch
-from schema import SyncPolicy
+from schema import Part, SyncPolicy
 
 with Cruxible.connect() as cx:
     pipe = cx.pipeline(
@@ -184,13 +173,14 @@ with Cruxible.connect() as cx:
             ),
         },
         fn=reduce_catalog_batch,
+        output=Emit(Part, fields=("state",), role="normative"),
         refusals={
             "automation_paused": "Catalog automation is paused by governed policy.",
             "coverage_uncertain": "Observed inputs fall outside positively recognized routine coverage.",
         },
     )
 
-    # Routine arrival settles cleanly.
+    # Simulate a routine arrival without settling.
     rows, ok = pipe.test(
         incoming=[
             {
@@ -204,7 +194,8 @@ with Cruxible.connect() as cx:
         ],
         policy={"subject": "catalog.sync_policy/default", "value": False},
     )
-    assert ok.status == "settled" and rows == {
+    assert ok.status == "would_write" and not ok.settled
+    assert rows == ok.writes == {
         "part": [{"id": "part-101", "state": "available"}]
     }
 
@@ -223,9 +214,9 @@ with Cruxible.connect() as cx:
         ],
         policy={"subject": "catalog.sync_policy/default", "value": False},
     )
-    assert held_rows is None
+    assert held_rows is None and not held.writes
     assert (held.status, held.cause, held.code) == (
-        "review_required",
+        "refused",
         "declared_domain_refusal",
         "coverage_uncertain",
     )

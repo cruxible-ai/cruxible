@@ -8,7 +8,8 @@ Typed, governed state for `cruxible python SCRIPT` (`cruxible python --check SCR
 |---|---|---|
 | `cx.tx` | `cx.tx(*, because, dry_run=False, accept="if_allowed", at=...)` | Atomic write context (`because` 1 line `<= 280` chars); `tx.receipt` |
 | `tx.schema` | `tx.schema(*models)` | Register/extend `Subject` kinds and `ClaimType` fields |
-| `tx.put` | `tx.put(record, *, cite=None, based_on=None, role=None) -> Ref` | Create/replace a `Subject` and its field Claims |
+| `tx.migrate_claim_type` | `tx.migrate_claim_type(Model, "field", members=..., dispositions=...)` | Preview with `dry_run=True` on `cx.tx`. Use `from_model=Successor` to infer the new type or members |
+| `tx.put` | `tx.put(record, *, cite=None, cite_by_field=None, based_on=None, role=None) -> Ref` | Create/replace a `Subject`. `cite_by_field` overrides `cite` by Python field name |
 | `tx.update` | `tx.update(Ref(Model, id) \| Model, ..., patch=None, *, cite=None, keep_citations=False, **fields)` | Partial patch; `tx.add_member` / `tx.remove_member` edit collection items |
 | `tx.rebind` | `tx.rebind(target=None, *, cite=None, file=None, section=None, snapshot=None, capture=None, citation=None)` | Rebind drifted citations (`citation=` accepts 12+ hex prefix) |
 | `tx.repin` | `tx.repin(targets=None, *, all_stale=False, from_upstream=None, allow_value_changed=False)` | Refresh stale pins (same-tx ok over pure citation `tx.rebind`) |
@@ -17,13 +18,15 @@ Typed, governed state for `cruxible python SCRIPT` (`cruxible python --check SCR
 | `tx.stage` | `tx.stage(pipe, *, provider=None, mandate=None, replace_mandate=None, mandate_name=None, scope=None, expires=None, expires_at=None, enable=False, carry_lines=True)` | Stage/succeed pipeline+Line+Mandate (`replace_mandate` + `scope="from_pipeline"` for governed succession) |
 | `tx.renew_mandate` | `tx.renew_mandate(mandate_name, *, line_name=None, preserve_scope=True, expires=None, expires_at=None, grants=None, scope=None, allow_create=None)` | Renew/restore settle Mandate (`expires_at` accepts ISO str or datetime) |
 | `cx.get` / `list` | `cx.get(Model \| ref, id=None, *, detail="summary", at=None)` / `cx.list(Model \| "kind", *, limit=100, **filters)` | Typed/raw reads; `list` auto-paginates up to `5000` |
+| `cx.next` | `cx.next(*, expiring_within=None, since_result_digest=None, include_claimed=False, limit=None, cursor=None, on_unavailable_delta="full", skip_workspace_scan=False)` | Inspect `.status.blocking` and `.status.held` separately |
+| `cx.line` | `cx.line(name).run()` | Run one manual occurrence. Check `run.gate_outcome` for settlement, review or failure |
 | `cx.capture` | `cx.capture(capture_ref, *, max_bytes=4194304) -> CaptureView` | Fetch raw Capture (`view.text`, `view.raw_bytes`, `view.json()`) |
 | `cx.run_source_captures` | `cx.run_source_captures(run_id, *, include_derived=False) -> list[RunSourceCapture]` | Bounded primary consumed Captures for one `ProcedureRun` |
-| `cite` / `SnapshotEvidence` | `cite(target, *, lines=None, section=None, anchor=None, whole=False, snapshot=False, source_id=None, replace=False)` | Workspace paths stay live; external `/abs/path` snapshots into CAS |
+| `cite` / `SnapshotEvidence` | `cite(target, *, lines=None, match=None, section=None, anchor=None, whole=False, snapshot=False, source_id=None, media_type=None, replace=False, own_words=False)` | `match=` selects a unique exact line/block or JSON object by fields. Workspace paths stay live. External paths snapshot into CAS |
 | `Pipeline` / `Emit` / `Derive` | `Pipeline(name, inputs=..., fn=...\|steps=..., output=Emit(...)\|outputs={...})` | Reusable declaration; `pipe.plan()`, `pipe.test()`, `pipe.write_types(cx)` |
-| `cx.file_input` / `files_input` | `cx.file_input(name, *, capture_contract, logical_source, path_param="path", path=None, optional=False)` / `cx.files_input(name, *, glob, max_files=100)` | Single file or bounded path-sorted glob input (`CaptureView`) |
-| `cx.state_input` | `cx.state_input(name, *, model=None, fields=None, field=None, query=None, subject=None)` | Multi-field `model=M` -> `list[dict]` (or single `field=` / named `query=`) |
-| `pipe.test` / `cx.replay` | `pipe.test(cx, inputs=..., isolated=False, from_run=None)` / `cx.replay(run_id)` | Simulated local/isolated/from-run test (`settled=False`) & daemon pinned replay |
+| `cx.file_input` / `files_input` | `cx.file_input(name="source", *, capture_contract=None, logical_source=None, path_param="path", path=None, workspace=None, description=None, optional=False, model=None)` / `cx.files_input(name, *, glob, max_files=100)` | Single file or bounded path-sorted glob input (`CaptureView`) |
+| `cx.state_input` | `cx.state_input(name, *, model=None, fields=None, field=None, query=None, subject=None)` | Model rows include canonical `subject_id`, authored key fields and present selected values. Emit the authored key |
+| `pipe.test` / `cx.replay` | `pipe.test(cx_or_fn=None, /, *, inputs=None, isolated=False, from_run=None, evaluation_time=None, **input_overrides)` / `cx.replay(run_id)` | Simulated local/isolated/from-run test (`settled=False`) & daemon pinned replay |
 
 ## Defining a vocabulary
 
@@ -31,7 +34,7 @@ Typed, governed state for `cruxible python SCRIPT` (`cruxible python --check SCR
 from __future__ import annotations
 from datetime import date
 from typing import Annotated, Literal
-from cruxible_client import Cruxible, Field, Ref, Subject, cite
+from cruxible_client import Cruxible, Emit, Field, Ref, Subject, cite
 
 class Mitigation(Subject):
     owner: str
@@ -59,7 +62,7 @@ with Cruxible.connect() as cx:
         dec = tx.put(
             Decision(id="d1", status="active", summary="Require MFA", depends_on=[mit]),
             cite=[cite("docs/adr.md#mfa"), cite("feeds/tick_01.json", whole=True)],
-            based_on=["mitigation/m1#active"],
+            based_on=[(mit, "active")],
         )
         tx.rebind("CLM-...", citation="a1b2c3d4e5f6", cite=cite("src/app.py:20-30"))
         tx.repin(all_stale=True)
@@ -68,7 +71,7 @@ with Cruxible.connect() as cx:
 ```
 
 - `tx.receipt` returns `TxReceipt`; refusals raise `TxRefusalError` (`.error_code`, `.candidates`, `.repair_line`). Use `dry_run=True` to preview and `accept="never"` to leave a proposal for an independent `reviewer`.
-- `based_on`: accepts `"kind/id#field"`, `"CLM-<12+ hex>"`, or `(ref, "field")` (pin exact `"CLM-..."` on `cardinality="many"` fields with 2+ live Claims). Contended fields raise `ContendedClaimError` on attribute access.
+- `based_on` accepts `(ref, "field")`, `(subject, "field")` from `cx.get`, `"kind/id#field"` or `"CLM-<12+ hex>"`. Pin an exact Claim for `cardinality="many"` fields with 2+ live Claims. Contended fields raise `ContendedClaimError` on attribute access.
 - Always cite primary upstream sources (code lines, raw feeds/packets, complete scan Captures) on both `put` and `update`; never cite `.cruxible/`. Dynamic writes: `tx.put_raw(...)`, `tx.update_raw(...)`.
 
 ## Deterministic pipelines (`cx.pipeline`) and `tx.stage`
@@ -77,21 +80,22 @@ with Cruxible.connect() as cx:
 from cruxible_provider_runtime import decline  # plain reducer; do NOT decorate with @derive
 
 def check_mfa(scan):
-    data = scan.json() if hasattr(scan, "json") else scan
+    data = scan.json()
     if data.get("ambiguous"):
         raise decline("ambiguous_scan", "Manual review required")
     return [{"id": data["id"], "scan_ok": True}]
 
-pipe = cx.pipeline(
-    "sec.check_mfa",
-    inputs=cx.source_input("scan", capture_contract="sec.scan"),
-    fn=check_mfa,
-    outputs=Decision.emit(cx, fields=["scan_ok"]),
-    refusals={"ambiguous_scan": "Manual review required"},
-)
-rows, verdict = pipe.test(scan={"id": "d1", "ambiguous": False})
-with cx.tx(because="Register pipeline", accept="never") as tx:
-    tx.stage(pipe)  # add provider="pkg/1.0.0", mandate="settle", expires="P30D" to bind Line+Mandate
+with Cruxible.connect() as cx:
+    pipe = cx.pipeline(
+        "sec.check_mfa",
+        inputs=cx.source_input("scan", capture_contract="sec.scan"),
+        fn=check_mfa,
+        output=Emit(Decision, fields=("scan_ok",)),
+        refusals={"ambiguous_scan": "Manual review required"},
+    )
+    trial = pipe.test(scan={"id": "d1", "ambiguous": False})  # PipelineTestResult (.status, .writes, .refusal)
+    with cx.tx(because="Register pipeline", accept="never") as tx:
+        tx.stage(pipe)  # add provider="pkg/1.0.0", mandate="settle", expires="P30D" to bind Line+Mandate
 ```
 
 - Return a `holds` list (up to 100 `{"target", "reason"}` items) alongside output lists to settle eligible rows under the Line's mandate and post held items to its inbox (`cx.inbox().list()`, `cx.inbox_ack(id)`, `cx.inbox_dismiss(id, reason=...)`). On succession, `tx.stage(pipe, provider=build, carry_lines=True)` carries Mandates as `propose`; restore normative/widened settle with `tx.renew_mandate(name, grants="settle", expires="P30D")` in a separate reviewed tx.

@@ -41,6 +41,11 @@ from cruxible_client.authoring.schema import (
     _claim_type_content_digest,
     _ClearType,
     _coerce_field_value,
+    _kind_name,
+    _KindSelector,
+    _model_field,
+    _PredicateSelector,
+    _ref_predicate,
     _UnsetType,
     compile_subject_schema,
     from_wire_claim_value,
@@ -240,12 +245,12 @@ def _normalize_based_on(
     labels = created_labels or {}
     items = (
         (value,)
-        if isinstance(value, (str, Ref))
+        if isinstance(value, (str, Ref, Subject))
         or (
             isinstance(value, tuple)
             and len(value) == 2
-            and isinstance(value[0], Ref)
-            and isinstance(value[1], str)
+            and isinstance(value[0], (Ref, Subject))
+            and not isinstance(value[1], (Ref, Subject))
         )
         or not isinstance(value, Iterable)
         else tuple(value)
@@ -255,11 +260,13 @@ def _normalize_based_on(
         if (
             isinstance(item, tuple)
             and len(item) == 2
-            and isinstance(item[0], Ref)
+            and isinstance(item[0], (Ref, Subject))
             and isinstance(item[1], str)
         ):
-            ref_obj, field_name = item
+            target_obj, field_name = item
+            ref_obj = target_obj.ref if isinstance(target_obj, Subject) else target_obj
             _assert_ref_owned(ref_obj, owner_tx_id=owner_tx_id)
+            field_name = _ref_predicate(ref_obj, field_name)
             if (
                 ref_obj._target is not None
                 and isinstance(ref_obj._target, CreatedSubject)
@@ -272,6 +279,13 @@ def _normalize_based_on(
                 out.append(f"{labels[(ref_obj.kind, ref_obj.id)]}#{field_name}")
             else:
                 out.append(f"{ref_obj.canonical}#{field_name}")
+        elif isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], (Ref, Subject)):
+            raise TypeError(f"based_on slot field name must be a str, got {type(item[1]).__name__}")
+        elif isinstance(item, Subject):
+            raise ValueError(
+                "based_on needs a Claim id or (Subject, field) slot, "
+                f"not bare {type(item).__name__} instance"
+            )
         elif isinstance(item, Ref):
             _assert_ref_owned(item, owner_tx_id=owner_tx_id)
             if item._pending_key is not None and item._pending_key in pending_refs:
@@ -1779,10 +1793,16 @@ class Tx:
         record: S,
         *,
         cite: CiteInput | Sequence[CiteInput] | None = None,
+        cite_by_field: Mapping[str, CiteInput | Sequence[CiteInput] | None] | None = None,
         based_on: Any = None,
         role: WriteRole | None = None,
     ) -> Ref[S]:
-        """Create or replace all fields of a typed ``Subject`` record; returns typed ``Ref[S]``."""
+        """Create or replace all fields of a typed ``Subject`` record; returns typed ``Ref[S]``.
+
+        ``cite_by_field`` overrides ``cite`` by Python field name. An explicit None
+        supplies no evidence. Keys, unset fields and empty many-valued fields
+        cannot receive citations because they emit no value changes.
+        """
         self._ensure_open()
         start_len = len(self._changes)
         docs_len = len(self._docs)
@@ -1805,7 +1825,52 @@ class Tx:
             key_infos = model.key_fields()
             kind_info = self._kind_info(kind)
             is_minted = model.minted or (kind_info is not None and kind_info.rule == "minted")
-            evidence = self._resolve_evidence(cite)
+            if cite_by_field is not None and not isinstance(cite_by_field, Mapping):
+                raise TypeError(
+                    "cite_by_field must be a mapping of field names to citations, "
+                    f"got {type(cite_by_field).__name__}"
+                )
+            overrides = {} if cite_by_field is None else cite_by_field
+            accepted_single_key_preds: set[str] = set()
+            if (
+                not key_infos
+                and not is_minted
+                and kind_info is not None
+                and kind_info.rule == "keys"
+                and len(kind_info.keys) == 1
+                and kind_info.keys[0] != f"{kind}.id"
+            ):
+                accepted_single_key_preds.add(kind_info.keys[0])
+            key_names = {info.name for info in key_infos} | {
+                name for name, info in fields.items() if info.predicate in accepted_single_key_preds
+            }
+            citable = (
+                {
+                    name
+                    for name, info in fields.items()
+                    if name not in key_names
+                    and (val := getattr(record, name)) is not None
+                    and (info.cardinality != "many" or val)
+                }
+                if overrides
+                else set()
+            )
+            for name in overrides:
+                if name not in fields:
+                    raise TypeError(
+                        f"{model.__name__} has no field {name!r} in cite_by_field; "
+                        f"available fields: {', '.join(fields)}"
+                    )
+                if name not in citable:
+                    raise ValueError(
+                        f"cite_by_field cannot cite {model.__name__}.{name}: "
+                        "omit key fields, unset fields and empty collections"
+                    )
+            evidence_by_field = {
+                name: self._resolve_evidence(source) for name, source in overrides.items()
+            }
+            use_default = not overrides or not citable.issubset(overrides)
+            default_evidence = self._resolve_evidence(cite) if use_default else None
             pins = _normalize_based_on(
                 based_on,
                 pending_refs=self._pending_refs,
@@ -1954,6 +2019,7 @@ class Tx:
                 if info.predicate in skip_key_preds:
                     continue
                 val = getattr(record, name)
+                evidence = evidence_by_field.get(name, default_evidence)
                 raw_role = role if role is not None else info.spec.effective_role
                 effective_role: WriteRole | None = None if raw_role == "derivation" else raw_role
                 if info.cardinality == "many":
@@ -2644,11 +2710,14 @@ class Tx:
                 RetireChange(target=f"{kind}/{sid}", reason=reason, with_claims=with_claims)
             )
         else:
-            predicate = (
-                schema_fields[field].predicate
-                if field in schema_fields
-                else (field if "." in field else f"{kind}.{field}")
-            )
+            if isinstance(model, str):
+                predicate = field if "." in field else f"{kind}.{field}"
+            elif field in schema_fields:
+                predicate = schema_fields[field].predicate
+            elif any(info.predicate == field for info in schema_fields.values()):
+                predicate = field
+            else:
+                predicate = _model_field(model, field).predicate
             self._changes.append(RetireChange(target=f"{kind}/{sid}#{predicate}", reason=reason))
         return self
 
@@ -2687,7 +2756,9 @@ class Tx:
             and isinstance(target[1], str)
         ):
             _assert_ref_owned(target[0], owner_tx_id=self._tx_id)
-            resolved_target = f"{target[0].canonical}#{target[1]}"
+            if target[0].pending or target[0]._target is not None:
+                raise ValueError("tx.rebind() cannot target a pending Ref; commit the create first")
+            resolved_target = f"{target[0].canonical}#{_ref_predicate(*target)}"
         elif isinstance(claim_attr := getattr(target, "claim", None), str):
             resolved_target = claim_attr
         else:
@@ -2808,7 +2879,7 @@ class Tx:
                         "tx.repin() cannot target a pending same-transaction Ref; commit the "
                         "create first or target an accepted Claim."
                     )
-                return f"{raw[0].canonical}#{raw[1]}"
+                return f"{raw[0].canonical}#{_ref_predicate(*raw)}"
             if isinstance(claim_attr := getattr(raw, "claim", None), str):
                 return claim_attr
             raise TypeError(
@@ -3116,6 +3187,7 @@ class Tx:
             _merge_staged_pipeline_definitions,
             compile_pipeline_definitions,
         )
+        from cruxible_client.authoring.pipeline_staging import _model_scope
         from cruxible_client.contracts.authoring.inputs import (
             ClaimTypeInput,
             ClaimTypeSuccessionInput,
@@ -3144,7 +3216,7 @@ class Tx:
             carry_lines=carry_lines,
             renew_mandate=renew_mandate,
             replace_mandate=replace_mandate,
-            scope=scope,
+            scope=scope if scope is None or isinstance(scope, str) else _model_scope(scope),
             line_name=line_name,
             mandate_name=mandate_name,
             trigger_name=trigger_name,
@@ -3276,7 +3348,7 @@ class Tx:
         valid_from: Any = None,
         grants: Literal["propose", "settle"] | None = None,
         scope: Sequence[MandateScopeAuthoring | Mapping[str, Any]] | None = None,
-        subject_creation: Sequence[str] | None = None,
+        subject_creation: Sequence[_KindSelector] | None = None,
         allow_create: bool | Sequence[str | type[Subject]] | None = None,
         subjects: Literal["expected"] | None = None,
         suspended: bool | None = None,
@@ -3296,7 +3368,12 @@ class Tx:
             raise ValueError(
                 "tx.renew_mandate() accepts either allow_create= or subject_creation=, not both"
             )
-        resolved_sc: Sequence[str] | None = subject_creation
+        from cruxible_client.authoring.pipeline_staging import _model_scope
+
+        resolved_scope = None if scope is None else _model_scope(scope)
+        resolved_sc: Sequence[str] | None = (
+            None if subject_creation is None else tuple(_kind_name(k) for k in subject_creation)
+        )
         if allow_create is not None:
             if allow_create is True:
                 raise ValueError(
@@ -3355,7 +3432,7 @@ class Tx:
             expires_at=expires_at,
             valid_from=valid_from,
             grants=grants,
-            scope=scope,
+            scope=resolved_scope,
             subject_creation=resolved_sc,
             subjects=subjects,
             suspended=suspended,
@@ -3482,15 +3559,58 @@ class Tx:
         )
         return self
 
+    @overload
     def migrate_claim_type(
         self,
-        predicate: str,
+        predicate: _PredicateSelector,
         *,
+        from_model: type[Subject] | None = None,
         members: Sequence[str] | None = None,
         ordered: bool | None = None,
         value: FieldType | str | Mapping[str, Any] | None = None,
         cardinality: Literal["one", "many"] | None = None,
-        allowed_subject_kinds: Sequence[str] | None = None,
+        allowed_subject_kinds: Sequence[_KindSelector] | None = None,
+        permitted_roles: Sequence[ClaimRole] | None = None,
+        default_role: ClaimRole | _ClearType | None | _UnsetType = _UNSET,
+        policy: ClaimPolicy | Mapping[str, Any] | None = None,
+        description: str | _ClearType | None | _UnsetType = _UNSET,
+        member_descriptions: Mapping[str, str] | _ClearType | None | _UnsetType = _UNSET,
+        dispositions: Mapping[Any, Any] | None = None,
+        carry_unspecified: bool = True,
+    ) -> Tx: ...
+
+    @overload
+    def migrate_claim_type(
+        self,
+        predicate: type[Subject],
+        field: str,
+        *,
+        from_model: type[Subject] | None = None,
+        members: Sequence[str] | None = None,
+        ordered: bool | None = None,
+        value: FieldType | str | Mapping[str, Any] | None = None,
+        cardinality: Literal["one", "many"] | None = None,
+        allowed_subject_kinds: Sequence[_KindSelector] | None = None,
+        permitted_roles: Sequence[ClaimRole] | None = None,
+        default_role: ClaimRole | _ClearType | None | _UnsetType = _UNSET,
+        policy: ClaimPolicy | Mapping[str, Any] | None = None,
+        description: str | _ClearType | None | _UnsetType = _UNSET,
+        member_descriptions: Mapping[str, str] | _ClearType | None | _UnsetType = _UNSET,
+        dispositions: Mapping[Any, Any] | None = None,
+        carry_unspecified: bool = True,
+    ) -> Tx: ...
+
+    def migrate_claim_type(
+        self,
+        predicate: _PredicateSelector | type[Subject],
+        field: str | None = None,
+        *,
+        from_model: type[Subject] | None = None,
+        members: Sequence[str] | None = None,
+        ordered: bool | None = None,
+        value: FieldType | str | Mapping[str, Any] | None = None,
+        cardinality: Literal["one", "many"] | None = None,
+        allowed_subject_kinds: Sequence[_KindSelector] | None = None,
         permitted_roles: Sequence[ClaimRole] | None = None,
         default_role: ClaimRole | _ClearType | None | _UnsetType = _UNSET,
         policy: ClaimPolicy | Mapping[str, Any] | None = None,
@@ -3503,6 +3623,8 @@ class Tx:
 
         Use ``dry_run=True`` on ``cx.tx(...)`` to preview ``receipt.affected_claims`` and
         ``receipt.resolved[predicate]`` without creating a proposal or writing ledger state.
+        A model field selects the predicate only. Pass ``from_model=Successor``
+        to take the value type (or enum members) from its matching field.
         Omitted ClaimType policy siblings are preserved via RFC 7396 merge-patch.
         """
         from cruxible_client.authoring.claim_type_migrations import stage_claim_type_migration
@@ -3510,6 +3632,8 @@ class Tx:
         return stage_claim_type_migration(
             self,
             predicate,
+            field,
+            from_model=from_model,
             members=members,
             ordered=ordered,
             value=value,
@@ -3524,9 +3648,29 @@ class Tx:
             carry_unspecified=carry_unspecified,
         )
 
+    @overload
     def retire_claim_type(
         self,
-        predicate: str,
+        predicate: _PredicateSelector,
+        *,
+        reason: ClaimRetirementReason = "superseded",
+        dispositions: ClaimRetirementReason | str | Mapping[Any, Any] | None = None,
+    ) -> Tx: ...
+
+    @overload
+    def retire_claim_type(
+        self,
+        predicate: type[Subject],
+        field: str,
+        *,
+        reason: ClaimRetirementReason = "superseded",
+        dispositions: ClaimRetirementReason | str | Mapping[Any, Any] | None = None,
+    ) -> Tx: ...
+
+    def retire_claim_type(
+        self,
+        predicate: _PredicateSelector | type[Subject],
+        field: str | None = None,
         *,
         reason: ClaimRetirementReason = "superseded",
         dispositions: ClaimRetirementReason | str | Mapping[Any, Any] | None = None,
@@ -3541,6 +3685,7 @@ class Tx:
         return stage_claim_type_retirement(
             self,
             predicate,
+            field,
             reason=reason,
             dispositions=dispositions,
         )

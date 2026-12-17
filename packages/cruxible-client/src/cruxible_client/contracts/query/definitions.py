@@ -242,14 +242,25 @@ class QueryDefinition(_StrictQueryDefinitionModel):
         if self.identity.kind != "QueryDefinition" or not _QUERY_NAME_RE.fullmatch(
             self.identity.name
         ):
+            if self.identity.kind != "QueryDefinition":
+                suggested = (
+                    self.identity.name
+                    if _QUERY_NAME_RE.fullmatch(self.identity.name)
+                    else _normalized_query_name(self.identity.name)
+                )
+                detail: str | None = (
+                    f"must be kind QueryDefinition; nearest: QueryDefinition:{suggested}"
+                    if suggested is not None
+                    else "must be kind QueryDefinition"
+                )
+            else:
+                detail = _query_name_hint(self.identity.name)
             raise path_addressable_value_error(
                 code="cruxible.query.identity_invalid",
                 kind="QueryDefinition",
                 value=self.identity.qualified,
                 pattern=_QUERY_NAME_RE.pattern,
-                detail="must be kind QueryDefinition"
-                if self.identity.kind != "QueryDefinition"
-                else None,
+                detail=detail,
             )
         if (self.artifact_format == "cruxible-query-definition-v4") != shifts_evaluation_time(
             (self.entry, self.where, self.traversal, self.includes, self.orderings, self.projection)
@@ -553,6 +564,22 @@ class QueryDefinitionSpec(QueryDefinition):
         return self
 
 
+def _normalized_query_name(name: str) -> str | None:
+    """Normalize a candidate query name into a valid spelling when possible."""
+    words = re.sub(r"([A-Z])([A-Z][a-z])", r"\1_\2", name)
+    words = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", words)
+    candidate = re.sub(r"[^a-z0-9_.-]+", "_", words.lower()).strip("_.-")
+    if candidate != name and _QUERY_NAME_RE.fullmatch(candidate):
+        return candidate
+    return None
+
+
+def _query_name_hint(name: str) -> str | None:
+    """Suggest one valid spelling without changing the submitted identity."""
+    candidate = _normalized_query_name(name)
+    return f"nearest: {candidate}" if candidate is not None else None
+
+
 def query_definition_path(name: str) -> str:
     """Return the one canonical ledger path for a QueryDefinition identity name."""
 
@@ -563,6 +590,7 @@ def query_definition_path(name: str) -> str:
             kind="QueryDefinition",
             value=name,
             pattern=_QUERY_NAME_RE.pattern,
+            detail=_query_name_hint(name),
         )
     return f"query-definitions/{name}.json"
 

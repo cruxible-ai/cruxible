@@ -294,15 +294,16 @@ def test_fresh_capture_with_identical_reducer_output_writes_zero_new_terminal_it
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Re-running a claims terminal over a fresh Capture with identical reducer output
-    reuses every per-item terminal CAS body (``playbill-terminal-request-items-v3`` and v2
+    reuses every per-item terminal CAS body (``playbill-terminal-request-items-v4`` and v3
     prepared/children/receipt bodies) and writes 0 new per-item terminal CAS blobs."""
 
     import json
 
     from cruxible_core.procedures.terminal_payloads import (
-        TERMINAL_PREPARED_ITEMS_V2,
-        TERMINAL_RECEIPT_CHILDREN_V2,
-        TERMINAL_REQUEST_ITEMS_V3,
+        TERMINAL_PREPARED_ITEMS_V3,
+        TERMINAL_RECEIPT_CHILDREN_V3,
+        TERMINAL_REQUEST_ITEMS_V4,
+        read_terminal_body,
     )
 
     count = 16
@@ -420,12 +421,26 @@ def test_fresh_capture_with_identical_reducer_output_writes_zero_new_terminal_it
         assert key in digests2 and digests3[key] == digests2[key], (key, digests2, digests3)
     # None of the reused per-item terminal CAS bodies were newly written on run 3.
     assert {digests3[k].removeprefix("sha256:") for k in reused_keys}.isdisjoint(new_cas_digests)
-    # Verify the stored CAS bodies use the additive v3/v2 dedup formats.
-    req_body = json.loads(bodies.read(digests3["prepared:request.items_digest"], access=access))
-    prep_body = json.loads(bodies.read(digests3["prepared:prepared.items_digest"], access=access))
-    rcpt_body = json.loads(
-        bodies.read(digests3["delivered:receipt.children_digest"], access=access)
+
+    # Verify the stored CAS bodies use the additive v4/v3 compressed-capable dedup formats.
+    def _read_body(digest: str) -> bytes:
+        return bodies.read(digest, access=access)
+
+    req_tag, _ = read_terminal_body(
+        _read_body,
+        digests3["prepared:request.items_digest"],
+        tag=TERMINAL_REQUEST_ITEMS_V4,
     )
-    assert req_body["tag"] == TERMINAL_REQUEST_ITEMS_V3
-    assert prep_body["tag"] == TERMINAL_PREPARED_ITEMS_V2
-    assert rcpt_body["tag"] == TERMINAL_RECEIPT_CHILDREN_V2
+    prep_tag, _ = read_terminal_body(
+        _read_body,
+        digests3["prepared:prepared.items_digest"],
+        tag=TERMINAL_PREPARED_ITEMS_V3,
+    )
+    rcpt_tag, _ = read_terminal_body(
+        _read_body,
+        digests3["delivered:receipt.children_digest"],
+        tag=TERMINAL_RECEIPT_CHILDREN_V3,
+    )
+    assert req_tag == TERMINAL_REQUEST_ITEMS_V4
+    assert prep_tag == TERMINAL_PREPARED_ITEMS_V3
+    assert rcpt_tag == TERMINAL_RECEIPT_CHILDREN_V3

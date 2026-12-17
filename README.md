@@ -124,14 +124,14 @@ section, or `tx.note(...)` to append a linked note without a claim). Editing
 Pin a review task to that environment claim with `based_on`:
 
 ```python
-from cruxible_client import Cruxible
-from models import ReviewTask
+from cruxible_client import Cruxible, Ref
+from models import Project, ReviewTask
 
 with Cruxible.connect() as cx:
     with cx.tx(because="Record pre-release sign-off for staging") as tx:
         tx.put(
             ReviewTask(id="release-check", status="approved"),
-            based_on=["project/billing-api#environment"],
+            based_on=[(Ref(Project, "billing-api"), "environment")],
         )
 ```
 
@@ -159,9 +159,9 @@ def propose_prod_when_ready(projects, load_checks):
     passed = {c["subject_id"] for c in load_checks if c["passed"]}
     return {
         "projects": [
-            {"id": p["subject_id"], "environment": "prod"}
+            {"id": p["id"], "environment": "prod"}
             for p in projects
-            if p["environment"] == "staging" and p["subject_id"] in passed
+            if p.get("environment") == "staging" and p["subject_id"] in passed
         ]
     }
 
@@ -172,7 +172,7 @@ check_release = Pipeline(
         "load_checks": Read(LoadCheck, fields=("passed",)),
     },
     fn=propose_prod_when_ready,  # ordinary Python; no LLM call from Cruxible
-    outputs={"projects": Emit(Project, fields=("environment",))},
+    outputs={"projects": Emit(Project, fields=("environment",), role="normative")},
 )
 ```
 
@@ -314,8 +314,8 @@ then the agent cites `## Order SHP-402` and submits the plan and tasks in one
 atomic transaction (`cx.tx`):
 
 ```python
-from cruxible_client import Cruxible
-from models import LaunchTask, Shipment
+from cruxible_client import Cruxible, Ref
+from models import LaunchTask, Shipment, ShipmentForecast
 
 # After SHIPPING.md is registered via cx.sources.add("SHIPPING.md")
 # and approved by an independent reviewer:
@@ -325,7 +325,7 @@ with Cruxible.connect() as cx:
         shp = tx.put(
             Shipment(id="shp-402", plan="ocean_only"),
             cite=rule,
-            based_on=["shipment.forecast/shp-402#eta"],
+            based_on=[(Ref(ShipmentForecast, "shp-402"), "eta")],
         )
         tx.put(
             LaunchTask(id="book-install-crew", target_date="2026-06-15"),
@@ -470,7 +470,7 @@ def score_shipments(telemetry, baselines):
         if conf < 0.7 or eta is None:
             holds.append({"target": f"shipment.forecast/{s['subject_id']}", "reason": "low_confidence"})
         else:
-            forecasts.append({"id": s["subject_id"], "eta": eta})
+            forecasts.append({"id": s["id"], "eta": eta})
     return {"forecasts": forecasts, "holds": holds}
 ```
 

@@ -641,3 +641,100 @@ def test_read_model_strict_synthesis_constant_claim_type_requests_across_vocabul
         )
     finally:
         sys.modules.pop(mod_name, None)
+
+
+def test_stage_batches_wide_model_schema_with_pending_field(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, instance_id, _ = playbill_http
+    cx = _connect(client, instance_id, tmp_path)
+    kind = "w3c2c.wide"
+    fields = {f"column_{i}": str for i in range(12)}
+
+    def model_with(columns: dict[str, type[str]]) -> type[Subject]:
+        return type("Wide", (Subject,), {"kind": kind, "__annotations__": columns})
+
+    with cx.tx(because="Accept the original wide model") as seed:
+        seed.schema(model_with(fields), TicketV1)
+    cx.refresh()
+    expanded = model_with({**fields, "added": str})
+    reducer = tmp_path / "wide_reducer.py"
+    reducer.write_text("def summarize(rows):\n    return []\n", encoding="utf-8")
+    mod = _load_module(reducer, "w3c2c_wide_reducer")
+    try:
+        pipe = Pipeline(
+            "w3c2c.wide_read",
+            inputs={"rows": Read(expanded)},
+            output=Emit(TicketV1),
+            fn=mod.summarize,
+        )
+        batches = []
+        serial = []
+        transport = cx._client  # noqa: SLF001
+        get = transport.get
+        get_batch = transport.get_batch
+
+        def spy_get(*args: Any, **kwargs: Any) -> Any:
+            ref = kwargs["request"].ref
+            if ref.startswith(("SubjectKind:", "ClaimType:")):
+                serial.append(ref)
+            return get(*args, **kwargs)
+
+        def spy_batch(*args: Any, **kwargs: Any) -> Any:
+            req = kwargs["request"]
+            if any(ref.startswith(f"ClaimType:{kind}.") for ref in req.refs):
+                batches.append(req)
+            return get_batch(*args, **kwargs)
+
+        with cx.tx(because="Stage with one new field", dry_run=True) as tx:
+            tx.schema(expanded)
+            with monkeypatch.context() as mp:
+                mp.setattr(transport, "get", spy_get)
+                mp.setattr(transport, "get_batch", spy_batch)
+                tx.stage(pipe)
+        assert tx.receipt is not None and tx.receipt.status == "would_accept"
+        assert serial == []
+        assert len(batches) == 1
+        assert batches[0].at == cx.coordinate.git_oid
+        assert batches[0].allow_missing
+        assert {f"ClaimType:{kind}.{name}" for name in fields} <= set(batches[0].refs)
+        assert f"ClaimType:{kind}.added" not in batches[0].refs
+
+        # Chunking respects GET_BATCH_MAX_REFS and non-missing ReadRefusalError propagates.
+        from cruxible_client.contracts.errors import ReadRefusalError
+
+        chunked_batches: list[Any] = []
+
+        def spy_chunked(*args: Any, **kwargs: Any) -> Any:
+            req = kwargs["request"]
+            if any(ref.startswith(f"ClaimType:{kind}.") for ref in req.refs):
+                chunked_batches.append(req)
+            return get_batch(*args, **kwargs)
+
+        with cx.tx(because="Stage with tight batch chunk cap", dry_run=True) as tx_chunk:
+            tx_chunk.schema(expanded)
+            with monkeypatch.context() as mp:
+                mp.setattr("cruxible_client.contracts.get_reads.GET_BATCH_MAX_REFS", 4)
+                mp.setattr(transport, "get", spy_get)
+                mp.setattr(transport, "get_batch", spy_chunked)
+                tx_chunk.stage(pipe)
+        assert tx_chunk.receipt is not None and tx_chunk.receipt.status == "would_accept"
+        assert len(chunked_batches) >= 3
+        assert all(len(req.refs) <= 4 for req in chunked_batches)
+
+        def fail_batch(*args: Any, **kwargs: Any) -> Any:
+            raise ReadRefusalError(
+                "cruxible.read.coordinate_unknown",
+                "unknown coordinate",
+                repair_line="Use a valid coordinate",
+            )
+
+        with pytest.raises(ReadRefusalError, match="unknown coordinate"):
+            with cx.tx(because="Propagate non-missing batch errors", dry_run=True) as tx_err:
+                with monkeypatch.context() as mp:
+                    mp.setattr(transport, "get_batch", fail_batch)
+                    tx_err.stage(pipe)
+    finally:
+        sys.modules.pop(mod.__name__, None)

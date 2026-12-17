@@ -74,7 +74,7 @@ if TYPE_CHECKING:
         SourcePipelineInput,
         StatePipelineInput,
     )
-    from cruxible_client.authoring.schema import Subject
+    from cruxible_client.authoring.schema import Ref, Subject, _KindSelector, _PredicateSelector
     from cruxible_client.authoring.sdk import Cruxible
     from cruxible_client.contracts.write import WriteDefinitionInput
 
@@ -213,23 +213,57 @@ def Emit(  # noqa: N802
     )
 
 
+def _model_scope(scope: Sequence[Any]) -> tuple[Any, ...]:
+    """Normalize explicit authoring mappings before Mandate contract validation."""
+    from cruxible_client.authoring.schema import Ref, _predicate_name, _ref_predicate
+
+    if isinstance(scope, (str, bytes)):
+        raise TypeError(f"scope must be a sequence of scope entries, got {type(scope).__name__}")
+    items = []
+    for item in scope:
+        if isinstance(item, Mapping) and isinstance(selector := item.get("claim_type"), tuple):
+            predicate = (
+                _ref_predicate(*selector)
+                if len(selector) == 2 and isinstance(selector[0], Ref)
+                else _predicate_name(selector)
+            )
+            item = {**item, "claim_type": predicate}
+        items.append(item)
+    return tuple(items)
+
+
 class _ReadFactory:
     """Client-free input declaration helpers: ``Read(Model)``, ``Read.file(...)``, etc."""
 
     def __call__(
         self,
-        model_or_claim_type: type[Subject] | str,
+        model_or_claim_type: type[Subject] | _PredicateSelector,
         *,
         name: str | None = None,
         fields: Sequence[str] | None = None,
-        subject: str | None = None,
+        subject: str | Ref[Any] | None = None,
         subject_param: str | None = None,
-        subject_kind: str | None = None,
+        subject_kind: _KindSelector | None = None,
         all: int | None = None,  # noqa: A002
         description: str | None = None,
     ) -> StatePipelineInput:
-        from cruxible_client.authoring.pipeline import StatePipelineInput
-        from cruxible_client.authoring.schema import Subject
+        from cruxible_client.authoring.pipeline import PipelineError, StatePipelineInput
+        from cruxible_client.authoring.schema import Ref, Subject, _kind_name, _predicate_name
+
+        if isinstance(model_or_claim_type, tuple):
+            model_or_claim_type = _predicate_name(model_or_claim_type)
+
+        resolved_subject: str | None
+        ref_kind: str | None = None
+        if isinstance(subject, Ref):
+            if subject.pending or subject._target is not None:
+                raise PipelineError(
+                    "Read(subject=...) requires an accepted Ref, not a pending transaction Ref"
+                )
+            resolved_subject = subject.id
+            ref_kind = subject.kind
+        else:
+            resolved_subject = subject
 
         if (
             isinstance(model_or_claim_type, type)
@@ -237,25 +271,40 @@ class _ReadFactory:
             and model_or_claim_type is not Subject
         ):
             model_cls: type[Subject] = model_or_claim_type
-            derived_name = name or model_cls.subject_kind().rsplit(".", 1)[-1]
+            model_kind = model_cls.subject_kind()
+            if ref_kind is not None and ref_kind != model_kind:
+                raise PipelineError(
+                    f"Read({model_cls.__name__}): subject {subject!r} kind {ref_kind!r} "
+                    f"conflicts with {model_cls.__name__}.subject_kind() ({model_kind!r})"
+                )
+            derived_name = name or model_kind.rsplit(".", 1)[-1]
             return StatePipelineInput(
                 name=derived_name,
                 model=model_cls,
                 fields=None if fields is None else tuple(fields),
-                subject=subject,
+                subject=resolved_subject,
                 subject_param=subject_param,
                 all=all,
                 description=description,
                 _name_inferred=name is None,
             )
         if isinstance(model_or_claim_type, str):
+            resolved_kind = None if subject_kind is None else _kind_name(subject_kind)
+            if ref_kind is not None:
+                if resolved_kind is not None and resolved_kind != ref_kind:
+                    raise PipelineError(
+                        f"Read({model_or_claim_type!r}): subject {subject!r} kind {ref_kind!r} "
+                        f"conflicts with subject_kind {resolved_kind!r}"
+                    )
+                if resolved_kind is None:
+                    resolved_kind = ref_kind
             derived_name = name or model_or_claim_type.rsplit(".", 1)[-1]
             return StatePipelineInput(
                 name=derived_name,
                 claim_type=model_or_claim_type,
-                subject=subject,
+                subject=resolved_subject,
                 subject_param=subject_param,
-                subject_kind=subject_kind,
+                subject_kind=resolved_kind,
                 all=all,
                 description=description,
                 _name_inferred=name is None,

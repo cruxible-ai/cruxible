@@ -15,19 +15,20 @@ description: Define or extend Cruxible vocabulary and evidence-backed values for
 ## 2. Atomic write (`cx.tx`)
 
 ```python
-from cruxible_client import Cruxible, Ref, cite
+from cruxible_client import Cruxible, cite
 from schema import Decision, Mitigation  # .cruxible/schema.py
 
 with Cruxible.connect() as cx:
     with cx.tx(because="Record mitigation and decision", accept="never") as tx:
         mit = tx.put(Mitigation(id="m1", owner="sec", active=True), cite=cite("docs/spec.md:10-18"))
         tx.put(
-            Decision(id="d1", status="active", depends_on=[Ref("mitigation", "m1")]),
-            cite=[cite("docs/adr.md#mfa"), cite("/abs/external/packet.md")],
+            Decision(id="d1", status="active", depends_on=[mit]),
+            cite=cite("docs/adr.md#mfa"),
+            cite_by_field={"depends_on": cite("/abs/external/packet.md")},
             based_on=[(mit, "active")],
         )
         tx.update(Mitigation, "m2", active=False, keep_citations=True)  # keeps live non-self Captures
-        tx.note("docs/notes.md", heading="Check", text="Verified.", about=[mit])  # or about=["mitigation/m1"]
+        tx.note("docs/notes.md", heading="Check", text="Verified.", about=[mit])  # mit is the Ref returned by put
         tx.rebind("CLM-...", citation="a1b2c3d4e5f6", cite=cite("src/app.py:12-18"))
         tx.repin(all_stale=True)  # ok in same tx over pure citation-only tx.rebind
         tx.retire("CLM-...")  # or tx.retire(Decision, "old-d0", reason="superseded")
@@ -36,14 +37,24 @@ with Cruxible.connect() as cx:
     print(receipt.status, receipt.proposal_id)  # accepted writes also have receipt.accepted_coordinate
 ```
 
+- Reuse the `Ref` from `tx.put` or construct `Ref(Mitigation, "m1")` for an existing Subject. Pin dependencies with `based_on=[(ref, "field")]` or `[(subject, "field")]` for a Subject read with `cx.get`. Use `cite_by_field` to override `cite` for individual Python field names.
 - `because=` must be 1 line `<= 280` chars. `role="observation"` requires unversioned `contracts=("domain.scan",)`. Set `Field(revision_evidence="accumulate")` on fields whose revisions should preserve prior primary Captures automatically (both manual and Line updates), or pass `keep_citations=True` on `tx.update(...)`. `cx.list(Model | "kind", limit=...)` auto-paginates up to `5000`. On reads, `.key` preserves the authored key and `.id` is the canonical slug.
 
-With an open connection, preview enum succession separately, inspect `tx.receipt.affected_claims`, then submit with `accept="never"` in place of `dry_run=True` before using the new values.
+Preview enum succession separately, inspect `tx.receipt.affected_claims`, then submit with `accept="never"` in place of `dry_run=True` before using the new values.
 
 ```python
-with cx.tx(because="Merge retired into closed", dry_run=True) as tx:
-    tx.migrate_claim_type("decision.status", members=("active", "closed"), dispositions={"retired": "becomes:closed"})
+from cruxible_client import Cruxible
+from schema import Decision
+
+with Cruxible.connect() as cx:
+    with cx.tx(because="Merge retired into closed", dry_run=True) as tx:
+        tx.migrate_claim_type(
+            Decision, "status", members=("active", "closed"),
+            dispositions={"retired": "becomes:closed"},
+        )
 ```
+
+`Decision, "status"` selects the predicate. To infer the new type or enum members from a successor model, pass `from_model=NewDecision` in place of `members=`. After ClaimType succession is accepted, refresh the schema and restage affected pipelines and Lines with `tx.stage`. Review their Mandates before resuming settlement.
 
 ## 3. Provenance and governance
 

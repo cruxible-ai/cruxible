@@ -431,7 +431,13 @@ def _check_state_input_subject(
 
 @dataclass(frozen=True)
 class StatePipelineInput:
-    """One accepted-state read step fed into the pipeline reducer."""
+    """One accepted-state read step fed into the pipeline reducer.
+
+    Model rows carry the canonical subject_id plus each visible authored
+    key part under its field name (id for the implicit key). The fields
+    option narrows other columns. Missing scalars are omitted.
+    A conflicted column violates the row contract and refuses the read.
+    """
 
     name: str
     query: str | None = None
@@ -1655,6 +1661,38 @@ def _format_query_ref_value(raw: object) -> object:
     return raw
 
 
+def _model_state_columns(inp: StatePipelineInput) -> dict[str, str]:
+    """Map reducer columns to predicates for fixtures, local reads and installed queries."""
+    model = inp.model
+    assert model is not None
+    fields = model.subject_fields()
+    selected = inp.fields if inp.fields is not None else tuple(fields)
+    columns = {name: fields[name].predicate for name in selected}
+    keys = model.key_fields()
+    columns.update((key.name, key.predicate) for key in keys)
+    if "subject_id" in columns or "id" in columns:
+        raise PipelineError(
+            f"state_input {inp.name!r}: {model.__name__} field collides with a projected "
+            "identity column ('subject_id' or 'id')"
+        )
+    if not keys and not model.minted:
+        columns["id"] = f"{model.subject_kind()}.id"
+    return columns
+
+
+def _model_state_projection(columns: Mapping[str, str]) -> QueryProjection:
+    fields = [
+        QueryProjectionField(
+            name="subject_id", value=QuerySubjectFieldRef(binding="s", field="subject_id")
+        ),
+        *(
+            QueryProjectionField(name=name, value=QueryClaimValueRef(binding="s", predicate=pred))
+            for name, pred in columns.items()
+        ),
+    ]
+    return QueryProjection(fields=tuple(sorted(fields, key=lambda field: field.name)))
+
+
 def _subject_instance_to_query_row(
     obj: Any,
     *,
@@ -1663,27 +1701,20 @@ def _subject_instance_to_query_row(
 ) -> dict[str, Any]:
     """Convert one Subject model instance to the exact wire row shape of query/engine.py."""
     from cruxible_client.authoring.schema import Ref, to_wire_claim_value
+    from cruxible_client.contracts.canonical_forms import canonicalize_text
+    from cruxible_client.contracts.subject_kinds import SubjectEnd, render_key_slug
 
-    sid = getattr(obj, "id", None)
-    if not isinstance(sid, str) or not sid:
-        key_fields = model.key_fields()
-        if key_fields:
-            key_blob = canonical_bytes(
-                {
-                    kf.predicate: to_wire_claim_value(kf, getattr(obj, kf.name, None))
-                    for kf in key_fields
-                }
-            )
-            sid = "k-" + hashlib.sha256(key_blob).hexdigest()[:16]
-        else:
-            raise PipelineError(
-                f"state_input Subject instance {obj!r} must have a non-empty string .id"
-            )
-    row: dict[str, Any] = {"subject_id": sid}
+    row: dict[str, Any] = {}
     model_fields = model.subject_fields()
     for fname in field_names:
+        val = obj.key if fname == "id" else getattr(obj, fname, None)
+        if fname == "id":
+            if val is not None:
+                row[fname] = (
+                    canonicalize_text(val, ("nfc", "trim")) if isinstance(val, str) else val
+                )
+            continue
         info = model_fields[fname]
-        val = getattr(obj, fname, None)
         if info.cardinality == "many":
             if not val:
                 row[fname] = []
@@ -1715,7 +1746,95 @@ def _subject_instance_to_query_row(
                 )
             else:
                 row[fname] = to_wire_claim_value(info, val)
-    return row
+
+    keys = model.key_fields()
+    for key in keys:
+        value = row.get(key.name)
+        if isinstance(value, str) and not key.is_ref:
+            form = key.spec.canonical_form
+            if key.spec.policy is not None:
+                form = key.spec.policy.to_input_patch().get("canonical_form", form)
+            row[key.name] = canonicalize_text(value, ("nfc", "trim") if form is None else form)
+
+    # Keep assigned ids (including collision suffixes and canonical ids read from
+    # accepted state). For new fixtures use the ledger's key rendering in declared
+    # key order, including pair ends.
+    sid = obj.id
+    from_read = getattr(obj, "_cx_coordinate", None) is not None
+    if not sid or (
+        "id" in row and (not _is_canonical_subject_id(sid) or (not from_read and sid == row["id"]))
+    ):
+        if keys and all(key.name in row for key in keys):
+            sid = render_key_slug(
+                [
+                    SubjectEnd(path=f"subjects/{row[key.name].removeprefix('Subject:')}.json")
+                    if key.is_ref
+                    else row[key.name]
+                    for key in keys
+                ]
+            )
+        elif "id" in row:
+            sid = render_key_slug([row["id"]])
+        else:
+            raise PipelineError("state_input Subject fixture needs a canonical id or complete key")
+    row["subject_id"] = sid
+    return {k: row[k] for k in sorted(row)}
+
+
+def _model_fixture_rows(inp: StatePipelineInput, fixtures: list[Any]) -> list[dict[str, Any]]:
+    assert inp.model is not None
+    field_names = tuple(_model_state_columns(inp))
+    rows = []
+    for fixture in fixtures:
+        if isinstance(fixture, inp.model):
+            rows.append(
+                _subject_instance_to_query_row(fixture, model=inp.model, field_names=field_names)
+            )
+        elif isinstance(fixture, Mapping):
+            # Explicit wire rows are already projected and may lack optional keys.
+            rows.append(dict(fixture))
+        else:
+            raise PipelineError(
+                f"state_input {inp.name!r} expects a list of dicts or "
+                f"{inp.model.__name__} instances, got {type(fixture).__name__}"
+            )
+    return rows
+
+
+def _check_contested_row(
+    cx: Cruxible,
+    spec: QueryDefinitionSpec,
+    subject_id: str,
+    *,
+    at: AcceptedCoordinate,
+    evaluation_time: datetime,
+) -> None:
+    """Disambiguate compact nulls only on a flagged row.
+
+    A compact contested flag can describe the wider slot. The Procedure
+    refuses only actual projection conflicts, even for optional columns.
+    Ask the engine about that one row at exactly the same coordinate and time.
+    """
+    budget = QueryBudgets(max_results=1, max_traversal_depth=0)
+    probe = spec.model_copy(
+        update={
+            "entry": spec.entry.model_copy(
+                update={"subject_id": QueryParameterRef(parameter="subject_id")}
+            ),
+            "parameters": (
+                QueryParameterDeclaration(
+                    name="subject_id", value_type="string", required=False, default=subject_id
+                ),
+            ),
+            "result_cardinality": "one",
+            "default_budgets": budget,
+            "maximum_budgets": budget,
+            "evaluation_policy": spec.evaluation_policy.model_copy(
+                update={"conflict_behavior": "refuse_on_conflict"}
+            ),
+        }
+    )
+    cx.query(spec=probe, at=at, evaluation_time=evaluation_time, limit=1)
 
 
 def _hydrate_model_state_input(
@@ -1739,28 +1858,12 @@ def _hydrate_model_state_input(
     model = inp.model
     model_kind = model.subject_kind()
     model_fields = model.subject_fields()
-    field_names = inp.fields if inp.fields is not None else tuple(model_fields.keys())
+    columns = _model_state_columns(inp)
     limit = inp.all if inp.all is not None else default_limit
     read_at: AcceptedCoordinate | str | None = cx._read_at(None) if cx._pinned else None
     eff_eval_time: datetime | str | None = (
         evaluation_time if evaluation_time is not None else cx._clock()
     )
-
-    proj_fields: list[QueryProjectionField] = [
-        QueryProjectionField(
-            name="subject_id",
-            value=QuerySubjectFieldRef(binding="s", field="subject_id"),
-        )
-    ]
-    for fname in field_names:
-        finfo = model_fields[fname]
-        proj_fields.append(
-            QueryProjectionField(
-                name=fname,
-                value=QueryClaimValueRef(binding="s", predicate=finfo.predicate),
-            )
-        )
-    proj_fields.sort(key=lambda pf: pf.name.encode("utf-8"))
 
     uses_subject_filter = inp.subject is not None
     resolved_subject_id: str | None = inp.subject
@@ -1799,7 +1902,7 @@ def _hydrate_model_state_input(
         result_shape="subject",
         result_cardinality="many",
         dedupe="subject",
-        projection=QueryProjection(fields=tuple(proj_fields)),
+        projection=_model_state_projection(columns),
         orderings=(
             QueryOrdering(
                 key=QuerySubjectFieldRef(binding="s", field="subject_id"),
@@ -1853,9 +1956,24 @@ def _hydrate_model_state_input(
             raw_sid = raw_row.get("subject_id")
             if isinstance(raw_sid, str):
                 cleaned["subject_id"] = raw_sid
-            for fname in field_names:
+            contested = "contested" in (raw_row.get("flags") or ())
+            for fname in columns:
+                # Compact rows escape columns named like metadata (e.g. flags).
+                val = raw_row.get(f"value.{fname}", raw_row.get(fname))
+                if val is None and contested and isinstance(raw_sid, str):
+                    _check_contested_row(
+                        cx,
+                        q_spec,
+                        raw_sid,
+                        at=page.receipt.coordinate,
+                        evaluation_time=page.receipt.evaluation_time,
+                    )
+                    contested = False
+                if fname == "id":
+                    if val is not None:
+                        cleaned[fname] = val
+                    continue
                 info = model_fields[fname]
-                val = raw_row.get(fname)
                 if val is None:
                     if info.cardinality == "many":
                         cleaned[fname] = []
@@ -1867,7 +1985,7 @@ def _hydrate_model_state_input(
                         cleaned[fname] = _format_query_ref_value(val)
                 else:
                     cleaned[fname] = val
-            rows.append(cleaned)
+            rows.append({k: cleaned[k] for k in sorted(cleaned)})
             if len(rows) >= limit:
                 return rows[:limit]
         if not page.truncated or page.next_cursor is None:
@@ -2831,17 +2949,27 @@ class Pipeline:
                 else:
                     pending_ccs[raw_cc.identity.name] = raw_cc
 
-        def _effective_claim_type(reader_obj: Cruxible, predicate: str) -> ClaimType | None:
-            if predicate in pending_retired_cts:
-                return None
-            if predicate in pending_cts:
-                return pending_cts[predicate]
-            ct_proof = self._fetch_proof(reader_obj, f"ClaimType:{predicate}")
-            ct_env = ct_proof.get("envelope") if isinstance(ct_proof, Mapping) else None
-            if not isinstance(ct_env, Mapping):
-                return None
-            loaded_ct = ClaimType.model_validate(ct_env)
-            return loaded_ct if loaded_ct.lifecycle.state == "live" else None
+        # Read direct ClaimType inputs and emitted evidence policies together. Model
+        # inputs reuse the schema loaded for drift checks below.
+        wanted = {
+            inp.claim_type.removeprefix("ClaimType:")
+            for inp in self.inputs
+            if isinstance(inp, StatePipelineInput) and inp.claim_type is not None
+        }
+        if self._update_claim_type_evidence:
+            wanted.update(f.predicate for _, target in self.outputs for f in target.fields)
+        effective_cts = dict(pending_cts)
+        for envelope in _batch_proof_envelopes(
+            self._cx,
+            self._coordinate,
+            [
+                f"ClaimType:{pred}"
+                for pred in sorted(wanted - pending_cts.keys() - pending_retired_cts)
+            ],
+        ).values():
+            loaded_ct = ClaimType.model_validate(envelope)
+            if loaded_ct.lifecycle.state == "live":
+                effective_cts[loaded_ct.predicate] = loaded_ct
 
         reader = self._pinned_reader()
         created: list[str] = []
@@ -3198,34 +3326,17 @@ class Pipeline:
                 if inp.model is not None:
                     model_cls = inp.model
                     model_kind = model_cls.subject_kind()
-                    model_fields = model_cls.subject_fields()
-                    selected_names = (
-                        inp.fields if inp.fields is not None else tuple(model_fields.keys())
-                    )
-                    if "subject_id" in selected_names:
-                        raise PipelineError(
-                            f"pipeline {self.name!r}: state_input {inp.name!r} model "
-                            f"{model_cls.__name__} declares a field named 'subject_id', which "
-                            "collides with the projected Subject identity column"
-                        )
+                    columns = _model_state_columns(inp)
                     state_row_fields: dict[str, str] = {"subject_id": "string"}
-                    proj_fields: list[QueryProjectionField] = [
-                        QueryProjectionField(
-                            name="subject_id",
-                            value=QuerySubjectFieldRef(binding="s", field="subject_id"),
-                        )
-                    ]
+                    selected_predicates = tuple(columns.values())
+                    in_sk, in_cts = _fetch_kind_and_types(
+                        self._cx,
+                        model_kind,
+                        coordinate=self._coordinate,
+                        pending_definitions=pending_definitions,
+                        known_predicates=selected_predicates,
+                    )
                     if strict_drift:
-                        selected_predicates = tuple(
-                            model_fields[fn_name].predicate for fn_name in selected_names
-                        )
-                        in_sk, in_cts = _fetch_kind_and_types(
-                            self._cx,
-                            model_kind,
-                            coordinate=self._coordinate,
-                            pending_definitions=pending_definitions,
-                            known_predicates=selected_predicates,
-                        )
                         validate_model_vs_effective_schema_drift(
                             model_cls,
                             sk_info=in_sk,
@@ -3233,24 +3344,16 @@ class Pipeline:
                             target_predicates=selected_predicates,
                             label=f"pipeline {self.name!r} state_input {inp.name!r}",
                         )
-                    for fname in selected_names:
-                        finfo = model_fields[fname]
-                        ct = _effective_claim_type(reader, finfo.predicate)
-                        if ct is None or model_kind not in ct.allowed_subject_kinds:
+                    for fname, predicate in columns.items():
+                        ct = in_cts.get(predicate)
+                        if ct is None:
                             raise PipelineError(
                                 f"pipeline {self.name!r}: state_input {inp.name!r} ClaimType "
-                                f"{finfo.predicate!r} is not accepted or staged for kind "
+                                f"{predicate!r} is not accepted or staged for kind "
                                 f"{model_kind!r} at this coordinate "
                                 f"(stage tx.schema({model_cls.__name__}) in this transaction)"
                             )
                         state_row_fields[fname] = _query_row_field_spelling(ct)
-                        proj_fields.append(
-                            QueryProjectionField(
-                                name=fname,
-                                value=QueryClaimValueRef(binding="s", predicate=finfo.predicate),
-                            )
-                        )
-                    proj_fields.sort(key=lambda pf: pf.name.encode("utf-8"))
 
                     state_row_name = f"{self.name}.state.{inp.name}.row"
                     state_row_ver, state_row_author = self._resolve_contract_version(
@@ -3310,7 +3413,7 @@ class Pipeline:
                         result_shape="subject",
                         result_cardinality="many",
                         dedupe="subject",
-                        projection=QueryProjection(fields=tuple(proj_fields)),
+                        projection=_model_state_projection(columns),
                         orderings=(
                             QueryOrdering(
                                 key=QuerySubjectFieldRef(binding="s", field="subject_id"),
@@ -3411,7 +3514,7 @@ class Pipeline:
                 else:
                     assert inp.claim_type is not None
                     ct_name = inp.claim_type.removeprefix("ClaimType:")
-                    ct = _effective_claim_type(reader, ct_name)
+                    ct = effective_cts.get(ct_name)
                     if ct is None:
                         raise PipelineError(
                             f"pipeline {self.name!r}: ClaimType {ct_name!r} "
@@ -3747,7 +3850,7 @@ class Pipeline:
                         roles_for_cc.append(field_spec.role)
             for pred, cc_role_map in predicate_cc_roles.items():
                 from_pending = pred in pending_cts
-                existing_ct = _effective_claim_type(reader, pred)
+                existing_ct = effective_cts.get(pred)
                 if existing_ct is None:
                     continue
                 existing_rule_ids = {r.rule_id for r in existing_ct.evidence_admission_policy.rules}
@@ -4154,7 +4257,9 @@ class Pipeline:
         Next: inspect ``result.status``, ``result.writes``, ``result.holds``, ``result.refusal``,
         and ``result.step_outputs``, then stage with ``tx.stage(pipe, ...)``.
         """
+        from cruxible_client.authoring.schema import ContendedClaimError
         from cruxible_client.authoring.sdk import Cruxible as _CruxibleCls
+        from cruxible_client.contracts.errors import ReadRefusalError
 
         fn_override: Callable[..., Any] | None = None
         passed_cx: Cruxible | None = None
@@ -4348,39 +4453,37 @@ class Pipeline:
             else:
                 assert isinstance(inp, StatePipelineInput)
                 if inp.model is not None:
-                    field_names = (
-                        inp.fields if inp.fields is not None else tuple(inp.model.subject_fields())
-                    )
-                    if inp.name not in merged_inputs:
-                        if not isolated and eff_cx is not None and inp.subject_param is None:
-                            merged_inputs[inp.name] = _hydrate_model_state_input(
-                                eff_cx,
-                                inp,
-                                default_limit=default_read_rows,
-                                evaluation_time=evaluation_time,
-                            )
-                    else:
-                        raw_rows = merged_inputs[inp.name]
-                        if isinstance(raw_rows, list):
-                            normalized_state_rows: list[dict[str, Any]] = []
-                            for item_row in raw_rows:
-                                if isinstance(item_row, inp.model):
-                                    normalized_state_rows.append(
-                                        _subject_instance_to_query_row(
-                                            item_row,
-                                            model=inp.model,
-                                            field_names=field_names,
-                                        )
-                                    )
-                                elif isinstance(item_row, Mapping):
-                                    normalized_state_rows.append(dict(item_row))
-                                else:
-                                    raise PipelineError(
-                                        f"state_input {inp.name!r} expects a list of dicts or "
-                                        f"{inp.model.__name__} instances, got "
-                                        f"{type(item_row).__name__}"
-                                    )
-                            merged_inputs[inp.name] = normalized_state_rows
+                    try:
+                        if inp.name not in merged_inputs:
+                            if not isolated and eff_cx is not None and inp.subject_param is None:
+                                merged_inputs[inp.name] = _hydrate_model_state_input(
+                                    eff_cx,
+                                    inp,
+                                    default_limit=default_read_rows,
+                                    evaluation_time=evaluation_time,
+                                )
+                        else:
+                            raw_rows = merged_inputs[inp.name]
+                            if isinstance(raw_rows, list):
+                                merged_inputs[inp.name] = _model_fixture_rows(inp, raw_rows)
+                    except (ContendedClaimError, ReadRefusalError) as exc:
+                        if (
+                            isinstance(exc, ReadRefusalError)
+                            and exc.error_code != "cruxible.query.claim_conflict"
+                        ):
+                            raise
+                        return PipelineTestResult(
+                            status="refused",
+                            rows=None,
+                            writes={},
+                            isolated=isolated,
+                            refusal=PipelineTestRefusal(
+                                code="query_contract_violated",
+                                message=f"state_input {inp.name!r} has a conflicted row column.",
+                                repair="Resolve the competing Claims before running the pipeline.",
+                                cause="admission_refusal",
+                            ),
+                        )
                 elif inp.claim_type is not None:
                     if inp.name not in merged_inputs and not isolated and eff_cx is not None:
                         hydrated_ct = _hydrate_claim_type_state_input(
@@ -5261,6 +5364,29 @@ def _role_str(raw: object) -> ClaimRoleName:
     return cast(ClaimRoleName, val)
 
 
+def _batch_proof_envelopes(
+    cx: Cruxible, coordinate: AcceptedCoordinate, refs: Sequence[str]
+) -> dict[str, Mapping[str, Any]]:
+    from cruxible_client.contracts.get_reads import GET_BATCH_MAX_REFS, GetBatchRequest
+
+    envelopes: dict[str, Mapping[str, Any]] = {}
+    for start in range(0, len(refs), GET_BATCH_MAX_REFS):
+        batch = cx._client.get_batch(
+            cx._instance_id,
+            request=GetBatchRequest(
+                refs=tuple(refs[start : start + GET_BATCH_MAX_REFS]),
+                at=coordinate.git_oid,
+                detail="proof",
+                allow_missing=True,
+                subject_suggestions=False,
+            ),
+        )
+        for got in batch.results:
+            if got.proof is not None and isinstance(got.proof.get("envelope"), Mapping):
+                envelopes[got.ref] = got.proof["envelope"]
+    return envelopes
+
+
 def _fetch_kind_and_types(
     cx: Cruxible,
     kind: str,
@@ -5270,8 +5396,6 @@ def _fetch_kind_and_types(
     known_predicates: Sequence[str] | set[str] | frozenset[str] | None = None,
 ) -> tuple[OrientSubjectKind | None, dict[str, ClaimType]]:
     from cruxible_client.contracts import ORIENT_MAX_LIMIT
-    from cruxible_client.contracts.errors import ReadRefusalError
-    from cruxible_client.contracts.get_reads import GetRequest
     from cruxible_client.contracts.orient import OrientSubjectKind
     from cruxible_client.contracts.subject_kinds import SubjectKind
 
@@ -5307,38 +5431,28 @@ def _fetch_kind_and_types(
             else:
                 claim_types.pop(ct.predicate, None)
 
-    if sk_info is None and not sk_retired:
-        try:
-            got_sk = cx._client.get(
-                cx._instance_id,
-                request=GetRequest(
-                    ref=f"SubjectKind:{kind}",
-                    detail="proof",
-                    at=coordinate.git_oid,
-                    surface="sdk",
-                ),
+    kind_ref = f"SubjectKind:{kind}"
+    requested = set(known_predicates or ())
+    if sk_info is not None:
+        requested.update(sk_info.keys)
+    requested.difference_update(shadowed_preds)
+    refs = [kind_ref] if sk_info is None and not sk_retired else []
+    refs.extend(f"ClaimType:{pred}" for pred in sorted(requested))
+    envelopes = _batch_proof_envelopes(cx, coordinate, refs)
+    kind_envelope = envelopes.pop(kind_ref, None)
+    if kind_envelope is not None:
+        sk_obj = SubjectKind.model_validate(kind_envelope)
+        if sk_obj.lifecycle.state == "live":
+            sk_info = OrientSubjectKind(
+                kind=kind,
+                rule=sk_obj.identity_rule.rule,
+                keys=tuple(getattr(sk_obj.identity_rule, "keys", ())),
             )
-            sk_proof = got_sk.proof
-            if isinstance(sk_proof, Mapping) and isinstance(sk_proof.get("envelope"), Mapping):
-                sk_obj = SubjectKind.model_validate(sk_proof["envelope"])
-                if sk_obj.lifecycle.state == "live":
-                    sk_info = OrientSubjectKind(
-                        kind=kind,
-                        rule=sk_obj.identity_rule.rule,
-                        keys=tuple(getattr(sk_obj.identity_rule, "keys", ())),
-                    )
-        except ReadRefusalError:
-            sk_info = None
 
-    predicates_to_read: list[str] = []
-    if known_predicates is not None:
-        candidate_preds = set(known_predicates)
-        if sk_info is not None and sk_info.keys:
-            candidate_preds.update(sk_info.keys)
-        for pred in sorted(candidate_preds):
-            if pred not in claim_types and pred not in shadowed_preds:
-                predicates_to_read.append(pred)
-    else:
+    # A string target without fields needs vocabulary discovery. Otherwise only
+    # previously unknown key predicates can require a second batch.
+    extra = set(sk_info.keys if sk_info is not None else ())
+    if known_predicates is None:
         cursor: str | None = None
         while True:
             page = cx._client.orient(
@@ -5350,34 +5464,23 @@ def _fetch_kind_and_types(
                 surface="sdk",
             )
             for ct_row in page.claim_types or ():
-                if ct_row.predicate in claim_types or ct_row.predicate in shadowed_preds:
-                    continue
-                if ct_row.predicate.startswith(f"{kind}.") or (
-                    sk_info is not None and ct_row.predicate in sk_info.keys
-                ):
-                    predicates_to_read.append(ct_row.predicate)
+                if ct_row.predicate.startswith(f"{kind}."):
+                    extra.add(ct_row.predicate)
             if not page.truncated or page.next_cursor is None:
                 break
             cursor = page.next_cursor
 
-    for pred in sorted(set(predicates_to_read)):
-        try:
-            got = cx._client.get(
-                cx._instance_id,
-                request=GetRequest(
-                    ref=f"ClaimType:{pred}",
-                    detail="proof",
-                    at=coordinate.git_oid,
-                    surface="sdk",
-                ),
-            )
-        except ReadRefusalError:
-            continue
-        proof = got.proof
-        if isinstance(proof, Mapping) and isinstance(proof.get("envelope"), Mapping):
-            ct = ClaimType.model_validate(proof["envelope"])
-            if kind in ct.allowed_subject_kinds and ct.lifecycle.state == "live":
-                claim_types[ct.predicate] = ct
+    envelopes.update(
+        _batch_proof_envelopes(
+            cx,
+            coordinate,
+            [f"ClaimType:{pred}" for pred in sorted(extra - requested - shadowed_preds)],
+        )
+    )
+    for envelope in envelopes.values():
+        ct = ClaimType.model_validate(envelope)
+        if kind in ct.allowed_subject_kinds and ct.lifecycle.state == "live":
+            claim_types[ct.predicate] = ct
 
     return sk_info, claim_types
 
@@ -5398,8 +5501,6 @@ def build_subject_pipeline_target(
     strict_drift: bool = False,
 ) -> PipelineTarget:
     """Build a canonical ``PipelineTarget`` from a ``Subject`` class or accepted kind name."""
-    from cruxible_client.contracts.get_reads import GetRequest
-
     eff_pending = (
         current_tx_pending_definitions()
         if pending_definitions is None
@@ -5564,25 +5665,6 @@ def build_subject_pipeline_target(
                 "Subject creation writes key ClaimTypes automatically from the record key"
             )
         ct = claim_types.get(pred)
-        if ct is None and "." in target_field and pred not in pending_predicates:
-            try:
-                got = cx._client.get(
-                    cx._instance_id,
-                    request=GetRequest(
-                        ref=f"ClaimType:{pred}",
-                        detail="proof",
-                        at=coord.git_oid,
-                        surface="sdk",
-                    ),
-                )
-                proof = got.proof
-                if isinstance(proof, Mapping) and isinstance(proof.get("envelope"), Mapping):
-                    loaded = ClaimType.model_validate(proof["envelope"])
-                    if loaded.lifecycle.state == "live" and kind in loaded.allowed_subject_kinds:
-                        ct = loaded
-            except Exception:
-                ct = None
-
         matched_info = (
             next((i for i in schema_fields.values() if i.predicate == pred), None)
             or schema_fields.get(target_field)
@@ -6056,7 +6138,11 @@ def _resolve_scope_option(
             f"Unsupported scope={scope!r}; expected 'preserve', 'from_pipeline', or a sequence "
             "of MandateScopeAuthoring entries."
         )
-    explicit_items = tuple(MandateScopeAuthoring.model_validate(item) for item in scope)
+    from cruxible_client.authoring.pipeline_staging import _model_scope
+
+    explicit_items = tuple(
+        MandateScopeAuthoring.model_validate(item) for item in _model_scope(scope)
+    )
     if not explicit_items:
         raise PipelineError("Explicit settle mandate scope requires at least one ClaimType.")
     return "explicit", explicit_items
