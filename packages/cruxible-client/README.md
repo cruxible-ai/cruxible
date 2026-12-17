@@ -93,7 +93,7 @@ with Cruxible.connect() as cx:
         output=Emit(Decision, fields=("scan_ok",)),
         refusals={"ambiguous_scan": "Manual review required"},
     )
-    rows, verdict = pipe.test(scan={"id": "d1", "ambiguous": False})
+    trial = pipe.test(scan={"id": "d1", "ambiguous": False})  # PipelineTestResult (.status, .writes, .refusal)
     with cx.tx(because="Register pipeline", accept="never") as tx:
         tx.stage(pipe)  # add provider="pkg/1.0.0", mandate="settle", expires="P30D" to bind Line+Mandate
 ```

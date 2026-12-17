@@ -1073,6 +1073,8 @@ def _based_on(claims: _BasedOn | None) -> tuple[str, ...] | None:
 
     if claims is None:
         return None
+    if isinstance(claims, (Ref, Subject)):
+        raise TypeError("based_on requires a Claim, (Ref, field), or (Subject, field)")
     if isinstance(claims, str | ClaimRef):
         claims = (claims,)
     if (

@@ -100,6 +100,8 @@ def test_typed_slots_across_transaction_boundary(
     cx.add(ref, "labels", "subj-pin", based_on=(memo_read, "heading"), because="Add via Subject")
     updated = cx.get(Entry, ref)
     assert updated.title == "FromSubject" and "subj-pin" in updated.labels
+    with pytest.raises(TypeError, match="based_on requires"):
+        cx.set(ref, "title", "Nope", based_on=memo_read, because="Reject bare Subject")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="Memo.*missing.*available fields"):
         cx.set(ref, "title", "Nope", based_on=(memo_read, "missing"), because="Reject unknown")
     with pytest.raises(ValueError, match="no id yet"):
