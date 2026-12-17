@@ -6138,7 +6138,11 @@ def _resolve_scope_option(
             f"Unsupported scope={scope!r}; expected 'preserve', 'from_pipeline', or a sequence "
             "of MandateScopeAuthoring entries."
         )
-    explicit_items = tuple(MandateScopeAuthoring.model_validate(item) for item in scope)
+    from cruxible_client.authoring.pipeline_staging import _model_scope
+
+    explicit_items = tuple(
+        MandateScopeAuthoring.model_validate(item) for item in _model_scope(scope)
+    )
     if not explicit_items:
         raise PipelineError("Explicit settle mandate scope requires at least one ClaimType.")
     return "explicit", explicit_items

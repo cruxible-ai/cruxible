@@ -1766,26 +1766,10 @@ def test_minted_model_omits_id_and_unrelated_contested_flag_does_not_refuse() ->
     page.next_cursor = None
     page.receipt.coordinate = "coord-1"
     page.receipt.evaluation_time = None
+    probe_page = MagicMock()
+    probe_page.rows = [{"subject_id": "evt-01", "label": "ok"}]
     cx_mock = MagicMock()
-    cx_mock.query.return_value = page
-    cx_mock._client.query.return_value.rows = [
-        MagicMock(
-            fields=(
-                MagicMock(
-                    name="subject_id",
-                    value=MagicMock(kind="value", value="evt-01"),
-                ),
-                MagicMock(
-                    name="label",
-                    value=MagicMock(kind="value", value="ok"),
-                ),
-                MagicMock(
-                    name="note",
-                    value=MagicMock(kind="missing"),
-                ),
-            )
-        )
-    ]
+    cx_mock.query.side_effect = [page, probe_page]
     hydrated = _hydrate_model_state_input(
         cx_mock,
         Read(MintedEvent),
@@ -1793,6 +1777,11 @@ def test_minted_model_omits_id_and_unrelated_contested_flag_does_not_refuse() ->
     )
     assert hydrated == [{"label": "ok", "subject_id": "evt-01"}]
     assert list(hydrated[0].keys()) == ["label", "subject_id"]
+    assert cx_mock.query.call_count == 2
+    assert (
+        cx_mock.query.call_args_list[1].kwargs["spec"].evaluation_policy.conflict_behavior
+        == "refuse_on_conflict"
+    )
 
 
 def test_state_key_cannot_shadow_identity_even_when_fields_omits_it() -> None:

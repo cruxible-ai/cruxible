@@ -54,7 +54,7 @@ _MODEL = {
     "Tx.retire_claim_type": "predicate field",
     "Read.__call__": "model_or_claim_type fields subject subject_kind",
     "Emit": "model_or_kind fields key replaces",
-    "Pipeline.plan": "allow_create",
+    "Pipeline.plan": "allow_create scope",
     "Subject.emit": "fields key replaces",
     "Subject.ref_for": "subject_id",
     "Subject.claims": "field",
@@ -80,9 +80,6 @@ _EXEMPT = {
         "Ref.__new__": "target",
         "Ref.__init__": "target",
         "Cruxible.coverage": "targets",
-        # Direct planning validates MandateScopeAuthoring wire entries in pipeline.py.
-        # Tx.stage and renew_mandate normalize the high-level mapping first.
-        "Pipeline.plan": "scope",
     },
     "sql": {"Cruxible.sql": "query"},
     "named artifacts": {
@@ -426,6 +423,23 @@ def test_read_and_scope_parity() -> None:
         assert entry["claim_type"] == selector
     with pytest.raises(TypeError, match="sequence"):
         _model_scope("preserve")
+
+    from cruxible_client.authoring.pipeline import _resolve_scope_option
+
+    mode, resolved = _resolve_scope_option(
+        Mock(),
+        [{"claim_type": (Record, "title"), "changes": {"create": {"basis": ["extracted"]}}}],
+        default_mode="from_pipeline",
+        preserved_mandate=None,
+    )
+    assert mode == "explicit" and resolved[0].claim_type == "sample.caption"
+    with pytest.raises(TypeError, match="Record.*absent.*available fields: title, owner"):
+        _resolve_scope_option(
+            Mock(),
+            [{"claim_type": (Record, "absent")}],
+            default_mode="from_pipeline",
+            preserved_mandate=None,
+        )
 
 
 def test_transaction_selectors_match_accepted_identities(
