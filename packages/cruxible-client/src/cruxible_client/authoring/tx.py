@@ -41,6 +41,8 @@ from cruxible_client.authoring.schema import (
     _claim_type_content_digest,
     _ClearType,
     _coerce_field_value,
+    _KindSelector,
+    _PredicateSelector,
     _UnsetType,
     compile_subject_schema,
     from_wire_claim_value,
@@ -3517,15 +3519,58 @@ class Tx:
         )
         return self
 
+    @overload
     def migrate_claim_type(
         self,
-        predicate: str,
+        predicate: _PredicateSelector,
         *,
+        from_model: type[Subject] | None = None,
         members: Sequence[str] | None = None,
         ordered: bool | None = None,
         value: FieldType | str | Mapping[str, Any] | None = None,
         cardinality: Literal["one", "many"] | None = None,
-        allowed_subject_kinds: Sequence[str] | None = None,
+        allowed_subject_kinds: Sequence[_KindSelector] | None = None,
+        permitted_roles: Sequence[ClaimRole] | None = None,
+        default_role: ClaimRole | _ClearType | None | _UnsetType = _UNSET,
+        policy: ClaimPolicy | Mapping[str, Any] | None = None,
+        description: str | _ClearType | None | _UnsetType = _UNSET,
+        member_descriptions: Mapping[str, str] | _ClearType | None | _UnsetType = _UNSET,
+        dispositions: Mapping[Any, Any] | None = None,
+        carry_unspecified: bool = True,
+    ) -> Tx: ...
+
+    @overload
+    def migrate_claim_type(
+        self,
+        predicate: type[Subject],
+        field: str,
+        *,
+        from_model: type[Subject] | None = None,
+        members: Sequence[str] | None = None,
+        ordered: bool | None = None,
+        value: FieldType | str | Mapping[str, Any] | None = None,
+        cardinality: Literal["one", "many"] | None = None,
+        allowed_subject_kinds: Sequence[_KindSelector] | None = None,
+        permitted_roles: Sequence[ClaimRole] | None = None,
+        default_role: ClaimRole | _ClearType | None | _UnsetType = _UNSET,
+        policy: ClaimPolicy | Mapping[str, Any] | None = None,
+        description: str | _ClearType | None | _UnsetType = _UNSET,
+        member_descriptions: Mapping[str, str] | _ClearType | None | _UnsetType = _UNSET,
+        dispositions: Mapping[Any, Any] | None = None,
+        carry_unspecified: bool = True,
+    ) -> Tx: ...
+
+    def migrate_claim_type(
+        self,
+        predicate: _PredicateSelector | type[Subject],
+        field: str | None = None,
+        *,
+        from_model: type[Subject] | None = None,
+        members: Sequence[str] | None = None,
+        ordered: bool | None = None,
+        value: FieldType | str | Mapping[str, Any] | None = None,
+        cardinality: Literal["one", "many"] | None = None,
+        allowed_subject_kinds: Sequence[_KindSelector] | None = None,
         permitted_roles: Sequence[ClaimRole] | None = None,
         default_role: ClaimRole | _ClearType | None | _UnsetType = _UNSET,
         policy: ClaimPolicy | Mapping[str, Any] | None = None,
@@ -3538,6 +3583,8 @@ class Tx:
 
         Use ``dry_run=True`` on ``cx.tx(...)`` to preview ``receipt.affected_claims`` and
         ``receipt.resolved[predicate]`` without creating a proposal or writing ledger state.
+        A model field selects the predicate only. Pass ``from_model=Successor``
+        to take the value type (or enum members) from its matching field.
         Omitted ClaimType policy siblings are preserved via RFC 7396 merge-patch.
         """
         from cruxible_client.authoring.claim_type_migrations import stage_claim_type_migration
@@ -3545,6 +3592,8 @@ class Tx:
         return stage_claim_type_migration(
             self,
             predicate,
+            field,
+            from_model=from_model,
             members=members,
             ordered=ordered,
             value=value,
@@ -3559,9 +3608,29 @@ class Tx:
             carry_unspecified=carry_unspecified,
         )
 
+    @overload
     def retire_claim_type(
         self,
-        predicate: str,
+        predicate: _PredicateSelector,
+        *,
+        reason: ClaimRetirementReason = "superseded",
+        dispositions: ClaimRetirementReason | str | Mapping[Any, Any] | None = None,
+    ) -> Tx: ...
+
+    @overload
+    def retire_claim_type(
+        self,
+        predicate: type[Subject],
+        field: str,
+        *,
+        reason: ClaimRetirementReason = "superseded",
+        dispositions: ClaimRetirementReason | str | Mapping[Any, Any] | None = None,
+    ) -> Tx: ...
+
+    def retire_claim_type(
+        self,
+        predicate: _PredicateSelector | type[Subject],
+        field: str | None = None,
         *,
         reason: ClaimRetirementReason = "superseded",
         dispositions: ClaimRetirementReason | str | Mapping[Any, Any] | None = None,
@@ -3576,6 +3645,7 @@ class Tx:
         return stage_claim_type_retirement(
             self,
             predicate,
+            field,
             reason=reason,
             dispositions=dispositions,
         )

@@ -27,8 +27,14 @@ from cruxible_client.authoring.schema import (
     _UNSET,
     ClaimPolicy,
     SchemaDefinitionError,
+    Subject,
     _claim_type_content_digest,
     _ClearType,
+    _kind_name,
+    _KindSelector,
+    _model_field,
+    _predicate_name,
+    _PredicateSelector,
     _UnsetType,
 )
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle
@@ -753,15 +759,29 @@ def _build_reauthor_sibling(
     return sibling, capture_digest
 
 
+def _claim_type_selector(
+    predicate: _PredicateSelector | type[Subject], field: str | None
+) -> _PredicateSelector:
+    if isinstance(predicate, type):
+        if field is None:
+            raise TypeError("Pass a field name after the Subject model")
+        return (predicate, field)
+    if field is not None:
+        raise TypeError("A separate field name requires a Subject model as the first argument")
+    return predicate
+
+
 def stage_claim_type_migration(
     tx: Tx,
-    predicate: str,
+    predicate: _PredicateSelector | type[Subject],
+    field: str | None = None,
     *,
+    from_model: type[Subject] | None = None,
     members: Sequence[str] | None = None,
     ordered: bool | None = None,
     value: FieldType | str | Mapping[str, Any] | None = None,
     cardinality: Literal["one", "many"] | None = None,
-    allowed_subject_kinds: Sequence[str] | None = None,
+    allowed_subject_kinds: Sequence[_KindSelector] | None = None,
     permitted_roles: Sequence[ClaimRole] | None = None,
     default_role: ClaimRole | _ClearType | None | _UnsetType = _UNSET,
     policy: ClaimPolicy | Mapping[str, Any] | None = None,
@@ -772,7 +792,29 @@ def stage_claim_type_migration(
 ) -> Tx:
     """Stage a ClaimType succession with dependent dispositions, preserving omitted siblings."""
     tx._ensure_open()
-    pred, current, coord = _ensure_accepted_claim_type(tx, predicate)
+    selector = _claim_type_selector(predicate, field)
+    pred_name = _predicate_name(selector)
+    if from_model is not None:
+        if members is not None or value is not None:
+            raise ValueError("from_model= cannot be combined with members= or value=")
+        canonical = pred_name.strip().removeprefix("ClaimType:")
+        if isinstance(selector, str):
+            matches = [f for f in from_model.subject_fields().values() if f.predicate == canonical]
+            if len(matches) != 1:
+                raise ValueError(f"{from_model.__name__} must declare one field for {canonical!r}")
+            successor_field = matches[0]
+        else:
+            successor_field = _model_field(from_model, selector[1])
+            if successor_field.predicate != canonical:
+                raise ValueError(
+                    f"{from_model.__name__}.{successor_field.name} selects "
+                    f"{successor_field.predicate!r}, expected {canonical!r}"
+                )
+        if isinstance(successor_field.field_type, EnumType):
+            members = successor_field.field_type.members
+        else:
+            value = successor_field.field_type
+    pred, current, coord = _ensure_accepted_claim_type(tx, pred_name)
     _ensure_not_already_staged(tx, pred)
 
     if members is not None and value is not None:
@@ -842,7 +884,7 @@ def stage_claim_type_migration(
     if cardinality is not None:
         raw_input["cardinality"] = cardinality
     if allowed_subject_kinds is not None:
-        raw_input["allowed_subject_kinds"] = list(allowed_subject_kinds)
+        raw_input["allowed_subject_kinds"] = [_kind_name(k) for k in allowed_subject_kinds]
     if permitted_roles is not None:
         raw_input["permitted_roles"] = list(permitted_roles)
     if default_role is not _UNSET:
@@ -1270,14 +1312,17 @@ def stage_claim_type_migration(
 
 def stage_claim_type_retirement(
     tx: Tx,
-    predicate: str,
+    predicate: _PredicateSelector | type[Subject],
+    field: str | None = None,
     *,
     reason: ClaimRetirementReason = "superseded",
     dispositions: ClaimRetirementReason | str | Mapping[Any, Any] | None = None,
 ) -> Tx:
     """Stage explicit ClaimType retirement with accurate affected-claim preview & dispositions."""
     tx._ensure_open()
-    pred, current, coord = _ensure_accepted_claim_type(tx, predicate)
+    selector = _claim_type_selector(predicate, field)
+    pred_name = _predicate_name(selector)
+    pred, current, coord = _ensure_accepted_claim_type(tx, pred_name)
     _ensure_not_already_staged(tx, pred)
 
     if reason not in _RETIRE_REASONS:

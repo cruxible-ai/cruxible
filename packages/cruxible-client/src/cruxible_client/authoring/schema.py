@@ -2337,6 +2337,47 @@ class Subject(metaclass=_SubjectMeta):
         )
 
 
+_KindSelector = str | type[Subject]
+_PredicateSelector = str | tuple[type[Subject], str]
+
+
+def _kind_name(kind: _KindSelector) -> str:
+    if isinstance(kind, str):
+        return kind
+    if isinstance(kind, type) and issubclass(kind, Subject) and kind is not Subject:
+        return kind.subject_kind()
+    raise TypeError(f"Expected a Subject subclass or kind name, got {kind!r}")
+
+
+def _model_field(model: type[Subject], name: str) -> SubjectFieldInfo:
+    if not isinstance(model, type) or not issubclass(model, Subject) or model is Subject:
+        raise TypeError(f"Expected a Subject subclass, got {model!r}")
+    fields = model.subject_fields()
+    if not isinstance(name, str) or name not in fields:
+        raise TypeError(
+            f"{model.__name__} has no field {name!r}; available fields: {', '.join(fields)}"
+        )
+    return fields[name]
+
+
+def _predicate_name(selector: _PredicateSelector) -> str:
+    if isinstance(selector, str):
+        return selector
+    if not isinstance(selector, tuple) or len(selector) != 2:
+        raise TypeError(f"Expected a predicate or (Model, field), got {selector!r}")
+    return _model_field(*selector).predicate
+
+
+def _ref_predicate(ref: Ref[Any], name: str) -> str:
+    """Typed slots also accept a canonical predicate, as in attest()."""
+    if ref._model is None:
+        return name
+    fields = ref._model.subject_fields()
+    if name not in fields and any(info.predicate == name for info in fields.values()):
+        return name
+    return _model_field(ref._model, name).predicate
+
+
 def _coerce_single_value(info: SubjectFieldInfo, value: Any, *, owner: type[Subject]) -> Any:
     if isinstance(info.field_type, ListType):
         if not isinstance(value, (list, tuple)):
