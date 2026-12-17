@@ -292,6 +292,41 @@ def test_query_definition_identity_and_semantic_address_follow_the_pc_a1_grammar
         query_definition_path("Project.Active")
 
 
+@pytest.mark.parametrize(
+    ("submitted", "nearest"),
+    [
+        ("OrderLine", "order_line"),
+        ("APIOrders", "api_orders"),
+        ("ORDERS", "orders"),
+        ("Order Lines/Today", "order_lines_today"),
+        ("Project.Active", "project.active"),
+        ("!!!", None),
+        ("123", None),
+        ("Z" * 257, None),
+    ],
+)
+def test_invalid_query_path_suggests_only_valid_names(submitted: str, nearest: str | None) -> None:
+    with pytest.raises(QueryDefinitionFormatError) as caught:
+        query_definition_path(submitted)
+    error = caught.value
+    assert error.error_code == "cruxible.query.identity_invalid"
+    assert submitted in str(error)
+    if nearest is None:
+        assert "nearest:" not in str(error)
+    else:
+        assert f"nearest: {nearest}" in error.repair_line
+        assert query_definition_path(nearest) == f"query-definitions/{nearest}.json"
+
+
+def test_invalid_query_identity_suggests_a_name_without_rewriting() -> None:
+    identity = ArtifactIdentity(kind="QueryDefinition", name="OrderLine")
+    with pytest.raises(
+        ValidationError, match="cruxible.query.identity_invalid.*nearest: order_line"
+    ):
+        active_work_query(identity=identity)
+    assert identity.name == "OrderLine"
+
+
 # -- registry activation -------------------------------------------------
 
 

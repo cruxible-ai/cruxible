@@ -249,7 +249,7 @@ class QueryDefinition(_StrictQueryDefinitionModel):
                 pattern=_QUERY_NAME_RE.pattern,
                 detail="must be kind QueryDefinition"
                 if self.identity.kind != "QueryDefinition"
-                else None,
+                else _query_name_hint(self.identity.name),
             )
         if (self.artifact_format == "cruxible-query-definition-v4") != shifts_evaluation_time(
             (self.entry, self.where, self.traversal, self.includes, self.orderings, self.projection)
@@ -553,6 +553,16 @@ class QueryDefinitionSpec(QueryDefinition):
         return self
 
 
+def _query_name_hint(name: str) -> str | None:
+    """Suggest one valid spelling without changing the submitted identity."""
+    words = re.sub(r"([A-Z])([A-Z][a-z])", r"\1_\2", name)
+    words = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", words)
+    candidate = re.sub(r"[^a-z0-9_.-]+", "_", words.lower()).strip("_.-")
+    if candidate != name and _QUERY_NAME_RE.fullmatch(candidate):
+        return f"nearest: {candidate}"
+    return None
+
+
 def query_definition_path(name: str) -> str:
     """Return the one canonical ledger path for a QueryDefinition identity name."""
 
@@ -563,6 +573,7 @@ def query_definition_path(name: str) -> str:
             kind="QueryDefinition",
             value=name,
             pattern=_QUERY_NAME_RE.pattern,
+            detail=_query_name_hint(name),
         )
     return f"query-definitions/{name}.json"
 
