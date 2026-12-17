@@ -326,6 +326,27 @@ def test_invalid_query_identity_suggests_a_name_without_rewriting() -> None:
         active_work_query(identity=identity)
     assert identity.name == "OrderLine"
 
+    wrong_kind_valid = ArtifactIdentity(kind="Query", name="active_work")
+    with pytest.raises(
+        ValidationError,
+        match="cruxible.query.identity_invalid.*nearest: QueryDefinition:active_work",
+    ):
+        active_work_query(identity=wrong_kind_valid)
+    assert wrong_kind_valid.kind == "Query" and wrong_kind_valid.name == "active_work"
+
+    wrong_kind_pascal = ArtifactIdentity(kind="Query", name="OrderLine")
+    with pytest.raises(
+        ValidationError,
+        match="cruxible.query.identity_invalid.*nearest: QueryDefinition:order_line",
+    ):
+        active_work_query(identity=wrong_kind_pascal)
+    assert wrong_kind_pascal.kind == "Query" and wrong_kind_pascal.name == "OrderLine"
+
+    wrong_kind_junk = ArtifactIdentity(kind="Query", name="123")
+    with pytest.raises(ValidationError, match="cruxible.query.identity_invalid") as caught:
+        active_work_query(identity=wrong_kind_junk)
+    assert "nearest:" not in str(caught.value)
+
 
 # -- registry activation -------------------------------------------------
 

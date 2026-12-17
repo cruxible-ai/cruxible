@@ -1756,10 +1756,14 @@ def _subject_instance_to_query_row(
                 form = key.spec.policy.to_input_patch().get("canonical_form", form)
             row[key.name] = canonicalize_text(value, ("nfc", "trim") if form is None else form)
 
-    # Keep assigned ids (including collision suffixes). For new fixtures use
-    # the ledger's key rendering in declared key order, including pair ends.
+    # Keep assigned ids (including collision suffixes and canonical ids read from
+    # accepted state). For new fixtures use the ledger's key rendering in declared
+    # key order, including pair ends.
     sid = obj.id
-    if not sid or ("id" in row and (sid == row["id"] or not _is_canonical_subject_id(sid))):
+    from_read = getattr(obj, "_cx_coordinate", None) is not None
+    if not sid or (
+        "id" in row and (not _is_canonical_subject_id(sid) or (not from_read and sid == row["id"]))
+    ):
         if keys and all(key.name in row for key in keys):
             sid = render_key_slug(
                 [
@@ -1774,7 +1778,7 @@ def _subject_instance_to_query_row(
         else:
             raise PipelineError("state_input Subject fixture needs a canonical id or complete key")
     row["subject_id"] = sid
-    return row
+    return {k: row[k] for k in sorted(row)}
 
 
 def _model_fixture_rows(inp: StatePipelineInput, fixtures: list[Any]) -> list[dict[str, Any]]:
@@ -1981,7 +1985,7 @@ def _hydrate_model_state_input(
                         cleaned[fname] = _format_query_ref_value(val)
                 else:
                     cleaned[fname] = val
-            rows.append(cleaned)
+            rows.append({k: cleaned[k] for k in sorted(cleaned)})
             if len(rows) >= limit:
                 return rows[:limit]
         if not page.truncated or page.next_cursor is None:

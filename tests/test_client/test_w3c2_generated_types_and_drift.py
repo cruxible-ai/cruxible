@@ -701,5 +701,40 @@ def test_stage_batches_wide_model_schema_with_pending_field(
         assert batches[0].allow_missing
         assert {f"ClaimType:{kind}.{name}" for name in fields} <= set(batches[0].refs)
         assert f"ClaimType:{kind}.added" not in batches[0].refs
+
+        # Chunking respects GET_BATCH_MAX_REFS and non-missing ReadRefusalError propagates.
+        from cruxible_client.contracts.errors import ReadRefusalError
+
+        chunked_batches: list[Any] = []
+
+        def spy_chunked(*args: Any, **kwargs: Any) -> Any:
+            req = kwargs["request"]
+            if any(ref.startswith(f"ClaimType:{kind}.") for ref in req.refs):
+                chunked_batches.append(req)
+            return get_batch(*args, **kwargs)
+
+        with cx.tx(because="Stage with tight batch chunk cap", dry_run=True) as tx_chunk:
+            tx_chunk.schema(expanded)
+            with monkeypatch.context() as mp:
+                mp.setattr("cruxible_client.contracts.get_reads.GET_BATCH_MAX_REFS", 4)
+                mp.setattr(transport, "get", spy_get)
+                mp.setattr(transport, "get_batch", spy_chunked)
+                tx_chunk.stage(pipe)
+        assert tx_chunk.receipt is not None and tx_chunk.receipt.status == "would_accept"
+        assert len(chunked_batches) >= 3
+        assert all(len(req.refs) <= 4 for req in chunked_batches)
+
+        def fail_batch(*args: Any, **kwargs: Any) -> Any:
+            raise ReadRefusalError(
+                "cruxible.read.coordinate_unknown",
+                "unknown coordinate",
+                repair_line="Use a valid coordinate",
+            )
+
+        with pytest.raises(ReadRefusalError, match="unknown coordinate"):
+            with cx.tx(because="Propagate non-missing batch errors", dry_run=True) as tx_err:
+                with monkeypatch.context() as mp:
+                    mp.setattr(transport, "get_batch", fail_batch)
+                    tx_err.stage(pipe)
     finally:
         sys.modules.pop(mod.__name__, None)

@@ -1386,7 +1386,7 @@ def test_typeddict_postponed_requiredness_inheritance_generics_and_recursion_par
 def test_s2_bug2_bug3_allof_anyof_oneof_siblings_fail_fast_and_single_source_shim_parity() -> None:
     """S2 BUG-2/3 (Option A): allOf evaluated, anyOf/oneOf never short-circuit sibling keywords,
     unsupported JSON Schema keywords fail fast at compile time, and local validation and the
-    subjectd cas_python shim source execute the exact same single-source runtime.
+    packaged cas_python shim source execute the exact same single-source runtime.
     """
     import ast
     import importlib.resources
@@ -1699,6 +1699,14 @@ def test_state_fixture_preserves_falsy_keys_assigned_ids_and_missing_keys() -> N
     missing = AttestedWaiver._from_read(  # noqa: SLF001
         subject_id="missing", values={}, claims_by_field={}, conflicts_by_field={}
     )
+    from_read_underscored = AttestedWaiver._from_read(  # noqa: SLF001
+        subject_id="item_a",
+        values={"decision": "allow"},
+        claims_by_field={},
+        conflicts_by_field={},
+        default_key="item_a",
+        coordinate="deadbeef",
+    )
     result = pipe.test(
         isolated=True,
         inputs={
@@ -1707,6 +1715,7 @@ def test_state_fixture_preserves_falsy_keys_assigned_ids_and_missing_keys() -> N
                 AttestedWaiver(key=0, decision="allow"),
                 AttestedWaiver(id="FastAPI/v1", decision="allow"),
                 AttestedWaiver(id="fastapi-v1-12345678", key="FastAPI/v1", decision="allow"),
+                from_read_underscored,
                 missing,
             ]
         },
@@ -1717,9 +1726,73 @@ def test_state_fixture_preserves_falsy_keys_assigned_ids_and_missing_keys() -> N
         {"id": 0, "subject_id": "x0"},
         {"id": "FastAPI/v1", "subject_id": "fastapi-v1"},
         {"id": "FastAPI/v1", "subject_id": "fastapi-v1-12345678"},
+        {"id": "item_a", "subject_id": "item_a"},
         {"subject_id": "missing"},
     ]
+    assert [list(r.keys()) for r in rows] == [sorted(r.keys()) for r in rows]
     assert rows[0]["id"] is False and type(rows[1]["id"]) is int
+
+
+def test_minted_model_omits_id_and_unrelated_contested_flag_does_not_refuse() -> None:
+    from unittest.mock import MagicMock
+
+    from cruxible_client.authoring.pipeline import _hydrate_model_state_input
+
+    class MintedEvent(Subject):
+        kind: ClassVar[str] = "w3c2b.minted_event"
+        minted: ClassVar[bool] = True
+        label: str
+        note: str | None = None
+
+    pipe = Pipeline(
+        "w3c2b.minted_fixture",
+        inputs={"rows": Read(MintedEvent)},
+        output=Emit(AuditResult),
+        fn=lambda rows: [{"id": "echo", "verdict": "clear", "seen_json": json.dumps(rows)}],
+    )
+    fix = pipe.test(
+        isolated=True,
+        inputs={"rows": [MintedEvent(id="evt-01", label="ok")]},
+    )
+    assert json.loads(fix.writes["audit_result"][0]["seen_json"]) == [
+        {"label": "ok", "subject_id": "evt-01"}
+    ]
+
+    # Row carries wider-slot "contested" flag and absent optional "note", but the
+    # projected columns have no conflict -> _hydrate_model_state_input must NOT refuse.
+    page = MagicMock()
+    page.rows = [{"subject_id": "evt-01", "label": "ok", "note": None, "flags": ["contested"]}]
+    page.truncated = False
+    page.next_cursor = None
+    page.receipt.coordinate = "coord-1"
+    page.receipt.evaluation_time = None
+    cx_mock = MagicMock()
+    cx_mock.query.return_value = page
+    cx_mock._client.query.return_value.rows = [
+        MagicMock(
+            fields=(
+                MagicMock(
+                    name="subject_id",
+                    value=MagicMock(kind="value", value="evt-01"),
+                ),
+                MagicMock(
+                    name="label",
+                    value=MagicMock(kind="value", value="ok"),
+                ),
+                MagicMock(
+                    name="note",
+                    value=MagicMock(kind="missing"),
+                ),
+            )
+        )
+    ]
+    hydrated = _hydrate_model_state_input(
+        cx_mock,
+        Read(MintedEvent),
+        default_limit=50,
+    )
+    assert hydrated == [{"label": "ok", "subject_id": "evt-01"}]
+    assert list(hydrated[0].keys()) == ["label", "subject_id"]
 
 
 def test_state_key_cannot_shadow_identity_even_when_fields_omits_it() -> None:
