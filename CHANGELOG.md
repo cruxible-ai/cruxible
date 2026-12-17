@@ -7,6 +7,47 @@ that lands it; entries move under a version heading when the release is
 tagged. Work items for these changes live on the active release line in
 the project's own state instance.
 
+## [0.8.1] - 2026-12-17
+
+### Added
+
+- **Model-first SDK selectors & symmetry guardrail:** accepted `Model`, `(Model, "field")`,
+  `(Ref, "field")`, and read `(SubjectInstance, "field")` selectors across
+  `tx.migrate_claim_type` (with opt-in `from_model=` successor inference preserving
+  `Field(ordered=True)` and model classes in `allowed_subject_kinds`),
+  `tx.retire_claim_type`, `cx.query`, `cx.orient`, `cx.duplicates`, `cx.audit`,
+  `cx.set`/`cx.add`/`cx.note`/`cx.link`/`cx.rebind`/`cx.repin`/`cx.retire`,
+  single-ClaimType `Read(...)`, `based_on`, and explicit Mandate scopes in `tx.stage`,
+  `tx.renew_mandate`, and `Pipeline.plan`, enforced by a fail-closed AST, runtime,
+  `mypy`, and `pyright` guardrail.
+- **Per-field citations on `tx.put`:** added validated `cite_by_field=` with explicit
+  `None` suppression, atomic rollback on unknown fields, and deterministic fallback to
+  `cite=`.
+- **Authored-key projection on `cx.state_input(model=...)`:** exposed authored keys (`id`
+  and `Field(key=True)`, including composite keys under narrowed `fields=`) alongside
+  canonical `subject_id` across fixtures, `pipe.test`, live `line.run()`, and replay.
+- **Additive compressed `playbill-terminal-*` CAS formats:** compressed `>4 KiB` terminal
+  CAS payloads (`cruxible-z1`) with stored-byte hashing, bounded decompression caps, and
+  all frozen uncompressed decoders preserved unchanged.
+
+### Changed
+
+- **Batched `tx.stage` schema reads:** replaced serial `O(N)` `POST /get` loops during
+  pipeline staging with coordinate-pinned `get_batch(allow_missing=True)` chunking and
+  pending-definition overlay.
+- **Skills & SDK reference polish:** updated bundled skills, `plugins/cruxible/skills/`,
+  `packages/cruxible-client/README.md`, and root `README.md` for model-first selectors,
+  `cite_by_field`, delta-only `Emit`, `pipe.test` truth-table assertions, `cite(match=)`,
+  `cx.next`, and `cx.line(...).run()`, removing obsolete `hasattr(feed, "json")` fallbacks.
+
+### Fixed
+
+- **Custom `Field(predicate=...)` alias resolution:** fixed aliased `(Ref, "field")`
+  resolution across `rebind`, `repin`, and `based_on` to match `attest`.
+- **Normalized `QueryDefinition` identity hints:** emitted deterministic `nearest:` repair
+  suggestions on PascalCase / malformed `QueryDefinition` names and invalid `identity.kind`
+  without silently rewriting identity.
+
 ## [0.8.0] - 2026-12-17
 
 ### Added
