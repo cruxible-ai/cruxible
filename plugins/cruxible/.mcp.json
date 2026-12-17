@@ -5,7 +5,7 @@
       "command": "uvx",
       "args": [
         "--from",
-        "cruxible==0.7.3",
+        "cruxible==0.8.0",
         "cruxible",
         "mcp"
       ],

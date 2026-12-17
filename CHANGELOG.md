@@ -7,6 +7,36 @@ that lands it; entries move under a version heading when the release is
 tagged. Work items for these changes live on the active release line in
 the project's own state instance.
 
+## [0.8.0] - 2026-12-17
+
+### Added
+
+- **Unified declarative pipeline staging (`Compiler Rev 79`, `pipeline-code-staging`):**
+  `tx.stage(pipe, ...)` and `cruxible pipeline stage|plan|test|replay` bundle reducer code
+  (`.py` or `.whl`), `Procedure`, `Line`, and `ProcedureMandate` succession atomically in
+  one governed proposal, replacing the legacy `provider publish` lane; includes
+  `pipe.test(..., from_run=...)`, `pipe.write_types(cx)`, `cx.replay(run_id)`, and
+  `cx.run_source_captures(run_id)`.
+- **Governed `cruxible next` work leases & delta reads:** added `next claim|renew|release`
+  (CLI, SDK, and MCP) with bounded lease ownership, `cruxible next --delta <digest>`,
+  incremental `next/facts` tracking, and `PROJECTION_STORAGE_SCHEMA_VERSION = 52`.
+- **Evidence-only proposal review & source-summary disclosure:** added
+  `cruxible proposal review --evidence-only`, bounded review paging with citation/excerpt
+  hoisting, and explicit source-summary disclosure guards.
+- **SDK & CLI ergonomics:** unified `cite(...)` (including `match=`, `lines=`, `section=`,
+  and external `/abs/path` snapshotting), `Field(revision_evidence="accumulate")`,
+  `tx.update(..., keep_citations=True)`, `tx.add_member`/`tx.remove_member`,
+  `tx.migrate_claim_type`/`tx.retire_claim_type`, `cx.list` auto-pagination up to 5,000,
+  `cruxible query KIND --limit 5000`, compact single-line CLI `--json` with automatic
+  `.cruxible/inspect/` export for heavy payloads, and slimmed bundled skills + docs.
+
+### Changed
+
+- **Bounded historical reads & storage cutover:** retired legacy pre-MVCC piece stacks and
+  dormant curation detectors; bounded historical `--at` projection builds with explicit
+  eviction and HTTP 503 backpressure instead of unbounded memory growth; pinned Console
+  compatibility to `cruxible-app` `642d34719c2e`.
+
 ### Fixed
 
 - **Self-healing derived-cache upgrades across `PROJECTION_STORAGE_SCHEMA_VERSION` bumps:**
