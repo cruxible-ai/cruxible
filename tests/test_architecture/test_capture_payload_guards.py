@@ -36,7 +36,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import pytest
-from tests.support.provider_checkout import provider_checkout_path
+from tests.support.provider_checkout import require_provider_checkout
 from tests.test_architecture._payload_guard_analysis import (
     Corpus,
     Function,
@@ -429,9 +429,7 @@ def test_the_builtin_allow_list_holds_core_builtins_only() -> None:
 def test_the_vocabulary_covers_the_providers_checkout() -> None:
     """Every provider package's id and operations are in the guarded vocabulary."""
 
-    checkout = provider_checkout_path()
-    if checkout is None:
-        pytest.skip("set CRUXIBLE_PROVIDERS_CHECKOUT to check the vocabulary against it")
+    checkout = require_provider_checkout()
     ids, operations = set(), set()
     for registration in sorted(checkout.glob("packages/*/src/*/registration.json")):
         operations |= {item["name"] for item in json.loads(registration.read_text())["operations"]}

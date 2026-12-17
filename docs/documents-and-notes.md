@@ -142,24 +142,23 @@ heading paths to find sections:
   cite it on all of them (in an explicit batch or write file, name it with `id`
   and cite it with `batch.section(ID)` or `{kind: section, ref: ID}`).
 
-Here the note is tidied in a prose-only `cx.changes` batch using the digest the
+Here the note is tidied in a prose-only `cx.tx` transaction using the digest the
 write above reported, and a second replace that still passes that digest is
 refused, because the first one changed the section:
 
 ~~~python
 read = note.after_digest
 path = ("Fitment notes", "bp-1142 on the 2019 Civic")
-tidy = cx.changes(because="Tidy the fitment note.")
-tidy.replace_section("docs/fitment.md", path, expect=read, text=(
-    "## bp-1142 on the 2019 Civic\n\n"
-    "Fitted at the shop on 2026-10-21: front axle, no issues.\n"
-))
-tidy.write().docs[0].written                      # True
-again = cx.changes(because="Tidy it again.")
-again.replace_section("docs/fitment.md", path, expect=read, text=(
-    "## bp-1142 on the 2019 Civic\n\nFitted at the shop: front axle.\n"
-))
-again.write()                                     # WriteRefusalError: cruxible.doc.section_changed
+with cx.tx(because="Tidy the fitment note.") as tidy:
+    tidy.replace_section("docs/fitment.md", path, expect=read, text=(
+        "## bp-1142 on the 2019 Civic\n\n"
+        "Fitted at the shop on 2026-10-21: front axle, no issues.\n"
+    ))
+tidy.receipt.outcome.docs[0].written              # True
+with cx.tx(because="Tidy it again.") as again:
+    again.replace_section("docs/fitment.md", path, expect=read, text=(
+        "## bp-1142 on the 2019 Civic\n\nFitted at the shop: front axle.\n"
+    ))                                            # TxRefusalError: cruxible.doc.section_changed
 ~~~
 
 The refusal names the section's digest now and its repair: re-read the
@@ -227,12 +226,14 @@ retire; and the replacement drops the section's subsections too. To add to a
 decision or a note, append a subsection under it instead:
 
 ~~~python
-later = cx.changes(because="Follow-up on the Civic pad ruling.")
-later.append_section("docs/decisions.md",
-                     under=("Decisions", "Ceramic pads for the 2019 Civic"), text=(
-    "### Follow-up, 2026-11-20\n\nFleet customers report no squeal after a week.\n"
-))
-later.write()
+with cx.tx(because="Follow-up on the Civic pad ruling.") as later:
+    later.append_section(
+        "docs/decisions.md",
+        under=("Decisions", "Ceramic pads for the 2019 Civic"),
+        text=(
+            "### Follow-up, 2026-11-20\n\nFleet customers report no squeal after a week.\n"
+        ),
+    )
 ~~~
 
 The four Claims citing the ruling stay current. Replace a section only when
@@ -258,12 +259,11 @@ A write can also change documents alone. When it does, Cruxible reminds you
 that nothing cites the text:
 
 ~~~python
-prose = cx.changes(because="Shop notes on wiper blades.")
-prose.append_section("docs/fitment.md", under=("Fitment notes",), text=(
-    "## Wiper blades\n\nNotes from the shop on fitting wiper blades.\n"
-))
-written = prose.write()
-written.hint
+with cx.tx(because="Shop notes on wiper blades.") as prose:
+    prose.append_section("docs/fitment.md", under=("Fitment notes",), text=(
+        "## Wiper blades\n\nNotes from the shop on fitting wiper blades.\n"
+    ))
+prose.receipt.outcome.hint
 # 'No Claim cites this text. If it records a belief or decision, add a Claim citing the section; to keep it as a note about Subjects, link it with an about change (cruxible note); a draft stays prose.'
 ~~~
 

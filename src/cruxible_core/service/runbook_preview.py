@@ -171,20 +171,11 @@ def _target(trigger: Trigger) -> tuple[str, str]:
     return "action", str(trigger.action)
 
 
-def _created_object_kinds(node: ClaimsNode) -> tuple[str, ...]:
-    """The kinds a node's value templates create, with the pair ends they create."""
-
-    kinds: set[str] = set()
-    for template in node.all_claims():
-        kinds |= spec_created_kinds(template.value)
-    return _sorted(kinds)
-
-
 def _reads(reader: DefinitionReader, definition: Any) -> tuple[RunbookPreviewRead, ...]:
     late = late_state_taps(definition)
     reads = []
     for node in definition.nodes:
-        if not isinstance(node, ReadNode):
+        if not isinstance(node, ReadNode) or node.reads_source:
             continue
         query_name: str | None = None
         kinds: set[str] = set()
@@ -320,7 +311,12 @@ def _inputs(
     line: LineSpec,
     workspace_reader: WorkspaceFileReader | None,
 ) -> tuple[RunbookPreviewInput, ...]:
-    declared = declared_inputs(definition, line, capabilities=lambda ref: _capability(reader, ref))
+    declared = declared_inputs(
+        definition,
+        line,
+        capabilities=lambda ref: _capability(reader, ref),
+        sources=lambda source_id: reader.source(f"Source:{source_id}"),
+    )
     if not declared:
         return ()
     contract: Contract | None = None

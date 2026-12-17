@@ -16,12 +16,11 @@ from cruxible_client.contracts.authoring.inputs import (
 )
 from cruxible_client.contracts.procedures.authored import (
     ClaimsStep,
-    GuardStep,
     ProjectStep,
-    ReadStep,
 )
+from cruxible_client.contracts.write import WriteRequest
 from cruxible_client.transport.http import CruxibleClient
-from tests.support.procedures import closed_transform_procedure, procedure_spec_data, ref
+from tests.support.procedures import procedure_limits, procedure_spec_data, ref
 from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
 
 # Executor-only fixtures: these tests author Procedure step kinds the template
@@ -35,12 +34,28 @@ def _transport(http: TestClient) -> CruxibleClient:
     return transport
 
 
+def _observe_only_procedure() -> ProcedureInput:
+    """Minimal observe-only live Procedure needing no prerequisites."""
+
+    return ProcedureInput.model_validate(
+        procedure_spec_data(
+            procedure="replace-me",
+            description="Minimal observe-only Procedure.",
+            input={},
+            output={"count": "int"},
+            steps=[ProjectStep(project="result", fields={"count": 1})],
+            returns="result",
+            hard_caps=procedure_limits(wall_clock="PT30S", items=200, provider_calls=0),
+        )
+    )
+
+
 def authoring_example(name: str) -> object:
     """The served example, except an observe-only Procedure and Line that need no
     prerequisite: the served Procedure example reads a file and states Claims."""
 
     if name == "procedure":
-        return closed_transform_procedure()
+        return _observe_only_procedure()
     if name == "line":
         return LineInput(kind="line", name="replace-me", procedure_name="replace-me", parameters={})
     return served_example(name)  # type: ignore[arg-type]
@@ -53,18 +68,25 @@ def _members(*names: str) -> ChangeSetInput:
     )
 
 
+def _defs(payload: object) -> tuple[object, ...]:
+    if isinstance(payload, ChangeSetInput):
+        return payload.members
+    return (payload,)
+
+
 def _accept(http: TestClient, instance_id: str, key: Path, payload: object) -> str:
     transport = _transport(http)
-    compiled = transport.compile_authoring_input(
+    submitted = transport.write(
         instance_id,
-        input=payload.model_dump(mode="json"),  # type: ignore[attr-defined]
+        request=WriteRequest(
+            because="Accept line authoring fixtures.",
+            definitions=_defs(payload),  # type: ignore[arg-type]
+            accept="never",
+        ),
     )
-    assert compiled.verdict == "passed", compiled.frontier
-    submitted = transport.submit_authoring_intent(
-        instance_id, str(compiled.certificate.intent_id), accept="never"
-    )
-    proposal_id = submitted.status.proposal_id
-    assert proposal_id is not None
+    assert not submitted.refused, submitted
+    assert submitted.proposal is not None, submitted
+    proposal_id = submitted.proposal.proposal_id
     _approve_and_activate(http, instance_id, key, proposal_id)
     return proposal_id
 
@@ -120,10 +142,15 @@ def test_line_parameters_are_checked_against_the_procedure_input_at_authoring(
             line.model_copy(update={"parameters": {"count": 1}}),
         ),
     )
-    compiled = _transport(http).compile_authoring_input(
-        instance_id, input=change_set.model_dump(mode="json")
+    compiled = _transport(http).write(
+        instance_id,
+        request=WriteRequest(
+            because="Check line parameters.",
+            definitions=change_set.members,
+            dry_run=True,
+        ),
     )
-    assert compiled.verdict != "passed"
+    assert compiled.refused
     frontier = str(compiled.frontier)
     assert "cruxible.authoring.line_parameters_refused" in frontier
     assert "count" in frontier
@@ -160,10 +187,15 @@ def test_a_line_budget_wider_than_its_procedure_names_each_widened_cap(
     assert isinstance(line, LineInput)
     wide = line.model_copy(update={"budgets": {"max_items": 1000, "max_provider_calls": 100}})
     _accept(http, instance_id, key, _members("procedure"))
-    compiled = _transport(http).compile_authoring_input(
-        instance_id, input=wide.model_dump(mode="json")
+    compiled = _transport(http).write(
+        instance_id,
+        request=WriteRequest(
+            because="Check line budget caps.",
+            definitions=(wide,),
+            dry_run=True,
+        ),
     )
-    assert compiled.verdict != "passed"
+    assert compiled.refused
     frontier = str(compiled.frontier)
     assert "cruxible.authoring.line_budget_exceeds_caps" in frontier
     assert "max_items 1000 > 200" in frontier
@@ -189,32 +221,22 @@ def test_the_run_tier_follows_what_the_line_or_procedure_can_do(
     mandate = authoring_example("procedure-mandate")
     assert isinstance(procedure, ProcedureInput)
     assert isinstance(mandate, ProcedureMandateInput)
-    # A Procedure's capability is what its terminals can do: this one can propose
-    # (on a branch its runs never take) and otherwise returns its count.
+    # A Procedure's capability is what its terminals can do: this one has a
+    # ClaimsNode over an empty list so it requires propose authority without
+    # modifying state.
     proposer = ProcedureInput.model_validate(
         procedure_spec_data(
             base=procedure.spec.model_dump(mode="json", by_alias=True),
             procedure="proposer",
-            returns=None,
+            returns="result",
             steps=[
-                GuardStep(
-                    guard={"op": "eq", "left": {"literal": True}, "right": {"literal": True}},
-                    else_={"goto": "read-offer"},
-                ),
-                ProjectStep(project="result", fields={"count": 0}, leaf=True),
-                ReadStep(
-                    read="offered",
-                    claim_type="project.work_item.slug",
-                    subject="wi-42",
-                    subject_kind="project.work_item",
-                    all=1,
-                    id="read-offer",
-                ),
+                ProjectStep(project="empty", fields={"items": []}),
+                ProjectStep(project="result", fields={"count": 0}),
                 ClaimsStep(
                     claims=[
                         {"type": "project.work_item.slug", "value": "wi-42", "role": "normative"}
                     ],
-                    for_each=ref("$steps.offered"),
+                    for_each=ref("$steps.empty.items"),
                     subject={"kind": "project.work_item", "key": {"slug": "wi-42"}},
                     id="offer",
                 ),

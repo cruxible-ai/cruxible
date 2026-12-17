@@ -3,7 +3,7 @@
 One YAML file states every kind and field; export writes it from accepted
 state, plan diffs it against the export it names, and apply submits the
 difference as one ordinary change set. The same request gives the same result
-on the SDK, the CLI and MCP.
+on the SDK and the CLI.
 """
 
 from __future__ import annotations
@@ -18,19 +18,28 @@ from fastapi.testclient import TestClient
 
 from cruxible_client import Cruxible
 from cruxible_client.authoring.vocabulary_file import lower_entry
+from cruxible_client.contracts.authoring.inputs import (
+    CaptureContractInput,
+    ClaimTypeInput,
+    ClaimTypeSuccessionInput,
+    LineInput,
+    ProcedureInput,
+    ProcedureMandateInput,
+    SubjectKindInput,
+)
 from cruxible_client.contracts.claim_types import ClaimType, claim_type_digest
 from cruxible_client.contracts.claims import ClaimArtifact
 from cruxible_client.contracts.shapes import EnumType, StringType
 from cruxible_client.contracts.vocabulary_file import (
     VocabularyBaselineError,
     VocabularyExportRefused,
+    VocabularyField,
     VocabularyFileError,
     load_vocabulary_file,
 )
 from cruxible_client.contracts.workspace_layout import VOCABULARY_FILE_PATH
 from cruxible_client.transport.http import CruxibleClient
 from cruxible_core.cli.main import cli
-from cruxible_core.mcp import handlers
 from tests.test_server.test_playbill_kits import worlds  # noqa: F401 - the kit fixture
 
 SLUG = StringType(pattern="^[a-z0-9][a-z0-9-]*$", min_len=1, max_len=80)
@@ -48,31 +57,103 @@ def _cx(http: TestClient, instance_id: str, workspace: Path) -> Cruxible:
     return Cruxible._from_client(_transport(http), instance_id=instance_id, workspace=workspace)
 
 
+def _field_def(
+    cx: Cruxible,
+    kind: str,
+    name: str,
+    *,
+    entry: dict[str, object],
+    existing: ClaimType | None = None,
+) -> ClaimTypeInput | ClaimTypeSuccessionInput:
+    predicate = f"{kind}.{name}"
+    if existing is None:
+        try:
+            existing = _accepted(cx, predicate)
+        except Exception:  # noqa: BLE001
+            existing = None
+    parsed = VocabularyField.model_validate(entry)
+    lowered = lower_entry(predicate, parsed, existing)
+    if existing is not None:
+        return ClaimTypeSuccessionInput(
+            kind="claim_type_succession", successor=lowered, carry_all=True
+        )
+    return ClaimTypeInput(kind="claim_type", claim_type=lowered)
+
+
+def _land_defs(cx: Cruxible, because: str, *defs: object) -> None:
+    with cx.tx(because=because) as tx:
+        tx.add_definitions(*defs)
+    assert tx.receipt is not None and tx.receipt.status == "accepted", tx.receipt
+    cx.refresh()
+
+
 def _vocabulary(cx: Cruxible) -> None:
     """A realistic vocabulary: keyed and minted kinds, enum meanings, links, a source."""
 
-    changes = cx.changes(rationale="Project items.")
-    changes.field("dev.item", "slug", SLUG, description="The item's short name.", key=True)
-    changes.field("dev.item", "title", StringType(min_len=1, max_len=120), description="Its label.")
-    changes.field(
-        "dev.item",
-        "state",
-        EnumType(members=tuple(STATE)),
-        description="Whether it is done.",
-        members=STATE,
-        default_role="normative",
+    _land_defs(
+        cx,
+        "Project items.",
+        _field_def(
+            cx,
+            "dev.item",
+            "slug",
+            entry={
+                "value": SLUG.model_dump(mode="json"),
+                "description": "The item's short name.",
+                "key": True,
+            },
+        ),
+        _field_def(
+            cx,
+            "dev.item",
+            "title",
+            entry={
+                "value": StringType(min_len=1, max_len=120).model_dump(mode="json"),
+                "description": "Its label.",
+            },
+        ),
+        _field_def(
+            cx,
+            "dev.item",
+            "state",
+            entry={
+                "enum": STATE,
+                "description": "Whether it is done.",
+                "default_role": "normative",
+            },
+        ),
+        _field_def(
+            cx,
+            "dev.item",
+            "blocks",
+            entry={"link": "dev.item", "description": "Items it blocks.", "many": True},
+        ),
+        _field_def(
+            cx,
+            "dev.item",
+            "seen",
+            entry={
+                "value": StringType(max_len=64).model_dump(mode="json"),
+                "description": "Where it was seen.",
+            },
+        ),
+        SubjectKindInput(
+            kind="subject_kind",
+            name="dev.item",
+            keys=("dev.item.slug",),
+            description="A planned piece of work.",
+        ),
+        _field_def(
+            cx,
+            "dev.note",
+            "body",
+            entry={
+                "value": StringType(max_len=200).model_dump(mode="json"),
+                "description": "One line.",
+            },
+        ),
+        SubjectKindInput(kind="subject_kind", name="dev.note", minted=True, description="A note."),
     )
-    changes.field(
-        "dev.item", "blocks", "subject<dev.item>", description="Items it blocks.", many=True
-    )
-    changes.field("dev.item", "seen", StringType(max_len=64), description="Where it was seen.")
-    changes.subject_kind(name="dev.item", description="A planned piece of work.")
-    changes.field("dev.note", "body", StringType(max_len=200), description="One line.")
-    changes.subject_kind(name="dev.note", minted=True, description="A note.")
-    intent = changes.prepare()
-    assert not intent.refused, intent.diagnostics
-    assert intent.submit().outcome.status == "landed"
-    cx.refresh()
 
 
 def _accepted(cx: Cruxible, predicate: str) -> ClaimType:
@@ -116,13 +197,34 @@ def test_export_writes_every_definition_so_it_lowers_back_to_its_digest(world) -
     assert item.fields["state"].enum == STATE
     assert item.fields["blocks"].link == "dev.item" and item.fields["blocks"].many is True
     assert parsed.kinds["dev.note"].minted is True
+    from cruxible_client.contracts.claim_types import (
+        ClaimPrecedence,
+        retired_claim_role_violations,
+    )
+
+    assert "environment_binding" not in content
     for kind, entry in parsed.kinds.items():
         for name, field in entry.fields.items():
             accepted = _accepted(cx, f"{kind}.{name}")
-            lowered = lower_entry(f"{kind}.{name}", field, None).model_copy(
+            # Applying over the accepted predecessor always reproduces the exact accepted digest.
+            lowered_over = lower_entry(f"{kind}.{name}", field, accepted).model_copy(
                 update={"lifecycle": accepted.lifecycle}
             )
-            assert claim_type_digest(lowered) == claim_type_digest(accepted), name
+            assert claim_type_digest(lowered_over) == claim_type_digest(accepted), name
+            # Applying to a fresh instance reproduces active-role ClaimTypes identically and
+            # adopts the 0.8.0 active 3-role precedence for historical genesis types.
+            lowered_fresh = lower_entry(f"{kind}.{name}", field, None).model_copy(
+                update={"lifecycle": accepted.lifecycle}
+            )
+            retired_fields = {
+                violation.partition(".")[0] for violation in retired_claim_role_violations(accepted)
+            }
+            expected_fresh = (
+                accepted.model_copy(update={"precedence": ClaimPrecedence()})
+                if retired_fields == {"precedence"}
+                else accepted
+            )
+            assert claim_type_digest(lowered_fresh) == claim_type_digest(expected_fresh), name
     # The same vocabulary writes the same bytes; an unedited file plans nothing.
     assert cx.vocabulary.export().status == "unchanged"
     plan = cx.vocabulary.plan()
@@ -150,10 +252,11 @@ def test_export_replaces_the_file_only_when_nothing_in_it_would_be_lost(world) -
     assert cx.vocabulary.export().status == "written"
 
     # Behind but unedited (someone else changed a field since): still replaced.
-    other = cx.changes(rationale="A concurrent edit.")
-    other.field("dev.item", "state", EnumType(members=tuple(STATE)), description="Theirs.")
-    assert other.submit().outcome.status == "landed"
-    cx.refresh()
+    _land_defs(
+        cx,
+        "A concurrent edit.",
+        _field_def(cx, "dev.item", "state", entry={"enum": STATE, "description": "Theirs."}),
+    )
     assert cx.vocabulary.export().status == "written"
     assert "Theirs." in _file(workspace).read_text(encoding="utf-8")
 
@@ -188,18 +291,24 @@ def test_export_keeps_a_new_definition_another_writer_accepted_differently(world
             collision={"value": "string{max_len: 100}"}
         ),
     )
-    other = cx.changes(rationale="Someone else defines it first.")
-    other.field("dev.item", "collision", "string{max_len: 100}", many=True)
-    assert other.submit().outcome.status == "landed"
-    cx.refresh()
+    _land_defs(
+        cx,
+        "Someone else defines it first.",
+        _field_def(
+            cx, "dev.item", "collision", entry={"value": "string{max_len: 100}", "many": True}
+        ),
+    )
 
     with pytest.raises(VocabularyExportRefused, match=r"ClaimType:dev\.item\.collision"):
         cx.vocabulary.export()
     # Accepted with the same meaning, the new definition is applied.
-    same = cx.changes(rationale="Make it one-valued, as the file says.")
-    same.field("dev.item", "collision", "string{max_len: 100}", many=False)
-    assert same.submit().outcome.status == "landed"
-    cx.refresh()
+    _land_defs(
+        cx,
+        "Make it one-valued, as the file says.",
+        _field_def(
+            cx, "dev.item", "collision", entry={"value": "string{max_len: 100}", "many": False}
+        ),
+    )
     assert cx.vocabulary.export().status == "written"
 
 
@@ -208,11 +317,12 @@ def test_export_keeps_a_retirement_of_a_definition_accepted_after_the_export(wor
 
     _http, _instance_id, workspace, cx = world
     cx.vocabulary.export()
-    later = cx.changes(rationale="Accepted after the export.")
-    later.field("dev.item", "late", "string{max_len: 40}")
-    later.subject_kind(name="dev.later", minted=True)
-    assert later.submit().outcome.status == "landed"
-    cx.refresh()
+    _land_defs(
+        cx,
+        "Accepted after the export.",
+        _field_def(cx, "dev.item", "late", entry={"value": "string{max_len: 40}"}),
+        SubjectKindInput(kind="subject_kind", name="dev.later", minted=True),
+    )
 
     def retire(data):  # type: ignore[no-untyped-def]
         data["kinds"]["dev.item"]["fields"]["late"] = {"retired": True}
@@ -246,10 +356,13 @@ def test_export_keeps_a_file_whose_header_does_not_match_and_reads_no_claim(
         data["based_on"]["vocabulary_digest"] = "sha256:" + "0" * 64
 
     _edit(workspace, edit)
-    other = cx.changes(rationale="Someone else defines it first.")
-    other.field("dev.item", "collision", "string{max_len: 100}", many=True)
-    assert other.submit().outcome.status == "landed"
-    cx.refresh()
+    _land_defs(
+        cx,
+        "Someone else defines it first.",
+        _field_def(
+            cx, "dev.item", "collision", entry={"value": "string{max_len: 100}", "many": True}
+        ),
+    )
     before = _file(workspace).read_bytes()
 
     claim_reads: list[object] = []
@@ -323,10 +436,11 @@ def test_apply_refuses_a_field_someone_changed_since_the_export(world) -> None: 
         lambda data: data["kinds"]["dev.item"]["fields"]["state"].update(description="Mine."),
     )
     # Someone else edits the same field after the export.
-    other = cx.changes(rationale="A concurrent edit.")
-    other.field("dev.item", "state", EnumType(members=tuple(STATE)), description="Theirs.")
-    assert other.submit().outcome.status == "landed"
-    cx.refresh()
+    _land_defs(
+        cx,
+        "A concurrent edit.",
+        _field_def(cx, "dev.item", "state", entry={"enum": STATE, "description": "Theirs."}),
+    )
 
     refused = cx.vocabulary.apply()
 
@@ -347,9 +461,19 @@ def test_apply_refuses_a_field_someone_changed_since_the_export(world) -> None: 
         workspace,
         lambda data: data["kinds"]["dev.item"]["fields"]["title"].update(description="New."),
     )
-    unrelated = cx.changes(rationale="An unrelated edit.")
-    unrelated.field("dev.note", "body", StringType(max_len=200), description="One line, still.")
-    assert unrelated.submit().outcome.status == "landed"
+    _land_defs(
+        cx,
+        "An unrelated edit.",
+        _field_def(
+            cx,
+            "dev.note",
+            "body",
+            entry={
+                "value": StringType(max_len=200).model_dump(mode="json"),
+                "description": "One line, still.",
+            },
+        ),
+    )
     assert cx.vocabulary.apply().status == "landed"
 
 
@@ -363,10 +487,13 @@ def test_apply_refuses_a_subject_kind_someone_changed_since_the_export(world) ->
     assert [(entry.definition, entry.action) for entry in plan.changes] == [
         ("SubjectKind:dev.item", "replace")
     ]
-    other = cx.changes(rationale="A concurrent edit.")
-    other.subject_kind(name="dev.item", keys=["dev.item.slug"], description="Theirs.")
-    assert other.submit().outcome.status == "landed"
-    cx.refresh()
+    _land_defs(
+        cx,
+        "A concurrent edit.",
+        SubjectKindInput(
+            kind="subject_kind", name="dev.item", keys=("dev.item.slug",), description="Theirs."
+        ),
+    )
 
     refused = cx.vocabulary.apply()
 
@@ -688,10 +815,11 @@ def test_next_and_orient_name_a_file_behind_accepted_state(world) -> None:  # ty
     assert rows() == []
     assert cx.orient().vocabulary_file.state == "current"
 
-    later = cx.changes(rationale="One more field.")
-    later.field("dev.item", "priority", EnumType(members=("p0", "p1")))
-    assert later.submit().outcome.status == "landed"
-    cx.refresh()
+    _land_defs(
+        cx,
+        "One more field.",
+        _field_def(cx, "dev.item", "priority", entry={"enum": ["p0", "p1"]}),
+    )
     (row,) = rows()
     assert row.reason == "vocabulary_file_behind"
     # Walkthrough W10: the SDK takes the CLI's default window (seven days).
@@ -741,7 +869,7 @@ def test_next_and_orient_name_a_file_behind_accepted_state(world) -> None:  # ty
     assert rows() == []
 
 
-def test_plan_is_the_same_on_the_sdk_the_cli_and_mcp(
+def test_plan_is_the_same_on_the_sdk_and_the_cli(
     world,  # type: ignore[no-untyped-def]
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -755,7 +883,6 @@ def test_plan_is_the_same_on_the_sdk_the_cli_and_mcp(
 
     transport = _transport(http)
     monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: transport)
-    monkeypatch.setattr(handlers, "_get_client", lambda: transport)
     monkeypatch.chdir(workspace)
     result = CliRunner().invoke(
         cli,
@@ -771,10 +898,6 @@ def test_plan_is_the_same_on_the_sdk_the_cli_and_mcp(
     )
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout) == sdk
-
-    monkeypatch.setenv("CRUXIBLE_MCP_WORKSPACE_ROOT", str(workspace))
-    mcp = handlers.handle_playbill_vocabulary_plan(instance_id).model_dump(mode="json")
-    assert mcp == sdk
     assert [entry["action"] for entry in sdk["entries"]] == ["replace"]
 
 
@@ -838,7 +961,6 @@ def test_vocabulary_plan_and_apply_eleven_fields_under_two_shared_mandates(
 
     from datetime import UTC, datetime
 
-    from cruxible_client.contracts.authoring.inputs import ProcedureInput, ProcedureMandateInput
     from cruxible_client.contracts.authoring.models import MandateScopeAuthoring
     from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
     from cruxible_client.contracts.procedure_mandates import (
@@ -861,28 +983,53 @@ def test_vocabulary_plan_and_apply_eleven_fields_under_two_shared_mandates(
     predicates = tuple(f"dev.item.{name}" for name in field_names)
 
     # 1. Seed two CaptureContracts, SubjectKind, key field, and 11 mandated fields.
-    setup = cx.changes(rationale="Seed 11 fields and two capture contracts.")
-    setup.capture_contract(
-        CaptureContractInputRecord(name="acme.scan-v1", shape="foreign_span", replay="attested")
-    )
-    setup.capture_contract(
-        CaptureContractInputRecord(name="acme.scan-v2", shape="foreign_span", replay="attested")
-    )
-    setup.field("dev.item", "slug", SLUG, description="Short item key.", key=True)
-    for name in field_names:
-        setup.field(
+    _land_defs(
+        cx,
+        "Seed 11 fields and two capture contracts.",
+        CaptureContractInput(
+            kind="capture_contract",
+            capture_contract=CaptureContractInputRecord(
+                name="acme.scan-v1", shape="foreign_span", replay="attested"
+            ),
+        ),
+        CaptureContractInput(
+            kind="capture_contract",
+            capture_contract=CaptureContractInputRecord(
+                name="acme.scan-v2", shape="foreign_span", replay="attested"
+            ),
+        ),
+        _field_def(
+            cx,
             "dev.item",
-            name,
-            EnumType(members=("open", "done")),
-            description=f"Mandated field {name}.",
-            default_role="observation",
-            evidence=("acme.scan-v1",),
-        )
-    setup.subject_kind(name="dev.item", description="Tracked item.")
-    intent = setup.prepare()
-    assert not intent.refused, intent.diagnostics
-    assert intent.submit().outcome.status == "landed"
-    cx.refresh()
+            "slug",
+            entry={
+                "value": SLUG.model_dump(mode="json"),
+                "description": "Short item key.",
+                "key": True,
+            },
+        ),
+        *(
+            _field_def(
+                cx,
+                "dev.item",
+                name,
+                entry={
+                    "enum": ["open", "done"],
+                    "description": f"Mandated field {name}.",
+                    "default_role": "observation",
+                    "permitted_roles": ["observation"],
+                    "evidence": ["acme.scan-v1"],
+                },
+            )
+            for name in field_names
+        ),
+        SubjectKindInput(
+            kind="subject_kind",
+            name="dev.item",
+            keys=("dev.item.slug",),
+            description="Tracked item.",
+        ),
+    )
 
     # 2. Author a claims-writing Procedure, a Line, and two shared settle Mandates
     # covering all 11 ClaimTypes (with f06 shared across both Mandates).
@@ -907,19 +1054,22 @@ def test_vocabulary_plan_and_apply_eleven_fields_under_two_shared_mandates(
             ),
         ),
     )
-    proc_draft = cx.changes(rationale="Add sync Procedure and Line.")
-    proc_draft.procedure(definition=ProcedureInput(kind="procedure", spec=spec))
-    proc_draft.line(name="dev.sync-line", procedure="dev.sync", max_authority="settle")
-    proc_intent = proc_draft.prepare()
-    assert not proc_intent.refused, proc_intent.diagnostics
-    assert proc_intent.submit().outcome.status == "landed"
-    cx.refresh()
-
-    mandates_draft = cx.changes(
-        rationale="Grant two overlapping settle Mandates over all 11 fields."
+    _land_defs(
+        cx,
+        "Add sync Procedure and Line.",
+        ProcedureInput(kind="procedure", spec=spec),
+        LineInput(
+            kind="line",
+            name="dev.sync-line",
+            procedure_name="dev.sync",
+            max_authority="settle",
+        ),
     )
-    for m_name, scoped_preds in (("mandate-a", predicates[:6]), ("mandate-b", predicates[5:])):
-        mandates_draft.procedure_mandate(
+
+    _land_defs(
+        cx,
+        "Grant two overlapping settle Mandates over all 11 fields.",
+        *(
             ProcedureMandateInput(
                 kind="procedure_mandate",
                 name=m_name,
@@ -936,11 +1086,12 @@ def test_vocabulary_plan_and_apply_eleven_fields_under_two_shared_mandates(
                     for predicate in scoped_preds
                 ),
             )
-        )
-    mandates_intent = mandates_draft.prepare()
-    assert not mandates_intent.refused, mandates_intent.diagnostics
-    assert mandates_intent.submit().outcome.status == "landed"
-    cx.refresh()
+            for m_name, scoped_preds in (
+                ("mandate-a", predicates[:6]),
+                ("mandate-b", predicates[5:]),
+            )
+        ),
+    )
 
     def _mandate(name: str) -> ProcedureMandate:
         return ProcedureMandate.model_validate(

@@ -201,8 +201,8 @@ aren't in refuses first (`cruxible.approval.requirement_unsatisfied`, naming
 who may sign) and changes nothing. If what it changes has itself moved in the
 meantime, it's refused, and `proposal readmit` (by its author only) rebases it
 as a new proposal to review. Acting again on a proposal that was already
-accepted refuses `cruxible.proposal.already_accepted`. A stale field proposal from
-`claim-type propose` is readmitted rather than recompiled, and a stale
+accepted refuses `cruxible.proposal.already_accepted`. A stale definition
+proposal is readmitted rather than recompiled, and a stale
 `claim-type migrate` is run again from its preflight.
 
 A reviewer who decides a change shouldn't land rejects it, saying why
@@ -332,8 +332,7 @@ On an instance that already exists, cosign is two steps, in this order:
 
 ~~~bash
 cruxible principal add reviewer --key-dir ~/keys/reviewer --signer-key OWNER_KEY --mode graph_write
-cruxible authoring example approval-policy > policy.json
-cruxible authoring submit policy.json
+cruxible write policy.json --because "Require independent approval."
 ~~~
 
 `principal add` registers the reviewer (`graph_write` is the tier that may

@@ -167,11 +167,11 @@ def test_claim_type_edit_preserves_expanded_contract_source_admission(sources):
 
 
 def test_contract_proposal_lowers_against_exact_base(tmp_path):
-    from cruxible_core.service.evidence.capture_contracts import service_propose_capture_contract
+    from tests.core_support._definition_proposal_support import propose_capture_contract_fixture
     from tests.core_support._support import initialize_local
 
     instance, _owner = initialize_local(tmp_path)
-    result = service_propose_capture_contract(
+    result = propose_capture_contract_fixture(
         instance,
         input=CaptureContractInputRecord(name="test.http", shape="http_response"),
         actor_id="owner",
@@ -250,7 +250,7 @@ def test_capture_input_forbids_unknown_shape_and_undecodable_derived():
 
     with pytest.raises(ValidationError):
         CaptureContractInputRecord(name="test.bad", shape="anything")
-    with pytest.raises(ValidationError, match="derived grade requires json or csv"):
+    with pytest.raises(ValidationError, match="derived grade requires json"):
         lower_capture_contract_input(
             CaptureContractInputRecord(name="test.bad", shape="http_response", grade="derived")
         )
@@ -265,23 +265,24 @@ def _decoding(format_: str) -> CaptureDecoding:
 
 
 @pytest.mark.parametrize("shape", ["procedure_output", "http_response", "foreign_span"])
-@pytest.mark.parametrize("format_", ["json", "csv"])
 @pytest.mark.parametrize("named", [False, True])
-def test_derived_kind_admits_json_or_csv_on_a_derivable_shape(shape, format_, named):
+def test_derived_kind_admits_json_on_a_derivable_shape(shape, named):
     contract = lower_capture_contract_input(
         CaptureContractInputRecord(
-            name="test.derived", shape=shape, grade="derived", decoding=_decoding(format_)
+            name="test.derived", shape=shape, grade="derived", decoding=_decoding("json")
         ),
         named=named,
     )
     assert contract.epistemic_grade == "derived"
-    assert contract.decoding is not None and contract.decoding.format == format_
+    assert contract.decoding is not None and contract.decoding.format == "json"
 
 
-@pytest.mark.parametrize("format_", ["text", "bytes", None])
+@pytest.mark.parametrize("format_", ["csv", "text", "bytes", None])
 @pytest.mark.parametrize("named", [False, True])
-def test_derived_kind_refuses_text_bytes_or_no_decoding(format_, named):
+def test_derived_kind_refuses_non_json_or_no_decoding(format_, named):
     from pydantic import ValidationError
+
+    from cruxible_client.contracts.captures import CaptureFormatError
 
     record = CaptureContractInputRecord(
         name="test.derived",
@@ -289,7 +290,8 @@ def test_derived_kind_refuses_text_bytes_or_no_decoding(format_, named):
         grade="derived",
         **({} if format_ is None else {"decoding": _decoding(format_)}),
     )
-    with pytest.raises(ValidationError, match="derived grade requires json or csv decoding"):
+    expected_exc = CaptureFormatError if format_ == "csv" else ValidationError
+    with pytest.raises(expected_exc, match="derived grade requires json"):
         lower_capture_contract_input(record, named=named)
 
 
@@ -438,14 +440,14 @@ def test_reserved_coordinator_profile_requires_live_lifecycle(contract):
 
 
 def test_capture_contract_proposal_cannot_retire_reserved_coordinator(tmp_path):
-    from cruxible_core.service.evidence.capture_contracts import service_propose_capture_contract
+    from tests.core_support._definition_proposal_support import propose_capture_contract_fixture
     from tests.core_support._support import initialize_local
     from tests.core_support._write_support import KIND, seed_write_vocabulary
     from tests.test_service.test_write_verbs import _set, _write
 
     instance, _owner = initialize_local(tmp_path)
     seed_write_vocabulary(instance)
-    result = service_propose_capture_contract(
+    result = propose_capture_contract_fixture(
         instance,
         input=CaptureContractInputRecord(
             name=COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT.identity.name, lifecycle="retired"

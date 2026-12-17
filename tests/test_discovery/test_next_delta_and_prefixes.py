@@ -99,7 +99,7 @@ def _result(item_ids: tuple[str, ...], *, digest_hex: str = "9"):  # type: ignor
             related_identities=(),
             detail={},
             repair=PlaybillNextRepairV1(
-                operation="cruxible.authoring.example",
+                operation="cruxible.write",
                 target=f"Claim:{item_id}",
                 required_change="restate",
                 arguments={},
@@ -321,8 +321,7 @@ def test_v2_removed_item_ids_are_presentation_only_and_shape_checked() -> None:
     ("operation", "arguments", "forbidden"),
     [
         ("cruxible.claim.retire", {"claim_id": "CLM-" + "1" * 32}, "REQUEST_FILE"),
-        ("cruxible.authoring.example", {}, "PAYLOAD_FILE"),
-        ("cruxible.authoring.bind", {}, "PAYLOAD_FILE"),
+        ("cruxible.rebind", {"claim_id": "CLM-" + "1" * 32}, "PAYLOAD_FILE"),
         ("cruxible.files.propose", {}, "BUNDLE_FILE"),
     ],
 )
@@ -346,25 +345,26 @@ def test_a_retire_repair_names_the_retire_verb_on_every_surface() -> None:
 
     claim = "CLM-" + "1" * 32
     arguments = {"claim_id": claim}
-    assert _REPAIR_TOOLS["cruxible.claim.retire"] == "cruxible_retire"
+    assert _REPAIR_TOOLS["cruxible.claim.retire"] == "cruxible_write"
     assert _repair_command("cruxible.claim.retire", arguments=arguments) == (
         f"cruxible retire {claim}"
     )
     assert _repair_command("cruxible.claim.retire", arguments=arguments, surface="mcp") == (
-        f'cruxible_retire(target="{claim}")'
+        f'cruxible_write(changes=[{{"op": "retire", "target": "{claim}"}}])'
     )
     assert _repair_command("cruxible.claim.retire", arguments=arguments, surface="sdk") == (
         f'cx.retire("{claim}")'
     )
 
 
-def test_restating_and_contest_repairs_run_on_the_default_profile_on_every_surface() -> None:
-    """R07: a repair whose authoring door moved to `full` is a set or write call instead."""
-    from cruxible_core.mcp.curation import _DEFAULT_TOOLS
+def test_restating_and_contest_repairs_run_on_the_mcp_surface_on_every_surface() -> None:
+    """R07: restating, retire, and contest repairs route through `cruxible_write` on MCP."""
+    from cruxible_core.runtime.permissions import TOOL_PERMISSIONS
     from cruxible_core.service.discovery.next import _REPAIR_TOOLS, _repair_command
 
-    assert _REPAIR_TOOLS["cruxible.set"] in _DEFAULT_TOOLS
-    assert _REPAIR_TOOLS["cruxible.write"] in _DEFAULT_TOOLS
+    assert _REPAIR_TOOLS["cruxible.set"] in TOOL_PERMISSIONS
+    assert _REPAIR_TOOLS["cruxible.claim.retire"] in TOOL_PERMISSIONS
+    assert _REPAIR_TOOLS["cruxible.write"] in TOOL_PERMISSIONS
     claim = "CLM-" + "1" * 32
     capture = "sha256:" + "2" * 64
     restate = {
@@ -380,9 +380,9 @@ def test_restating_and_contest_repairs_run_on_the_default_profile_on_every_surfa
         f"--role observation --capture {capture}"
     )
     assert _repair_command("cruxible.set", arguments=restate, surface="mcp") == (
-        'cruxible_set(subject="dev.item/tidy-cli", field="dev.item.status", '
-        'value="done", role="observation", '
-        f'evidence={{"kind": "capture", "capture": "{capture}"}})'
+        'cruxible_write(changes=[{"op": "set", "subject": "dev.item/tidy-cli", '
+        '"field": "dev.item.status", "value": "done", "role": "observation", '
+        f'"evidence": {{"kind": "capture", "capture": "{capture}"}}}}])'
     )
     assert _repair_command("cruxible.set", arguments=restate, surface="sdk") == (
         'cx.set("dev.item/tidy-cli", "dev.item.status", "done", role="observation", '
@@ -396,21 +396,3 @@ def test_restating_and_contest_repairs_run_on_the_default_profile_on_every_surfa
     assert _repair_command("cruxible.write", arguments=one, surface="sdk") == (
         f'cx.retire("{claim}")'
     )
-
-
-def test_a_repair_command_fills_the_placeholder_when_the_row_names_the_file() -> None:
-    from cruxible_core.service.discovery.next import _repair_command
-
-    command = _repair_command(
-        "cruxible.authoring.bind",
-        arguments={"payload_file": "/" + "tmp/bind payload.json"},
-    )
-
-    assert command == ("cruxible authoring bind --payload-file '/" + "tmp/bind payload.json'")
-
-
-def test_dropping_a_placeholder_drops_the_flag_that_introduced_it() -> None:
-    """A dangling `--payload-file` with no operand is worse than neither."""
-    from cruxible_core.service.discovery.next import _repair_command
-
-    assert _repair_command("cruxible.authoring.bind", arguments={}) == ("cruxible authoring bind")

@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from cruxible_client.contracts.capture_layouts import CaptureLayout
+from cruxible_client.contracts.procedures.extract import CaptureLayout
 from cruxible_client.contracts.procedures.layout_extract import LayoutExtractNode
 
 
@@ -141,8 +141,7 @@ __all__ = ["grown_kind_members", "layout", "record_set", "thin_node", "thin_step
 def _plain(value: Any) -> Any:
     """A declaration as its stored JSON reads back (for an equality check)."""
 
-    from cruxible_client.contracts.capture_layouts import LayoutRecordSet
-    from cruxible_client.contracts.procedures.extract import ExtractField
+    from cruxible_client.contracts.procedures.extract import ExtractField, LayoutRecordSet
 
     model = LayoutRecordSet if isinstance(value, Mapping) and "fields" in value else ExtractField
     return model.model_validate(_dumped(value)).model_dump(mode="json")

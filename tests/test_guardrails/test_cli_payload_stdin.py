@@ -20,7 +20,6 @@ from cruxible_core.cli.payloads import PayloadFile
 
 #: File arguments that are real artifacts, not one-off payloads.
 ARTIFACT_FILES: dict[tuple[tuple[str, ...], str], str] = {
-    (("authoring", "bind"), "source_path"): "cited workspace file",
     (("block", "sync"), "paths"): "block pages",
     (("source", "apply"), "file"): "declarative sources file",
     (("source", "export"), "file"): "output sources file written by the command",
@@ -44,6 +43,9 @@ ARTIFACT_FILES: dict[tuple[tuple[str, ...], str], str] = {
     (("provider", "publish"), "dependencies"): "provider wheel files",
     (("provider", "publish"), "build_dependencies"): "local build dependency packages",
     (("provider", "publish"), "declares"): "provider declares block file",
+    (("pipeline", "plan"), "code"): "pipeline reducer Python source file",
+    (("pipeline", "plan"), "types_out"): "output types stub written by the command",
+    (("pipeline", "stage"), "code"): "pipeline reducer Python source file",
     (("principal", "add"), "signer_key"): "private key",
     (("proposal", "approve"), "private_key_path"): "private key",
     (("compiler", "upgrade"), "private_key_path"): "private key",
@@ -107,3 +109,38 @@ def test_one_command_reads_stdin_for_one_argument_only(args: list[str]) -> None:
     )
     assert result.exit_code != 0
     assert "only one argument per command can read its payload from - (stdin)" in result.output
+
+
+def test_pipeline_test_reads_inputs_from_stdin(tmp_path: object) -> None:
+    import json
+    from pathlib import Path
+
+    root = Path(str(tmp_path))
+    pipe_file = root / "stdin_pipe.py"
+    pipe_file.write_text(
+        "from typing import ClassVar\n"
+        "from cruxible_client import Emit, Pipeline, Read, Subject\n\n"
+        "class Item(Subject):\n"
+        "    kind: ClassVar[str] = 'stdin_demo.item'\n"
+        "    note: str = ''\n\n"
+        "def reduce(feed):\n"
+        "    data = feed.json()\n"
+        "    return [{'id': data['id'], 'note': data['note']}]\n\n"
+        "demo = Pipeline(\n"
+        "    'stdin_demo.sync',\n"
+        "    inputs={'feed': Read.file('feed', logical_source='stdin.feed', path='feed.json')},\n"
+        "    outputs=Emit(Item),\n"
+        "    fn=reduce,\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    result = CliRunner().invoke(
+        cli,
+        ["pipeline", "test", f"{pipe_file}:demo", "--isolated", "--inputs", "-", "--json"],
+        input='{"feed": {"id": "item-1", "note": "from-stdin"}}\n',
+    )
+    assert result.exit_code == 0, result.output
+    body = json.loads(result.output)
+    assert body["status"] == "would_write", body
+    assert body["settled"] is False
+    assert body["writes"] == {"item": [{"id": "item-1", "note": "from-stdin"}]}

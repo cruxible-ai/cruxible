@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+from cruxible_client.contracts._repr import one_line_repr
 from cruxible_client.contracts.blast_radius import BlastRadius
 from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.doc_sections import SectionPath
@@ -322,6 +323,22 @@ class ReviewProviderOperation(_SummaryModel):
     secrets: tuple[str, ...] = Field(default=(), exclude_if=_omit_empty)
 
 
+class ReviewedProviderCodeDiff(_SummaryModel):
+    """Staged executable code summary and source/unified diff for one Provider member."""
+
+    provider: str
+    build: str | None = Field(default=None, exclude_if=_omit_none)
+    action: Literal["created", "revised", "retired"]
+    artifact_kind: Literal["cas_python", "cas_wheel", "package"]
+    source_digest: str | None = Field(default=None, exclude_if=_omit_none)
+    predecessor_source_digest: str | None = Field(default=None, exclude_if=_omit_none)
+    wheel_digest: str | None = Field(default=None, exclude_if=_omit_none)
+    predecessor_wheel_digest: str | None = Field(default=None, exclude_if=_omit_none)
+    filename: str | None = Field(default=None, exclude_if=_omit_none)
+    diff: str | None = Field(default=None, exclude_if=_omit_none)
+    diff_truncated: bool = Field(default=False, exclude_if=lambda value: not value)
+
+
 class ReviewProviderDefinition(_SummaryModel):
     """A Provider build as it would stand: the package it runs and what it serves.
 
@@ -337,10 +354,14 @@ class ReviewProviderDefinition(_SummaryModel):
     #: The distribution (wheel) name and version.
     package: str | None = Field(default=None, exclude_if=_omit_none)
     version: str | None = Field(default=None, exclude_if=_omit_none)
-    #: Where the wheel comes from: a package index, or the operator's own copy.
-    materialization: Literal["registry", "local"] | None = Field(
+    #: Where the executable code comes from: a package index, operator custody, or CAS.
+    materialization: Literal["registry", "local", "cas_python", "cas_wheel"] | None = Field(
         default=None, exclude_if=_omit_none
     )
+    #: CAS SHA-256 digest of the authored source (or staged wheel) pinned by a v8 build.
+    source_digest: str | None = Field(default=None, exclude_if=_omit_none)
+    #: Staged `.py` source (creation) or unified diff against predecessor (revision).
+    code_diff: str | None = Field(default=None, exclude_if=_omit_none)
     #: CaptureContracts this provider may produce, by public name.
     capture_contracts: tuple[str, ...] = Field(default=(), exclude_if=_omit_empty)
     operations: tuple[ReviewProviderOperation, ...] = ()
@@ -416,6 +437,10 @@ class ProposalReviewSummary(_SummaryModel):
     subject_kind_count: int = Field(ge=0)
     subject_kinds_truncated: bool = False
     required_tier: PermissionTier
+    #: True when activating this proposal requires ADMIN (e.g. executable Provider code changes).
+    requires_admin: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: Source listings / unified diffs for staged executable Provider code in this proposal.
+    code_diffs: tuple[ReviewedProviderCodeDiff, ...] = Field(default=(), exclude_if=_omit_empty)
     activation_policy: ActivationPolicy
     approval_requirements: tuple[ApprovalRequirement, ...]
     item_reasons: tuple[ReviewSummaryValue, ...] = ()
@@ -448,6 +473,13 @@ class ProposalReviewSummary(_SummaryModel):
     #: ``before`` values and the candidate digest stay).
     withheld: BodyRestricted | None = Field(default=None, exclude_if=lambda value: value is None)
 
+    @property
+    def code_diff(self) -> str | None:
+        """Combined staged source / unified diff across executable Provider code changes."""
+
+        parts = [item.diff for item in self.code_diffs if item.diff]
+        return "\n".join(parts) if parts else None
+
     def resolve_citations(self, change: ReviewChange) -> tuple[ReviewCitation, ...]:
         """Return ``change``'s citations with hoisted refs and texts resolved."""
 
@@ -473,9 +505,4 @@ class ProposalReviewSummary(_SummaryModel):
 
         return render_review_summary(self)
 
-    def __repr__(self) -> str:
-        """The first line of what the CLI prints (S1); ``model_dump()`` is the model."""
-
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr

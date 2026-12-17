@@ -39,12 +39,7 @@ from cruxible_core.claims.claim_type_inputs import (
     lint_claim_type_input,
     lower_claim_type_input,
 )
-from cruxible_core.service.claims.claim_types import (
-    BuiltinClaimTypeAlreadyAdopted,
-    BuiltinClaimTypeSuperseded,
-    service_propose_playbill_builtin_claim_type,
-    service_propose_playbill_claim_type_input,
-)
+from tests.core_support._definition_proposal_support import propose_claim_type_input_fixture
 from tests.core_support._support import initialize_local
 from tests.test_authoring.test_authoring_preflight import TIMESTAMP
 from tests.test_claims.test_claim_type_migrations import _accepted_claim_world, _claim_type
@@ -294,33 +289,10 @@ def test_lint_does_not_warn_when_a_family_rule_covers_an_anticipated_source(
     assert "cruxible.claim_type.anticipated_source_contract_omitted" not in codes
 
 
-def test_adopting_a_builtin_the_instance_holds_refuses_with_the_read(tmp_path: Path) -> None:
-    instance, _owner = initialize_local(tmp_path)
-    tree = instance.tree_at(instance.accepted_coordinate().git_oid)
-    path = claim_type_path(SEMANTIC_ALIAS_CLAIM_TYPE.predicate)
-    if path not in tree:
-        pytest.skip("this genesis seeds no semantic.alias")
-    held = parse_claim_type(tree[path], path=path)
-    error = (
-        BuiltinClaimTypeAlreadyAdopted
-        if held == SEMANTIC_ALIAS_CLAIM_TYPE
-        else BuiltinClaimTypeSuperseded
-    )
-
-    with pytest.raises(error, match="cruxible get ClaimType:semantic.alias"):
-        service_propose_playbill_builtin_claim_type(
-            instance,
-            builtin="semantic.alias",
-            actor_id="owner",
-            proposal_name="adopt-alias",
-            timestamp=TIMESTAMP,
-        )
-
-
 def test_an_edit_of_a_claim_type_with_live_claims_carries_them(tmp_path: Path) -> None:
     instance, claim_identity, _owner = _accepted_claim_world(tmp_path)
 
-    result = service_propose_playbill_claim_type_input(
+    result = propose_claim_type_input_fixture(
         instance,
         input=ClaimTypeInputRecord.model_validate(
             {"predicate": _claim_type().predicate, "description": "Where the item stands."}
@@ -462,17 +434,372 @@ def test_native_value_selects_canonical_defaults_and_retired_forms_refuse() -> N
 
 
 def test_security_kit_full_claim_type_keeps_identical_bytes() -> None:
-    # Current security kit declaration: explicit [trim] must beat [nfc, trim].
+    # Historical v0.5.0 security kit declaration stays byte-identical on parse/render,
+    # and newly authoring it with active 3-role precedence still lets explicit [trim]
+    # beat [nfc, trim].
+    from pydantic import ValidationError
+
     path = Path(__file__).with_name("fixtures") / "security-release-version.json"
     original = path.read_bytes()
     artifact = parse_claim_type(original, path=claim_type_path("security.release.version"))
-    record = ClaimTypeInputRecord.model_validate(
-        artifact.model_dump(
-            mode="json",
-            exclude={"artifact_format", "identity", "lifecycle"},
-        )
+    assert render_claim_type(artifact) == original
+    dumped = artifact.model_dump(
+        mode="json",
+        exclude={"artifact_format", "identity", "lifecycle"},
     )
-    assert render_claim_type(lower_claim_type_input(record, tree={})) == original
+    with pytest.raises(ValidationError, match="environment_binding"):
+        ClaimTypeInputRecord.model_validate(dumped)
+    active_dumped = {
+        **dumped,
+        "precedence": {
+            "roles": ["normative", "observation", "derivation"],
+            "revisable_by_procedures": ["observation", "derivation"],
+        },
+    }
+    record = ClaimTypeInputRecord.model_validate(active_dumped)
+    lowered = lower_claim_type_input(record, tree={})
+    assert lowered.canonical_form == ("trim",)
+    expected = artifact.model_copy(update={"precedence": lowered.precedence})
+    assert render_claim_type(lowered) == render_claim_type(expected)
+
+
+def test_historical_claim_type_edits_preserve_roles_while_new_retired_refuse() -> None:
+    """Editing an accepted historical 4-role ClaimType preserves inherited roles, while
+    explicitly authoring retired 'environment_binding' in any input field refuses."""
+
+    from pydantic import ValidationError
+
+    from cruxible_client.contracts.claim_type_inputs import ClaimTypeDefaultRoleNotPermitted
+    from cruxible_client.contracts.claim_types import ClaimPrecedence
+    from cruxible_client.contracts.policies import (
+        ClaimEvidenceAdmissionPolicy,
+        ClaimEvidenceAdmissionRule,
+    )
+    from tests.support.claim_types import claim_type as build_claim_type
+
+    historical = build_claim_type(
+        predicate="catalog.part.env_status",
+        allowed_subject_kinds=["catalog.part"],
+        permitted_roles=["derivation", "environment_binding", "normative", "observation"],
+        default_role="environment_binding",
+        precedence=ClaimPrecedence(
+            roles=("normative", "environment_binding", "observation", "derivation"),
+            revisable_by_procedures=("environment_binding", "observation", "derivation"),
+        ),
+        evidence_admission_policy=ClaimEvidenceAdmissionPolicy(
+            rules=(
+                ClaimEvidenceAdmissionRule(
+                    rule_id="legacy",
+                    claim_roles=("environment_binding", "normative"),
+                    capture_contracts=(COORDINATOR_SELF_SOURCE_CONTRACT_ID,),
+                    admission="direct",
+                    subject_binding="exact_claim_subject",
+                ),
+            )
+        ),
+    )
+    tree = {claim_type_path(historical.predicate): render_claim_type(historical)}
+
+    # Description-only edit succeeds and preserves inherited historical roles/precedence/policy.
+    edit_record = ClaimTypeInputRecord.model_validate(
+        {"predicate": historical.predicate, "description": "Updated description."}
+    )
+    expanded = claim_type_input_defaults(edit_record, historical)
+    edited = lower_claim_type_input(edit_record, tree=tree)
+    assert claim_type_digest(edited) == claim_type_digest(
+        lower_claim_type_input(expanded, tree=tree)
+    )
+    assert edited.description == "Updated description."
+    assert edited.permitted_roles == historical.permitted_roles
+    assert edited.precedence == historical.precedence
+    assert edited.evidence_admission_policy == historical.evidence_admission_policy
+    assert edited.default_role == "environment_binding"
+
+    # Dropping environment_binding from permitted_roles without clearing inherited default_role
+    # refuses as stale instead of silently dropping it; passing default_role=None clears it.
+    with pytest.raises(ClaimTypeDefaultRoleNotPermitted, match="environment_binding"):
+        lower_claim_type_input(
+            ClaimTypeInputRecord.model_validate(
+                {"predicate": historical.predicate, "permitted_roles": ["normative"]}
+            ),
+            tree=tree,
+        )
+    cleared = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": historical.predicate,
+                "permitted_roles": ["normative"],
+                "default_role": None,
+            }
+        ),
+        tree=tree,
+    )
+    assert cleared.default_role is None
+    assert cleared.permitted_roles == ("normative",)
+
+    # Updating evidence shorthand on a historical 4-role ClaimType emits only active roles.
+    with_evidence = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {"predicate": historical.predicate, "evidence": ["repo.parts"]}
+        ),
+        tree=tree,
+    )
+    assert with_evidence.permitted_roles == historical.permitted_roles
+    assert all(
+        "environment_binding" not in rule.claim_roles
+        for rule in with_evidence.evidence_admission_policy.rules
+    )
+
+    # Explicitly authoring retired 'environment_binding' refuses in every role-bearing field.
+    bad_inputs: list[dict[str, object]] = [
+        {**_MINIMAL, "permitted_roles": ["environment_binding", "normative"]},
+        {**_MINIMAL, "default_role": "environment_binding"},
+        {
+            **_MINIMAL,
+            "precedence": {
+                "roles": ["normative", "environment_binding", "observation", "derivation"],
+                "revisable_by_procedures": ["observation", "derivation"],
+            },
+        },
+        {
+            **_MINIMAL,
+            "precedence": {
+                "roles": ["normative", "environment_binding", "observation", "derivation"],
+                "revisable_by_procedures": ["environment_binding", "observation", "derivation"],
+            },
+        },
+        {
+            **_MINIMAL,
+            "evidence_admission_policy": {
+                "rules": [
+                    {
+                        "rule_id": "bad",
+                        "claim_roles": ["environment_binding"],
+                        "capture_contracts": ["cruxible.coordinator-self-source-v1"],
+                        "admission": "direct",
+                        "subject_binding": "exact_claim_subject",
+                    }
+                ]
+            },
+        },
+        # Also refused when targeting a historical predecessor predicate.
+        {
+            "predicate": historical.predicate,
+            "permitted_roles": ["environment_binding", "normative"],
+        },
+        {"predicate": historical.predicate, "default_role": "environment_binding"},
+        {
+            "predicate": historical.predicate,
+            "precedence": {
+                "roles": ["normative", "environment_binding", "observation", "derivation"],
+                "revisable_by_procedures": ["environment_binding", "observation", "derivation"],
+            },
+        },
+        {
+            "predicate": historical.predicate,
+            "evidence_admission_policy": {
+                "rules": [
+                    {
+                        "rule_id": "bad",
+                        "claim_roles": ["environment_binding"],
+                        "capture_contracts": ["cruxible.coordinator-self-source-v1"],
+                        "admission": "direct",
+                        "subject_binding": "exact_claim_subject",
+                    }
+                ]
+            },
+        },
+    ]
+    for bad in bad_inputs:
+        with pytest.raises(ValidationError, match="environment_binding"):
+            ClaimTypeInputRecord.model_validate(bad)
+
+
+def test_full_claim_type_authoring_and_live_admission_reject_new_or_widened_retired_role(
+    tmp_path: Path,
+) -> None:
+    """ClaimTypeAuthoringPayload and live proposal admission refuse new or widened
+    environment_binding, while historical replay and non-widening edits preserve it."""
+
+    from pydantic import ValidationError
+
+    from cruxible_client.contracts.artifacts import ArtifactLifecycle
+    from cruxible_client.contracts.authoring.models import ClaimTypeAuthoringPayload
+    from cruxible_client.contracts.captures import COORDINATOR_SELF_SOURCE_CONTRACT_ID
+    from cruxible_client.contracts.claim_types import (
+        ClaimPrecedence,
+        parse_claim_type,
+    )
+    from cruxible_client.contracts.policies import (
+        ClaimEvidenceAdmissionPolicy,
+        ClaimEvidenceAdmissionRule,
+    )
+    from cruxible_core.proposals.proposals import (
+        ProposalAdmissionRequest,
+        evaluate_proposal_tree,
+    )
+    from tests.core_support._write_support import OWNER, seed_write_surface
+
+    base_active = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "legacy.item.status",
+                "cardinality": "one",
+                "evidence_admission_policy": {"rules": []},
+            }
+        ),
+        tree={},
+    )
+    historical_precedence = ClaimPrecedence(
+        roles=("normative", "environment_binding", "observation", "derivation"),
+        revisable_by_procedures=("environment_binding", "observation", "derivation"),
+    )
+    historical_variants = [
+        base_active.model_copy(
+            update={
+                "permitted_roles": ("environment_binding", "normative"),
+                "precedence": historical_precedence,
+            }
+        ),
+        base_active.model_copy(
+            update={
+                "permitted_roles": ("environment_binding", "normative"),
+                "default_role": "environment_binding",
+                "precedence": historical_precedence,
+            }
+        ),
+        base_active.model_copy(
+            update={
+                "precedence": ClaimPrecedence(
+                    roles=("normative", "environment_binding", "observation", "derivation"),
+                    revisable_by_procedures=("observation", "derivation"),
+                )
+            }
+        ),
+        base_active.model_copy(
+            update={
+                "precedence": historical_precedence,
+            }
+        ),
+        base_active.model_copy(
+            update={
+                "permitted_roles": ("environment_binding", "normative"),
+                "precedence": historical_precedence,
+                "evidence_admission_policy": ClaimEvidenceAdmissionPolicy(
+                    rules=(
+                        ClaimEvidenceAdmissionRule(
+                            rule_id="legacy",
+                            claim_roles=("environment_binding", "normative"),
+                            capture_contracts=(COORDINATOR_SELF_SOURCE_CONTRACT_ID,),
+                            admission="direct",
+                            subject_binding="exact_claim_subject",
+                        ),
+                    )
+                ),
+            }
+        ),
+    ]
+
+    # Full ClaimType authoring payload refuses every newly authored retired-role variant.
+    for variant in historical_variants:
+        with pytest.raises(ValidationError, match="environment_binding"):
+            ClaimTypeAuthoringPayload(claim_type=variant)
+
+    instance, _owner = seed_write_surface(tmp_path)
+    head = instance.accepted_coordinate()
+    base_tree = instance.tree_at(head.git_oid)
+    path = claim_type_path(base_active.predicate)
+
+    # Live proposal admission refuses every newly authored retired-role variant.
+    for index, variant in enumerate(historical_variants):
+        candidate_tree = dict(base_tree)
+        candidate_tree[path] = render_claim_type(variant)
+        proposed = instance.proposal_service().submit(
+            actor=OWNER,
+            request=ProposalAdmissionRequest(
+                target_ref=f"refs/proposals/owner/retired-ct-{index}",
+                proposed_base_oid=head.git_oid,
+            ),
+            candidate_tree=candidate_tree,
+            timestamp="2026-12-12T12:00:00.000000Z",
+        )
+        assert proposed.evaluation.verdict == "refused"
+        assert any(
+            diag.code == "cruxible.claim_type.retired_claim_role"
+            for diag in proposed.evaluation.diagnostics
+        )
+
+    # Historical replay preserves frozen retired-role ClaimTypes cleanly.
+    replay_tree = dict(base_tree)
+    replay_tree[path] = render_claim_type(historical_variants[1])
+    replayed = evaluate_proposal_tree(
+        base_tree=base_tree,
+        current_tree=base_tree,
+        proposed_tree=replay_tree,
+        current=head,
+        bodies=instance.body_store(),
+        timestamp="2026-12-12T12:00:00.000000Z",
+        rebased=False,
+        actor_id=OWNER.actor_id,
+        replaying_accepted=True,
+    )
+    assert replayed.candidate is not None
+    assert replayed.diagnostics == ()
+
+    # Genesis-seeded semantic.alias carries historical precedence with environment_binding.
+    # A non-widening edit (description-only) is accepted live, while widening it refuses.
+    alias_path = claim_type_path("semantic.alias")
+    alias_prior = parse_claim_type(base_tree[alias_path], path=alias_path)
+    assert "environment_binding" in alias_prior.precedence.roles
+    assert "environment_binding" not in alias_prior.permitted_roles
+
+    description_edit = alias_prior.model_copy(
+        update={
+            "description": "Updated alias description.",
+            "lifecycle": ArtifactLifecycle(
+                predecessor_digest=claim_type_digest(alias_prior).tagged
+            ),
+        }
+    )
+    edit_tree = dict(base_tree)
+    edit_tree[alias_path] = render_claim_type(description_edit)
+    accepted_edit = instance.proposal_service().submit(
+        actor=OWNER,
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/owner/alias-description-edit",
+            proposed_base_oid=head.git_oid,
+        ),
+        candidate_tree=edit_tree,
+        timestamp="2026-12-12T12:00:00.000000Z",
+    )
+    assert accepted_edit.evaluation.verdict == "candidate"
+    assert accepted_edit.evaluation.diagnostics == ()
+
+    widened_edit = alias_prior.model_copy(
+        update={
+            "permitted_roles": ("environment_binding", *alias_prior.permitted_roles),
+            "default_role": "environment_binding",
+            "lifecycle": ArtifactLifecycle(
+                predecessor_digest=claim_type_digest(alias_prior).tagged
+            ),
+        }
+    )
+    widened_tree = dict(base_tree)
+    widened_tree[alias_path] = render_claim_type(widened_edit)
+    refused_widen = instance.proposal_service().submit(
+        actor=OWNER,
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/owner/alias-widen-retired-role",
+            proposed_base_oid=head.git_oid,
+        ),
+        candidate_tree=widened_tree,
+        timestamp="2026-12-12T12:00:00.000000Z",
+    )
+    assert refused_widen.evaluation.verdict == "refused"
+    assert any(
+        diag.code == "cruxible.claim_type.retired_claim_role"
+        for diag in refused_widen.evaluation.diagnostics
+    )
 
 
 def test_minimal_input_lints_description_and_undeclared_inferred_kind(tmp_path: Path) -> None:
@@ -583,7 +910,7 @@ def test_lint_inherits_an_omitted_description_and_null_clears_it(tmp_path: Path)
     from tests.core_support._knowledge_loop_support import accept_proposal
 
     instance, owner = initialize_local(tmp_path)
-    result = service_propose_playbill_claim_type_input(
+    result = propose_claim_type_input_fixture(
         instance,
         input=ClaimTypeInputRecord.model_validate({**_MINIMAL, "description": "Price in cents."}),
         actor_id="owner",

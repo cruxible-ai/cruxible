@@ -9,7 +9,6 @@ from datetime import UTC, datetime
 
 import pytest
 
-from cruxible_client.authoring.bind import bind_working_selection_input
 from cruxible_client.authoring.blocks import (
     ProjectionIndependentEvidenceForbidden,
     ProjectionMarkerError,
@@ -17,10 +16,7 @@ from cruxible_client.authoring.blocks import (
     parse_projection_blocks,
     render_projection_opening,
 )
-from cruxible_client.authoring.examples import claim_self_source_example
 from cruxible_client.contracts.artifacts import ArtifactIdentity
-from cruxible_client.contracts.authoring.inputs import ClaimInput
-from cruxible_client.contracts.authoring.models import WorkingSelectionObservation
 from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.declared_blocks import (
     ProjectionBlockStampV1,
@@ -197,16 +193,24 @@ def test_unstamped_block_preserves_independent_evidence_and_stamped_block_refusa
         + b"<!-- /cruxible:block:draft -->\n"
         + _block()
     )
-    template = claim_self_source_example().model_dump(mode="json")
-    template["source"] = {"kind": "working_selection", "source_id": "corpus.runbook"}
-    evidence = ClaimInput.model_validate({**template, "citation_role": "evidence"})
 
-    for anchor in ("Independent source evidence.", "Unstamped draft evidence."):
-        allowed = bind_working_selection_input(evidence, content=content, anchor=anchor)
-        assert allowed.citation_role == "evidence"
+    for anchor in (b"Independent source evidence.", b"Unstamped draft evidence."):
+        start = content.index(anchor)
+        assert_independent_projection_evidence(
+            source_id="corpus.runbook",
+            content=content,
+            start_byte=start,
+            end_byte=start + len(anchor),
+        )
 
+    stamped_start = content.index(b"Visible prose")
     with pytest.raises(ProjectionIndependentEvidenceForbidden) as refusal:
-        bind_working_selection_input(evidence, content=content, anchor="Visible prose")
+        assert_independent_projection_evidence(
+            source_id="corpus.runbook",
+            content=content,
+            start_byte=stamped_start,
+            end_byte=stamped_start + len(b"Visible prose"),
+        )
     assert refusal.value.block_id == "summary"
     assert refusal.value.code == "cruxible.projection.evidence_from_projection"
 
@@ -249,55 +253,38 @@ def test_query_backing_commits_existing_resolved_parameter_digest_and_semantics_
         )
 
 
-@pytest.mark.parametrize("window_lines", [None, 1])
-@pytest.mark.parametrize("role", ["evidence", "copy"])
-def test_flow_a_bind_refuses_every_role_inside_a_stamped_block(
-    window_lines: int | None,
-    role: str,
-) -> None:
-    """A copy of projection bytes attests them into concrete exactly as evidence would.
-
-    The role used to decide whether the guard ran at all, so `copy` walked
-    straight past it; the daemon now refuses every role at lowering and at the
-    citation gate, and this client guard is its fast path.
-    """
-
+def test_stamped_block_windows_refuse_overlapping_selections_and_allow_outside_prose() -> None:
     content = b"before\nmore prose\n" + _block() + b"after\n"
-    template = claim_self_source_example().model_dump(mode="json")
-    template["source"] = {"kind": "working_selection", "source_id": "corpus.runbook"}
-    claim_input = ClaimInput.model_validate({**template, "citation_role": role})
+    assert stamped_projection_windows(content)
 
+    inside = content.index(b"Visible prose")
     with pytest.raises(ProjectionIndependentEvidenceForbidden):
-        bind_working_selection_input(
-            claim_input,
+        assert_independent_projection_evidence(
+            source_id="corpus.runbook",
             content=content,
-            anchor="Visible prose",
-            window_lines=window_lines,
+            start_byte=inside,
+            end_byte=inside + len(b"Visible prose"),
         )
 
-    allowed = bind_working_selection_input(
-        claim_input,
+    outside = content.index(b"before")
+    assert_independent_projection_evidence(
+        source_id="corpus.runbook",
         content=content,
-        anchor="before",
-        window_lines=window_lines,
+        start_byte=outside,
+        end_byte=outside + len(b"before"),
     )
-    assert allowed.citation_role == role
-    # The page declares a block, so the observation carries the whole page for
-    # the daemon to read the windows from.
-    assert isinstance(allowed.source, WorkingSelectionObservation)
-    assert allowed.source.source_content == content
 
 
-def test_a_page_with_no_stamped_block_sends_only_its_selection() -> None:
+def test_a_page_with_no_stamped_block_has_no_projection_windows() -> None:
     content = b"before\nplain prose\nafter\n"
-    template = claim_self_source_example().model_dump(mode="json")
-    template["source"] = {"kind": "working_selection", "source_id": "corpus.runbook"}
-    claim_input = ClaimInput.model_validate({**template, "citation_role": "evidence"})
-
-    bound = bind_working_selection_input(claim_input, content=content, anchor="plain prose")
-
-    assert isinstance(bound.source, WorkingSelectionObservation)
-    assert bound.source.source_content_base64 is None
+    assert stamped_projection_windows(content) == ()
+    start = content.index(b"plain prose")
+    assert_independent_projection_evidence(
+        source_id="corpus.runbook",
+        content=content,
+        start_byte=start,
+        end_byte=start + len(b"plain prose"),
+    )
 
 
 def test_an_oversized_capture_with_no_marker_is_citable(tmp_path: object) -> None:

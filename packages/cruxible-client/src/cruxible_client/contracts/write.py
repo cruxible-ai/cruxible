@@ -48,23 +48,32 @@ from pydantic_core import PydanticCustomError
 from typing_extensions import TypeAliasType
 
 from cruxible_client.contracts import AcceptedCoordinate
+from cruxible_client.contracts._repr import one_line_repr
 from cruxible_client.contracts.authoring.inputs import (
+    ApprovalPolicyInput,
     CapabilityInput,
     CaptureContractInput,
+    ClaimInput,
+    ClaimRetirementInput,
     ClaimTypeInput,
     ClaimTypeSuccessionInput,
     ContractInput,
     LineInput,
     ProcedureInput,
     ProcedureMandateInput,
+    ProcedureRuntimePolicyInput,
+    ProviderCodeInput,
     QueryDefinitionInput,
     RunbookInput,
     SourceInput,
+    SubjectInput,
     SubjectKindInput,
+    SubjectSuccessionInput,
     TriggerInput,
     _authored_procedure_input_shape,
 )
 from cruxible_client.contracts.authoring.models import (
+    DiagnosticFrontier,
     SnapshotSelectionObservation,
     WorkingDigestCoordinate,
     WorkingSelectionObservation,
@@ -77,6 +86,7 @@ from cruxible_client.contracts.claim_handles import (
     CLAIM_ID_INPUT_PATTERN,
     parse_claim_slot_ref,
 )
+from cruxible_client.contracts.claim_type_inputs import ClaimTypeProposalLint
 from cruxible_client.contracts.codes import CurrentCode, code_told_union
 from cruxible_client.contracts.doc_sections import HeadingText, SectionPath, section_digest
 from cruxible_client.contracts.get_reads import GetCoordinate, ReadSurface
@@ -241,7 +251,7 @@ value of the field as a list (``[]`` when it must hold none)."""
 
 _EXPECT_DESCRIPTION = "Compare-and-set: the value(s) you read, [] for none; else slot_changed."
 
-WriteRole = Literal["normative", "observation", "environment_binding"]
+WriteRole = Literal["normative", "observation"]
 WriteAccept = Literal["if_allowed", "never"]
 
 
@@ -1629,9 +1639,8 @@ def _refuse_definition_target(value: object) -> object:
         )
     else:
         how = (
-            "a definition retires through authoring: submit its member with "
-            '"retire": true in a change set (cruxible authoring example procedure shows '
-            "the key), with cruxible authoring submit"
+            "a definition retires through a governed write: pass its definition input with "
+            '"retire": true in definitions (or via cx.tx(...))'
         )
     raise PydanticCustomError(
         "retire_target_is_definition",
@@ -1664,13 +1673,20 @@ class RetireRequest(_WriteRequestBase):
 
 
 WriteDefinitionInput: TypeAlias = Annotated[
-    ClaimTypeInput
+    ClaimInput
+    | ClaimTypeInput
     | ClaimTypeSuccessionInput
+    | ClaimRetirementInput
+    | SubjectInput
+    | SubjectSuccessionInput
     | SubjectKindInput
+    | ApprovalPolicyInput
+    | ProcedureRuntimePolicyInput
     | ContractInput
     | CapabilityInput
     | CaptureContractInput
     | QueryDefinitionInput
+    | ProviderCodeInput
     | ProcedureInput
     | LineInput
     | ProcedureMandateInput
@@ -1723,6 +1739,33 @@ class WriteRequest(_WriteRequestBase):
             "used to verify affected workspace citations for repin changes in this write."
         ),
     )
+    authoring_origins: dict[
+        str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]
+    ] = Field(
+        default_factory=dict,
+        exclude_if=_omit_empty,
+        description=(
+            "Optional per-member per-field authoring origin attribution keyed by canonical "
+            "artifact path, persisted candidate-bound for proposal review."
+        ),
+    )
+
+    @field_validator("authoring_origins")
+    @classmethod
+    def _authoring_origins_bounds(
+        cls,
+        value: dict[str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]],
+    ) -> dict[str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]]:
+        if len(value) > 500:
+            raise ValueError("authoring_origins supports at most 500 member paths")
+        for path, fields in value.items():
+            if not path or len(path) > 512:
+                raise ValueError("authoring_origins member path must be 1..512 characters")
+            if len(fields) > 128:
+                raise ValueError(
+                    f"authoring_origins[{path!r}] supports at most 128 attributed fields"
+                )
+        return value
 
     @model_validator(mode="after")
     def _nonempty(self) -> WriteRequest:
@@ -1922,6 +1965,8 @@ class CitationsRetainedWarning(_StrictWriteModel):
 
 
 if TYPE_CHECKING:
+    from cruxible_client.contracts.procedures.line_specs import LineSpec
+
     WriteWarning: TypeAlias = (
         VerdictNotSupportedWarning | NewerCaptureNotCitableWarning | CitationsRetainedWarning
     )
@@ -1991,11 +2036,33 @@ DOCS_ONLY_HINT = (
 )
 
 
+class PreviewLinePins(_StrictWriteModel):
+    """Only the procedure and provider references resolved during preflight."""
+
+    procedure_digest: str
+    bindings: dict[str, str]
+
+    @staticmethod
+    def binding_refs(line: LineSpec) -> dict[str, str]:
+        return {
+            slot: f"{binding.build.target.name}#{binding.operation}"
+            for slot, binding in sorted(line.bindings.items())
+        }
+
+
+class PipelinePreviewPins(_StrictWriteModel):
+    """Changed pipeline pins only. Omitted definitions keep their existing pins."""
+
+    lines: dict[str, PreviewLinePins]
+    definition_digests: dict[str, str]
+
+
 class WriteOutcome(_StrictWriteModel):
     """The answer to ``set``, ``retire`` and ``write``: an outcome, not a record."""
 
     tag: Literal["playbill-write-outcome-v1"] = "playbill-write-outcome-v1"
     status: WriteStatus
+    pipeline_preview: PipelinePreviewPins | None = Field(default=None, exclude_if=_omit_none)
     changes: tuple[ChangeOutcome, ...] = ()
     definitions_applied: int | None = Field(
         default=None,
@@ -2055,6 +2122,23 @@ class WriteOutcome(_StrictWriteModel):
         ),
     )
     refusal: WriteRefusal | None = Field(default=None, exclude_if=_omit_none)
+    frontier: DiagnosticFrontier | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Structured preflight diagnostics when a definition write refuses.",
+    )
+    lint: ClaimTypeProposalLint | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Advisory vocabulary lint warnings for authored ClaimTypes and SubjectKinds.",
+    )
+    kit_warnings: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=_omit_empty,
+        description=(
+            "Advisory warnings when a write retires a definition bundled by an installed kit."
+        ),
+    )
     required_workspace_sources: tuple[str, ...] = Field(
         default=(),
         exclude_if=_omit_empty,
@@ -2093,12 +2177,7 @@ class WriteOutcome(_StrictWriteModel):
 
         return render_write_outcome(self)
 
-    def __repr__(self) -> str:
-        """The first line of what the CLI prints (S1); ``model_dump()`` is the model."""
-
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 __all__ = [

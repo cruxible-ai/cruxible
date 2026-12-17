@@ -12,6 +12,11 @@ from typing import Annotated, Any, Literal, TypeAlias, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from cruxible_client.contracts._legacy.claim_attestations import (
+    VerifiedClaimAttestationV1,
+    read_claim_attestation,
+    verify_claim_attestation,
+)
 from cruxible_client.contracts.artifacts import (
     ArtifactIdentity,
     ArtifactLifecycle,
@@ -27,6 +32,8 @@ from cruxible_client.contracts.canonical import (
     normalize_canonical,
     pretty_canonical_bytes,
     typed_digest,
+    validate_optional_sha256_tagged,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.canonical_forms import is_canonical_literal
 from cruxible_client.contracts.capture_erasure import RecordedCaptureErasure
@@ -70,13 +77,8 @@ from cruxible_client.contracts.captures import (
     CaptureContractAny as CaptureContract,
 )
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
-from cruxible_client.contracts.claim_attestations import (
-    VerifiedClaimAttestationV1,
-    read_claim_attestation,
-    verify_claim_attestation,
-)
 from cruxible_client.contracts.claim_evidence import AbsenceWitness, ClaimEvidenceReceipt
-from cruxible_client.contracts.claim_type_structure import ClaimRole
+from cruxible_client.contracts.claim_type_structure import HistoricalClaimRole
 from cruxible_client.contracts.claim_types import (
     AcceptedClaimType,
     ClaimInverse,
@@ -84,6 +86,7 @@ from cruxible_client.contracts.claim_types import (
     ClaimInverseObjectKeyPart,
     ClaimType,
     EvidenceRequirement,
+    RevisionEvidence,
     claim_type_accepts_subject,
     effective_evidence_requirement,
     effective_revision_evidence,
@@ -118,7 +121,7 @@ from cruxible_client.contracts.policies import (
 )
 from cruxible_client.contracts.principals import PrincipalRegistrySnapshot
 from cruxible_client.contracts.projection import AcceptedCoordinate
-from cruxible_client.contracts.providers import ProviderV1, provider_digest
+from cruxible_client.contracts.providers import ProviderAny, provider_digest
 from cruxible_client.contracts.semantic import SemanticAddress, SourceMapping
 from cruxible_client.contracts.shapes import (
     ContractResolver,
@@ -263,7 +266,7 @@ class ClaimStatement(_StrictClaimModel):
             )
         return value
 
-    role: ClaimRole
+    role: HistoricalClaimRole
     effective_from: datetime | None = None
     effective_until: datetime | None = None
     shell_context_digest: str | None = None
@@ -274,12 +277,7 @@ class ClaimStatement(_StrictClaimModel):
         ArtifactDigest.from_tagged(value)
         return value
 
-    @field_validator("shell_context_digest")
-    @classmethod
-    def _shell_context_digest(cls, value: str | None) -> str | None:
-        if value is not None:
-            Sha256Value.from_tagged(value)
-        return value
+    _shell_context_digest = field_validator("shell_context_digest")(validate_optional_sha256_tagged)
 
     @model_validator(mode="after")
     def _statement_shape(self) -> "ClaimStatement":
@@ -317,7 +315,7 @@ class ClaimStatementCard(_StrictClaimModel):
             )
         return value
 
-    role: ClaimRole
+    role: HistoricalClaimRole
     qualifier: str | None = None
     lifecycle: Literal["live", "retired"]
     predecessor_digest: str | None = None
@@ -440,11 +438,7 @@ class ClaimCitation(_StrictClaimModel):
     role: CitationRole
     origin: CitationOrigin
 
-    @field_validator("citation_id")
-    @classmethod
-    def _citation_id(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _citation_id = field_validator("citation_id")(validate_sha256_tagged)
 
     @field_validator("capture_digest")
     @classmethod
@@ -650,11 +644,7 @@ class ClaimRetireDependent(_StrictClaimModel):
     absence: AbsenceWitness | None = Field(default=None, exclude_if=lambda value: value is None)
     effective_until: datetime | None = None
 
-    @field_validator("predecessor_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("predecessor_digest")(validate_sha256_tagged)
 
     @field_validator("artifact_identity")
     @classmethod
@@ -872,13 +862,9 @@ class ClaimLawEvidence(_StrictClaimModel):
         default=None, exclude_if=lambda value: value is None
     )
 
-    @field_validator(
+    _digests = field_validator(
         "law_digest", "adjudication_rule_digest", "statement_digest", "artifact_digest"
-    )
-    @classmethod
-    def _digests(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    )(validate_sha256_tagged)
 
     @field_validator("evaluation_time")
     @classmethod
@@ -1765,6 +1751,115 @@ def _request_verdict_capture(**fields: Any) -> CaptureVerdictEvidence:
     return request_derive(key, lambda: CaptureVerdictEvidence(**fields), retain=seal)
 
 
+def build_capture_verdict_evidence(
+    claim: ClaimArtifact,
+    *,
+    claim_type: ClaimType,
+    capture_digest: str,
+    capture_contract: AcceptedCaptureContract,
+    envelope: CaptureEnvelopeAny,
+    evidence_requirement: EvidenceRequirement,
+    providers: Mapping[str, ProviderAny],
+    verified_attestations: tuple[VerifiedClaimAttestationV1, ...] = (),
+    historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None = None,
+    current_replay_available: bool | None = None,
+) -> tuple[
+    CaptureVerdictEvidence | None,
+    frozenset[Literal["origin_only", "direct", "derivational"]],
+    bool,
+]:
+    """Evaluate admission for one cited Capture and construct ``CaptureVerdictEvidence``.
+
+    Shared by ``evaluate_claim_law`` and staged-rebind repin evaluation so both
+    paths produce identical verdict inputs from the same admission rules.
+    Returns ``(verdict_evidence, admissions, captured_evidence)``; when the
+    Capture is ineligible and ``evidence_requirement != "none"``, returns
+    ``(None, frozenset(), False)``.
+    """
+    eligible = capture_citation_eligible(
+        claim,
+        claim_type=claim_type,
+        capture_contract=capture_contract,
+        capture_digest=capture_digest,
+        envelope=envelope,
+        historical_capture_contract=historical_capture_contract,
+    )
+    # Under `none` the Claim's own origin supports it, so a Capture the rules
+    # do not admit still enters the verdict as origin-only evidence.
+    if not eligible and evidence_requirement != "none":
+        return None, frozenset(), False
+    capture_admissions: set[Literal["origin_only", "direct", "derivational"]] = set()
+    captured_evidence = False
+    decisions = (
+        evaluate_capture_evidence_admissions(
+            claim,
+            claim_type=claim_type,
+            capture_digest=capture_digest,
+            capture_contract=capture_contract,
+            envelope=envelope,
+            verified_attestations=verified_attestations,
+            historical_capture_contract=historical_capture_contract,
+        )
+        if eligible
+        else ()
+    )
+    for decision in decisions:
+        admission = decision.trace.result
+        if admission.verdict == "eligible" and admission.admission is not None:
+            capture_admissions.add(admission.admission)
+            if capture_contract.contract.identity.name not in (
+                _COMPILER_SELF_ASSERTION_CONTRACT_IDS
+            ):
+                captured_evidence = True
+    if "derivational" in capture_admissions:
+        capture_admission: Literal["origin_only", "direct", "derivational"] = "derivational"
+    elif "direct" in capture_admissions:
+        capture_admission = "direct"
+    else:
+        capture_admission = "origin_only"
+    producer_provider = providers.get(envelope.producer.qualified)
+    control_domain = (
+        producer_provider.control_domain
+        if producer_provider is not None
+        else f"{envelope.producer.kind.casefold()}.{envelope.producer.name}"
+    )
+    upstream = () if producer_provider is None else producer_provider.upstream_provenance
+    replay_ok = (
+        envelope.commitment.materialization in {"ledger", "cas", "external"}
+        if current_replay_available is None
+        else current_replay_available
+    )
+    # Shared Captures produce the same immutable verdict input for sibling
+    # Claims. Admission was recomputed above; include every resulting field
+    # in the request key rather than caching a Claim's admission or verdict.
+    verdict_item = _request_verdict_capture(
+        capture_digest=capture_digest,
+        admission=capture_admission,
+        basis_kind=(
+            "arithmetic_derived"
+            if capture_admission == "derivational"
+            else ("replay_verified" if capture_admission == "direct" else "origin_only")
+        ),
+        producer=envelope.producer,
+        control_domain=control_domain,
+        upstream_provenance=upstream,
+        epistemic_grade=capture_contract.contract.epistemic_grade,
+        provenance_grade=(
+            "self-asserted"
+            if capture_contract_is_self_asserted(capture_contract.contract)
+            else "daemon-fetched"
+        ),
+        observed_at=envelope.observed_at,
+        source_effective_until=(
+            None
+            if envelope.source_effective_time is None
+            else envelope.source_effective_time.effective_until
+        ),
+        current_replay_available=replay_ok,
+    )
+    return verdict_item, frozenset(capture_admissions), captured_evidence
+
+
 def _is_claim_type_rederivation(
     claim: ClaimArtifact,
     *,
@@ -1800,6 +1895,26 @@ def _statement_with_claim_type_digest(statement: ClaimStatement, digest: str) ->
         statement
         if statement.claim_type_digest == digest
         else statement.model_copy(update={"claim_type_digest": digest})
+    )
+
+
+def claim_replaces_attachments(
+    *,
+    statement: ClaimStatement,
+    predecessor_statement: ClaimStatement,
+    revision_evidence: RevisionEvidence,
+) -> bool:
+    """Whether revising ``predecessor_statement`` to ``statement`` retires prior live attachments.
+
+    Depends only on statement change, revision evidence policy, and polarity flip,
+    never on whether the Claim's own inline backing happened to stay equal.
+    """
+    if statement == _statement_with_claim_type_digest(
+        predecessor_statement, statement.claim_type_digest
+    ):
+        return False
+    return revision_evidence == "replace" or claim_polarity(statement) != claim_polarity(
+        predecessor_statement
     )
 
 
@@ -2064,6 +2179,7 @@ def _rebind_replaces(
     historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None,
     claim_id: str,
     allow_held: bool = False,
+    prior_held_citation: Callable[[str], bool] | None = None,
 ) -> bool:
     """Whether each dropped citation has a matching replacement of its role, origin and contract.
 
@@ -2093,7 +2209,12 @@ def _rebind_replaces(
     """
 
     inherited = {item.citation_id for item in previous}
-    added = [item for item in current if item.citation_id not in inherited]
+    added = [
+        item
+        for item in current
+        if item.citation_id not in inherited
+        and (prior_held_citation is None or not prior_held_citation(item.citation_id))
+    ]
     used_held = allow_held and not added
     replacements = list(current) if used_held else added
 
@@ -2243,11 +2364,17 @@ def _describe_rebind_mismatch(
     historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None,
     claim_id: str,
     allow_held: bool = False,
+    prior_held_citation: Callable[[str], bool] | None = None,
 ) -> str:
     """Return a concise ``cruxible.claim.rebind_unmatched`` message naming Claim and identities."""
 
     inherited = {item.citation_id for item in previous}
-    added = [item for item in current if item.citation_id not in inherited]
+    added = [
+        item
+        for item in current
+        if item.citation_id not in inherited
+        and (prior_held_citation is None or not prior_held_citation(item.citation_id))
+    ]
     used_held = allow_held and not added
     replacements = list(current) if used_held else added
 
@@ -2299,7 +2426,7 @@ def _governed_erasures(
     envelope: CaptureEnvelopeAny,
     *,
     records: Callable[[tuple[str, ...]], Mapping[str, RecordedCaptureErasure]],
-    contracts_by_digest: Mapping[str, list[AcceptedCaptureContract]],
+    contracts_for_digest: Callable[[str], Sequence[AcceptedCaptureContract]],
     erasure_contract: Callable[[RecordedCaptureErasure], AcceptedCaptureContract | None] | None,
 ) -> frozenset[str]:
     """This Capture's retained bodies an authorized erasure record names.
@@ -2323,7 +2450,7 @@ def _governed_erasures(
             continue
         if item.sequence not in authorized:
             record = item.record
-            candidates = list(contracts_by_digest.get(record.capture_contract_digest, ()))
+            candidates = list(contracts_for_digest(record.capture_contract_digest))
             if erasure_contract is not None and (authority := erasure_contract(item)) is not None:
                 candidates.append(authority)
             authorized[item.sequence] = any(
@@ -2476,7 +2603,7 @@ class _ProviderHeadDigests(Mapping[str, str]):
     resolved population.
     """
 
-    def __init__(self, providers: Mapping[str, ProviderV1]) -> None:
+    def __init__(self, providers: Mapping[str, ProviderAny]) -> None:
         self._providers = providers
 
     def __getitem__(self, key: str) -> str:
@@ -2503,7 +2630,7 @@ def evaluate_claim_law(
     instance_id: str | None = None,
     accepted_coordinate: AcceptedCoordinate | None = None,
     accepted_referent_coordinates: frozenset[AcceptedCoordinate] | None = None,
-    providers: Mapping[str, ProviderV1] | None = None,
+    providers: Mapping[str, ProviderAny] | None = None,
     producer_artifact_digests: Mapping[str, str] | None = None,
     producer_receipt_resolver: ProducerReceiptResolverProtocol | None = None,
     ledger_resolver: LedgerMaterialResolverProtocol | None = None,
@@ -2517,6 +2644,12 @@ def evaluate_claim_law(
     subject_creation_key: bool = False,
     claim_rebind: bool = False,
     claim_rebind_held: bool = False,
+    prior_held_citation: Callable[[str], bool] | None = None,
+    unretired_live_attachments: Callable[[], tuple[str, ...]] | None = None,
+    effective_rebind_citations: Callable[
+        [], tuple[tuple[ClaimCitation, ...], tuple[ClaimCitation, ...]]
+    ]
+    | None = None,
     erasure_records: Callable[[tuple[str, ...]], Mapping[str, RecordedCaptureErasure]]
     | None = None,
     erasure_contract: Callable[[RecordedCaptureErasure], AcceptedCaptureContract | None]
@@ -2636,6 +2769,20 @@ def evaluate_claim_law(
             predecessor.claim.statement, claim.statement.claim_type_digest
         )
     )
+    replacing_attachments = predecessor is not None and claim_replaces_attachments(
+        statement=claim.statement,
+        predecessor_statement=predecessor.claim.statement,
+        revision_evidence=revision_evidence,
+    )
+    if replacing_attachments and unretired_live_attachments is not None:
+        unretired = unretired_live_attachments()
+        if unretired:
+            return _diagnostic(
+                "cruxible.claim.unretired_evidence_attachments",
+                "A replacing Claim revision must retire all prior live "
+                f"ClaimEvidenceAttachments: {', '.join(unretired)}.",
+                path=path,
+            )
     # A re-bind: the same statement, some inherited citations replaced (rev 10).
     rebound_captures: frozenset[str] = frozenset()
     rebinding = False
@@ -2656,27 +2803,36 @@ def evaluate_claim_law(
             if item.citation_id not in current_ids
         ]
         if dropped:
-            if not _rebind_replaces(
-                dropped,
-                claim.backing.citations,
-                predecessor.claim.backing.citations,
+            eff_current, eff_previous = (
+                effective_rebind_citations()
+                if effective_rebind_citations is not None
+                else (claim.backing.citations, predecessor.claim.backing.citations)
+            )
+            eff_current_ids = {item.citation_id for item in eff_current}
+            truly_dropped = [item for item in dropped if item.citation_id not in eff_current_ids]
+            if truly_dropped and not _rebind_replaces(
+                truly_dropped,
+                eff_current,
+                eff_previous,
                 store=capture_store,
                 capture_contracts=capture_contracts,
                 historical_capture_contract=historical_capture_contract,
                 claim_id=claim.identity.name,
                 allow_held=claim_rebind_held,
+                prior_held_citation=prior_held_citation,
             ):
                 return _diagnostic(
                     "cruxible.claim.rebind_unmatched",
                     _describe_rebind_mismatch(
-                        dropped,
-                        claim.backing.citations,
-                        predecessor.claim.backing.citations,
+                        truly_dropped,
+                        eff_current,
+                        eff_previous,
                         store=capture_store,
                         capture_contracts=capture_contracts,
                         historical_capture_contract=historical_capture_contract,
                         claim_id=claim.identity.name,
                         allow_held=claim_rebind_held,
+                        prior_held_citation=prior_held_citation,
                     ),
                     path=path,
                 )
@@ -3002,7 +3158,7 @@ def evaluate_claim_law(
     # this evaluation resolved (e.g. SelectedRows); ``or {}`` would call its
     # __bool__/__len__, enumerating the whole population just to test for
     # None. An explicit identity check never does.
-    resolved_providers: Mapping[str, ProviderV1] = {} if providers is None else providers
+    resolved_providers: Mapping[str, ProviderAny] = {} if providers is None else providers
     verified_attestations: list[VerifiedClaimAttestationV1] = []
     if claim.backing.attestation_digests:
         if instance_id is None or accepted_coordinate is None:
@@ -3199,29 +3355,62 @@ def evaluate_claim_law(
     capture_contract_pin_digests = {
         pin.artifact_digest for pin in claim.pins if pin.role == "capture-contract"
     }
-    if historical_capture_contract is not None:
-        # Provenance pins are not closure edges, so the law proves each one names
-        # an accepted version of its contract -- live now or merely historical.
-        live_contracts = {item.artifact_digest: item for item in capture_contracts.values()}
-        for pin in claim.pins:
-            if pin.role != "capture-contract":
-                continue
-            resolved_version = live_contracts.get(pin.artifact_digest) or (
-                historical_capture_contract(pin.artifact_digest)
+    contracts_by_digest: dict[str, list[AcceptedCaptureContract]] = {}
+    contracts_by_digest_seen: set[tuple[str, str]] = set()
+    scanned_all_contracts = False
+
+    def _record_contract(candidate: AcceptedCaptureContract) -> None:
+        contract_digest_key = capture_contract_digest(candidate.contract).tagged
+        pair = (contract_digest_key, candidate.path)
+        if pair not in contracts_by_digest_seen:
+            contracts_by_digest_seen.add(pair)
+            contracts_by_digest.setdefault(contract_digest_key, []).append(candidate)
+
+    for pin in claim.pins:
+        if pin.role != "capture-contract":
+            continue
+        live_candidate = capture_contracts.get(pin.target.qualified)
+        resolved_version: AcceptedCaptureContract | None = (
+            live_candidate
+            if live_candidate is not None and live_candidate.artifact_digest == pin.artifact_digest
+            else None
+        )
+        if resolved_version is None and historical_capture_contract is not None:
+            resolved_version = historical_capture_contract(pin.artifact_digest)
+        if resolved_version is not None and resolved_version.contract.identity == pin.target:
+            _record_contract(resolved_version)
+        elif historical_capture_contract is not None:
+            # Provenance pins are not closure edges, so the law proves each one names
+            # an accepted version of its contract -- live now or merely historical.
+            return _diagnostic(
+                "cruxible.claim.capture_contract_pin_unresolved",
+                "A capture-contract pin names no accepted version of its CaptureContract.",
+                path=path,
             )
-            # The exact identity/version pair must be real, live or historical.
-            if resolved_version is None or resolved_version.contract.identity != pin.target:
-                return _diagnostic(
-                    "cruxible.claim.capture_contract_pin_unresolved",
-                    "A capture-contract pin names no accepted version of its CaptureContract.",
-                    path=path,
-                )
+
+    def _contracts_for_digest(digest_value: str) -> list[AcceptedCaptureContract]:
+        nonlocal scanned_all_contracts
+        found = contracts_by_digest.get(digest_value)
+        if found:
+            return found
+        if historical_capture_contract is not None:
+            historical = historical_capture_contract(digest_value)
+            if historical is not None:
+                _record_contract(historical)
+                return contracts_by_digest.get(digest_value, [])
+            if getattr(historical_capture_contract, "authoritative", False):
+                return []
+        if not scanned_all_contracts:
+            scanned_all_contracts = True
+            for candidate in capture_contracts.values():
+                _record_contract(candidate)
+        return contracts_by_digest.get(digest_value, [])
+
     inherited_captures = inherited_capture_digests(claim, path=path, predecessor=predecessor)
 
     # Computed once per law: the producer digests every verification consults,
-    # and the contracts grouped by the contract digest a Capture names.
+    # and the contracts resolved on demand by the contract digest a Capture names.
     known_producer_digests: Mapping[str, str] | None = None
-    contracts_by_digest: dict[str, list[AcceptedCaptureContract]] | None = None
     cited_contract_versions: set[str] = set()
     captured_evidence = False
     inverse_evidence = False
@@ -3243,12 +3432,6 @@ def evaluate_claim_law(
                     {} if producer_artifact_digests is None else producer_artifact_digests,
                 )
             )
-        if contracts_by_digest is None:
-            contracts_by_digest = {}
-            for candidate in capture_contracts.values():
-                contracts_by_digest.setdefault(
-                    capture_contract_digest(candidate.contract).tagged, []
-                ).append(candidate)
         # The envelope names its exact contract digest, which verification
         # requires to match; only contracts with that digest can verify it.
         verified = (
@@ -3279,14 +3462,7 @@ def evaluate_claim_law(
                     path=path,
                 )
         production_gap: CaptureProductionUnproven | None = None
-        if (
-            named
-            and named not in contracts_by_digest
-            and historical_capture_contract is not None
-            and (historical := historical_capture_contract(named)) is not None
-        ):
-            contracts_by_digest[named] = [historical]
-        for contract_candidate in contracts_by_digest.get(named, []) if named else ():
+        for contract_candidate in _contracts_for_digest(named) if named else ():
             try:
                 candidate_envelope = verify_capture(
                     capture_digest_value,
@@ -3327,11 +3503,11 @@ def evaluate_claim_law(
             destroyed = _governed_erasures(
                 examined,
                 records=erasure_records,
-                contracts_by_digest=contracts_by_digest,
+                contracts_for_digest=_contracts_for_digest,
                 erasure_contract=erasure_contract,
             )
             if destroyed:
-                for contract_candidate in contracts_by_digest.get(named, []):
+                for contract_candidate in _contracts_for_digest(named):
                     try:
                         envelope = verify_capture(
                             capture_digest_value,
@@ -3497,32 +3673,19 @@ def evaluate_claim_law(
                     "A Procedure-produced Capture requires its exact accepted Procedure pin.",
                     path=path,
                 )
-        eligible = capture_citation_eligible(
+        verdict_item, capture_admissions, item_captured = build_capture_verdict_evidence(
             claim,
             claim_type=contract,
-            capture_contract=resolved_contract,
             capture_digest=capture_digest_value,
+            capture_contract=resolved_contract,
             envelope=envelope,
+            evidence_requirement=evidence_requirement,
+            providers=resolved_providers,
+            verified_attestations=tuple(verified_attestations),
             historical_capture_contract=historical_capture_contract,
         )
-        # Under `none` the Claim's own origin supports it, so a Capture the rules
-        # do not admit still enters the verdict as origin-only evidence.
-        if not eligible and evidence_requirement != "none":
+        if verdict_item is None:
             continue
-        capture_admissions: set[Literal["origin_only", "direct", "derivational"]] = set()
-        decisions = (
-            evaluate_capture_evidence_admissions(
-                claim,
-                claim_type=contract,
-                capture_digest=capture_digest_value,
-                capture_contract=resolved_contract,
-                envelope=envelope,
-                verified_attestations=tuple(verified_attestations),
-                historical_capture_contract=historical_capture_contract,
-            )
-            if eligible
-            else ()
-        )
         if (
             isinstance(statement.object, NoneClaimObject)
             and contract.inverse is not None
@@ -3538,59 +3701,10 @@ def evaluate_claim_law(
                 historical_capture_contract=historical_capture_contract,
                 verified_attestations=tuple(verified_attestations),
             )
-        for decision in decisions:
-            admission = decision.trace.result
-            if admission.verdict == "eligible" and admission.admission is not None:
-                evidence_basis.add(admission.admission)
-                capture_admissions.add(admission.admission)
-                if resolved_contract.contract.identity.name not in (
-                    _COMPILER_SELF_ASSERTION_CONTRACT_IDS
-                ):
-                    captured_evidence = True
-        if "derivational" in capture_admissions:
-            capture_admission: Literal["origin_only", "direct", "derivational"] = "derivational"
-        elif "direct" in capture_admissions:
-            capture_admission = "direct"
-        else:
-            capture_admission = "origin_only"
-        control_domain = (
-            producer_provider.control_domain
-            if producer_provider is not None
-            else f"{envelope.producer.kind.casefold()}.{envelope.producer.name}"
-        )
-        upstream = () if producer_provider is None else producer_provider.upstream_provenance
-        # Shared Captures produce the same immutable verdict input for sibling
-        # Claims. Admission was recomputed above; include every resulting field
-        # in the request key rather than caching a Claim's admission or verdict.
-        verdict_capture_evidence.append(
-            _request_verdict_capture(
-                capture_digest=capture_digest_value,
-                admission=capture_admission,
-                basis_kind=(
-                    "arithmetic_derived"
-                    if capture_admission == "derivational"
-                    else ("replay_verified" if capture_admission == "direct" else "origin_only")
-                ),
-                producer=envelope.producer,
-                control_domain=control_domain,
-                upstream_provenance=upstream,
-                epistemic_grade=resolved_contract.contract.epistemic_grade,
-                provenance_grade=(
-                    "self-asserted"
-                    if capture_contract_is_self_asserted(resolved_contract.contract)
-                    else "daemon-fetched"
-                ),
-                observed_at=envelope.observed_at,
-                source_effective_until=(
-                    None
-                    if envelope.source_effective_time is None
-                    else envelope.source_effective_time.effective_until
-                ),
-                current_replay_available=(
-                    envelope.commitment.materialization in {"ledger", "cas", "external"}
-                ),
-            )
-        )
+        evidence_basis.update(capture_admissions)
+        if item_captured:
+            captured_evidence = True
+        verdict_capture_evidence.append(verdict_item)
     # An absence witness owes every Capture it read the proof a new citation
     # owes: retained bytes, its exact CaptureContract, daemon production proof
     # and the declared logical source. That holds for a retirement's witness
@@ -3788,6 +3902,7 @@ __all__ = [
     "LiteralClaimObject",
     "NoneClaimObject",
     "claim_polarity",
+    "claim_replaces_attachments",
     "claim_unit_key",
     "SubjectClaimObject",
     "claim_artifact_digest",

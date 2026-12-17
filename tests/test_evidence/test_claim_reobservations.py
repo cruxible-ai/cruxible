@@ -8,7 +8,7 @@ plane, and the cited content is as fresh as its latest recorded observation.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -605,7 +605,11 @@ def test_an_acceptance_cannot_land_between_admission_and_append(
     from tests.core_support._published_world import retire_claim
     from tests.test_integration.test_next_closed_loop import _revise_claim
 
-    instance, owner = _freshness_world(tmp_path, stale_after=_HOUR)
+    instance, owner = _freshness_world(
+        tmp_path,
+        stale_after=_HOUR,
+        revision_evidence="replace" if change == "citation_replacement" else None,
+    )
     claim = _current_claim(instance)
     digest = _pending_same_content(instance, _START + timedelta(minutes=50))
     head_before = instance.accepted_coordinate().git_oid
@@ -616,7 +620,7 @@ def test_an_acceptance_cannot_land_between_admission_and_append(
         if change == "retirement":
             retire_claim(instance, owner, claim.identity.name)
         else:
-            _revise_claim(instance, owner, timestamp="2026-08-16T20:55:00.000000Z")
+            _revise_claim(instance, owner, timestamp="2026-08-16T20:55:00.000000Z", value="done")
 
     with ThreadPoolExecutor(max_workers=1) as pool:
 
@@ -1362,3 +1366,31 @@ def test_a_retained_record_whose_payload_is_gone_is_skipped_not_a_failed_open(
     assert store.unavailable() == ((2, lost),)
     _reobserve(instance, _START + timedelta(minutes=110))
     assert len(store.history(claim_id)) == 3
+
+
+def test_record_preserves_non_utc_clock_offset_on_returned_observed_at(tmp_path: Path) -> None:
+    """Single-record return preserves the recording clock's offset when clamped by call."""
+
+    instance, _owner = _freshness_world(tmp_path, stale_after=_HOUR)
+    claim_id = _current_claim(instance).identity.name
+    fresh_capture = _pending_same_content(instance, _START + timedelta(minutes=20))
+    ist = timezone(timedelta(hours=5, minutes=30))
+    clock_at = datetime(2026, 8, 17, 22, 12, 10, 987654, tzinfo=ist)
+    call_start = clock_at + timedelta(seconds=1)
+    call_end = clock_at + timedelta(seconds=2)
+    store = ClaimReobservationStore(instance)
+
+    recorded = _record(
+        store,
+        clock_at,
+        claim_id=claim_id,
+        capture_digest=fresh_capture,
+        actor_id="owner",
+        call=(call_start, call_end),
+    )
+
+    assert recorded is not None
+    assert recorded.observed_at == clock_at
+    assert recorded.observed_at.utcoffset() == timedelta(hours=5, minutes=30)
+    assert recorded.recorded_at == clock_at
+    assert recorded.recorded_at.utcoffset() == timedelta(hours=5, minutes=30)

@@ -57,11 +57,11 @@ from cruxible_core.claims.claim_type_migrations import (
 from cruxible_core.coverage.contracts import CoverageAccessProfile
 from cruxible_core.proposals.proposals import AuthenticatedActor
 from cruxible_core.runtime.instance import PlaybillInstance
-from cruxible_core.runtime.playbill_api import _authoring_preflight_result
 from cruxible_core.service.authoring.documents import (
     service_activate_playbill_proposal,
     service_submit_playbill_approval,
 )
+from cruxible_core.service.authoring.lints import lint_authoring_payload
 from cruxible_core.service.claims.claims import service_explain_playbill_claim
 from cruxible_core.service.discovery.next import (
     NextRequest,
@@ -806,29 +806,33 @@ def test_a_successor_admitting_no_accepted_contract_lints_on_both_roads(
         "cruxible.claim_type.description_missing",
     }
 
+    payload = _change_set(
+        ClaimTypeSuccessionMember(
+            successor=successor,
+            dependents=(_dependent(claims["wi-42"], disposition="successor"),),
+        )
+    )
     intent = coordinator.create(
         actor=actor,
-        payload=_change_set(
-            ClaimTypeSuccessionMember(
-                successor=successor,
-                dependents=(_dependent(claims["wi-42"], disposition="successor"),),
-            )
-        ),
+        payload=payload,
         canonical_timestamp=TIMESTAMP,
     ).intent
-    served = _authoring_preflight_result(
-        coordinator,
-        actor=actor,
-        result=coordinator.preflight(intent.intent_id, actor=actor),
+    preflight = coordinator.preflight(intent.intent_id, actor=actor)
+    assert preflight.certificate is not None
+    at = preflight.certificate.accepted_coordinate
+    coordinate = instance.resolve_accepted_coordinate(
+        git_oid=at.git_oid,
+        semantic_root=at.semantic_root,
+        generation_root=at.generation_root,
+        compiler_digest=at.compiler_digest,
     )
-    assert served.lint is not None
+    lint = lint_authoring_payload(instance, payload, coordinate=coordinate)
+    assert lint is not None
     # The change-set lint also names the definition each warning is about.
     assert [
-        warning.model_dump(mode="json", exclude={"artifact"}) for warning in served.lint.warnings
+        warning.model_dump(mode="json", exclude={"artifact"}) for warning in lint.warnings
     ] == expected
-    assert {warning.artifact for warning in served.lint.warnings} == {
-        f"ClaimType:{successor.predicate}"
-    }
+    assert {warning.artifact for warning in lint.warnings} == {f"ClaimType:{successor.predicate}"}
 
 
 def test_unshipped_succession_invalidation_input_is_rejected() -> None:
@@ -1340,33 +1344,51 @@ def test_carry_all_fills_the_closure_server_side_including_retired_claims(
 def test_every_authoring_surface_carries_the_carry_all_flag(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The flag rides the one authoring payload model every surface validates."""
+    """The flag rides the unified write request and authoring payload models."""
 
     import asyncio
     import json
 
+    from cruxible_client.contracts.authoring.inputs import ClaimTypeSuccessionInput
+    from cruxible_client.contracts.write import WriteRequest
     from cruxible_core.mcp.server import create_server
     from cruxible_core.server.app import create_app
 
-    monkeypatch.setenv("CRUXIBLE_MCP_PROFILE", "full")
+    monkeypatch.delenv("CRUXIBLE_MCP_PROFILE", raising=False)
     tools = {tool.name: tool for tool in asyncio.run(create_server().list_tools())}
-    authoring = [
-        name for name, tool in tools.items() if "carry_all" in json.dumps(tool.inputSchema)
-    ]
-    assert "cruxible_authoring_compile" in authoring
+    assert "cruxible_write" in tools
+    assert "definitions" in tools["cruxible_write"].inputSchema["properties"]
     assert "carry_all" in json.dumps(create_app().openapi())
-    # The CLI and the SDK send the same model's JSON: the flag survives a round trip.
+    # The CLI, MCP, and SDK send WriteRequest definitions: the flag survives a round trip.
+    successor = (
+        _literal_affects_package()
+        .model_copy(
+            update={
+                "lifecycle": ArtifactLifecycle(
+                    predecessor_digest="sha256:" + "a" * 64, state="live"
+                )
+            }
+        )
+        .model_dump(mode="json")
+    )
+    write_request = WriteRequest.model_validate(
+        {
+            "because": "Carry every dependent claim to the successor.",
+            "definitions": [
+                {
+                    "kind": "claim_type_succession",
+                    "successor": successor,
+                    "carry_all": True,
+                }
+            ],
+        }
+    )
+    assert len(write_request.definitions) == 1
+    assert isinstance(write_request.definitions[0], ClaimTypeSuccessionInput)
+    assert write_request.definitions[0].carry_all is True
     member = ClaimTypeSuccessionMember.model_validate(
         {
-            "successor": _literal_affects_package()
-            .model_copy(
-                update={
-                    "lifecycle": ArtifactLifecycle(
-                        predecessor_digest="sha256:" + "a" * 64, state="live"
-                    )
-                }
-            )
-            .model_dump(mode="json"),
+            "successor": successor,
             "carry_all": True,
         }
     )

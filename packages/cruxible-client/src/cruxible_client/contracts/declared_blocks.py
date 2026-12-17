@@ -34,6 +34,7 @@ from cruxible_client.contracts.canonical import (
     canonical_bytes,
     normalize_canonical,
     typed_digest,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.errors import CruxibleError
 from cruxible_client.contracts.projection import AcceptedCoordinate
@@ -217,11 +218,7 @@ class ProjectionClaimBacking(_StrictDeclaredBlockModel):
     identity: ArtifactIdentity
     statement_digest: str
 
-    @field_validator("statement_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("statement_digest")(validate_sha256_tagged)
 
     @model_validator(mode="after")
     def _identity(self) -> ProjectionClaimBacking:
@@ -239,11 +236,7 @@ class ProjectionArtifactBacking(_StrictDeclaredBlockModel):
     identity: ArtifactIdentity
     artifact_digest: str
 
-    @field_validator("artifact_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("artifact_digest")(validate_sha256_tagged)
 
     @model_validator(mode="after")
     def _identity(self) -> ProjectionArtifactBacking:
@@ -285,11 +278,9 @@ class ProjectionQueryBacking(_StrictDeclaredBlockModel):
     declared_evaluation_time: datetime
     semantic_result_digest: str
 
-    @field_validator("definition_digest", "canonical_param_digest", "semantic_result_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator(
+        "definition_digest", "canonical_param_digest", "semantic_result_digest"
+    )(validate_sha256_tagged)
 
     @field_validator("declared_evaluation_time")
     @classmethod
@@ -328,11 +319,7 @@ class _ProjectionBlockStamp(_StrictDeclaredBlockModel):
     body_digest: str
     grammar_version: Literal["playbill-projection-marker-grammar-v1"] = PROJECTION_MARKER_GRAMMAR
 
-    @field_validator("body_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("body_digest")(validate_sha256_tagged)
 
     @field_validator("backing")
     @classmethod
@@ -379,11 +366,7 @@ class ProjectionMarkerSummary(_StrictDeclaredBlockModel):
     start_byte: int = Field(ge=0)
     end_byte: int = Field(ge=0)
 
-    @field_validator("observed_body_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("observed_body_digest")(validate_sha256_tagged)
 
     @model_validator(mode="after")
     def _window(self) -> ProjectionMarkerSummary:
@@ -418,11 +401,7 @@ class DeclaredBlockPageObservation(_StrictDeclaredBlockModel):
     marker_summaries: tuple[ProjectionMarkerSummary, ...] = ()
     marker_notes: tuple[DeclaredBlockPageNote, ...] = ()
 
-    @field_validator("observed_source_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("observed_source_digest")(validate_sha256_tagged)
 
     @model_validator(mode="after")
     def _page(self) -> DeclaredBlockPageObservation:

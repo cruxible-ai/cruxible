@@ -25,8 +25,8 @@ from cruxible_client.contracts.capability_fit import (
     Unfit,
     render_unfit,
 )
-from cruxible_client.contracts.capture_layouts import DeclaredCaptureKind
 from cruxible_client.contracts.captures import CaptureDecoding
+from cruxible_client.contracts.procedures.extract import DeclaredCaptureKind
 from cruxible_client.contracts.procedures.line_specs import (
     BindingSide,
     SlotNeed,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from click.testing import CliRunner
@@ -29,6 +30,13 @@ def test_orient_maps_kinds_and_suggests_cli_commands(
     )
 
     assert mapped["tag"] == "playbill-orient-v1"
+    # Bootstrap shares one settings directory between the operator and reviewer.
+    status = cruxible.run("--principal-id", "operator", "status", "--json")
+    assert status.stderr == ""
+    summary = json.loads(status.stdout)
+    assert summary["tag"] == mapped["tag"]
+    assert summary["coordinate"] == mapped["coordinate"]
+    assert summary["attention"] == mapped["attention"]
     (kind,) = mapped["kinds"]
     assert (kind["kind"], kind["subjects"]) == (KIND, 1)
     assert kind["fields"] == ["slug", "status"]

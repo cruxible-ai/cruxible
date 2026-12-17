@@ -55,18 +55,20 @@ def test_no_output_schema_root_is_a_union(tool_schemas: dict[str, dict]) -> None
     )
 
 
-def test_union_tools_use_the_result_envelope(tool_schemas: dict[str, dict]) -> None:
-    """The full-profile union tool keeps the reviewed envelope convention."""
+def test_every_output_schema_is_published_for_all_20_tools(
+    tool_schemas: dict[str, dict],
+) -> None:
+    """Every registered MCP tool is covered by the object-rooted schema check."""
 
+    assert len(tool_schemas) == 20
     assert "cruxible_floor_export" not in tool_schemas
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setenv("CRUXIBLE_MCP_PROFILE", "full")
-        server = create_server()
-        tools = asyncio.run(server.list_tools())
-    schema = next(tool.outputSchema for tool in tools if tool.name == "cruxible_floor_export")
-
-    assert schema["type"] == "object"
-    assert schema["required"] == ["result"]
-    assert set(schema["properties"]) == {"result"}
-    assert "anyOf" in schema["properties"]["result"]
-    assert schema["$defs"]
+    assert {
+        "cruxible_orient",
+        "cruxible_query",
+        "cruxible_sql",
+        "cruxible_write",
+        "cruxible_next_claim",
+        "cruxible_next_renew",
+        "cruxible_next_release",
+        "cruxible_source_capture_landings",
+    } <= set(tool_schemas)

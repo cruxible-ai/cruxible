@@ -1308,6 +1308,9 @@ class GetResult(_StrictGetModel):
     # Present when part of the answer is operational state, read live at the
     # current head (``live.as_of``) whatever ``coordinate`` the read named.
     live: LiveView | None = Field(default=None, exclude_if=_omit_none)
+    # Operational notices surfaced by the read (for example when a historical
+    # read switches from a budget-exceeded projection build to direct ledger).
+    notices: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     evaluation_time: datetime
 
 

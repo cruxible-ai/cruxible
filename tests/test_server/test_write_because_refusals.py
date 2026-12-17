@@ -28,8 +28,11 @@ def served(playbill_http: tuple[TestClient, str, Path]) -> tuple[TestClient, str
     seed_write_vocabulary(get_playbill_manager().get(instance_id), actor_id=actor)
     base = f"/api/v1/{instance_id}"
     first = client.post(
-        f"{base}/set",
-        json={"subject": WI1, "field": "status", "value": "ready", "because": "Checked."},
+        f"{base}/write",
+        json={
+            "because": "Checked.",
+            "changes": [{"op": "set", "subject": WI1, "field": "status", "value": "ready"}],
+        },
     )
     assert first.status_code == 200, first.text
     return client, base, first.json()["changes"][0]["claim"]
@@ -40,10 +43,21 @@ def _claim_writes(because: str, *, dry_run: bool) -> dict[str, tuple[str, dict[s
 
     common = {"because": because, "dry_run": dry_run}
     return {
-        "set": ("set", {"subject": WI1, "field": "status", "value": "blocked", **common}),
+        "set": (
+            "write",
+            {
+                "changes": [{"op": "set", "subject": WI1, "field": "status", "value": "blocked"}],
+                **common,
+            },
+        ),
         "set_creating": (
-            "set",
-            {"subject": f"{KIND}/wi-new", "field": "status", "value": "ready", **common},
+            "write",
+            {
+                "changes": [
+                    {"op": "set", "subject": f"{KIND}/wi-new", "field": "status", "value": "ready"}
+                ],
+                **common,
+            },
         ),
         "add": (
             "write",
@@ -122,7 +136,12 @@ def test_a_retire_keeps_a_long_or_multiline_because(
     client, base, claim = served
     long_reason = "Withdrawn.\n" + "z" * 400
     preview = client.post(
-        f"{base}/retire", json={"target": claim, "because": long_reason, "dry_run": True}
+        f"{base}/write",
+        json={
+            "because": long_reason,
+            "dry_run": True,
+            "changes": [{"op": "retire", "target": claim}],
+        },
     )
     assert preview.status_code == 200 and preview.json()["status"] == "would_accept", preview.text
     retired = client.post(
@@ -143,10 +162,16 @@ def test_a_because_no_change_set_rationale_can_hold_is_a_422(
 
     client, base, claim = served
     cases: list[tuple[str, dict[str, Any]]] = [
-        ("retire", {"target": claim, "because": "   "}),
-        ("retire", {"target": claim, "because": "\x00"}),
-        ("retire", {"target": claim, "because": "Withdrawn\x00."}),
-        ("set", {"subject": WI1, "field": "status", "value": "done", "because": "a\x00b"}),
+        ("write", {"because": "   ", "changes": [{"op": "retire", "target": claim}]}),
+        ("write", {"because": "\x00", "changes": [{"op": "retire", "target": claim}]}),
+        ("write", {"because": "Withdrawn\x00.", "changes": [{"op": "retire", "target": claim}]}),
+        (
+            "write",
+            {
+                "because": "a\x00b",
+                "changes": [{"op": "set", "subject": WI1, "field": "status", "value": "done"}],
+            },
+        ),
         (
             "write",
             {"because": "x", "changes": [{"op": "retire", "target": claim, "because": "   "}]},
@@ -181,13 +206,22 @@ def test_a_retire_because_over_the_change_set_limit_is_a_typed_422(
 ) -> None:
     client, base, claim = served
     over = client.post(
-        f"{base}/retire", json={"target": claim, "because": "x" * (LIMIT + 1), "dry_run": dry_run}
+        f"{base}/write",
+        json={
+            "because": "x" * (LIMIT + 1),
+            "dry_run": dry_run,
+            "changes": [{"op": "retire", "target": claim}],
+        },
     )
     _assert_too_long(over, 422)
     # Trimmed first, as the planner joins it: surrounding space does not count.
     at_limit = client.post(
-        f"{base}/retire",
-        json={"target": claim, "because": f"  {'x' * LIMIT}\n", "dry_run": dry_run},
+        f"{base}/write",
+        json={
+            "because": f"  {'x' * LIMIT}\n",
+            "dry_run": dry_run,
+            "changes": [{"op": "retire", "target": claim}],
+        },
     )
     assert at_limit.status_code == 200, at_limit.text
     assert at_limit.json()["status"] == ("would_accept" if dry_run else "accepted")
@@ -264,13 +298,11 @@ def test_control_characters_other_than_line_breaks_stay_admitted(
     client, base, _claim = served
     for because in ("a\tb", "a\x07b", "a\x1bb", "a\x7fb"):
         response = client.post(
-            f"{base}/set",
+            f"{base}/write",
             json={
-                "subject": WI1,
-                "field": "status",
-                "value": "blocked",
                 "because": because,
                 "dry_run": True,
+                "changes": [{"op": "set", "subject": WI1, "field": "status", "value": "blocked"}],
             },
         )
         assert response.status_code == 200, (because, response.text)

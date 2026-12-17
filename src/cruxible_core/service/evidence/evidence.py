@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import pickle
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Mapping, MutableSet
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableSet
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import datetime, timedelta
@@ -61,7 +61,7 @@ from cruxible_client.contracts.errors import (
     ProposalIntegrityError,
 )
 from cruxible_client.contracts.laws import CLAIM_LAW
-from cruxible_client.contracts.providers import ProviderV1, parse_provider
+from cruxible_client.contracts.providers import ProviderAny, parse_provider
 from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_client.contracts.source_references import (
     CasSourceReference,
@@ -129,6 +129,39 @@ class PlaybillClaimVerdictQuery(_StrictEvidenceServiceModel):
         return value
 
 
+def _suppressed_unindexed_digests(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    digests: Iterable[str],
+) -> set[str]:
+    """Return unindexed withheld Capture digests suppressed for the active caller (C14)."""
+
+    from cruxible_core.runtime.direct_ledger import active_direct_ledger_handle
+    from cruxible_core.service.evidence.body_access import (
+        active_body_access,
+        unindexed_withheld_digests,
+    )
+
+    suppressed: set[str] = set()
+    active_dl = active_direct_ledger_handle(instance, coordinate)
+    if active_dl is not None:
+        suppressed.update(getattr(active_dl, "_direct_ledger_unindexed_withheld", ()))
+    caller_access = active_body_access()
+    if caller_access is not None and not caller_access.can_read_restricted:
+        wanted = tuple(dict.fromkeys(str(d) for d in digests if d))
+        if wanted:
+            suppressed.update(
+                unindexed_withheld_digests(
+                    instance,
+                    coordinate,
+                    wanted,
+                    access=caller_access,
+                    projection=active_dl,
+                )
+            )
+    return suppressed
+
+
 def _accepted_claim_artifact(claim: ClaimArtifact) -> AcceptedClaim:
     return AcceptedClaim(
         path=claim_path(claim.identity.name),
@@ -156,6 +189,7 @@ class VerdictReads:
 
     paths: set[str] = dataclass_field(default_factory=set)
     attestation_versions: set[tuple[str, str]] = dataclass_field(default_factory=set)
+    claim_attachments: set[str] = dataclass_field(default_factory=set)
     law_paths: set[str] = dataclass_field(default_factory=set)
     providers: set[str] = dataclass_field(default_factory=set)
     captures: set[str] = dataclass_field(default_factory=set)
@@ -167,6 +201,10 @@ class VerdictReads:
     # this slot was derived: its verdicts rest on inconsistent observations and
     # must not be remembered.
     inconsistent: bool = False
+    # Set when caller-scoped withholding suppressed one or more unindexed
+    # Captures during verdict derivation: caller-dependent answers must never
+    # populate shared slot or resolution memos.
+    access_filtered: bool = False
     # The body-store objects the verdicts' replay availability read, each with
     # the file identity that read used (taken at the read, never afterwards).
     body_identities: dict[str, CasFileIdentity | None] = dataclass_field(default_factory=dict)
@@ -197,6 +235,7 @@ class VerdictReads:
     def update(self, other: VerdictReads) -> None:
         self.paths |= other.paths
         self.attestation_versions |= other.attestation_versions
+        self.claim_attachments |= other.claim_attachments
         self.law_paths |= other.law_paths
         self.providers |= other.providers
         self.captures |= other.captures
@@ -209,6 +248,7 @@ class VerdictReads:
         for claim_id, sets in other.reobservation_sets.items():
             self.reobservation_sets.setdefault(claim_id, sets)
         self.inconsistent = self.inconsistent or other.inconsistent
+        self.access_filtered = self.access_filtered or other.access_filtered
         self.note_bodies(other.body_identities if other.bodies_complete else None)
         for digest, bodies in other.capture_bodies.items():
             self.note_capture_bodies(digest, bodies)
@@ -239,6 +279,7 @@ class VerdictReads:
         return (
             *(("path", path) for path in sorted(self.paths)),
             *(("attestations", *version) for version in sorted(self.attestation_versions)),
+            *(("attachments", claim_id) for claim_id in sorted(self.claim_attachments)),
             *(("law", path) for path in sorted(self.law_paths)),
             *(("provider", identity) for identity in sorted(self.providers)),
             *(("capture", digest) for digest in sorted(self.captures)),
@@ -246,14 +287,14 @@ class VerdictReads:
         )
 
 
-class _RecordingProviders(Mapping[str, ProviderV1]):
+class _RecordingProviders(Mapping[str, ProviderAny]):
     """Provider lookups attributed to the slot being resolved, absent ones included."""
 
-    def __init__(self, providers: Mapping[str, ProviderV1], reads: VerdictReads) -> None:
+    def __init__(self, providers: Mapping[str, ProviderAny], reads: VerdictReads) -> None:
         self._providers = providers
         self._reads = reads
 
-    def __getitem__(self, identity: str) -> ProviderV1:
+    def __getitem__(self, identity: str) -> ProviderAny:
         self._reads.providers.add(identity)
         return self._providers[identity]
 
@@ -276,7 +317,7 @@ class ClaimVerdictReadContext:
     instance: PlaybillInstance
     coordinate: AcceptedProjectionCoordinate
     _claims: dict[str, ClaimArtifact] = dataclass_field(default_factory=dict, init=False)
-    _providers: Mapping[str, ProviderV1] | None = dataclass_field(default=None, init=False)
+    _providers: Mapping[str, ProviderAny] | None = dataclass_field(default=None, init=False)
     _source_bytes: dict[str, bytes] = dataclass_field(default_factory=dict, init=False)
     _tree: Mapping[str, bytes] = dataclass_field(init=False)
     _history: "ClaimReadHistoryIndex | None" = dataclass_field(default=None, init=False)
@@ -417,7 +458,7 @@ class ClaimVerdictReadContext:
         assert self._attestations is not None
         return tuple(self._attestations.get(key, ()))
 
-    def providers(self) -> Mapping[str, ProviderV1]:
+    def providers(self) -> Mapping[str, ProviderAny]:
         if self._providers is None:
             object.__setattr__(
                 self,
@@ -454,6 +495,10 @@ class ClaimVerdictReadContext:
         if self._recording is not None:
             self._recording.law_paths.add(path)
 
+    def note_claim_attachments(self, claim_id: str) -> None:
+        if self._recording is not None:
+            self._recording.claim_attachments.add(claim_id)
+
     def note_reobservations(
         self,
         claim_id: str,
@@ -468,6 +513,10 @@ class ClaimVerdictReadContext:
                 self._recording.inconsistent = True
             self._recording.reobservation_keys.setdefault(claim_id, keys)
             self._recording.reobservation_sets.setdefault(claim_id, sets)
+
+    def note_access_filtered(self) -> None:
+        if self._recording is not None:
+            self._recording.access_filtered = True
 
     def note_capture(
         self,
@@ -535,13 +584,33 @@ class ClaimVerdictReadContext:
                     attested[(str(identity), str(digest))].append(str(envelope))
             for version, envelopes in attested.items():
                 values[("attestations", *version)] = tuple(sorted(envelopes))
+            if reads.claim_attachments:
+                from cruxible_core.service.evidence.attachments import active_claim_evidence_rows
+
+                attached_rows = active_claim_evidence_rows(
+                    connection, sorted(reads.claim_attachments)
+                )
+                for claim_id in sorted(reads.claim_attachments):
+                    values[("attachments", claim_id)] = tuple(
+                        digest for _path, digest in attached_rows.get(claim_id, ())
+                    )
         if reads.law_paths:
             with self.instance.accepted_history_reader(
                 at=AcceptedCoordinate.from_internal(self.coordinate)
             ) as history:
                 for path, head in history.claim_law_heads(tuple(sorted(reads.law_paths))).items():
                     values[("law", path)] = head
+        suppressed_unindexed: set[str] = set()
+        if reads.captures:
+            suppressed_unindexed = _suppressed_unindexed_digests(
+                self.instance, self.coordinate, reads.captures
+            )
         for digest in sorted(reads.captures):
+            if digest in suppressed_unindexed:
+                values[("capture", digest)] = False
+                if bodies is not None:
+                    bodies.note_bodies(None)
+                continue
             used: dict[str, CasFileIdentity | None] = {}
             values[("capture", digest)] = _current_replay_available(
                 self.instance, digest, readers={}, store=self.body_store(), bodies=used
@@ -558,7 +627,7 @@ class ClaimVerdictReadContext:
         return values
 
 
-class _AcceptedClaimProviders(Mapping[str, ProviderV1]):
+class _AcceptedClaimProviders(Mapping[str, ProviderAny]):
     """One request's provider closure, selected from its immutable accepted coordinate."""
 
     def __init__(
@@ -566,14 +635,40 @@ class _AcceptedClaimProviders(Mapping[str, ProviderV1]):
     ) -> None:
         self._instance = instance
         self._coordinate = coordinate
-        self._selected: dict[str, ProviderV1] = {}
+        self._selected: dict[str, ProviderAny] = {}
 
-    def __getitem__(self, identity: str) -> ProviderV1:
+    def __getitem__(self, identity: str) -> ProviderAny:
         if identity not in self._selected:
             if not identity.startswith("Provider:"):
                 raise KeyError(identity)
             with self._instance.bind_accepted_projection(self._coordinate) as projection:
                 provider = projection.typed.source(identity)
+                if provider is None and getattr(projection, "_direct_ledger", False):
+                    from cruxible_client.contracts.providers import (
+                        ProviderFormatError,
+                        provider_path,
+                    )
+                    from cruxible_core.runtime.direct_ledger import active_direct_ledger_guard
+
+                    try:
+                        path = provider_path(identity.removeprefix("Provider:"))
+                    except (ProviderFormatError, ValueError) as exc:
+                        raise KeyError(identity) from exc
+                    guard = active_direct_ledger_guard()
+                    if guard is not None:
+                        entries = self._instance._ledger.list_tree_with_sizes(
+                            self._coordinate.git_oid, paths=(path,)
+                        )
+                        if not entries:
+                            raise KeyError(identity)
+                        guard.charge_tree_bytes(
+                            max(0, int(entries[0].size or 0)),
+                            detail=f"lazy provider lookup {path}",
+                        )
+                    raw = self._instance.blob_at(self._coordinate.git_oid, path)
+                    if raw is None:
+                        raise KeyError(identity)
+                    provider = parse_provider(raw, path=path)
                 if provider is None:
                     raise KeyError(identity)
                 self._selected[identity] = provider
@@ -593,13 +688,13 @@ class _AcceptedClaimProviders(Mapping[str, ProviderV1]):
 
 def accepted_claim_providers(
     instance: ClaimReadSourceProtocol, *, coordinate: AcceptedProjectionCoordinate
-) -> Mapping[str, ProviderV1]:
+) -> Mapping[str, ProviderAny]:
     if isinstance(instance, PlaybillInstance):
         return _AcceptedClaimProviders(instance, coordinate)
     # Cold accepted replay has no published projection yet. Its source tree is
     # the explicit reconstruction oracle, never the live service read path.
     tree = instance.tree_at(coordinate.git_oid)
-    result: dict[str, ProviderV1] = {}
+    result: dict[str, ProviderAny] = {}
     for path in sorted(tree, key=lambda item: item.encode("utf-8")):
         if not path.startswith("providers/"):
             continue
@@ -827,24 +922,42 @@ def _replay_available(
     if not _verified(store, capture_digest_value):
         return False
     access = BodyAccessContext(principal_id="playbill-verdict", can_read_body=True)
+    if isinstance(instance, PlaybillInstance):
+        from cruxible_core.runtime.direct_ledger import guard_direct_ledger_citation_envelope
+
+        guard_direct_ledger_citation_envelope(capture_digest_value, store)
     try:
         envelope = capture_envelope(store, capture_digest_value, access=access)
     except CasError:
         # Damaged since it verified: unavailable, as above.
         return False
+    if isinstance(instance, PlaybillInstance):
+        from cruxible_core.runtime.direct_ledger import record_direct_ledger_citation_envelope
+
+        record_direct_ledger_citation_envelope(capture_digest_value, store)
     if isinstance(envelope.source, CasSourceReference):
         noted.append(envelope.source.content_digest)
         return _verified(store, envelope.source.content_digest)
     if isinstance(envelope.source, LedgerSourceReference):
+        src_oid = envelope.source.coordinate.git_oid
+        src_path = envelope.source.address.artifact_path
+        if isinstance(instance, PlaybillInstance):
+            from cruxible_core.runtime.direct_ledger import active_direct_ledger_guard
+
+            guard = active_direct_ledger_guard()
+            if guard is not None:
+                if not guard.before_ledger_replay(
+                    instance,
+                    src_oid=src_oid,
+                    src_path=src_path,
+                    declared_byte_length=envelope.commitment.byte_length,
+                ):
+                    return False
         try:
             material = (
-                instance.blob_at(
-                    envelope.source.coordinate.git_oid, envelope.source.address.artifact_path
-                )
+                instance.blob_at(src_oid, src_path)
                 if isinstance(instance, PlaybillInstance)
-                else instance.tree_at(envelope.source.coordinate.git_oid).get(
-                    envelope.source.address.artifact_path
-                )
+                else instance.tree_at(src_oid).get(src_path)
             )
         except (KeyError, ValueError):
             return False
@@ -1259,6 +1372,195 @@ def _record_verdict_time_boundaries(
             boundaries.add(attestation.statement.valid_until)
 
 
+@dataclass(frozen=True)
+class ClaimVerdictEvaluation:
+    """Evaluated Claim verdict along with the resolved inputs shared by callers."""
+
+    accepted: AcceptedClaim
+    claim_type: ClaimType
+    rule: ClaimAdjudicationRule
+    captures: tuple[CaptureVerdictEvidence, ...]
+    referent_current: bool
+    providers: Mapping[str, ProviderAny]
+    verdict: ClaimVerdictResult
+
+
+def evaluate_claim_verdict_context(
+    instance: PlaybillInstance,
+    *,
+    coordinate: AcceptedProjectionCoordinate,
+    claim_identity: str,
+    evaluation_time: datetime,
+    read_context: ClaimVerdictReadContext,
+    batched: bool,
+    external_readers: Mapping[str, ExternalSourceReaderProtocol] | None = None,
+    time_boundaries: MutableSet[datetime] | None = None,
+    verify_freshness: bool = True,
+) -> ClaimVerdictEvaluation:
+    """Resolve accepted Claim evidence and evaluate its live verdict once.
+
+    Shared by ``service_evaluate_playbill_claim_verdict`` and ``repin`` so both
+    paths load law evidence, adjudication rules, replay availability, referent
+    freshness, accepted attestations, and re-observations identically.
+    """
+    tree = read_context.tree
+    accepted = _accepted_claim_artifact(read_context.claim(claim_identity))
+    history = read_context.history()
+    read_context.note_law(accepted.path)
+    evidence = history.law_evidence.get(accepted.path)
+    if evidence is None:
+        raise ProposalIntegrityError("accepted Claim has no verdict law evidence")
+    type_path = claim_type_path(accepted.claim.statement.predicate)
+    claim_type = read_context.claim_type(type_path)
+    rule = _reproduced_claim_adjudication_rule(
+        claim_type=claim_type,
+        evidence_digest=evidence.adjudication_rule_digest,
+        history=history,
+        law_digest=evidence.law_digest,
+    )
+    readers = external_readers or {}
+    read_context.note_claim_attachments(accepted.claim.identity.qualified)
+    if verify_freshness and evidence.verdict_result is not None:
+        verify_claim_verdict_freshness(
+            evidence.verdict_result,
+            rule=rule,
+            captures=evidence.verdict_captures,
+        )
+    from cruxible_core.service.evidence.attachments import (
+        active_attachment_verdict_captures,
+        merge_verdict_captures,
+    )
+
+    attached_verdict_captures = active_attachment_verdict_captures(
+        instance,
+        coordinate,
+        accepted.claim.identity.qualified,
+        note_paths=read_context.note_paths,
+    )
+    all_verdict_captures = merge_verdict_captures(
+        evidence.verdict_captures,
+        attached_verdict_captures,
+    )
+    # C14: suppress replay envelope reads for unindexed withheld Captures under
+    # an unprivileged caller while keeping Claim-wide freshness & attachment-law
+    # integrity checks active.
+    suppressed_unindexed = (
+        _suppressed_unindexed_digests(
+            instance,
+            coordinate,
+            (item.capture_digest for item in all_verdict_captures),
+        )
+        if all_verdict_captures
+        else set()
+    )
+    if suppressed_unindexed:
+        read_context.note_access_filtered()
+    used: dict[str, dict[str, CasFileIdentity | None]] = {}
+    captures = tuple(
+        item.model_copy(
+            update={
+                "current_replay_available": (
+                    False
+                    if item.capture_digest in suppressed_unindexed
+                    else _current_replay_available(
+                        instance,
+                        item.capture_digest,
+                        readers=readers,
+                        store=read_context.body_store() if batched else None,
+                        bodies=used.setdefault(item.capture_digest, {}),
+                    )
+                )
+            }
+        )
+        for item in all_verdict_captures
+    )
+    for item in captures:
+        if item.capture_digest in suppressed_unindexed:
+            read_context.note_capture(
+                item.capture_digest,
+                False,
+                None,
+                bodies_known=True,
+            )
+            continue
+        bodies = used.get(item.capture_digest, {})
+        read_context.note_capture(
+            item.capture_digest,
+            item.current_replay_available,
+            None if _UNKNOWN_BODIES in bodies else bodies,
+            bodies_known=True,
+        )
+    read_context.note_paths(
+        accepted.claim.statement.subject.artifact_path,
+        accepted.claim.statement.object.address.artifact_path
+        if isinstance(accepted.claim.statement.object, SubjectClaimObject)
+        else None,
+    )
+    subject_content_digest, object_content_digest = _referent_digests(tree, accepted.claim)
+    referent_current = (
+        accepted.claim.backing.referent_context.subject_content_digest == subject_content_digest
+        and accepted.claim.backing.referent_context.object_content_digest == object_content_digest
+    )
+    attestations = accepted_claim_attestations(
+        instance,
+        coordinate=coordinate,
+        tree=tree,
+        claim=accepted.claim,
+        envelopes=(read_context.attestation_envelopes(accepted.claim) if batched else None),
+    )
+    reobs_captures = (
+        tuple(item for item in captures if item.capture_digest not in suppressed_unindexed)
+        if suppressed_unindexed
+        else captures
+    )
+    reading = reobservations_at(
+        instance,
+        coordinate=coordinate,
+        claim=accepted.claim,
+        captures=reobs_captures,
+        at=evaluation_time,
+    )
+    read_context.note_reobservations(
+        accepted.claim.identity.name, reading.sequence, reading.keys, reading.sets
+    )
+    reobservations = reading.evidence
+    if time_boundaries is not None:
+        time_boundaries |= set(reading.boundaries)
+        _record_verdict_time_boundaries(
+            time_boundaries,
+            rule=rule,
+            claim=accepted.claim,
+            captures=captures,
+            attestations=attestations,
+            reobservations=reobservations,
+        )
+    providers = read_context.providers()
+    verdict = evaluate_claim_verdict(
+        claim_statement_digest=accepted.statement_digest,
+        rule=rule,
+        evaluation_time=evaluation_time,
+        captures=captures,
+        attestations=attestations,
+        providers=providers,
+        claim_effective_from=accepted.claim.statement.effective_from,
+        claim_effective_until=accepted.claim.statement.effective_until,
+        referent_current=referent_current,
+        # Authority is resolved from live mandate/resolution state by PC-E1's
+        # resolver. Acceptance-time verdict output is never carried forward.
+        resolved_authority_basis=(),
+        reobservations=reobservations,
+    )
+    return ClaimVerdictEvaluation(
+        accepted=accepted,
+        claim_type=claim_type,
+        rule=rule,
+        captures=captures,
+        referent_current=referent_current,
+        providers=providers,
+        verdict=verdict,
+    )
+
+
 @positioned_read
 def service_evaluate_playbill_claim_verdict(
     instance: PlaybillInstance,
@@ -1295,117 +1597,25 @@ def service_evaluate_playbill_claim_verdict(
     # Only a caller's shared batch context amortizes whole-coordinate reads.
     batched = read_context is not None
     read_context = read_context or ClaimVerdictReadContext(instance, coordinate)
-    tree = read_context.tree
-    accepted = _accepted_claim_artifact(read_context.claim(claim_identity))
-    history = read_context.history()
-    read_context.note_law(accepted.path)
-    evidence = history.law_evidence.get(accepted.path)
-    if evidence is None:
-        raise ProposalIntegrityError("accepted Claim has no verdict law evidence")
-    type_path = claim_type_path(accepted.claim.statement.predicate)
-    claim_type = read_context.claim_type(type_path)
-    rule = _reproduced_claim_adjudication_rule(
-        claim_type=claim_type,
-        evidence_digest=evidence.adjudication_rule_digest,
-        history=history,
-        law_digest=evidence.law_digest,
-    )
-    readers = external_readers or {}
-    used: dict[str, dict[str, CasFileIdentity | None]] = {}
-    captures = tuple(
-        item.model_copy(
-            update={
-                "current_replay_available": _current_replay_available(
-                    instance,
-                    item.capture_digest,
-                    readers=readers,
-                    store=read_context.body_store() if batched else None,
-                    bodies=used.setdefault(item.capture_digest, {}),
-                )
-            }
-        )
-        for item in evidence.verdict_captures
-    )
-    for item in captures:
-        bodies = used.get(item.capture_digest, {})
-        read_context.note_capture(
-            item.capture_digest,
-            item.current_replay_available,
-            None if _UNKNOWN_BODIES in bodies else bodies,
-            bodies_known=True,
-        )
-    if evidence.verdict_result is not None:
-        verify_claim_verdict_freshness(
-            evidence.verdict_result,
-            rule=rule,
-            captures=evidence.verdict_captures,
-        )
-    read_context.note_paths(
-        accepted.claim.statement.subject.artifact_path,
-        accepted.claim.statement.object.address.artifact_path
-        if isinstance(accepted.claim.statement.object, SubjectClaimObject)
-        else None,
-    )
-    subject_content_digest, object_content_digest = _referent_digests(tree, accepted.claim)
-    referent_current = (
-        accepted.claim.backing.referent_context.subject_content_digest == subject_content_digest
-        and accepted.claim.backing.referent_context.object_content_digest == object_content_digest
-    )
-    attestations = accepted_claim_attestations(
+    evaluated = evaluate_claim_verdict_context(
         instance,
         coordinate=coordinate,
-        tree=tree,
-        claim=accepted.claim,
-        envelopes=(read_context.attestation_envelopes(accepted.claim) if batched else None),
-    )
-    reading = reobservations_at(
-        instance,
-        coordinate=coordinate,
-        claim=accepted.claim,
-        captures=captures,
-        at=evaluation_time,
-    )
-    read_context.note_reobservations(
-        accepted.claim.identity.name, reading.sequence, reading.keys, reading.sets
-    )
-    reobservations = reading.evidence
-    if time_boundaries is not None:
-        time_boundaries |= set(reading.boundaries)
-    if time_boundaries is not None:
-        _record_verdict_time_boundaries(
-            time_boundaries,
-            rule=rule,
-            claim=accepted.claim,
-            captures=captures,
-            attestations=attestations,
-            reobservations=reobservations,
-        )
-    verdict = evaluate_claim_verdict(
-        claim_statement_digest=accepted.statement_digest,
-        rule=rule,
+        claim_identity=claim_identity,
         evaluation_time=evaluation_time,
-        captures=captures,
-        attestations=attestations,
-        providers=read_context.providers(),
-        claim_effective_from=accepted.claim.statement.effective_from,
-        claim_effective_until=accepted.claim.statement.effective_until,
-        referent_current=referent_current,
-        # Authority is resolved from live mandate/resolution state by PC-E1's
-        # resolver. Acceptance-time verdict output is never carried forward.
-        resolved_authority_basis=(),
-        reobservations=reobservations,
+        read_context=read_context,
+        batched=batched,
+        external_readers=external_readers,
+        time_boundaries=time_boundaries,
     )
     return PlaybillClaimVerdictQuery(
         coordinate=AcceptedCoordinate.from_internal(coordinate),
-        claim_identity=accepted.claim.identity.qualified,
+        claim_identity=evaluated.accepted.claim.identity.qualified,
         evaluation_time=evaluation_time,
-        verdict=verdict,
+        verdict=evaluated.verdict,
     )
 
 
 __all__ = [
-    "PlaybillClaimVerdictQuery",
-    "PlaybillClaimVerdictQuery",
     "PlaybillClaimVerdictQuery",
     "accepted_claim_providers",
     "accepted_claim_attestations",

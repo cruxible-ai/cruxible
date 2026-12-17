@@ -31,7 +31,7 @@ from cruxible_client.contracts.claims import (
 )
 from cruxible_client.contracts.errors import CruxibleError, ProposalIntegrityError
 from cruxible_client.contracts.projection import AcceptedCoordinate
-from cruxible_client.contracts.providers import ProviderV1
+from cruxible_client.contracts.providers import ProviderAny
 from cruxible_client.contracts.query.definitions import QueryEvaluationPolicy
 from cruxible_core.coverage.contracts import CoverageAccessProfile
 from cruxible_core.coverage.indexes import accepted_logical_source
@@ -333,7 +333,7 @@ def _connected_to_lineage_actor(
     *,
     attestation: ClaimAttestationEvidence,
     lineage_actor: str | None,
-    providers: Mapping[str, ProviderV1],
+    providers: Mapping[str, ProviderAny],
 ) -> bool:
     if lineage_actor is None:
         return True
@@ -361,7 +361,7 @@ def _current_verdict(
     row: ClaimFactRowV1,
     *,
     evaluation_time: datetime,
-    providers: Mapping[str, ProviderV1],
+    providers: Mapping[str, ProviderAny],
 ) -> ClaimVerdictResult:
     statement = row.accepted.claim.statement
     return evaluate_claim_verdict(
@@ -406,7 +406,7 @@ def _row(
     subject_identity: ArtifactIdentity,
     generation: int,
     evaluation_time: datetime,
-    providers: Mapping[str, ProviderV1],
+    providers: Mapping[str, ProviderAny],
     dependents: tuple[AuditDependentRefV1, ...],
     qualifying_consumption_touch_count: int,
     history: _AuditHistoryIndex,

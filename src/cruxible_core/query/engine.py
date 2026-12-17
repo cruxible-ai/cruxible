@@ -562,9 +562,12 @@ class _Evaluator:
         claims = self._backend.claims_on(subject_path, predicate)
         if not claims:
             return _ABSENT
+        is_many = any(claim.row.cardinality == "many" for claim in claims)
         distinct: dict[bytes, object] = {}
         for claim in claims:
             row.record(claim.visibility)
+            if is_many and _is_none(claim):
+                continue
             item = claim.row.accepted.claim.statement.object
             if isinstance(item, SubjectClaimObject):
                 target = self._backend.subject(item.address.artifact_path)
@@ -579,9 +582,10 @@ class _Evaluator:
                 value = item.model_dump(mode="json").get("value")
             identity = value
             distinct[canonical_bytes(identity)] = value
-        if any(claim.row.cardinality == "many" for claim in claims):
+        if is_many:
             # A many-valued field's Claims are its values: the field projects
-            # as their list, in canonical order, and never conflicts.
+            # as their list, in canonical order, and never conflicts. Inverse
+            # (none) Claims record absence of a unit rather than a member value.
             values = tuple(distinct[key] for key in sorted(distinct))
             return _Value(state="present", value=list(values), many=values)
         if len(distinct) == 1:
@@ -1634,6 +1638,9 @@ def _evaluate(
     live_subjects_only: bool = False,
 ) -> ClaimQueryResult:
     query = definition.query
+    many_predicates = frozenset(facts.many_predicates) | frozenset(
+        row.accepted.claim.statement.predicate for row in facts.claims if row.cardinality == "many"
+    )
     if enum_types is None:
         enum_types = {
             row.accepted.claim.statement.predicate: row.value_enum
@@ -1761,13 +1768,21 @@ def _evaluate(
         fields: list[QueryProjectedField] = []
         for declared in () if query.projection is None else query.projection.fields:
             resolved = evaluator.resolve(row, declared.value)
-            fields.append(
-                QueryProjectedField(
-                    name=declared.name,
-                    state=resolved.state,
-                    value=resolved.value if resolved.state == "present" else None,
+            if (
+                resolved.state == "absent"
+                and isinstance(declared.value, QueryClaimValueRef)
+                and declared.value.predicate in many_predicates
+                and row.bindings.get(declared.value.binding) is not None
+            ):
+                fields.append(QueryProjectedField(name=declared.name, state="present", value=[]))
+            else:
+                fields.append(
+                    QueryProjectedField(
+                        name=declared.name,
+                        state=resolved.state,
+                        value=resolved.value if resolved.state == "present" else None,
+                    )
                 )
-            )
         relation = next(
             (item for binding, item in row.edges if binding == query.result_binding),
             None,

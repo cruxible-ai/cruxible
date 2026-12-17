@@ -127,6 +127,7 @@ class ArtifactDependencyStateV1(_StrictClosureModel):
         "resolution-contract",
         "provider",
         "claim",
+        "claim-evidence",
         "procedure",
         "procedure-mandate",
         "line",
@@ -412,6 +413,29 @@ def _parse_dependency_artifact(
                 artifact_digest=provider_digest(provider).tagged,
                 pins=dependency_pins(provider, by_name=by_name),
                 lifecycle=provider.lifecycle,
+            )
+        if path.startswith("claim-evidence/"):
+            from cruxible_client.contracts.claim_evidence_attachments import (
+                CLAIM_EVIDENCE_PATH_RE,
+                claim_evidence_digest,
+                parse_claim_evidence,
+            )
+
+            if not CLAIM_EVIDENCE_PATH_RE.fullmatch(path):
+                return None
+            attachment = parse_claim_evidence(content, path=path)
+            return sealed_derive(
+                attachment,
+                ("core.claim_evidence_dependency_state", path),
+                lambda: ArtifactDependencyStateV1(
+                    path=path,
+                    artifact_kind="claim-evidence",
+                    artifact_tag=attachment.artifact_format,
+                    identity=attachment.identity,
+                    artifact_digest=claim_evidence_digest(attachment).tagged,
+                    pins=attachment.pins,
+                    lifecycle=attachment.lifecycle,
+                ),
             )
         if path.startswith("claims/"):
             claim = parse_claim(content, path=path)
@@ -712,6 +736,10 @@ PROVENANCE_PIN_ROLES: Final = frozenset(
         ("claim", "line"),
         ("claim", "procedure"),
         ("claim", "provider"),
+        ("claim-evidence", "capture-contract"),
+        ("claim-evidence", "line"),
+        ("claim-evidence", "procedure"),
+        ("claim-evidence", "provider"),
     }
 )
 """(source kind, pin role) pairs that record history rather than require a version.
@@ -1329,6 +1357,7 @@ def judge_dependency_closure(
     candidate: DependencyIndexV1,
     scope: tuple[str, ...],
     by_name: bool = False,
+    deduplicate_proofs: bool = False,
 ) -> _ClosureFacts:
     """Judge one scope against two indexes; reads only the scope's own neighbourhood.
 
@@ -1383,10 +1412,23 @@ def judge_dependency_closure(
                     by_name=by_name,
                 )
             )
+        touching = {*parent.touching(path), *candidate.touching(path)}
+        if deduplicate_proofs:
+            # Canonical single-owner assignment across the scope: every edge
+            # touching ``scope`` appears on ``source_path`` when the source is
+            # in scope, otherwise on ``target_path``. The union across all
+            # members is identical to v3, with zero cross-member duplication.
+            proof_refs = _sorted_edges(
+                edge
+                for edge in touching
+                if edge.source_path == path or edge.source_path not in scope_set
+            )
+        else:
+            proof_refs = _sorted_edges(touching)
         proofs.append(
             MemberDependencyProofsV1(
                 path=path,
-                proof_refs=_sorted_edges({*parent.touching(path), *candidate.touching(path)}),
+                proof_refs=proof_refs,
             )
         )
     return _ClosureFacts(

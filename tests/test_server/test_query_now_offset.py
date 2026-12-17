@@ -61,8 +61,13 @@ def _work_items_with_opened_at(transport: CruxibleClient, instance_id: str) -> N
     ).model_dump(mode="json")
     del opened["claim_type"]["canonical_form"]
     change_set["members"].append(opened)
-    landed = transport.submit_authoring_input(instance_id, input=change_set)
-    assert landed.model_dump(mode="json")["outcome"]["status"] == "landed", landed
+    landed = transport.write(
+        instance_id,
+        request=WriteRequest.model_validate(
+            {"because": "Seed work_item opened_at.", "definitions": change_set["members"]}
+        ),
+    )
+    assert landed.status == "accepted", landed
 
 
 def _query(where: str) -> dict[str, Any]:
@@ -77,8 +82,8 @@ def _query(where: str) -> dict[str, Any]:
     }
 
 
-def _codes(preflight: Any) -> list[str]:
-    return [item["code"] for item in preflight["frontier"]["diagnostics"]]
+def _codes(frontier: Any) -> list[str]:
+    return [item.code for item in frontier.diagnostics]
 
 
 def test_compile_refuses_the_filter_submit_refuses(
@@ -89,15 +94,26 @@ def test_compile_refuses_the_filter_submit_refuses(
     _work_items_with_opened_at(transport, instance_id)
     payload = _query("item.opened_at < now - P3D")
 
-    compiled = transport.compile_authoring_input(instance_id, input=payload)
-    submitted = transport.submit_authoring_input(instance_id, input=payload).model_dump(mode="json")
+    compiled = transport.write(
+        instance_id,
+        request=WriteRequest.model_validate(
+            {"because": "Preview invalid filter.", "definitions": [payload], "dry_run": True}
+        ),
+    )
+    submitted = transport.write(
+        instance_id,
+        request=WriteRequest.model_validate(
+            {"because": "Submit invalid filter.", "definitions": [payload]}
+        ),
+    )
 
-    assert compiled.verdict == "refused"
-    compiled_codes = _codes(compiled.model_dump(mode="json"))
+    assert compiled.refused
+    assert compiled.frontier is not None
+    compiled_codes = _codes(compiled.frontier)
     assert "cruxible.query.filter_invalid" in compiled_codes
-    assert submitted["outcome"]["status"] == "refused"
-    assert submitted["outcome"]["reason"] == "preflight_refused"
-    assert _codes(submitted["intent"]["last_preflight"]) == compiled_codes
+    assert submitted.refused
+    assert submitted.frontier is not None
+    assert _codes(submitted.frontier) == compiled_codes
 
 
 #: Reads evaluate after the writes land (a Claim is visible from its acceptance on).
@@ -138,10 +154,20 @@ def test_a_query_on_now_minus_three_days_lands_as_v4_and_reads_the_evaluation_ti
     )
     payload = _query("item.opened_at < now - 72h")
 
-    compiled = transport.compile_authoring_input(instance_id, input=payload)
-    assert compiled.verdict == "passed", _codes(compiled.model_dump(mode="json"))
-    landed = transport.submit_authoring_input(instance_id, input=payload).model_dump(mode="json")
-    assert landed["outcome"]["status"] == "landed", landed
+    compiled = transport.write(
+        instance_id,
+        request=WriteRequest.model_validate(
+            {"because": "Preview valid filter.", "definitions": [payload], "dry_run": True}
+        ),
+    )
+    assert compiled.status == "would_accept", compiled
+    landed = transport.write(
+        instance_id,
+        request=WriteRequest.model_validate(
+            {"because": "Accept valid filter.", "definitions": [payload]}
+        ),
+    )
+    assert landed.status == "accepted", landed
 
     def slugs(at: datetime) -> list[str]:
         result = transport.query(

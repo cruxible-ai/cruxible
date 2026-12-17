@@ -8,12 +8,13 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, ClassVar, Literal
 
 import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
+from cruxible_client import Field, Subject
 from cruxible_client.authoring.schema_stub import RenderedSchemaStub
 from cruxible_client.authoring.sdk import Cruxible
 from cruxible_client.contracts.errors import WriteRefusalError
@@ -124,6 +125,14 @@ class _CliServiceClient:
         return self._answer(instance_id, request)
 
 
+class _CollectionWorkItem(Subject):
+    kind: ClassVar[str] = KIND
+    slug: Annotated[str, Field(key=True)]
+    tags: Annotated[list[str], Field(list_value=True)]
+    scores: Annotated[list[int], Field(list_value=True)]
+    stages: Annotated[list[Literal["alpha", "beta", "gamma"]], Field(list_value=True)]
+
+
 def test_single_valued_collection_claim_end_to_end_across_sdk_wire_and_cli(
     env: tuple[Cruxible, PlaybillInstance, WriteCaller, Path],
     monkeypatch: pytest.MonkeyPatch,
@@ -134,13 +143,16 @@ def test_single_valued_collection_claim_end_to_end_across_sdk_wire_and_cli(
     pb, instance, actor_caller, _workspace = env
 
     # 1. Create with list<string>, list<int>, and enum list collection literals.
-    seed_batch = pb.changes(because="Seed collection Claims.")
-    wi_list = seed_batch.create(KIND, key="wi-list-1")
-    seed_batch.set(wi_list, "tags", ["sec", "p0"])
-    seed_batch.set(wi_list, "scores", [10, 20])
-    seed_batch.set(wi_list, "stages", ["alpha", "beta"])
-    outcome = seed_batch.write()
-    assert outcome.status == "accepted"
+    with pb.tx(because="Seed collection Claims.") as seed_tx:
+        seed_tx.put(
+            _CollectionWorkItem(
+                slug="wi-list-1",
+                tags=["sec", "p0"],
+                scores=[10, 20],
+                stages=["alpha", "beta"],
+            )
+        )
+    assert seed_tx.receipt is not None and seed_tx.receipt.status == "accepted"
 
     subj = pb.get(f"{KIND}/wi-list-1")
     assert [v.value for v in subj.claims(f"{KIND}.tags")] == [["sec", "p0"]]
@@ -242,24 +254,17 @@ def test_cardinality_many_expansion_remains_distinct_from_collection_literal(
     """Case (b): cardinality='many' fields store one Claim per item."""
 
     pb, _instance, _actor_caller, _workspace = env
-    many_batch = pb.changes(because="Create many-valued items.")
-    wi_many = many_batch.create(KIND, key="wi-many-1")
-    many_batch.add(wi_many, "multi_tags", "m1")
-    many_batch.add(wi_many, "multi_tags", "m2")
-    out = many_batch.write()
-    assert out.status == "accepted"
+    with pb.tx(because="Create many-valued items.") as many_tx:
+        many_tx.put_raw(KIND, "wi-many-1", multi_tags=["m1", "m2"])
+    assert many_tx.receipt is not None and many_tx.receipt.status == "accepted"
 
     claims = pb.get(f"{KIND}/wi-many-1").claims(f"{KIND}.multi_tags")
     assert sorted(str(v.value) for v in claims) == ["m1", "m2"]
     assert len(claims) == 2
 
-    add_out = (
-        pb.changes(because="Add two more.")
-        .add(f"{KIND}/wi-many-1", "multi_tags", "m3")
-        .add(f"{KIND}/wi-many-1", "multi_tags", "m4")
-        .write()
-    )
-    assert add_out.status == "accepted"
+    with pb.tx(because="Add two more.") as add_tx:
+        add_tx.update_raw(KIND, "wi-many-1", multi_tags=["m3", "m4"])
+    assert add_tx.receipt is not None and add_tx.receipt.status == "accepted"
     assert sorted(
         str(v.value) for v in pb.get(f"{KIND}/wi-many-1").claims(f"{KIND}.multi_tags")
     ) == ["m1", "m2", "m3", "m4"]
@@ -274,11 +279,9 @@ def test_ordinary_string_starting_with_bracket_preserved_across_cli_and_sdk(
 
     pb, instance, actor_caller, _workspace = env
 
-    bracket_batch = pb.changes(because="Bracketed prose title.")
-    wi_bracket = bracket_batch.create(KIND, key="wi-bracket-1")
-    bracket_batch.set(wi_bracket, "title", "[draft] keep literal")
-    out = bracket_batch.write()
-    assert out.status == "accepted"
+    with pb.tx(because="Bracketed prose title.") as bracket_tx:
+        bracket_tx.put_raw(KIND, "wi-bracket-1", title="[draft] keep literal")
+    assert bracket_tx.receipt is not None and bracket_tx.receipt.status == "accepted"
     assert [v.value for v in pb.get(f"{KIND}/wi-bracket-1").claims(f"{KIND}.title")] == [
         "[draft] keep literal"
     ]

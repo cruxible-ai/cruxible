@@ -83,9 +83,7 @@ def test_cli_principal_add_keeps_private_key_client_side_and_proposes_public_rec
     assert private_key.is_file()
     assert stat.S_IMODE(private_key.stat().st_mode) == 0o600
     assert (custody / "reviewer.ed25519.pub").is_file()
-    assert result.stderr == (
-        "target: inst_principals @ https://principals.example.test (explicit)\n"
-    )
+    assert result.stderr == ""
 
 
 def test_cli_principal_add_rejects_existing_identity_before_generating_keys(

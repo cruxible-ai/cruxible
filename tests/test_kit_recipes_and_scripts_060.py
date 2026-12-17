@@ -821,7 +821,9 @@ def test_kit_add_caches_the_release_and_adopt_submits_parameterized_recipes(
         cli, [*base, "adopt", "acme:daily", "--param", "name=three", "--no-accept", "--json"]
     )
     assert full.exit_code == 0, full.output
-    assert json.loads(full.stdout)["outcome"]
+    full_payload = json.loads(full.stdout)
+    assert full_payload["status"] == "awaiting_approval"
+    assert full_payload["proposal"]["proposal_id"]
 
 
 def test_kit_adopt_refuses_a_tampered_recipe_and_refetches_a_missing_cache(

@@ -19,7 +19,9 @@ anything has no projection file and answers at once.
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
+import tempfile
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -54,10 +56,11 @@ from cruxible_core.exhaust.writer import ProcedureExhaustWriter
 from cruxible_core.governance.actor_context import GovernedActorContext
 from cruxible_core.storage.capture_metadata import capture_envelope
 from cruxible_core.storage.cas import BodyAccessContext
-from cruxible_core.storage.preview_fence import is_previewing
+from cruxible_core.storage.preview_fence import is_previewing, refuse_write_while_previewing
 from cruxible_core.storage.read_positions import body_present
 
 _LOCK = threading.RLock()
+_LAST_SYNCED_LOG: dict[Path, tuple[str, int]] = {}
 _FENCE = "capture-erasure-local-v1"
 _PARTITION = "erasures"
 _EVENT_KIND: JournalEventKindV1 = "capture_erasure"
@@ -99,6 +102,14 @@ def _record(payload: object, recorded_at: datetime) -> CaptureErasureRecord:
     return CaptureErasureRecord.model_validate({**payload, "erased_at": recorded_at})
 
 
+def _log_signature(path: Path) -> str | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+
+
 class CaptureErasureStore:
     """The erasure journal and its disposable SQLite projection."""
 
@@ -133,10 +144,224 @@ class CaptureErasureStore:
             self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         return LocalJournalBackend(self.root) if self.root.is_dir() else None
 
+    def _record_synced(
+        self, journal: LocalJournalBackend, synced_seq: int, sig_before: str | None
+    ) -> None:
+        if sig_before is None:
+            return
+        log_path = (
+            journal._partition_directory(self.stream, _PARTITION, create=False) / "records.log"
+        )
+        if _log_signature(log_path) == sig_before:
+            _LAST_SYNCED_LOG[self.path.resolve()] = (sig_before, synced_seq)
+
+    def _entry_from_stored(self, stored: Any) -> RecordedCaptureErasure:
+        payload = parse_journal_payload(
+            self._body_store().read(stored.record.payload_digest, access=_ACCESS)
+        )
+        return RecordedCaptureErasure(
+            record=_record(payload, stored.record.recorded_at),
+            coordinate=stored.record.accepted_coordinate,
+            sequence=stored.record.sequence,
+        )
+
+    def _read_preview_delta_entries(
+        self, journal: LocalJournalBackend, base_seq: int
+    ) -> tuple[RecordedCaptureErasure, ...]:
+        """Read only erasure journal records after ``base_seq`` without disk writes or copies."""
+
+        directory = journal._partition_directory(self.stream, _PARTITION, create=False)
+        log_path = directory / "records.log"
+        log_sig = _log_signature(log_path)
+        if log_sig is None:
+            return ()
+        try:
+            log_size = log_path.stat().st_size
+        except OSError:
+            return ()
+        if log_size == 0:
+            return ()
+
+        resolved_path = self.path.resolve()
+        cached = _LAST_SYNCED_LOG.get(resolved_path)
+        if cached is not None and cached[0] == log_sig and cached[1] <= base_seq:
+            return ()
+
+        # Fast read-only index probe when index.sqlite3 has no active WAL: avoids
+        # JournalIndex._open_preview_memory()'s full SQLite backup on caught-up stores.
+        idx_path = journal.index.path
+        idx_wal = Path(f"{idx_path}-wal")
+        idx_has_wal = idx_wal.exists() and idx_wal.stat().st_size > 0
+        if idx_path.is_file() and not idx_path.is_symlink() and not idx_has_wal:
+            from cruxible_core.exhaust.journal_index import (
+                _SCHEMA_VERSION as _INDEX_SCHEMA_VERSION,
+            )
+            from cruxible_core.exhaust.journal_index import (
+                _key as _stream_key,
+            )
+            from cruxible_core.exhaust.journal_index import (
+                _unpack_digest,
+            )
+
+            idx_conn = sqlite3.connect(
+                f"{idx_path.resolve().as_uri()}?mode=ro&immutable=1",
+                uri=True,
+            )
+            idx_conn.row_factory = sqlite3.Row
+            try:
+                if idx_conn.execute("PRAGMA user_version").fetchone()[0] == _INDEX_SCHEMA_VERSION:
+                    stream_row = idx_conn.execute(
+                        "SELECT id FROM streams WHERE stream=?",
+                        (_stream_key(self.stream),),
+                    ).fetchone()
+                    part_row = idx_conn.execute(
+                        "SELECT id FROM partition_names WHERE partition_id=?",
+                        (_PARTITION,),
+                    ).fetchone()
+                    prior = (
+                        None
+                        if stream_row is None or part_row is None
+                        else idx_conn.execute(
+                            "SELECT end_offset, sequence, digest, signature "
+                            "FROM partitions WHERE stream_id=? AND part_id=?",
+                            (stream_row[0], part_row[0]),
+                        ).fetchone()
+                    )
+                    if prior is not None and prior["signature"] == log_sig:
+                        indexed_seq = int(prior["sequence"])
+                        _LAST_SYNCED_LOG[resolved_path] = (log_sig, indexed_seq)
+                        if indexed_seq <= base_seq:
+                            return ()
+                        rows = idx_conn.execute(
+                            "SELECT s.stream AS stream, p.partition_id AS partition_id, "
+                            "r.sequence, r.offset, r.size, r.digest, r.previous "
+                            "FROM records r "
+                            "JOIN streams s ON s.id=r.stream_id "
+                            "JOIN partition_names p ON p.id=r.part_id "
+                            "WHERE r.stream_id=? AND r.part_id=? AND r.sequence>? "
+                            "ORDER BY r.sequence ASC",
+                            (stream_row[0], part_row[0], base_seq),
+                        ).fetchall()
+                        return tuple(
+                            self._entry_from_stored(journal.index.read_row(row)) for row in rows
+                        )
+                    if (
+                        prior is not None
+                        and log_size > int(prior["end_offset"])
+                        and str(prior["signature"]).split(":")[:2] == log_sig.split(":")[:2]
+                    ):
+                        entries: list[RecordedCaptureErasure] = []
+                        indexed_seq = int(prior["sequence"])
+                        if indexed_seq > base_seq:
+                            rows = idx_conn.execute(
+                                "SELECT s.stream AS stream, p.partition_id AS partition_id, "
+                                "r.sequence, r.offset, r.size, r.digest, r.previous "
+                                "FROM records r "
+                                "JOIN streams s ON s.id=r.stream_id "
+                                "JOIN partition_names p ON p.id=r.part_id "
+                                "WHERE r.stream_id=? AND r.part_id=? AND r.sequence>? "
+                                "ORDER BY r.sequence ASC",
+                                (stream_row[0], part_row[0], base_seq),
+                            ).fetchall()
+                            entries.extend(
+                                self._entry_from_stored(journal.index.read_row(row)) for row in rows
+                            )
+                        for _, _, stored in journal._read_frames(
+                            directory,
+                            stream=self.stream,
+                            partition_id=_PARTITION,
+                            recover_tail=False,
+                            tolerate_tail=True,
+                            offset=int(prior["end_offset"]),
+                            sequence=indexed_seq,
+                            previous=_unpack_digest(prior["digest"]),
+                        ):
+                            if stored.record.sequence > base_seq:
+                                entries.append(self._entry_from_stored(stored))
+                        return tuple(entries)
+            except sqlite3.OperationalError:
+                pass
+            finally:
+                idx_conn.close()
+
+        return tuple(self._read_entries(journal, base_seq))
+
+    @contextmanager
+    def _preview_view(
+        self,
+    ) -> Iterator[tuple[sqlite3.Connection | None, tuple[RecordedCaptureErasure, ...]]]:
+        """Read-only preview view: O(1) indexed disk probe plus O(delta) unapplied tail.
+
+        Never runs ``sqlite3.Connection.backup``, never creates ``-wal``/``-shm``
+        sidecars in ``self.root``, and never mutates disk.
+        """
+
+        with _LOCK:
+            journal = self._journal(create=False)
+            if journal is None:
+                yield None, ()
+                return
+            if self.path.is_symlink():
+                raise ValueError("Capture erasure projection must be a regular file")
+            disk: sqlite3.Connection | None = None
+            temp_dir: tempfile.TemporaryDirectory[str] | None = None
+            base_seq = 0
+            try:
+                if self.path.is_file():
+                    wal_path = Path(f"{self.path}-wal")
+                    has_wal = wal_path.exists() and wal_path.stat().st_size > 0
+                    if has_wal:
+                        # Uncheckpointed WAL: copy into a private temp directory so SQLite
+                        # recovers WAL frames without touching or creating files in self.root.
+                        temp_dir = tempfile.TemporaryDirectory(prefix="cruxible-erasure-preview-")
+                        temp_root = Path(temp_dir.name)
+                        temp_db = temp_root / self.path.name
+                        shutil.copy2(self.path, temp_db)
+                        shutil.copy2(wal_path, temp_root / wal_path.name)
+                        disk = sqlite3.connect(temp_db)
+                    else:
+                        disk = sqlite3.connect(
+                            f"{self.path.resolve().as_uri()}?mode=ro&immutable=1",
+                            uri=True,
+                        )
+                    try:
+                        if disk.execute("PRAGMA user_version").fetchone()[0] == _SCHEMA_VERSION:
+                            tables = {
+                                str(r[0])
+                                for r in disk.execute(
+                                    "SELECT name FROM sqlite_master WHERE type='table' "
+                                    "AND name IN ('progress', 'erasures', 'erased_bodies')"
+                                )
+                            }
+                            if tables == {"progress", "erasures", "erased_bodies"}:
+                                row = disk.execute(
+                                    "SELECT sequence FROM progress WHERE singleton=1"
+                                ).fetchone()
+                                base_seq = 0 if row is None else int(row[0])
+                            else:
+                                disk.close()
+                                disk = None
+                        else:
+                            disk.close()
+                            disk = None
+                    except sqlite3.OperationalError:
+                        if disk is not None:
+                            disk.close()
+                        disk = None
+                delta = self._read_preview_delta_entries(journal, base_seq)
+                yield disk, delta
+            finally:
+                if disk is not None:
+                    disk.close()
+                if temp_dir is not None:
+                    temp_dir.cleanup()
+
     @contextmanager
     def _locked(self, *, create: bool = False) -> Iterator[sqlite3.Connection | None]:
         """The projection, caught up from the journal; None when nothing was ever erased."""
 
+        if is_previewing():
+            refuse_write_while_previewing("capture erasure projection")
         with _LOCK:
             journal = self._journal(create=create)
             if journal is None:
@@ -144,6 +369,10 @@ class CaptureErasureStore:
                 return
             if self.path.is_symlink():
                 raise ValueError("Capture erasure projection must be a regular file")
+            log_path = (
+                journal._partition_directory(self.stream, _PARTITION, create=False) / "records.log"
+            )
+            sig_before = _log_signature(log_path)
             conn = sqlite3.connect(self.path)
             try:
                 if conn.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
@@ -152,13 +381,14 @@ class CaptureErasureStore:
                     conn.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
                 conn.executescript(_SCHEMA)
                 row = conn.execute("SELECT sequence FROM progress WHERE singleton=1").fetchone()
-                for entry in self._read_entries(journal, 0 if row is None else row[0]):
+                synced_seq = 0 if row is None else int(row[0])
+                for entry in self._read_entries(journal, synced_seq):
                     self._apply(conn, entry)
-                # A preview reads the caught-up projection and leaves the file as it was.
-                keep = conn.rollback if is_previewing() else conn.commit
-                keep()
+                    synced_seq = entry.sequence
+                conn.commit()
+                self._record_synced(journal, synced_seq, sig_before)
                 yield conn
-                keep()
+                conn.commit()
             finally:
                 conn.close()
 
@@ -279,6 +509,12 @@ class CaptureErasureStore:
                 ),
             )
             conn.commit()
+            log_path = (
+                journal._partition_directory(self.stream, _PARTITION, create=False) / "records.log"
+            )
+            sig_after = _log_signature(log_path)
+            if sig_after is not None:
+                _LAST_SYNCED_LOG[self.path.resolve()] = (sig_after, stored.record.sequence)
             return written
 
     # -- reads --------------------------------------------------------------
@@ -288,6 +524,19 @@ class CaptureErasureStore:
 
         if not self.root.is_dir():
             return None
+        if is_previewing():
+            with self._preview_view() as (disk, delta):
+                for entry in reversed(delta):
+                    if entry.record.capture_digest == capture_digest:
+                        return entry.record
+                if disk is None:
+                    return None
+                row = disk.execute(
+                    "SELECT record FROM erasures WHERE capture_digest=? "
+                    "ORDER BY sequence DESC LIMIT 1",
+                    (capture_digest,),
+                ).fetchone()
+            return None if row is None else CaptureErasureRecord.model_validate_json(row[0])
         with self._locked() as conn:
             if conn is None:
                 return None
@@ -297,21 +546,58 @@ class CaptureErasureStore:
             ).fetchone()
         return None if row is None else CaptureErasureRecord.model_validate_json(row[0])
 
-    def captures_with_prefix(self, hex_prefix: str, *, limit: int) -> tuple[str, ...]:
-        """Erased Capture digests starting with ``hex_prefix``: one index range."""
+    @staticmethod
+    def _distinct_captures_with_prefix(
+        conn: sqlite3.Connection, lower: str, upper: str, *, limit: int
+    ) -> list[str]:
+        """Collect up to ``limit`` distinct erased Capture digests via indexed next-key seeks.
 
-        if not self.root.is_dir():
+        Avoids ``SELECT DISTINCT`` scanning duplicate sequence rows when one Capture
+        digest is erased repeatedly.
+        """
+
+        results: list[str] = []
+        cursor = lower
+        strict = False
+        while len(results) < limit:
+            op = ">" if strict else ">="
+            row = conn.execute(
+                f"SELECT capture_digest FROM erasures "
+                f"WHERE capture_digest{op}? AND capture_digest<? "
+                f"ORDER BY capture_digest ASC LIMIT 1",
+                (cursor, upper),
+            ).fetchone()
+            if row is None:
+                break
+            digest = str(row[0])
+            results.append(digest)
+            cursor = digest
+            strict = True
+        return results
+
+    def captures_with_prefix(self, hex_prefix: str, *, limit: int) -> tuple[str, ...]:
+        """Erased Capture digests starting with ``hex_prefix``: bounded indexed next-key seeks."""
+
+        if limit <= 0 or not self.root.is_dir():
             return ()
         lower = "sha256:" + hex_prefix
+        upper = lower + "\uffff"
+        if is_previewing():
+            with self._preview_view() as (disk, delta):
+                matches = {
+                    entry.record.capture_digest
+                    for entry in delta
+                    if lower <= entry.record.capture_digest < upper
+                }
+                if disk is not None:
+                    matches.update(
+                        self._distinct_captures_with_prefix(disk, lower, upper, limit=limit)
+                    )
+            return tuple(sorted(matches)[:limit])
         with self._locked() as conn:
             if conn is None:
                 return ()
-            rows = conn.execute(
-                "SELECT DISTINCT capture_digest FROM erasures "
-                "WHERE capture_digest>=? AND capture_digest<? ORDER BY capture_digest LIMIT ?",
-                (lower, lower + "\uffff", limit),
-            ).fetchall()
-        return tuple(str(row[0]) for row in rows)
+            return tuple(self._distinct_captures_with_prefix(conn, lower, upper, limit=limit))
 
     def for_bodies(self, body_digests: tuple[str, ...]) -> dict[str, RecordedCaptureErasure]:
         """The latest erasure recorded for each of these body objects that has one.
@@ -324,6 +610,31 @@ class CaptureErasureStore:
         if not body_digests or not self.root.is_dir():
             return {}
         found: dict[str, RecordedCaptureErasure] = {}
+        if is_previewing():
+            with self._preview_view() as (disk, delta):
+                delta_by_body: dict[str, RecordedCaptureErasure] = {}
+                for entry in delta:
+                    for body in entry.record.body_digests:
+                        delta_by_body[body] = entry
+                for body in dict.fromkeys(body_digests):
+                    if body in delta_by_body:
+                        found[body] = delta_by_body[body]
+                        continue
+                    if disk is None:
+                        continue
+                    row = disk.execute(
+                        "SELECT e.sequence, e.record, e.coordinate FROM erased_bodies b "
+                        "JOIN erasures e ON e.sequence=b.sequence WHERE b.body_digest=? "
+                        "ORDER BY b.sequence DESC LIMIT 1",
+                        (body,),
+                    ).fetchone()
+                    if row is not None:
+                        found[body] = RecordedCaptureErasure(
+                            record=CaptureErasureRecord.model_validate_json(row[1]),
+                            coordinate=AcceptedCoordinate.model_validate_json(row[2]),
+                            sequence=int(row[0]),
+                        )
+            return found
         with self._locked() as conn:
             if conn is None:
                 return {}

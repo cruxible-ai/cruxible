@@ -253,17 +253,28 @@ def test_object_values_shaped_like_markers_read_back_as_themselves(
     pb = _sdk(client, instance_id, tmp_path)
     instance = get_playbill_manager().get(instance_id)
     claims: dict[str, str] = {}
+    from cruxible_client.contracts.authoring.inputs import (
+        ClaimInput,
+        LiteralObjectInput,
+        SelfSourceInput,
+    )
+
     for subject, value in MARKER_SHAPED.items():
-        # The write verbs take scalar values; an object Claim is authored whole.
-        submitted = pb.claim(
-            subject=f"{KIND}/{subject}",
-            predicate=f"{KIND}.meta",
-            value=value,
-            role="observation",
-            rationale="Recorded.",
-            self_source="Recorded.",
-        ).submit(accept="never")
-        proposal_id = submitted.proposal.proposal_id
+        # The write verbs take scalar values; an object Claim is authored via ClaimInput definition.
+        with pb.tx(because="Recorded.", accept="never") as tx:
+            tx.add_definitions(
+                ClaimInput(
+                    kind="claim",
+                    subject=f"{KIND}/{subject}",
+                    predicate=f"{KIND}.meta",
+                    object=LiteralObjectInput(kind="literal", value=value),
+                    role="observation",
+                    rationale="Recorded.",
+                    source=SelfSourceInput(kind="self_source", body="Recorded."),
+                )
+            )
+        assert tx.receipt is not None and tx.receipt.proposal_id is not None
+        proposal_id = tx.receipt.proposal_id
         receipt = service_activate_playbill_proposal(
             instance, proposal_id=proposal_id, activated_by=actor
         )
@@ -342,10 +353,10 @@ def test_many_previews_read_whole_in_one_batched_read_per_generation(
         subject: f"The {subject} title, read at its exact generation. " * 4
         for subject in ("wi-1", "wi-2", "wi-3")
     }
-    batch = cx.changes(because="Named in review.")
-    for subject, title in titles.items():
-        batch.set(f"{KIND}/{subject}", "title", title)
-    batch.write()
+    with cx.tx(because="Named in review.") as tx:
+        for subject, title in titles.items():
+            tx.update_raw(KIND, subject, title=title)
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
     cx.set(WI1, "title", "Renamed and reviewed.", because="Renamed.")
 
     from cruxible_client.contracts.read_values import WholeValueRead

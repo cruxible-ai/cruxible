@@ -9,7 +9,7 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -30,7 +30,7 @@ from cruxible_client.contracts.provider_execution import (
 )
 from cruxible_client.contracts.provider_operations import LineSecretRef
 from cruxible_client.contracts.provider_registration import DeclaredOperation
-from cruxible_client.contracts.providers import AcceptedProvider, Provider
+from cruxible_client.contracts.providers import AcceptedProvider, PackageRuntimeProvider
 from cruxible_core.providers.builtin_runtime import (
     BuiltinDispatchingInvoker,
     builtin_provider_binding,
@@ -451,6 +451,11 @@ class ProviderRuntimeOperator:
         self._secret_resolvers = self._build_secret_resolver_registry_locked()
         self.driver = LocalProviderExecutionDriver()
         self.deployments: dict[str, LocalProviderDeploymentV1] = {}
+        self._cas_wheel_deployments_by_lock_hex: dict[str, set[str]] = {}
+        self._cas_wheel_deployments_by_pin_key: dict[str, set[str]] = {}
+        self._cas_wheel_index_keys_by_digest: dict[str, tuple[str | None, str]] = {}
+        self._active_staging_claims: dict[str, int] = {}
+        self._committed_deployments: set[str] = set()
 
     def _build_secret_resolver_registry_locked(self) -> ProviderSecretResolverRegistry:
         registered, generation = provider_secret_resolver_snapshot()
@@ -558,10 +563,14 @@ class ProviderRuntimeOperator:
                 self._clear_construction_failure("secret store")
         if "deployment" in selected:
             try:
-                self.deployments = {
+                loaded_deployments = {
                     item.deployment_digest: self._deployment(item)
                     for item in self.config.deployments
                 }
+                with self._lock:
+                    self.deployments = loaded_deployments
+                    self._committed_deployments.update(loaded_deployments)
+                    self._rebuild_cas_wheel_deployment_indexes_locked()
             except (OSError, ProviderLocalRuntimeRefused) as exc:
                 self._mark_construction_failure("deployment", exc)
             else:
@@ -907,6 +916,7 @@ class ProviderRuntimeOperator:
             if selected
             else {}
         )
+        body_store_fn = getattr(instance, "body_store", None)
         invoker = ProviderLocalRuntimeInvoker(
             deployments_by_digest=self.deployments,
             accepted_providers_by_digest=providers,
@@ -914,6 +924,8 @@ class ProviderRuntimeOperator:
             process_leases=self.process_leases,
             driver=self.driver,
             allowed_provider_builds=allowed_builds,
+            bodies=body_store_fn() if callable(body_store_fn) else None,
+            state_root=self.state_root,
         )
         return BuiltinDispatchingInvoker(_OperatorBoundProviderRuntimeInvoker(self, invoker))
 
@@ -940,6 +952,17 @@ class ProviderRuntimeOperator:
                 raise self.lane_refusal()
             allowed_builds = self.config.allowed_provider_build_keys()
             require_provider_build_allowed_for_runtime(accepted_provider.provider, allowed_builds)
+        from cruxible_core.providers.cas_code import cas_python_provider_binding
+
+        cas_binding = cas_python_provider_binding(
+            accepted_provider,
+            operation,
+            implementation_digest,
+            allowed_provider_builds=allowed_builds,
+        )
+        if cas_binding is not None:
+            return cas_binding
+        with self._lock:
             candidates = tuple(
                 deployment
                 for _digest, deployment in sorted(self.deployments.items())
@@ -1043,19 +1066,22 @@ class ProviderRuntimeOperator:
                 "provider_process_lease_invalid", "Provider runtime config is malformed"
             ) from exc
 
-    def register_deployment(
-        self, deployment: ProviderDeploymentConfigV1, *, provider: Provider | None = None
-    ) -> None:
-        """Publish prepared custody without replacing any older admitted deployment."""
-        refuse_write_while_previewing("provider runtime configuration")
+    def _register_deployment_locked(
+        self,
+        deployment: ProviderDeploymentConfigV1,
+        *,
+        provider: PackageRuntimeProvider | None = None,
+        staged: bool = False,
+    ) -> bool:
         path = self.state_root / PROVIDER_RUNTIME_CONFIG_PATH
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with self._lock, (path.parent / "provider-runtime.lock").open("a+b") as lock:
+        with (path.parent / "provider-runtime.lock").open("a+b") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
                 current = self._load_config()
                 deployments = {item.deployment_digest: item for item in current.deployments}
                 prior = deployments.get(deployment.deployment_digest)
+                was_new = prior is None
                 upgrade = prior is not None and (
                     prior.model_dump(exclude={"installation_verification"})
                     == deployment.model_dump(exclude={"installation_verification"})
@@ -1112,9 +1138,229 @@ class ProviderRuntimeOperator:
                     if os.path.exists(temporary):
                         os.unlink(temporary)
                 self.config = updated
-                self.deployments[deployment.deployment_digest] = self._deployment(deployment)
+                loaded_deployment = self._deployment(deployment)
+                self.deployments[deployment.deployment_digest] = loaded_deployment
+                self._index_cas_wheel_deployment_locked(loaded_deployment)
+                digest = deployment.deployment_digest
+                if staged:
+                    if not was_new and digest not in self._active_staging_claims:
+                        self._committed_deployments.add(digest)
+                    self._active_staging_claims[digest] = (
+                        self._active_staging_claims.get(digest, 0) + 1
+                    )
+                else:
+                    self._committed_deployments.add(digest)
+                return was_new
             finally:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def register_deployment(
+        self,
+        deployment: ProviderDeploymentConfigV1,
+        *,
+        provider: PackageRuntimeProvider | None = None,
+    ) -> bool:
+        """Publish prepared custody without replacing any older admitted deployment.
+
+        Returns ``True`` when ``deployment.deployment_digest`` was newly inserted into
+        ``provider-runtime.json`` and ``False`` if it was already registered.
+        """
+        refuse_write_while_previewing("provider runtime configuration")
+        with self._lock:
+            return self._register_deployment_locked(deployment, provider=provider, staged=False)
+
+    def stage_deployment(
+        self,
+        deployment: ProviderDeploymentConfigV1,
+        *,
+        provider: PackageRuntimeProvider | None = None,
+    ) -> bool:
+        """Register or claim a deployment for an in-flight atomic activation.
+
+        Must be paired with :meth:`commit_staged_deployments` (on acceptance) or
+        :meth:`release_staged_deployments` (on rollback). Concurrent activations sharing
+        the same deployment refcount their claims so one rollback cannot delete a
+        deployment still claimed or committed by another activation.
+        """
+        refuse_write_while_previewing("provider runtime configuration")
+        with self._lock:
+            return self._register_deployment_locked(deployment, provider=provider, staged=True)
+
+    def commit_staged_deployments(self, deployment_digests: Sequence[str]) -> None:
+        """Promote staged deployments to durably committed and release staging claims."""
+        if not deployment_digests:
+            return
+        with self._lock:
+            for digest in deployment_digests:
+                self._committed_deployments.add(digest)
+                remaining = self._active_staging_claims.get(digest, 0) - 1
+                if remaining > 0:
+                    self._active_staging_claims[digest] = remaining
+                else:
+                    self._active_staging_claims.pop(digest, None)
+
+    def release_staged_deployments(
+        self,
+        deployment_digests: Sequence[str],
+        *,
+        keep_digests: set[str] | frozenset[str] = frozenset(),
+    ) -> tuple[str, ...]:
+        """Release staging claims on rollback; unregister ONLY uncommitted, unreferenced entries."""
+        if not deployment_digests:
+            return ()
+        refuse_write_while_previewing("provider runtime configuration")
+        with self._lock:
+            to_remove: list[str] = []
+            for digest in deployment_digests:
+                remaining = self._active_staging_claims.get(digest, 0) - 1
+                if remaining > 0:
+                    self._active_staging_claims[digest] = remaining
+                else:
+                    self._active_staging_claims.pop(digest, None)
+                if digest in keep_digests:
+                    self._committed_deployments.add(digest)
+                if (
+                    digest not in self._committed_deployments
+                    and self._active_staging_claims.get(digest, 0) == 0
+                ):
+                    to_remove.append(digest)
+            if not to_remove:
+                return ()
+            return self._unregister_deployments_locked(frozenset(to_remove))
+
+    def _unregister_deployments_locked(self, targets: frozenset[str]) -> tuple[str, ...]:
+        path = self.state_root / PROVIDER_RUNTIME_CONFIG_PATH
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with (path.parent / "provider-runtime.lock").open("a+b") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                current = self._load_config()
+                deployments = {item.deployment_digest: item for item in current.deployments}
+                removed: list[str] = []
+                for digest in sorted(targets):
+                    if digest in deployments:
+                        del deployments[digest]
+                        removed.append(digest)
+                    self.deployments.pop(digest, None)
+                    self._unindex_cas_wheel_deployment_locked(digest)
+                    self._committed_deployments.discard(digest)
+                if not removed:
+                    return ()
+                updated = current.model_copy(
+                    update={"deployments": tuple(deployments[key] for key in sorted(deployments))}
+                )
+                fd, temporary = tempfile.mkstemp(prefix=".provider-runtime-", dir=path.parent)
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(updated.model_dump_json().encode())
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(temporary, path)
+                    directory = os.open(path.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
+                finally:
+                    if os.path.exists(temporary):
+                        os.unlink(temporary)
+                self.config = updated
+                return tuple(removed)
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def unregister_deployments(
+        self, deployment_digests: Sequence[str] | set[str]
+    ) -> tuple[str, ...]:
+        """Atomically remove registered deployments from ``provider-runtime.json``."""
+        targets = frozenset(deployment_digests)
+        if not targets:
+            return ()
+        refuse_write_while_previewing("provider runtime configuration")
+        with self._lock:
+            return self._unregister_deployments_locked(targets)
+
+    @staticmethod
+    def _cas_wheel_lock_hex(deployment: LocalProviderDeploymentV1) -> str | None:
+        verification = deployment.installation_verification
+        lock_hex: str | None = None
+        if verification is not None:
+            lock_hex = str(verification.lock_digest).removeprefix("sha256:")
+        parts = deployment.environment_path.parts
+        if len(parts) >= 3 and parts[-3] == "raw-locks":
+            lock_hex = lock_hex or parts[-2]
+        return lock_hex
+
+    def _index_cas_wheel_deployment_locked(self, deployment: LocalProviderDeploymentV1) -> None:
+        digest = deployment.deployment_digest
+        self._unindex_cas_wheel_deployment_locked(digest)
+        if not deployment.environment_pin_key.startswith("cas-wheel-"):
+            return
+        lock_hex = self._cas_wheel_lock_hex(deployment)
+        pin_key = deployment.environment_pin_key
+        self._cas_wheel_index_keys_by_digest[digest] = (lock_hex, pin_key)
+        self._cas_wheel_deployments_by_pin_key.setdefault(pin_key, set()).add(digest)
+        if lock_hex:
+            self._cas_wheel_deployments_by_lock_hex.setdefault(lock_hex, set()).add(digest)
+
+    def _unindex_cas_wheel_deployment_locked(self, digest: str) -> None:
+        prior = self._cas_wheel_index_keys_by_digest.pop(digest, None)
+        if prior is None:
+            return
+        lock_hex, pin_key = prior
+        pin_bucket = self._cas_wheel_deployments_by_pin_key.get(pin_key)
+        if pin_bucket is not None:
+            pin_bucket.discard(digest)
+            if not pin_bucket:
+                del self._cas_wheel_deployments_by_pin_key[pin_key]
+        if lock_hex:
+            lock_bucket = self._cas_wheel_deployments_by_lock_hex.get(lock_hex)
+            if lock_bucket is not None:
+                lock_bucket.discard(digest)
+                if not lock_bucket:
+                    del self._cas_wheel_deployments_by_lock_hex[lock_hex]
+
+    def _rebuild_cas_wheel_deployment_indexes_locked(self) -> None:
+        self._cas_wheel_deployments_by_lock_hex.clear()
+        self._cas_wheel_deployments_by_pin_key.clear()
+        self._cas_wheel_index_keys_by_digest.clear()
+        for deployment in self.deployments.values():
+            self._index_cas_wheel_deployment_locked(deployment)
+
+    def cas_wheel_deployments_for_lock_hexes(
+        self, lock_hexes: Collection[str]
+    ) -> tuple[LocalProviderDeploymentV1, ...]:
+        """Return CAS-wheel deployments matching ``lock_hexes`` in O(|lock_hexes| + |matches|)."""
+
+        if not lock_hexes:
+            return ()
+        with self._lock:
+            digests: set[str] = set()
+            for raw_hex in lock_hexes:
+                lock_hex = raw_hex.removeprefix("sha256:")
+                bucket = self._cas_wheel_deployments_by_lock_hex.get(lock_hex)
+                if bucket:
+                    digests.update(bucket)
+            return tuple(
+                self.deployments[digest] for digest in sorted(digests) if digest in self.deployments
+            )
+
+    def cas_wheel_deployments_for_pin_keys(
+        self, pin_keys: Collection[str]
+    ) -> tuple[LocalProviderDeploymentV1, ...]:
+        """Return CAS-wheel deployments matching ``pin_keys`` in O(|pin_keys| + |matches|)."""
+
+        if not pin_keys:
+            return ()
+        with self._lock:
+            digests: set[str] = set()
+            for pin_key in pin_keys:
+                bucket = self._cas_wheel_deployments_by_pin_key.get(pin_key)
+                if bucket:
+                    digests.update(bucket)
+            return tuple(
+                self.deployments[digest] for digest in sorted(digests) if digest in self.deployments
+            )
 
     def _deployment(self, item: ProviderDeploymentConfigV1) -> LocalProviderDeploymentV1:
         def resolve(value: str) -> Path:

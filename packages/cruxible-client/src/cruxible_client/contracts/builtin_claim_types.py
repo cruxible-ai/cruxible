@@ -70,7 +70,8 @@ def _self_evidence() -> ClaimEvidenceAdmissionPolicy:
 
 # Genesis descriptors are frozen, including their historical replacement policy.
 _DESCRIPTOR_PRECEDENCE = ClaimPrecedence(
-    revisable_by_procedures=("environment_binding", "observation", "derivation")
+    roles=("normative", "environment_binding", "observation", "derivation"),
+    revisable_by_procedures=("environment_binding", "observation", "derivation"),
 )
 
 SEMANTIC_ALIAS_CLAIM_TYPE: Final = ClaimType(

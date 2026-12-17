@@ -35,7 +35,7 @@ def _conflict_with_uncovered_member() -> PlaybillNextItemV1:
         related_identities=(_CLAIM,),
         detail={"contender_count": 2, "predicate": "owner", "qualifier": None},
         repair=PlaybillNextRepairV1(
-            operation="cruxible.authoring.example",
+            operation="cruxible.write",
             target=_SUBJECT,
             required_change="revise_claims_into_distinct_qualifiers",
             arguments={"claim_ids": [_CLAIM]},
@@ -48,7 +48,7 @@ def _conflict_with_uncovered_member() -> PlaybillNextItemV1:
         related_identities=(_SUBJECT,),
         detail={"currency": "current", "predicate": "owner", "verdict": "uncovered"},
         repair=PlaybillNextRepairV1(
-            operation="cruxible.authoring.bind",
+            operation="cruxible.rebind",
             target=_CLAIM,
             required_change="add_admissible_evidence",
             arguments={"claim_id": "CLM-0001"},
@@ -129,14 +129,15 @@ def test_an_approval_row_withholds_its_repair_from_a_caller_who_cannot_approve()
     assert kept == row
 
 
-def test_an_mcp_profile_without_the_approval_tool_keeps_the_row_and_names_the_profile() -> None:
+def test_an_mcp_allowlist_without_the_approval_tool_keeps_the_row_and_names_the_allowlist() -> None:
     row = _approval_row()
 
     without = _view(surface="mcp", tools=("cruxible_next",), caller_rung=3)
     (kept,), _held = _caller_queue([row], without, None)
     assert kept.repair is None and kept.repair_requires is not None
-    assert kept.repair_requires.because == ("profile",)
-    assert kept.repair_requires.profile == "full"
+    assert kept.repair_requires.because == ("allowlist",)
+    assert kept.repair_requires.profile is None
+    assert kept.repair_requires.tool == "cruxible_proposal_approve"
     assert kept.repair_requires.tier == "graph_write"
     with_tool = _view(
         surface="mcp", tools=("cruxible_next", "cruxible_proposal_approve"), caller_rung=3
@@ -158,7 +159,7 @@ def test_a_read_only_caller_keeps_the_row_and_its_nested_findings_withheld() -> 
     (finding,) = kept.findings
     assert finding.reason == "claim_uncovered" and finding.repair is None
     assert finding.repair_requires is not None
-    assert finding.repair_requires.tool == "cruxible_authoring_bind"
+    assert finding.repair_requires.tool == "cruxible_write"
 
 
 def _block_sync_row() -> PlaybillNextItemV1:
@@ -193,9 +194,17 @@ def test_block_sync_repair_needs_governed_write_on_cli_but_stays_read_only_elsew
     assert kept.repair is not None and kept.repair.command == "cruxible block sync --all"
 
     mcp_row = _block_sync_row()
-    (kept,) = _view(surface="mcp", caller_rung=0).render([mcp_row])  # READ_ONLY
+    (withheld,) = _view(surface="mcp", caller_rung=0).render([mcp_row])  # READ_ONLY
+    assert withheld.repair is None and withheld.repair_requires is not None
+    assert withheld.repair_requires.tool == "cruxible_block_sync"
+    assert withheld.repair_requires.tier == "governed_write"
+    assert withheld.repair_requires.because == ("tier",)
+
+    (kept,) = _view(surface="mcp", caller_rung=1).render([mcp_row])  # GOVERNED_WRITE
     assert kept.repair is not None and kept.repair_requires is None
-    assert kept.repair.command == "cruxible_block_sync(all_files=true)"
+    assert kept.repair.command == (
+        "cruxible block sync --all  (on the CLI; the MCP has no form for cruxible.block.sync)"
+    )
 
     sdk_row = _block_sync_row()
     (kept,) = _view(surface="sdk", caller_rung=0).render([sdk_row])  # READ_ONLY
@@ -206,7 +215,12 @@ def test_block_sync_repair_needs_governed_write_on_cli_but_stays_read_only_elsew
 def test_every_repair_operation_names_its_door_in_one_table() -> None:
     from typing import get_args
 
-    from cruxible_core.runtime.permissions import PERMISSION_REQUIREMENTS, TOOL_PERMISSIONS
+    from cruxible_client.contracts.repair_spelling import _MCP_NEXT_REPAIR_OPERATIONS
+    from cruxible_core.runtime.permissions import (
+        PERMISSION_REQUIREMENTS,
+        RUNTIME_OPERATION_PERMISSIONS,
+        TOOL_PERMISSIONS,
+    )
     from cruxible_core.service.discovery.next import (
         _CLI_ONLY_REPAIRS,
         _REPAIR_TOOLS,
@@ -214,13 +228,18 @@ def test_every_repair_operation_names_its_door_in_one_table() -> None:
     )
 
     assert set(_REPAIR_TOOLS) == set(get_args(NextRepairOperation))
-    # An MCP-served repair names its tool; a CLI-only one names its runtime
-    # operation's permission entry.
+    # An MCP-served repair names one of the 16 MCP tools; a retired MCP or
+    # CLI-only repair names its runtime operation's permission entry.
     assert {
         tool
         for operation, tool in _REPAIR_TOOLS.items()
-        if tool is not None and operation not in _CLI_ONLY_REPAIRS
+        if tool is not None and operation in _MCP_NEXT_REPAIR_OPERATIONS
     } <= set(TOOL_PERMISSIONS)
+    assert {
+        tool
+        for operation, tool in _REPAIR_TOOLS.items()
+        if tool is not None and operation not in _MCP_NEXT_REPAIR_OPERATIONS
+    } <= set(RUNTIME_OPERATION_PERMISSIONS)
     assert {_REPAIR_TOOLS[operation] for operation in _CLI_ONLY_REPAIRS} <= set(
         PERMISSION_REQUIREMENTS
     )
@@ -347,7 +366,7 @@ def _unreviewed_capture_row(subject: str) -> PlaybillNextItemV1:
         subject_identity=subject,
         detail={"claim_id": "CLM-0001", "capture_digest": "sha256:" + "c" * 64},
         repair=PlaybillNextRepairV1(
-            operation="cruxible.authoring.example",
+            operation="cruxible.write",
             target=subject,
             required_change="adjudicate_unreviewed_evidence",
             arguments={"claim_id": "CLM-0001", "capture_digest": "sha256:" + "c" * 64},
@@ -362,7 +381,7 @@ def _supporting_capture_row(subject: str) -> PlaybillNextItemV1:
         subject_identity=subject,
         detail={"claim_id": "CLM-0001", "capture_digest": "sha256:" + "d" * 64},
         repair=PlaybillNextRepairV1(
-            operation="cruxible.authoring.example",
+            operation="cruxible.write",
             target=subject,
             required_change="cite_supporting_evidence",
             arguments={"claim_id": "CLM-0001", "capture_digest": "sha256:" + "d" * 64},
@@ -450,8 +469,11 @@ _SDK_REPAIRS: tuple[tuple[str, dict[str, object]], ...] = (
         {"line": "hourly", "since": "2026-08-24T16:00:00Z", "until": "2026-08-24T17:00:00Z"},
     ),
     ("cruxible.prediction.settle", {"prediction_id": "RSC-0001"}),
-    ("cruxible.authoring.example", {"example": "procedure-mandate"}),
-    ("cruxible.authoring.submit", {"line": "hourly", "payload": _LINE_SUCCESSOR}),
+    (
+        "cruxible.write",
+        {"example": "procedure-mandate", "mandate_name": "triage", "line": "hourly"},
+    ),
+    ("cruxible.write", {"line": "hourly", "definitions": [_LINE_SUCCESSOR]}),
     ("cruxible.proposal.approve", {"proposal_id": "PRP-0001", "signer_id": "reviewer"}),
     ("cruxible.claim.retire", {"claim_id": "CLM-0001"}),
     ("cruxible.block.repin", {"source_id": "SRC-1", "block_id": "b1", "claim_id": "CLM-0001"}),
@@ -469,7 +491,8 @@ def test_block_detach_renders_on_every_surface() -> None:
         "cruxible block detach docs/page.md"
     )
     assert _repair_command("cruxible.block.detach", arguments=arguments, surface="mcp") == (
-        'cruxible_block_detach(files=["docs/page.md"])'
+        "cruxible block detach docs/page.md  "
+        "(on the CLI; the MCP has no form for cruxible.block.detach)"
     )
     assert _repair_command("cruxible.block.detach", arguments=arguments, surface="sdk") == (
         'cx.block.detach("docs/page.md")'
@@ -484,7 +507,8 @@ def test_the_inbox_repair_renders_on_every_surface() -> None:
         "cruxible inbox list --line hourly --status unread"
     )
     assert _repair_command("cruxible.inbox.list", arguments=arguments, surface="mcp") == (
-        'cruxible_inbox_list(line="hourly", status="unread")'
+        "cruxible inbox list --line hourly --status unread  "
+        "(on the CLI; the MCP has no form for cruxible.inbox.list)"
     )
     assert _repair_command("cruxible.inbox.list", arguments=arguments, surface="sdk") == (
         'cx.inbox().list(line="hourly", status="unread")'
@@ -492,31 +516,36 @@ def test_the_inbox_repair_renders_on_every_surface() -> None:
 
 
 def test_the_line_successor_repair_carries_its_payload_on_every_surface() -> None:
-    """The settled-prior-refusals repair is a submit of the payload it names, as is."""
+    """The settled-prior-refusals repair is a write of the Line definition it names."""
     import json
     import shlex
 
     from cruxible_core.service.discovery.next import _repair_command
 
-    arguments = {"line": "hourly", "payload": _LINE_SUCCESSOR}
-    cli = _repair_command("cruxible.authoring.submit", arguments=arguments)
+    arguments = {"line": "hourly", "definitions": [_LINE_SUCCESSOR]}
+    cli = _repair_command("cruxible.write", arguments=arguments, operands=("because",))
     assert cli is not None
     head, here = cli.split(" <<< ", 1)
-    assert head == "cruxible authoring submit -"
+    assert head == "cruxible write --because '<TEXT>' -"
     (word,) = shlex.split(here)
-    assert json.loads(word) == _LINE_SUCCESSOR
-    assert _repair_command("cruxible.authoring.submit", arguments=arguments, surface="mcp") == (
-        f"cruxible_authoring_submit(payload={json.dumps(_LINE_SUCCESSOR)})"
+    assert json.loads(word) == {"definitions": [_LINE_SUCCESSOR]}
+    assert (
+        _repair_command("cruxible.write", arguments=arguments, surface="mcp", operands=("because",))
+        == f'cruxible_write(definitions={json.dumps([_LINE_SUCCESSOR])}, because="<TEXT>")'
     )
-    assert _repair_command("cruxible.authoring.submit", arguments=arguments, surface="sdk") == (
-        'cx.changes().line(name="hourly", procedure="triage", '
-        'max_authority="propose", parameters={"queue": "it\'s due"}, '
-        'budgets={"max_items": 5}, occurrence_epoch=2).submit()'
+    sdk = _repair_command(
+        "cruxible.write", arguments=arguments, surface="sdk", operands=("because",)
     )
-    # Without a payload there is nothing to submit, on any surface.
+    assert sdk is not None
+    assert sdk.startswith(
+        "from cruxible_client.contracts.authoring.inputs import LineInput; "
+        'cx.tx(because="<TEXT>").add_definitions(LineInput.model_validate('
+    )
+    assert sdk.endswith(")).commit()")
+    # Without definitions or changes there is nothing to compose, on any surface.
     for surface in (None, "mcp", "sdk"):
         assert (
-            _repair_command("cruxible.authoring.submit", arguments={}, surface=surface)  # type: ignore[arg-type]
+            _repair_command("cruxible.write", arguments={}, surface=surface)  # type: ignore[arg-type]
             is None
         )
 
@@ -530,20 +559,10 @@ def test_every_sdk_rendered_repair_is_python() -> None:
         _repair_command(operation, arguments=arguments, surface="sdk")  # type: ignore[arg-type]
         for operation, arguments in _SDK_REPAIRS
     ]
-    commands.append(
-        _item(
-            severity="warning",
-            reason="claim_new_evidence_unreviewed",
-            subject_identity=_CLAIM,
-            detail={},
-            repair=_repair(_unreviewed_capture_row(_CLAIM)).model_copy(update={"command": None}),
-            surface="sdk",
-        ).repair.command  # type: ignore[union-attr]
-    )
 
     assert all(command is not None for command in commands), commands
     for command in commands:
-        # A line may import what it calls (authoring_example), then make the call.
+        # A line may import what it calls (LineInput), then make the call.
         *setup, last = ast.parse(str(command), mode="exec").body
         assert all(isinstance(statement, ast.ImportFrom) for statement in setup), command
         assert isinstance(last, ast.Expr) and isinstance(last.value, ast.Call), command

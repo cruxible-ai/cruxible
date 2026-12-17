@@ -91,7 +91,7 @@ def _row(repair: PlaybillNextRepairV1, surface: str | None = None):  # type: ign
 
 def test_a_captured_field_restates_on_contract_evidence_its_role_admits() -> None:
     repair = _evidence_repair(
-        "cruxible.authoring.bind",
+        "cruxible.rebind",
         target=f"Claim:{CLAIM}",
         required_change="recapture_expired_evidence",
         claim_id=CLAIM,
@@ -108,16 +108,16 @@ def test_a_captured_field_restates_on_contract_evidence_its_role_admits() -> Non
     assert retire.command == f"cruxible retire {CLAIM} --because '<TEXT>'"
 
 
-def test_a_captured_field_whose_role_no_rule_admits_keeps_the_authoring_door() -> None:
+def test_a_captured_field_whose_role_no_rule_admits_keeps_the_rebind_door() -> None:
     repair = _evidence_repair(
-        "cruxible.authoring.bind",
+        "cruxible.rebind",
         target=f"Claim:{CLAIM}",
         required_change="recapture_expired_evidence",
         claim_id=CLAIM,
         claim_type=_captured_type(roles=("normative",)),
         set_arguments=_SET,
     )
-    assert repair.operation == "cruxible.authoring.bind"
+    assert repair.operation == "cruxible.rebind"
     assert [item.operation for item in repair.alternatives] == ["cruxible.claim.retire"]
 
 
@@ -271,9 +271,9 @@ def test_a_drifted_citation_with_set_arguments_offers_writing_new_value_with_new
     ).repair
     assert mcp is not None
     assert mcp.alternatives[0].command == (
-        'cruxible_set(subject="project.work_item/wi-1", field="project.work_item.measured", '
-        'value="<VALUE>", role="observation", '
-        'evidence={"kind": "file", "file": "<FILE#ANCHOR>"}, because="<TEXT>")'
+        'cruxible_write(changes=[{"op": "set", "subject": "project.work_item/wi-1", '
+        '"field": "project.work_item.measured", "value": "<VALUE>", "role": "observation", '
+        '"evidence": {"kind": "file", "file": "<FILE#ANCHOR>"}}], because="<TEXT>")'
     )
 
     sdk = _item(

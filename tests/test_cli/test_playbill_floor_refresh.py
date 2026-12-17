@@ -44,7 +44,7 @@ def _workspace(tmp_path: Path) -> Path:
                 "tag": "playbill-coverage-workspace-config-v2",
                 "floor_output": {
                     "tag": "playbill-floor-output-v1",
-                    "format": "playbill-floor-export-v2",
+                    "format": "playbill-floor-export-v7",
                 },
             }
         ),

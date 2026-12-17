@@ -14,6 +14,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Literal
 
+from cruxible_client.contracts.claim_evidence_attachments import (
+    CLAIM_EVIDENCE_PREFIX,
+    prove_required_attachment_retirement,
+)
 from cruxible_client.contracts.claims import (
     ClaimArtifact,
     ClaimFormatError,
@@ -255,9 +259,14 @@ def settle_targets(
         current_tree=current_tree,
         candidate_tree=candidate_tree,
     )
+    claim_evidence_paths: list[str] = []
+    revised_claim_paths: set[str] = set()
     for path in scope:
         if path.startswith(SUBJECT_PREFIX):
             continue  # judged above
+        if path.startswith(CLAIM_EVIDENCE_PREFIX):
+            claim_evidence_paths.append(path)
+            continue  # judged below once eligible revised Claim targets are known
         if not path.startswith(CLAIM_PREFIX) or path not in candidate_tree:
             issues.append(
                 _issue(
@@ -309,6 +318,8 @@ def settle_targets(
             held = parse_claim(current_tree[path], path=path)
             if held.lifecycle.state == "live":
                 before = _object_value(held.statement.object)
+        if change_kind == "revise":
+            revised_claim_paths.add(path)
         targets.append(
             SettleTarget(
                 path=path,
@@ -323,6 +334,35 @@ def settle_targets(
                 created_object=role == "object" and subject_path in created,
             )
         )
+    if claim_evidence_paths:
+        scope_set = frozenset(scope)
+        for path in claim_evidence_paths:
+            proof = prove_required_attachment_retirement(
+                path,
+                scope=scope_set,
+                current_tree=current_tree,
+                candidate_tree=candidate_tree,
+            )
+            if not proof.required:
+                issues.append(
+                    _issue(
+                        "scope_uncovered",
+                        proof.reason
+                        or (
+                            f"ClaimEvidenceAttachment {path!r} is not a required retirement "
+                            "of an authorized Claim revision."
+                        ),
+                    )
+                )
+                continue
+            if proof.owner_claim_path not in revised_claim_paths:
+                issues.append(
+                    _issue(
+                        "scope_uncovered",
+                        f"ClaimEvidenceAttachment {path!r} owning Claim "
+                        f"{proof.owner_claim_path!r} is not an eligible revised settle target.",
+                    )
+                )
     return tuple(targets), tuple(issues)
 
 

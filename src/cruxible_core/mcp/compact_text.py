@@ -6,10 +6,10 @@ repeats coordinates, format tags, prose echoes, and healthy status telemetry on
 every call across both ``content[0].text`` (read by unstructured clients) and
 ``structuredContent`` (read directly by MCP 2025-06-18 structured clients such
 as Codex). This module compacts both surfaces together for ``cruxible_next``,
-``cruxible_write``/``set``/``retire``, ``cruxible_query``/``query_spec``,
-``cruxible_orient``, and ``cruxible_get`` while keeping ``structuredContent``
-strictly valid against each tool's advertised ``outputSchema`` and leaving
-HTTP/SDK wire contracts untouched.
+``cruxible_write``, ``cruxible_query``, ``cruxible_orient``, and
+``cruxible_get`` while keeping ``structuredContent`` strictly valid against
+each tool's advertised ``outputSchema`` and leaving HTTP/SDK wire contracts
+untouched.
 """
 
 from __future__ import annotations
@@ -38,12 +38,10 @@ _NEXT_STATUS_ATTENTION_STATES: dict[str, frozenset[str]] = {
 _NEXT_HEALTH_FACETS: tuple[str, ...] = tuple(_NEXT_STATUS_ATTENTION_STATES)
 
 #: Write tools returning ``WriteOutcome``.
-_WRITE_OUTCOME_TOOLS: frozenset[str] = frozenset(
-    {"cruxible_write", "cruxible_set", "cruxible_retire"}
-)
+_WRITE_OUTCOME_TOOLS: frozenset[str] = frozenset({"cruxible_write"})
 
 #: Query tools returning ``QueryResultRecord``.
-_QUERY_RESULT_TOOLS: frozenset[str] = frozenset({"cruxible_query", "cruxible_query_spec"})
+_QUERY_RESULT_TOOLS: frozenset[str] = frozenset({"cruxible_query"})
 
 #: Tools whose ``structuredContent`` is compacted alongside ``content[0].text``.
 _COMPACT_STRUCTURED_TOOLS: frozenset[str] = (
@@ -516,7 +514,9 @@ def _compact_next_item(
     parent_reason: str | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    if is_delta and isinstance(item.get("item_id"), str):
+    if item.get("lease") is not None:
+        out["lease"] = item["lease"]
+    if isinstance(item.get("item_id"), str):
         out["item_id"] = item["item_id"]
     severity = item.get("severity")
     if isinstance(severity, str) and severity != parent_severity:
@@ -599,6 +599,16 @@ def _compact_next_item(
         )
         if compact_repair:
             out["repair"] = compact_repair
+            # The first template spells out ordinary changed-citation drift.
+            # Subsequent rows already say citation_drifted. Keep exceptional
+            # drift states, the locator and each actionable item_id.
+            if (
+                reason == "citation_drifted"
+                and "command" not in compact_repair
+                and "command" in repair
+                and compact_detail.get("drift_state") == "changed"
+            ):
+                compact_detail.pop("drift_state")
 
     req = _compact_next_repair_requirement(item.get("repair_requires"))
     if req is not None:
@@ -699,6 +709,8 @@ def _compact_next_result(payload: Mapping[str, Any]) -> dict[str, Any]:
         "coordinate": _compact_coordinate(payload.get("coordinate")),
         "total_items": payload.get("total_items", 0),
     }
+    if payload.get("leased_count"):
+        out["leased_count"] = payload["leased_count"]
     if payload.get("next_cursor") is not None:
         out["next_cursor"] = payload["next_cursor"]
     if payload.get("result_digest") is not None:

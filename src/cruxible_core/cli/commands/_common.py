@@ -5,12 +5,13 @@ from __future__ import annotations
 import functools
 import json
 import os
+import re
 import shlex
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, cast
 
 import click
 
@@ -584,6 +585,156 @@ def _echo_refusal(
         click.echo(f"  repair: {repair}", err=True)
 
 
+_CODED_MESSAGE_RE = re.compile(r"^(cruxible\.[a-z0-9_.-]+):\s*(.*)$", re.DOTALL)
+
+
+def _refusal_error_payload(
+    exc: Exception,
+    *,
+    default_code: str = "cruxible.cli.refused",
+    default_repair: str | None = None,
+) -> dict[str, Any]:
+    """Build a structured, actionable JSON refusal envelope from a client/core exception."""
+
+    from cruxible_client.contracts.repairs import (
+        UNDECLARED_HAND_EDIT_CHANGE,
+        HandEditRepair,
+        RepairOperation,
+    )
+    from cruxible_core.cli.main import cli_repair_line
+
+    raw_message = str(exc)
+    raw_code = getattr(exc, "error_code", None)
+    if not isinstance(raw_code, str) or not raw_code:
+        raw_code = getattr(exc, "code", None)
+    code_match = _CODED_MESSAGE_RE.match(raw_message)
+    if isinstance(raw_code, str) and raw_code:
+        code = raw_code
+    elif code_match is not None:
+        code = code_match.group(1)
+    else:
+        code = default_code
+
+    message = raw_message
+    if message.startswith(f"{code}:"):
+        message = message.removeprefix(f"{code}:").lstrip()
+
+    repairs: list[str] = []
+
+    def _add_repair(text: str | None) -> None:
+        if isinstance(text, str):
+            cleaned = text.strip()
+            if cleaned and cleaned != UNDECLARED_HAND_EDIT_CHANGE and cleaned not in repairs:
+                repairs.append(cleaned)
+
+    for cmd in getattr(exc, "repair_commands", ()):
+        _add_repair(str(cmd))
+
+    served = getattr(exc, "repair", None)
+    if isinstance(served, RepairOperation):
+        _add_repair(cli_repair_line(served))
+
+    served_line = getattr(exc, "repair_line", None)
+    if isinstance(served_line, str) and served_line:
+        _add_repair(served_line)
+
+    if isinstance(served, HandEditRepair):
+        _add_repair(served.hand_edit.required_change)
+
+    if not repairs:
+        _add_repair(default_repair)
+
+    for candidate_repair in (
+        served_line if isinstance(served_line, str) else None,
+        served.hand_edit.required_change if isinstance(served, HandEditRepair) else None,
+    ):
+        if not candidate_repair:
+            continue
+        if message.endswith(f" {candidate_repair}"):
+            message = message.removesuffix(f" {candidate_repair}").rstrip()
+        elif message.endswith(f". {candidate_repair}"):
+            message = message.removesuffix(f". {candidate_repair}").rstrip()
+
+    raw_context = getattr(exc, "context", None)
+    context: dict[str, Any] = dict(raw_context) if isinstance(raw_context, Mapping) else {}
+    for attr in ("field_path", "law_code", "dependent_identity", "dependent_path"):
+        val = getattr(exc, attr, None)
+        if val is not None and attr not in context:
+            context[attr] = val
+
+    candidates_raw = getattr(exc, "candidates", ()) or context.pop("candidates", ())
+    if not candidates_raw:
+        candidates_raw = context.pop("nearest", ())
+    candidates = [str(item) for item in candidates_raw] if candidates_raw else []
+    context.pop("repair_line", None)
+    context.pop("repair_commands", None)
+
+    raw_errors = getattr(exc, "errors", ())
+    errors = [str(item) for item in raw_errors] if raw_errors else []
+
+    payload: dict[str, Any] = {
+        "status": "refused",
+        "refused": True,
+        "error_code": code,
+        "message": message or raw_message,
+    }
+    if repairs:
+        payload["repair"] = repairs[0]
+        if len(repairs) > 1:
+            payload["repairs"] = repairs
+    if candidates:
+        payload["candidates"] = candidates
+    if errors:
+        payload["errors"] = errors
+    if context:
+        payload["context"] = context
+    return payload
+
+
+def _emit_json_refusal(
+    *,
+    code: str,
+    message: str,
+    repair: str | None = None,
+    errors: Sequence[str] = (),
+    context: Mapping[str, Any] | None = None,
+) -> NoReturn:
+    """Emit a structured JSON refusal envelope to stdout and exit 1."""
+
+    payload: dict[str, Any] = {
+        "status": "refused",
+        "refused": True,
+        "error_code": code,
+        "message": message,
+    }
+    if repair:
+        payload["repair"] = repair
+    if errors:
+        payload["errors"] = list(errors)
+    if context:
+        payload["context"] = dict(context)
+    _emit_json(payload)
+    raise SystemExit(1)
+
+
+def _emit_json_refusal_error(
+    exc: Exception,
+    *,
+    default_code: str = "cruxible.cli.refused",
+    default_repair: str | None = None,
+) -> NoReturn:
+    """Emit a structured JSON refusal envelope for ``exc`` to stdout and exit 1."""
+
+    _emit_json(
+        _refusal_error_payload(
+            exc,
+            default_code=default_code,
+            default_repair=default_repair,
+        )
+    )
+    raise SystemExit(1)
+
+
 def _root_ctx_obj() -> dict[str, Any]:
     ctx = click.get_current_context(silent=True)
     if ctx is None:
@@ -670,6 +821,13 @@ def _target_source_qualifier(instance_source: str, transport_source: str) -> str
     return f"instance={instance_source}, transport={transport_source}"
 
 
+def _echo_target(message: str) -> None:
+    ctx = click.get_current_context(silent=True)
+    if ctx is not None and (ctx.params.get("output_json") or _root_ctx_obj().get("quiet")):
+        return
+    click.echo(message, err=True)
+
+
 def _echo_active_write_target(
     *,
     instance_id: str | None = None,
@@ -683,7 +841,7 @@ def _echo_active_write_target(
             instance_source or str(obj.get("target_instance_source") or "explicit"),
             str(obj.get("target_transport_source") or "explicit"),
         )
-        click.echo(f"target: {selected} @ {transport} ({qualifier})", err=True)
+        _echo_target(f"target: {selected} @ {transport} ({qualifier})")
 
 
 def _echo_creation_write_target(params: Mapping[str, Any]) -> None:
@@ -692,10 +850,7 @@ def _echo_creation_write_target(params: Mapping[str, Any]) -> None:
     if transport is not None:
         target = params.get("instance_id") or "<new Cruxible host>"
         transport_source = str(obj.get("target_transport_source") or "explicit")
-        click.echo(
-            f"target: {target} @ {transport} (transport={transport_source})",
-            err=True,
-        )
+        _echo_target(f"target: {target} @ {transport} (transport={transport_source})")
 
 
 def _echo_write_target(mode: str, params: Mapping[str, Any]) -> None:
@@ -709,10 +864,7 @@ def _echo_write_target(mode: str, params: Mapping[str, Any]) -> None:
 
 
 def _echo_explicit_write_target(instance_id: str, location: str | Path) -> None:
-    click.echo(
-        f"target: {instance_id} @ {Path(location).expanduser().resolve()} (explicit)",
-        err=True,
-    )
+    _echo_target(f"target: {instance_id} @ {Path(location).expanduser().resolve()} (explicit)")
 
 
 def _get_client() -> CruxibleClient | None:

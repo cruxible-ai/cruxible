@@ -67,12 +67,14 @@ def env(playbill_http: tuple[TestClient, str, Path], tmp_path: Path) -> tuple[Cr
 
 
 def _claim_artifact(cx: Cruxible, instance_id: str, claim_id: str) -> Any:
+    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
     full_id = cx.get(claim_id).value.claim  # type: ignore[union-attr]
     instance = get_playbill_manager().get(instance_id)
     head = instance.accepted_coordinate()
     raw = instance.blob_at(head.git_oid, claim_path(full_id))
     assert raw is not None
-    return parse_claim(raw, path=claim_path(full_id))
+    return claim_with_active_attachments(instance, head, parse_claim(raw, path=claim_path(full_id)))
 
 
 def test_multi_citation_write_lands_all_independent_citations_end_to_end(
@@ -132,7 +134,7 @@ def test_multi_citation_write_lands_all_independent_citations_end_to_end(
         evidence=[ev_anchor, ev_lines],
         because="Restated with the exact same two citations.",
     )
-    assert repeat.status == "accepted"
+    assert repeat.status == "unchanged"
     assert repeat.proposal is None
     assert repeat.changes[0].already_live is True
     assert instance.accepted_coordinate().git_oid == head_before
@@ -598,7 +600,7 @@ def test_multi_citation_reobservation_records_all_captures_and_refreshes_freshne
         evidence=[ev_spec, ev_notes],
         because="Standalone HTTP multi-citation restatement.",
     )
-    assert standalone_out.status == "accepted"
+    assert standalone_out.status == "unchanged"
     assert standalone_out.proposal is None
     assert standalone_out.changes[0].already_live is True
     assert _claim_artifact(cx, instance_id, claim_handle) == claim_before
@@ -611,12 +613,11 @@ def test_multi_citation_reobservation_records_all_captures_and_refreshes_freshne
 
     t2b = _T0 + timedelta(minutes=105)
     now[0] = t2b
-    batch_out = (
-        cx.changes(because="HTTP multi-citation restatement alongside sibling title write.")
-        .set(f"{KIND}/wi-1", "status", "ready", evidence=[ev_spec, ev_notes])
-        .set(f"{KIND}/wi-2", "title", "Sibling change")
-        .write()
-    )
+    with cx.tx(because="HTTP multi-citation restatement alongside sibling title write.") as tx:
+        tx.update_raw(KIND, "wi-1", status="ready", cite=[ev_spec, ev_notes])
+        tx.update_raw(KIND, "wi-2", title="Sibling change")
+    assert tx.receipt is not None and tx.receipt.outcome is not None
+    batch_out = tx.receipt.outcome
     assert batch_out.status == "accepted"
     assert batch_out.changes[0].already_live is True
     assert _claim_artifact(cx, instance_id, claim_handle) == claim_before
@@ -802,7 +803,7 @@ def test_primary_recited_and_secondary_reobserved_records_only_secondary_and_ref
         evidence=[CaptureEvidence(capture=cap_spec_0), ev_notes],
         because="Recite held primary capture while reobserving secondary notes citation.",
     )
-    assert repeat.status == "accepted"
+    assert repeat.status == "unchanged"
     assert repeat.proposal is None
     assert repeat.changes[0].already_live is True
     assert instance.accepted_coordinate().git_oid == head_before

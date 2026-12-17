@@ -57,8 +57,6 @@ MUTATING_COMMAND_TARGETS: dict[tuple[str, ...], str] = {
     ("ledger", "set-mirror"): "active",
     ("ledger", "publish"): "active",
     ("document", "propose"): "active",
-    ("claim-type", "propose"): "active",
-    ("capture-contract", "propose"): "active",
     ("claim-type", "migrate"): "active",
     ("claim-type", "retire"): "active",
     ("block", "depublish"): "active",
@@ -72,13 +70,10 @@ MUTATING_COMMAND_TARGETS: dict[tuple[str, ...], str] = {
     ("action", "run"): "active",
     ("prediction", "propose"): "active",
     ("prediction", "settle"): "active",
-    ("authoring", "bind"): "active",
-    ("authoring", "compile"): "active",
-    ("authoring", "preflight"): "active",
-    ("authoring", "submit"): "active",
     ("procedure", "run"): "active",
     ("procedure", "measure"): "active",
     ("procedure", "dispose"): "active",
+    ("pipeline", "stage"): "active",
     ("line", "run"): "active",
     ("runbook", "run"): "active",
     ("line", "enable"): "active",
@@ -93,6 +88,10 @@ MUTATING_COMMAND_TARGETS: dict[tuple[str, ...], str] = {
     ("proposal", "readmit"): "active",
     ("proposal", "withdraw"): "active",
     ("proposal", "reject"): "active",
+    ("lease", "claim"): "active",
+    ("lease", "renew"): "active",
+    ("lease", "release"): "active",
+    ("lease", "policy"): "active",
     ("files", "propose"): "active",
     ("compiler", "upgrade"): "active",
     ("principal", "add"): "active",
@@ -155,12 +154,10 @@ WORKSPACE_INDEPENDENT_COMMANDS: dict[tuple[str, ...], WorkspaceIndependence] = {
     ("context", "connect"): _always,
     ("context", "use"): _always,
     ("context", "clear"): _always,
-    ("authoring", "example"): _always,
     ("document", "propose"): _with_option("template"),
-    ("claim-type", "propose"): _with_option("template"),
-    ("capture-contract", "propose"): _with_option("template"),
     ("write",): _with_option("schema"),
     ("console",): _with_option("instance"),
+    ("pipeline", "test"): _with_option("isolated"),
 }
 
 
@@ -452,15 +449,18 @@ def handle_errors(f: Any) -> Any:
                 command_path = _command_path(ctx)
                 _raise_held_workspace_refusal(ctx, command_path, kwargs)
                 target_mode = MUTATING_COMMAND_TARGETS.get(command_path)
-                if command_path in {
-                    ("claim-type", "propose"),
-                    ("capture-contract", "propose"),
-                } and kwargs.get("template"):
-                    target_mode = None
                 if command_path == ("write",) and kwargs.get("schema"):
                     target_mode = None
-                if command_path in {("line", "evaluate"), ("runbook", "run")} and kwargs.get(
-                    "dry_run"
+                if command_path in {
+                    ("line", "evaluate"),
+                    ("runbook", "run"),
+                    ("pipeline", "stage"),
+                } and kwargs.get("dry_run"):
+                    target_mode = None
+                if (
+                    command_path == ("lease", "policy")
+                    and kwargs.get("default_ttl_seconds") is None
+                    and kwargs.get("max_ttl_seconds") is None
                 ):
                     target_mode = None
                 if target_mode is not None and target_mode != "manual":
@@ -689,9 +689,13 @@ _ROOT_HELP_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "init",
             "orient",
+            "status",
             "next",
+            "lease",
             "get",
             "query",
+            "list",
+            "sql",
             "python",
             "stub",
             "floor",
@@ -727,6 +731,7 @@ _ROOT_HELP_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "Automation & Vocabulary",
         (
+            "pipeline",
             "line",
             "procedure",
             "provider",
@@ -734,10 +739,8 @@ _ROOT_HELP_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "runbook",
             "action",
             "claim-type",
-            "capture-contract",
             "vocabulary",
             "kit",
-            "authoring",
             "prediction",
             "duplicates",
             "block",
@@ -1092,20 +1095,9 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         module="playbill",
         attr="proposal_group",
     ),
-    "capture-contract": _group(
-        "Define captured evidence shapes and policies.",
-        {
-            "propose": _command(
-                "playbill", "propose_capture_contract", "Propose a CaptureContract input."
-            )
-        },
-        module="playbill",
-        attr="capture_contract_group",
-    ),
     "claim-type": _group(
-        "Propose and upgrade the governed predicate vocabulary.",
+        "Upgrade and retire the governed predicate vocabulary.",
         {
-            "propose": _command("playbill", "propose_claim_type", "Propose a ClaimType interface."),
             "migrate": _command(
                 "playbill",
                 "migrate_claim_type",
@@ -1162,41 +1154,6 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         module="playbill",
         attr="prediction_group",
     ),
-    "authoring": _group(
-        "Author, preflight, submit, and resume governed writes.",
-        {
-            "example": _command(
-                "playbill",
-                "authoring_example_command",
-                "Print an authoring payload template.",
-            ),
-            "get": _command("playbill", "get_authoring_intent", "Read one authoring intent."),
-            "list": _command(
-                "playbill",
-                "list_pending_authoring_intents",
-                "List pending authoring intents.",
-            ),
-            "compile": _command("playbill", "compile_authoring", "Author and preflight a payload."),
-            "bind": _command(
-                "playbill",
-                "bind_authoring_selection",
-                "Bind a workspace anchor as evidence and compile the Claim.",
-            ),
-            "preflight": _command(
-                "playbill",
-                "preflight_authoring_intent",
-                "Recheck an authoring intent.",
-            ),
-            "submit": _command("playbill", "submit_authoring_intent", "Submit a passing intent."),
-            "status": _command(
-                "playbill",
-                "authoring_intent_status",
-                "Read the path to acceptance.",
-            ),
-        },
-        module="playbill",
-        attr="authoring_group",
-    ),
     "compiler": _group(
         "Propose a governed compiler upgrade.",
         {
@@ -1211,6 +1168,39 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         "read_commands",
         "query_group",
         "Query accepted state: values with flags, a spec, or a named query.",
+    ),
+    "list": _command("read_commands", "query_group", "List accepted values (alias for query)."),
+    "sql": _command(
+        "read_commands",
+        "sql",
+        "Run one bounded read-only SQL query over logical ledger views.",
+    ),
+    "pipeline": _group(
+        "Plan, test, stage, and replay declarative Python Pipelines.",
+        {
+            "plan": _command(
+                "playbill",
+                "pipeline_plan_cmd",
+                "Diagnose resolved pipeline bindings, grant preview, and generated type drift.",
+            ),
+            "test": _command(
+                "playbill",
+                "pipeline_test_cmd",
+                "Simulate a pipeline locally (daemon-backed, --isolated, or --from-run).",
+            ),
+            "stage": _command(
+                "playbill",
+                "pipeline_stage_cmd",
+                "Stage pipeline creation or revision as a governed proposal.",
+            ),
+            "replay": _command(
+                "playbill",
+                "pipeline_replay_cmd",
+                "Re-execute a recorded run's pinned original Provider code (read-only).",
+            ),
+        },
+        module="playbill",
+        attr="pipeline_group",
     ),
     "procedure": _group(
         "Run and measure accepted Procedures; read one with cruxible get Procedure:<name>.",
@@ -1289,6 +1279,33 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         attr="inbox_group",
     ),
     "next": _command("read_commands", "next_work", "Read the deterministic repair queue."),
+    "lease": _group(
+        "Reserve, renew, release, or configure work-queue leases for next.",
+        {
+            "claim": _command(
+                "read_commands",
+                "lease_claim",
+                "Claim one next work item for this principal.",
+            ),
+            "renew": _command(
+                "read_commands",
+                "lease_renew",
+                "Extend an active next work lease.",
+            ),
+            "release": _command(
+                "read_commands",
+                "lease_release",
+                "Release an active next work lease.",
+            ),
+            "policy": _command(
+                "read_commands",
+                "lease_policy",
+                "Read or update the instance work-lease TTL policy.",
+            ),
+        },
+        module="read_commands",
+        attr="lease_group",
+    ),
     "audit": _command("playbill", "audit", "Read ranked Claim verification work."),
     "duplicates": _command(
         "playbill",
@@ -1337,6 +1354,9 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
     "since": _command("read_commands", "since", "Read accepted ChangeSet history."),
     "orient": _command(
         "read_commands", "orient", "Map accepted state: kinds, attention and next commands."
+    ),
+    "status": _command(
+        "read_commands", "orient", "Show accepted state and queue attention (alias for orient)."
     ),
     "stub": _command(
         "playbill",
@@ -1423,6 +1443,11 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
                 "source_commands",
                 "source_show",
                 "Show one governed source registration.",
+            ),
+            "landings": _command(
+                "source_commands",
+                "source_landings",
+                "List chronological Capture landing history for one governed source.",
             ),
             "export": _command(
                 "source_commands",
@@ -1621,6 +1646,7 @@ def _print_version(ctx: click.Context, _param: click.Parameter, value: bool) -> 
     callback=_print_version,
     help="Show the version, its contract digest (and a checkout's commit) and exit.",
 )
+@click.option("--quiet", is_flag=True, help="Suppress the write target on stderr.")
 @click.option("--server-url", default=None, help="Remote Cruxible server base URL.")
 @click.option(
     "--server-socket",
@@ -1692,6 +1718,7 @@ def _print_version(ctx: click.Context, _param: click.Parameter, value: bool) -> 
 @click.pass_context
 def cli(
     ctx: click.Context,
+    quiet: bool,
     server_url: str | None,
     server_socket: str | None,
     instance_id: str | None,
@@ -1828,6 +1855,7 @@ def cli(
             "instance_id": resolved.instance_id,
             "principal_id": (principal_id or "").strip() or None,
             "require_server": settings.require_server,
+            "quiet": quiet,
             "json_compact": json_compact,
             "json_pretty": json_pretty,
             "cli_inline": cli_inline,

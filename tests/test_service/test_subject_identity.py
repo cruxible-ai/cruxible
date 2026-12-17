@@ -715,7 +715,7 @@ def test_next_names_the_subject_kind_a_kind_with_subjects_but_no_declaration_nee
         "uniqueness": "unique",
     }
     assert item.repair is not None
-    assert item.repair.command == "cruxible authoring example subject-kind"
+    assert item.repair.operation == "cruxible.write"
 
 
 def test_key_text_as_written_names_the_subject_on_every_reference_route(

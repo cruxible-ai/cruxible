@@ -166,7 +166,9 @@ def line_declared_inputs(
 
     declared: list[LineDeclaredInputV1] = []
     for node in accepted_procedure.procedure.definition.nodes:
-        if isinstance(node, ReadNode) and node.query is not None:
+        if isinstance(node, ReadNode) and node.reads_source:
+            declared.append(LineDeclaredInputV1(plane="landed_capture", input_name=node.as_))
+        elif isinstance(node, ReadNode) and node.query is not None:
             declared.append(LineDeclaredInputV1(plane="accepted_state", input_name=node.as_))
         elif isinstance(node, CallNode) and node.acquires:
             declared.append(LineDeclaredInputV1(plane="landed_capture", input_name=node.as_))

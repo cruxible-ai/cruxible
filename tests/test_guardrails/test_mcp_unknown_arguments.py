@@ -20,7 +20,7 @@ PROBE = "cruxible_unknown_probe"
 
 @pytest.fixture(scope="module")
 def server(monkeypatch_module: pytest.MonkeyPatch):  # type: ignore[no-untyped-def]
-    monkeypatch_module.setenv("CRUXIBLE_MCP_PROFILE", "full")
+    monkeypatch_module.delenv("CRUXIBLE_MCP_PROFILE", raising=False)
     monkeypatch_module.delenv("CRUXIBLE_MODE", raising=False)
     monkeypatch_module.delenv("CRUXIBLE_MCP_TOOLS", raising=False)
     monkeypatch_module.delenv("CRUXIBLE_MCP_TOOL_ALLOWLIST", raising=False)
@@ -36,7 +36,7 @@ def monkeypatch_module():  # type: ignore[no-untyped-def]
 
 def test_every_tool_argument_model_forbids_extra_arguments(server) -> None:  # type: ignore[no-untyped-def]
     tools = server._tool_manager.list_tools()
-    assert len(tools) > 50
+    assert len(tools) == 20
     open_models = sorted(
         tool.name
         for tool in tools

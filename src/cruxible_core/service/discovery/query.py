@@ -24,6 +24,7 @@ from cruxible_client.contracts.claim_types import (
     effective_canonical_form,
     parse_claim_type,
 )
+from cruxible_client.contracts.claim_verdicts import CaptureVerdictEvidence
 from cruxible_client.contracts.claims import (
     AcceptedClaim,
     ClaimArtifact,
@@ -199,6 +200,7 @@ def _fact_row(
     bodies: dict[str, Any] | None = None,
     key_normalizers: dict[str, KeyNormalizer | None] | None = None,
     reobservation_keys: Callable[..., tuple[ReobservationKey, ...] | None] | None = None,
+    extra_verdict_captures: tuple[CaptureVerdictEvidence, ...] = (),
 ) -> ClaimFactRowV1:
     """Assemble one Claim's verdict inputs exactly as the verdict service does.
 
@@ -228,6 +230,12 @@ def _fact_row(
         history=history,
         law_digest=evidence.law_digest,
     )
+    from cruxible_core.service.evidence.attachments import merge_verdict_captures
+
+    all_verdict_captures = merge_verdict_captures(
+        evidence.verdict_captures,
+        extra_verdict_captures,
+    )
     captures = tuple(
         item.model_copy(
             update={
@@ -240,7 +248,7 @@ def _fact_row(
                 )
             }
         )
-        for item in evidence.verdict_captures
+        for item in all_verdict_captures
     )
     subject_content_digest, object_content_digest = _referent_digests(tree, claim)
     referent_current = (
@@ -421,6 +429,7 @@ class _AcceptedQueryFactsRead:
             usable_shared.rows if usable_shared is not None else {}
         )
         self._results: dict[bool, ClaimQueryFactsV1] = {}
+        self._many_predicates: tuple[str, ...] = ()
 
     def _reachable_subject_paths(self, rows: list[ClaimFactRowV1]) -> tuple[str, ...]:
         """The Subjects this evaluation can read: all of them, or a served query's reach.
@@ -638,6 +647,29 @@ class _AcceptedQueryFactsRead:
                             row[0]
                             for row in projection.typed.connection.execute(type_sql, type_values)
                         )
+                    if self._predicates is not None:
+                        if self._predicates:
+                            many_found = tuple(
+                                str(row[0])
+                                for row in select_in(
+                                    projection.typed.connection,
+                                    "SELECT predicate FROM claim_types "
+                                    "WHERE identity IN ({}) AND cardinality='many'",
+                                    tuple(f"ClaimType:{p}" for p in self._predicates),
+                                )
+                            )
+                        else:
+                            many_found = ()
+                    else:
+                        many_found = tuple(
+                            str(row[0])
+                            for row in projection.typed.connection.execute(
+                                "SELECT predicate FROM claim_types WHERE cardinality='many'"
+                            )
+                        )
+                    self._many_predicates = tuple(
+                        sorted(set(many_found), key=lambda item: item.encode("utf-8"))
+                    )
                 if self._source_tree is None:
                     context.prefetch(
                         self._claim_paths
@@ -651,6 +683,7 @@ class _AcceptedQueryFactsRead:
                 self._subject_paths = tuple(
                     p for p in self._tree if p.startswith(SUBJECT_PATH_PREFIX)
                 )
+                many_cold: set[str] = set()
                 for path, content in self._tree.items():
                     if path.startswith("attestations/"):
                         value = parse_accepted_attestation(content, path=path)
@@ -661,6 +694,18 @@ class _AcceptedQueryFactsRead:
                             ),
                             [],
                         ).append(value)
+                    elif path.startswith("claim-types/"):
+                        claim_type = self._claim_types.get(path)
+                        if claim_type is None:
+                            claim_type = parse_claim_type(content, path=path)
+                            self._claim_types[path] = claim_type
+                        if claim_type.cardinality == "many" and (
+                            self._predicates is None or claim_type.predicate in self._predicates
+                        ):
+                            many_cold.add(claim_type.predicate)
+                self._many_predicates = tuple(
+                    sorted(many_cold, key=lambda item: item.encode("utf-8"))
+                )
         elif include_retired and self._claim_paths_live_only:
             # The first build read live Claims only; this one needs the retired.
             assert isinstance(self._instance, PlaybillInstance)
@@ -697,6 +742,12 @@ class _AcceptedQueryFactsRead:
             for path in self._claim_paths:
                 if path in self._rows:
                     continue
+                if include_retired:
+                    # Full-history reads check law evidence before parsing Claim bytes,
+                    # so prefetch without parsing Claim payloads first.
+                    if prefetched_law is None or path not in prefetched_law:
+                        wanted.append(path)
+                    continue
                 claim = self._claims.get(path)
                 if claim is None:
                     claim = parse_claim(tree[path], path=path)
@@ -705,7 +756,7 @@ class _AcceptedQueryFactsRead:
                     claim.statement.predicate not in self._predicates
                 ):
                     continue
-                if (include_retired or claim.lifecycle.state == "live") and (
+                if claim.lifecycle.state == "live" and (
                     prefetched_law is None or path not in prefetched_law
                 ):
                     wanted.append(path)
@@ -730,45 +781,85 @@ class _AcceptedQueryFactsRead:
         shared = reader is not None and reader.content_observed()
         bound = ExitStack()
         reobservation_keys = None
-        if shared and reader is not None and isinstance(self._instance, PlaybillInstance):
-            projection = bound.enter_context(
-                self._instance.bind_accepted_projection(self._coordinate)
+        attached_captures_by_claim: dict[str, tuple[CaptureVerdictEvidence, ...]] = {}
+        uncached_claims: list[tuple[str, ClaimArtifact]] = []
+        prefetched_evidence: dict[str, ClaimLawEvidence] = {}
+        ordered_paths = sorted(self._claim_paths, key=lambda item: item.encode("utf-8"))
+        for path in ordered_paths:
+            if path in self._rows:
+                continue
+            # Keep the historical refusal order: full-history reads check law evidence
+            # before parsing Claim bytes, while live-only reads parse lifecycle first so
+            # retired Claims never demand law evidence.
+            if include_retired:
+                prefetched_evidence[path] = evidence_for(path)
+            claim = self._claims.get(path)
+            if claim is None:
+                claim = parse_claim(tree[path], path=path)
+                self._claims[path] = claim
+            if self._predicates is not None and claim.statement.predicate not in self._predicates:
+                continue
+            if not include_retired and claim.lifecycle.state != "live":
+                continue
+            uncached_claims.append((path, claim))
+        bound_projection = (
+            bound.enter_context(self._instance.bind_accepted_projection(self._coordinate))
+            if isinstance(self._instance, PlaybillInstance) and (shared or uncached_claims)
+            else None
+        )
+        if (
+            bound_projection is not None
+            and isinstance(self._instance, PlaybillInstance)
+            and uncached_claims
+        ):
+            from cruxible_core.service.evidence.attachments import (
+                batch_active_attachment_verdict_captures,
             )
+
+            if self._context is not None:
+                for _path, claim in uncached_claims:
+                    self._context.note_claim_attachments(claim.identity.qualified)
+            attached_captures_by_claim = batch_active_attachment_verdict_captures(
+                self._instance,
+                self._coordinate,
+                tuple(claim.identity.qualified for _path, claim in uncached_claims),
+                connection=bound_projection.typed.connection,
+                note_paths=None if self._context is None else self._context.note_paths,
+            )
+        if (
+            shared
+            and reader is not None
+            and bound_projection is not None
+            and isinstance(self._instance, PlaybillInstance)
+        ):
+            from cruxible_core.service.evidence.attachments import merge_verdict_captures
+
             observed = reader
             capture_keys_cache: dict[str, tuple[str, str] | None] = (
                 self._shared_cache.capture_keys if self._shared_cache is not None else {}
             )
-            # Prefetch every capture digest for uncached rows in one batched SQL query.
+            # Prefetch every capture digest (inline + active attachments) in one batched query.
             uncached_captures: list[str] = []
-            for path in self._claim_paths:
-                if path in self._rows:
-                    continue
-                claim = self._claims.get(path)
-                if claim is None:
-                    claim = parse_claim(tree[path], path=path)
-                    self._claims[path] = claim
-                if (
-                    self._predicates is not None
-                    and claim.statement.predicate not in self._predicates
-                ):
-                    continue
-                if not include_retired and claim.lifecycle.state != "live":
-                    continue
+            for path, claim in uncached_claims:
                 ev = history.law_evidence.get(path)
                 if ev is not None:
-                    for item in ev.verdict_captures:
+                    merged_ev_captures = merge_verdict_captures(
+                        ev.verdict_captures,
+                        attached_captures_by_claim.get(claim.identity.qualified, ()),
+                    )
+                    for item in merged_ev_captures:
                         if item.capture_digest not in capture_keys_cache:
                             uncached_captures.append(item.capture_digest)
             if uncached_captures:
                 prefetch_content_keys_on(
-                    projection.typed.connection, uncached_captures, capture_keys_cache
+                    bound_projection.typed.connection, uncached_captures, capture_keys_cache
                 )
 
             def reobservation_keys(
                 claim: ClaimArtifact, captures: tuple[Any, ...]
             ) -> tuple[ReobservationKey, ...] | None:
                 keys = claim_keys_on(
-                    projection.typed.connection,
+                    bound_projection.typed.connection,
                     observed,
                     claim,
                     [item.capture_digest for item in captures],
@@ -777,11 +868,13 @@ class _AcceptedQueryFactsRead:
                 return keys if observed.observed(claim.identity.name, keys) else None
 
         with bound:
-            for path in sorted(self._claim_paths, key=lambda item: item.encode("utf-8")):
+            for path in ordered_paths:
                 # The full-history path historically looked up evidence before
                 # parsing the Claim; live-only reads parsed lifecycle first and
                 # never demanded evidence for retired heads. Keep both orders.
-                evidence = evidence_for(path) if include_retired else None
+                evidence = (
+                    prefetched_evidence.get(path) or evidence_for(path) if include_retired else None
+                )
                 claim = self._claims.get(path)
                 if claim is None:
                     claim = parse_claim(tree[path], path=path)
@@ -817,6 +910,9 @@ class _AcceptedQueryFactsRead:
                         reobservation_keys=reobservation_keys,
                         bodies=self._consulted_bodies,
                         key_normalizers=self._key_normalizers,
+                        extra_verdict_captures=attached_captures_by_claim.get(
+                            claim.identity.qualified, ()
+                        ),
                     )
                     self._rows[path] = row
                 rows.append(row)
@@ -845,6 +941,7 @@ class _AcceptedQueryFactsRead:
             subjects=subjects,
             claims=tuple(rows),
             providers=ordered_providers,
+            many_predicates=self._many_predicates,
         )
         self._results[include_retired] = result
         return result
@@ -1048,12 +1145,24 @@ def parameters_through_aliases(
             field_path=f"params.{name}",
         )
 
-    from cruxible_core.indexes.subject_identity import tree_key_reader
+    from cruxible_core.indexes.subject_identity import KeyReader, KeyTuple, tree_key_reader
 
-    key_reader = tree_key_reader(instance.immutable_tree_at(coordinate.git_oid))
     resolved = dict(parameters)
     with instance.bind_accepted_projection(coordinate) as projection:
         connection = projection.typed.connection
+        cached_key_reader: list[KeyReader] = []
+
+        def key_reader(kind: str, text: str) -> KeyTuple | None:
+            if not cached_key_reader:
+                direct_sources = getattr(projection, "_direct_ledger_sources", None)
+                if isinstance(direct_sources, Mapping):
+                    cached_key_reader.append(tree_key_reader(direct_sources))
+                else:
+                    cached_key_reader.append(
+                        tree_key_reader(instance.immutable_tree_at(coordinate.git_oid))
+                    )
+            return cached_key_reader[0](kind, text)
+
         for name in wanted:
             value = str(parameters[name])
             if name == entry_parameter and not isinstance(entry, QueryArtifactsEntry):
@@ -1181,7 +1290,12 @@ def evaluate_accepted_query(
     if facts is None:
         with instance.bind_accepted_projection(coordinate) as projection:
             connection = projection.typed.connection
-            tree = instance.immutable_tree_at(coordinate.git_oid)
+            direct_sources = getattr(projection, "_direct_ledger_sources", None)
+            tree: Mapping[str, bytes] = (
+                direct_sources
+                if isinstance(direct_sources, Mapping)
+                else instance.immutable_tree_at(coordinate.git_oid)
+            )
             # Operand normalization historically comes from every live
             # predicate row, even if this entry has no Claim of that type.
             # Preserve that metadata with one indexed existence seek per
@@ -1298,19 +1412,40 @@ def service_run_playbill_query(
     if evaluation_time.tzinfo is None or evaluation_time.utcoffset() is None:
         raise DataValidationError("query evaluation_time must be timezone-aware")
     coordinate = accepted_coordinate_at(instance, at)
-    definition = accepted_query_definition(instance, name=name, coordinate=coordinate)
-    with artifact_request():
-        result = evaluate_accepted_query(
-            instance,
-            definition,
-            coordinate=coordinate,
-            evaluation_time=evaluation_time,
-            parameters=parameters,
-            budgets=budgets,
-            external_readers=external_readers,
-            procedure_read=procedure_read,
-            shared_cache=shared_cache,
-        )
+    from cruxible_core.runtime.direct_ledger import (
+        _ALL_SEMANTIC_PREFIXES,
+        DirectLedgerReadScope,
+        run_with_direct_ledger_fallback,
+    )
+
+    def _run_named() -> tuple[AcceptedQueryDefinition, ClaimQueryResult]:
+        definition = accepted_query_definition(instance, name=name, coordinate=coordinate)
+        with artifact_request():
+            result = evaluate_accepted_query(
+                instance,
+                definition,
+                coordinate=coordinate,
+                evaluation_time=evaluation_time,
+                parameters=parameters,
+                budgets=budgets,
+                external_readers=external_readers,
+                procedure_read=procedure_read,
+                shared_cache=shared_cache,
+            )
+        return definition, result
+
+    from cruxible_core.service.evidence.body_access import active_body_access
+
+    (definition, result), _notices = run_with_direct_ledger_fallback(
+        instance,
+        coordinate,
+        scope_factory=lambda: DirectLedgerReadScope(
+            tree_prefixes=_ALL_SEMANTIC_PREFIXES,
+            label="named_query_direct_ledger",
+        ),
+        operation=_run_named,
+        access=active_body_access(),
+    )
     receipt = query_execution_receipt(result)
     accepted = AcceptedCoordinate.from_internal(coordinate)
     journal_record_digest: str | None = None

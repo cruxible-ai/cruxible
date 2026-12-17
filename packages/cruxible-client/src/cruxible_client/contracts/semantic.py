@@ -10,7 +10,11 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
-from cruxible_client.contracts.canonical import Sha256Value, canonical_bytes, normalize_ledger_path
+from cruxible_client.contracts.canonical import (
+    canonical_bytes,
+    normalize_ledger_path,
+    validate_sha256_tagged,
+)
 from cruxible_client.contracts.errors import CanonicalEncodingError
 
 
@@ -298,11 +302,7 @@ class ContentSpan(_StrictSemanticModel):
     start_byte: int
     end_byte: int
 
-    @field_validator("content_digest")
-    @classmethod
-    def _content_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _content_digest = field_validator("content_digest")(validate_sha256_tagged)
 
     @model_validator(mode="after")
     def _range(self) -> "ContentSpan":

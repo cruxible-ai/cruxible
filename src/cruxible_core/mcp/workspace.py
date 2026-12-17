@@ -294,8 +294,7 @@ def mcp_approval_key_dir(environ: Mapping[str, str] | None = None) -> Path:
             f"{MCP_KEY_DIR_ENV} in this MCP server's environment (the env block of the MCP "
             "client config) to an absolute directory outside the workspace holding "
             "<signer_id>.ed25519, as `cruxible principal add --key-dir` writes it. "
-            "A remote signer uses cruxible_proposal_approve_prepare and "
-            "cruxible_proposal_approve_submit instead (profile full)."
+            "For a remote signer, use the CLI (`cruxible proposal approve`) or Python SDK."
         )
     directory = Path(raw).expanduser()
     if not directory.is_absolute():

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -448,7 +449,11 @@ def test_snapshot_replace_drift_semantics_and_unrelated_generation_refresh(
 
     with patch.object(rows, "derive", _recording_derive):
         facts.catch_up(instance, now=_EVAL_TIME)
-    assert all((rows.SNAPSHOT_SOURCE, "spec-md") not in batch for batch in derived_keys)
+    assert all(
+        not (family == rows.SNAPSHOT_SOURCE and json.loads(key)[0] == "spec-md")
+        for batch in derived_keys
+        for family, key in batch
+    )
     _assert_warm_matches_oracle(instance)
 
     # Step 4: Replace binary spec-pdf -> drifts with "changed"; supersede Claim -> clears drift
@@ -634,12 +639,13 @@ def test_snapshot_replace_drift_is_o_citing_claims_across_two_instance_sizes(
 
         result = _assert_warm_matches_oracle(instance)
         drifted = [i for i in result.items if i.reason == "citation_drifted"]
-        measurements.append((derived_keys, cas_reads[0], len(drifted)))
+        derived_sources = sorted((family, json.loads(key)[0]) for family, key in derived_keys)
+        measurements.append((derived_sources, cas_reads[0], len(drifted)))
 
     # Identical O(citing claims of target-snap) work at both 5 and 50 unrelated sources:
     assert measurements == [
-        ({(rows.SNAPSHOT_SOURCE, "target-snap")}, 1, 1),
-        ({(rows.SNAPSHOT_SOURCE, "target-snap")}, 1, 1),
+        ([(rows.SNAPSHOT_SOURCE, "target-snap"), (rows.SNAPSHOT_SOURCE, "target-snap")], 1, 1),
+        ([(rows.SNAPSHOT_SOURCE, "target-snap"), (rows.SNAPSHOT_SOURCE, "target-snap")], 1, 1),
     ]
 
 
@@ -1299,7 +1305,7 @@ def test_eligible_workspace_sources_tracks_source_class_transitions_incrementall
     )
     from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
     from cruxible_core.consumers.next import facts as next_facts
-    from cruxible_core.service.authoring.landing import service_land_authoring_submit
+    from cruxible_core.service.authoring.landing import land_proposal
 
     instance, keys = _seed_family_admitting_world(tmp_path)
     ws_a = b"alpha workspace body\n"
@@ -1366,13 +1372,11 @@ def test_eligible_workspace_sources_tracks_source_class_transitions_incrementall
             canonical_timestamp="2026-12-02T12:00:00.000000Z",
         ).intent
         submitted = coordinator.submit(actor=actor, intent_id=intent.intent_id)
-        return service_land_authoring_submit(
-            coordinator,
-            actor=actor,
-            submitted=submitted,
-            accept="if_allowed",
-            may_activate=True,
+        assert submitted.status.proposal_id is not None, submitted
+        _receipt, outcome = land_proposal(
+            instance, proposal_id=submitted.status.proposal_id, actor_id=actor.actor_id
         )
+        return outcome
 
     # 2. Register legacy-1 as live remote -> both non-ws-a sources are now live remote -> False!
     reg_res = _land(
@@ -1382,14 +1386,14 @@ def test_eligible_workspace_sources_tracks_source_class_transitions_incrementall
             spec=RemoteSourceSpec(uri="https://example.com/legacy-1", provider="web.fetch"),
         )
     )
-    assert isinstance(reg_res.outcome, AuthoringLanded), reg_res
+    assert isinstance(reg_res, AuthoringLanded), reg_res
     next_facts.catch_up(instance, now=_EVAL_TIME)
     res2 = _assert_warm_matches_oracle(instance, workspace_observation=scoped_obs)
     assert res2.status.unobserved_sources_omitted is False
 
     # 3. Retire rem-1 -> retired registration falls back to legacy -> eligible -> True again!
     ret_res = _land(SourceInput(kind="source", source_id="rem-1", retire=True))
-    assert isinstance(ret_res.outcome, AuthoringLanded), ret_res
+    assert isinstance(ret_res, AuthoringLanded), ret_res
     next_facts.catch_up(instance, now=_EVAL_TIME)
     res3 = _assert_warm_matches_oracle(instance, workspace_observation=scoped_obs)
     assert res3.status.unobserved_sources_omitted is True

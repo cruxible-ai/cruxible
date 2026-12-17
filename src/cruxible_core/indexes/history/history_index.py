@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 from cruxible_client.contracts.candidates import (
     CandidateMemberLawEvidence,
-    MemberLawEvaluation,
+    MemberLawEvaluationRecord,
 )
 from cruxible_client.contracts.content_memo import seal
 from cruxible_client.contracts.errors import FormatError, ProjectionIntegrityError
@@ -115,8 +115,19 @@ CREATE INDEX revision_counts_by_path ON member_revision_counts(path,sequence);
 CREATE INDEX members_by_path_digest
  ON accepted_member_locations(member_path,artifact_digest,sequence);
 """
+_LINKS_SCHEMA = """
+CREATE TABLE artifact_links (
+ sequence INTEGER NOT NULL REFERENCES accepted_generations(sequence),
+ target_key TEXT NOT NULL,
+ source_path TEXT NOT NULL,
+ link_kind TEXT NOT NULL,
+ PRIMARY KEY(sequence,target_key,source_path,link_kind)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX links_by_target
+ ON artifact_links(target_key,link_kind,sequence,source_path);
+"""
 _BASE_SCHEMA = _HISTORY_SCHEMA + _MEMBER_SCHEMA + _GENERATION_ROOT_INDEX
-_SCHEMA = _BASE_SCHEMA + _REVISION_SCHEMA
+_SCHEMA = _BASE_SCHEMA + _REVISION_SCHEMA + _LINKS_SCHEMA
 
 
 def _index_revision_counts(
@@ -238,6 +249,7 @@ def _expected_schema(schema: str) -> list[tuple[object, ...]]:
 
 
 _EXPECTED_SCHEMA = _expected_schema(_SCHEMA)
+_PRE_LINKS_SCHEMA = _expected_schema(_BASE_SCHEMA + _REVISION_SCHEMA)
 _PRE_REVISION_SCHEMA = _expected_schema(_BASE_SCHEMA)
 _PRE_MEMBER_SCHEMA = _expected_schema(_HISTORY_SCHEMA)
 _PRE_ROOT_INDEX_SCHEMA = _expected_schema(_HISTORY_SCHEMA + _MEMBER_SCHEMA)
@@ -555,7 +567,7 @@ class RetainedRecordReader:
         generation: AcceptedGenerationLocation,
         path: str,
         canonical_cache: BoundedCache[bool] | None = None,
-    ) -> tuple[MemberLawEvaluation, ...]:
+    ) -> tuple[MemberLawEvaluationRecord, ...]:
         """Detached copies of one path's member law evidence."""
 
         indexed = self._in_place(generation, canonical_cache)
@@ -574,6 +586,24 @@ class _ReleasedSnapshot:
 
 
 _RELEASED = _ReleasedSnapshot()
+
+
+def _prefix_upper_bound(prefix: str) -> str | None:
+    """Smallest valid Unicode scalar string strictly above every ``prefix`` match.
+
+    Carries backward across ``U+10FFFF`` and skips UTF-16 surrogates
+    (``U+D800..U+DFFF``) so the bound is always valid UTF-8 for SQLite range
+    queries. Returns ``None`` only when every character in ``prefix`` is
+    ``U+10FFFF`` (in which case ``>= prefix`` has no upper bound).
+    """
+
+    for idx in range(len(prefix) - 1, -1, -1):
+        code = ord(prefix[idx])
+        if code == 0x10FFFF:
+            continue
+        next_code = 0xE000 if 0xD7FF <= code <= 0xDFFF else code + 1
+        return prefix[:idx] + chr(next_code)
+    return None
 
 
 class HistoryReader:
@@ -746,19 +776,6 @@ class HistoryReader:
                 found[path] = int(row[0])
         return found
 
-    def member_paths_after(self, sequence: int) -> frozenset[str]:
-        """Every member path the change records after ``sequence`` touched, to this cutoff."""
-        if sequence < 0 or sequence > self.sequence:
-            raise FormatError("generation is outside requested accepted history")
-        return frozenset(
-            str(row[0])
-            for row in self._connection.execute(
-                "SELECT DISTINCT member_path FROM accepted_member_locations "
-                "WHERE sequence>? AND sequence<=?",
-                (sequence, self.sequence),
-            )
-        )
-
     def latest_sequences(
         self, paths: Iterable[str] | None = None, *, at_most: int | None = None
     ) -> dict[str, int]:
@@ -883,18 +900,38 @@ class HistoryReader:
     def touched_under(self, prefix: str, low: int, high: int) -> bool:
         """Whether a change record in ``(low, high]`` touched a member path under ``prefix``.
 
-        Reads only the change records of that range (the primary key orders them
-        by generation), stopping at the first match.
+        Seeks ``member_revision_counts`` by ``PRIMARY KEY(sequence, path)`` for each
+        generation in ``(low, high]`` (returning immediately on the first match), so
+        work scales strictly with the generations followed and never with either
+        unrelated members in a generation or historical matching paths before ``low``.
         """
 
         if not 0 <= low <= high <= self.sequence:
             raise FormatError("generation is outside requested accepted history")
-        row = self._connection.execute(
-            "SELECT 1 FROM accepted_member_locations WHERE sequence>? AND sequence<=? "
-            "AND substr(member_path,1,?)=? LIMIT 1",
-            (low, high, len(prefix), prefix),
-        ).fetchone()
-        return row is not None
+        if low == high:
+            return False
+        if not prefix:
+            row = self._connection.execute(
+                "SELECT 1 FROM accepted_member_locations WHERE sequence>? AND sequence<=? LIMIT 1",
+                (low, high),
+            ).fetchone()
+            return row is not None
+        upper = _prefix_upper_bound(prefix)
+        for seq in range(low + 1, high + 1):
+            if upper is not None:
+                row = self._connection.execute(
+                    "SELECT 1 FROM member_revision_counts "
+                    "WHERE sequence=? AND path>=? AND path<? LIMIT 1",
+                    (seq, prefix, upper),
+                ).fetchone()
+            else:
+                row = self._connection.execute(
+                    "SELECT 1 FROM member_revision_counts WHERE sequence=? AND path>=? LIMIT 1",
+                    (seq, prefix),
+                ).fetchone()
+            if row is not None:
+                return True
+        return False
 
     def touched_paths_under(
         self, prefixes: Sequence[str], low: int, high: int, *, sample: int = 20
@@ -1102,7 +1139,7 @@ class HistoryReader:
         artifact_digest: str,
         path: str,
         load_record: Callable[[str, str], bytes | None] | RetainedRecordReader,
-    ) -> MemberLawEvaluation | None:
+    ) -> MemberLawEvaluationRecord | None:
         location = self.claim_law_evidence(identity, artifact_digest=artifact_digest, path=path)
         if location is None:
             return None
@@ -1112,7 +1149,7 @@ class HistoryReader:
         self,
         location: AcceptedMemberLocation,
         load_record: Callable[[str, str], bytes | None] | RetainedRecordReader,
-    ) -> MemberLawEvaluation:
+    ) -> MemberLawEvaluationRecord:
         """The one law evaluation of a located Claim member, without copying its record."""
         self.read_member(location, load_record)
         evidence = self._reader(load_record).law_evidence(
@@ -1130,6 +1167,21 @@ class HistoryReader:
             (artifact_digest, self.sequence),
         ).fetchall()
         return tuple(row[0] for row in rows)
+
+    def revision_of(self, path: str, artifact_digest: str) -> int:
+        """Return the projected revision count of ``(path, artifact_digest)`` at this cutoff."""
+        row = self._connection.execute(
+            "SELECT member_count FROM member_revision_counts "
+            "WHERE path=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",
+            (path, self.sequence),
+        ).fetchone()
+        count = int(row[0]) if row is not None else 0
+        found = self._connection.execute(
+            "SELECT 1 FROM accepted_member_locations "
+            "WHERE member_path=? AND artifact_digest=? AND sequence<=? LIMIT 1",
+            (path, artifact_digest, self.sequence),
+        ).fetchone()
+        return count if found else count + 1
 
     def artifact(
         self, artifact_digest: str, *, identity: str | None = None
@@ -1167,6 +1219,52 @@ class HistoryReader:
             (sequence,),
         ).fetchall()
         return tuple(ArtifactVersionLocation(*row) for row in rows)
+
+    def versions_at_under(
+        self, sequence: int, prefixes: Sequence[str]
+    ) -> tuple[ArtifactVersionLocation, ...]:
+        """Artifact versions introduced at ``sequence`` whose path starts with one of ``prefixes``.
+
+        For successor generations (``sequence > 0``), narrows on ``member_revision_counts``
+        using ``PRIMARY KEY(sequence, path)`` range seeks before joining ``artifact_versions``
+        through ``versions_by_path``, so bulk generations of unrelated artifacts cost O(matches).
+        """
+        if sequence < 0 or sequence > self.sequence:
+            raise FormatError("generation is outside requested accepted history")
+        if not prefixes:
+            return ()
+        unique = tuple(dict.fromkeys(prefixes))
+        if "" in unique:
+            return self.versions_at(sequence)
+        if sequence == 0:
+            return tuple(v for v in self.versions_at(0) if v.path.startswith(unique))
+        found: dict[tuple[str, str], ArtifactVersionLocation] = {}
+        for prefix in unique:
+            upper = _prefix_upper_bound(prefix)
+            if upper is not None:
+                rows = self._connection.execute(
+                    "SELECT v.identity,v.artifact_digest,v.occurrence_sequence,"
+                    "v.path,v.predecessor_digest,v.artifact_revision "
+                    "FROM member_revision_counts m "
+                    "JOIN artifact_versions v INDEXED BY versions_by_path "
+                    "ON v.path=m.path AND v.occurrence_sequence=m.sequence "
+                    "WHERE m.sequence=? AND m.path>=? AND m.path<?",
+                    (sequence, prefix, upper),
+                ).fetchall()
+            else:
+                rows = self._connection.execute(
+                    "SELECT v.identity,v.artifact_digest,v.occurrence_sequence,"
+                    "v.path,v.predecessor_digest,v.artifact_revision "
+                    "FROM member_revision_counts m "
+                    "JOIN artifact_versions v INDEXED BY versions_by_path "
+                    "ON v.path=m.path AND v.occurrence_sequence=m.sequence "
+                    "WHERE m.sequence=? AND m.path>=?",
+                    (sequence, prefix),
+                ).fetchall()
+            for row in rows:
+                loc = ArtifactVersionLocation(*row)
+                found[(loc.identity, loc.artifact_digest)] = loc
+        return tuple(found[key] for key in sorted(found))
 
     def occurrences(self, identity: str) -> tuple[ArtifactVersionLocation, ...]:
         rows = self._connection.execute(
@@ -1220,11 +1318,175 @@ class HistoryReader:
             )
         )
 
+    def linked_paths(
+        self,
+        *,
+        target_keys: Iterable[str],
+        link_kinds: Sequence[str],
+    ) -> tuple[str, ...]:
+        """Return distinct source paths linked to ``target_keys`` at ``sequence <= self.sequence``.
 
+        Returns a coordinate-bounded candidate superset using the indexed
+        ``links_by_target`` lookup. Callers verify presence against the
+        authenticated ledger tree at the target coordinate.
+        """
+        keys = tuple(dict.fromkeys(str(k) for k in target_keys if k))
+        kinds = tuple(dict.fromkeys(str(k) for k in link_kinds if k))
+        if not keys or not kinds:
+            return ()
+        kind_placeholders = ",".join("?" for _ in kinds)
+        found: set[str] = set()
+        for start in range(0, len(keys), 400):
+            chunk = keys[start : start + 400]
+            key_placeholders = ",".join("?" for _ in chunk)
+            for (source_path,) in self._connection.execute(
+                "SELECT DISTINCT source_path FROM artifact_links "
+                f"WHERE target_key IN ({key_placeholders}) "
+                f"AND link_kind IN ({kind_placeholders}) "
+                "AND sequence<=?",
+                (*chunk, *kinds, self.sequence),
+            ):
+                found.add(str(source_path))
+        return tuple(sorted(found))
+
+    def linked_paths_bounded(
+        self,
+        *,
+        target_keys: Iterable[str],
+        link_kinds: Sequence[str],
+        limit: int,
+        max_rows: int | None = None,
+    ) -> tuple[tuple[str, ...], bool]:
+        """Return up to ``limit`` distinct linked source paths at ``sequence <= self.sequence``.
+
+        Walks the existing covering ``links_by_target`` index in ``sequence DESC`` order
+        under strict bounds on BOTH distinct paths (``limit``) and raw index rows scanned
+        (``max_rows``, defaulting to ``limit * 2``) so high fan-out AND deeply revised
+        edges stay O(1) in SQLite VM steps. Returns ``(paths, truncated)`` where
+        ``truncated`` is True if more matching rows or distinct paths exist beyond the cap.
+        """
+        keys = tuple(dict.fromkeys(str(k) for k in target_keys if k))
+        kinds = tuple(dict.fromkeys(str(k) for k in link_kinds if k))
+        if not keys or not kinds:
+            return (), False
+        distinct_cap = max(1, int(limit))
+        row_cap = max(distinct_cap, distinct_cap * 2 if max_rows is None else int(max_rows))
+        found: list[str] = []
+        seen: set[str] = set()
+        scanned = 0
+        for key in keys:
+            for kind in kinds:
+                remaining = row_cap - scanned + 1
+                rows = self._connection.execute(
+                    "SELECT source_path FROM artifact_links "
+                    "INDEXED BY links_by_target "
+                    "WHERE target_key=? AND link_kind=? AND sequence<=? "
+                    "ORDER BY sequence DESC LIMIT ?",
+                    (key, kind, self.sequence, remaining),
+                ).fetchall()
+                for (source_path,) in rows:
+                    scanned += 1
+                    if scanned > row_cap:
+                        return tuple(found), True
+                    path_str = str(source_path)
+                    if path_str not in seen:
+                        if len(found) >= distinct_cap:
+                            return tuple(found), True
+                        seen.add(path_str)
+                        found.append(path_str)
+        return tuple(found), False
+
+    def linked_pairs(
+        self,
+        *,
+        target_keys: Iterable[str],
+        link_kinds: Sequence[str],
+    ) -> tuple[tuple[str, str], ...]:
+        """Return distinct ``(target_key, source_path)`` pairs at ``sequence <= self.sequence``."""
+        keys = tuple(dict.fromkeys(str(k) for k in target_keys if k))
+        kinds = tuple(dict.fromkeys(str(k) for k in link_kinds if k))
+        if not keys or not kinds:
+            return ()
+        kind_placeholders = ",".join("?" for _ in kinds)
+        found: set[tuple[str, str]] = set()
+        for start in range(0, len(keys), 400):
+            chunk = keys[start : start + 400]
+            key_placeholders = ",".join("?" for _ in chunk)
+            for target_key, source_path in self._connection.execute(
+                "SELECT DISTINCT target_key, source_path FROM artifact_links "
+                f"WHERE target_key IN ({key_placeholders}) "
+                f"AND link_kind IN ({kind_placeholders}) "
+                "AND sequence<=?",
+                (*chunk, *kinds, self.sequence),
+            ):
+                found.add((str(target_key), str(source_path)))
+        return tuple(sorted(found))
+
+    def post_sequence_claim_members_bounded(
+        self,
+        *,
+        after_sequence: int,
+        up_to_sequence: int | None = None,
+        limit: int,
+    ) -> tuple[tuple[tuple[str, str | None], ...], tuple[tuple[str, str | None], ...], bool]:
+        """Bounded scan of ``claim`` and ``claim-evidence`` members touched in ``(after, up_to]``.
+
+        Reads at most ``limit + 1`` rows from ``accepted_member_locations`` via
+        ``PRIMARY KEY(sequence, member_ordinal)`` so non-claim generations never
+        cause unbounded scans. Returns ``(claim_members, attachment_members, truncated)``
+        where each member entry is ``(member_path, artifact_identity)``.
+        """
+        high = self.sequence if up_to_sequence is None else int(up_to_sequence)
+        low = int(after_sequence)
+        if not 0 <= low <= high <= self.sequence:
+            raise FormatError("generation is outside requested accepted history")
+        if low == high:
+            return (), (), False
+        cap = max(1, int(limit))
+        rows = self._connection.execute(
+            "SELECT member_path, artifact_kind, artifact_identity "
+            "FROM accepted_member_locations "
+            "WHERE sequence>? AND sequence<=? "
+            "ORDER BY sequence, member_ordinal LIMIT ?",
+            (low, high, cap + 1),
+        ).fetchall()
+        if len(rows) > cap:
+            return (), (), True
+        claims: dict[str, str | None] = {}
+        attachments: dict[str, str | None] = {}
+        for member_path, artifact_kind, artifact_identity in rows:
+            path_str = str(member_path)
+            ident_str = None if artifact_identity is None else str(artifact_identity)
+            if artifact_kind == "claim":
+                if path_str not in claims or (claims[path_str] is None and ident_str is not None):
+                    claims[path_str] = ident_str
+            elif artifact_kind == "claim-evidence":
+                if path_str not in attachments or (
+                    attachments[path_str] is None and ident_str is not None
+                ):
+                    attachments[path_str] = ident_str
+        return (
+            tuple(sorted(claims.items())),
+            tuple(sorted(attachments.items())),
+            False,
+        )
+
+
+ArtifactLinkRow = tuple[str, str, str]
 EnvelopeLoader = Callable[[int, Callable[[str, str], int]], Sequence[ArtifactEnvelopeRow]]
+LinkLoader = Callable[[int], Sequence[ArtifactLinkRow]]
 
 
-_HISTORY_CHAIN_SEED = "sha256:" + "0" * 64
+#: Derivation version folded into the history verification chain seed.
+#: Bump whenever ``artifact_links`` or any chained table adds/changes derived rows
+#: so existing ``.verified.json`` checkpoints rebuild cleanly on reopen.
+_HISTORY_CHAIN_VERSION = 3
+_HISTORY_CHAIN_SEED = (
+    "sha256:"
+    + hashlib.sha256(
+        f"cruxible-history-chain-v{_HISTORY_CHAIN_VERSION}".encode("ascii")
+    ).hexdigest()
+)
 _UNANNOUNCED_COMMIT_LIMIT = 256
 
 
@@ -1237,6 +1499,7 @@ def _generation_rows_digest(connection: sqlite3.Connection, previous: str, seque
         "SELECT * FROM artifact_versions WHERE occurrence_sequence=? "
         "ORDER BY identity,artifact_digest",
         "SELECT * FROM accepted_member_locations WHERE sequence=? ORDER BY member_ordinal",
+        "SELECT * FROM artifact_links WHERE sequence=? ORDER BY target_key,source_path,link_kind",
     ):
         for row in connection.execute(sql, (sequence,)):
             digest.update(json.dumps(list(row), separators=(",", ":")).encode() + b"\n")
@@ -1398,7 +1661,7 @@ def _record_members(
     return record.members
 
 
-def _law_evidence(record: ChangeSetRecord) -> tuple[MemberLawEvaluation, ...]:
+def _law_evidence(record: ChangeSetRecord) -> tuple[MemberLawEvaluationRecord, ...]:
     return record.law_evidence
 
 
@@ -1686,13 +1949,19 @@ class AcceptedHistoryIndex:
                 connection.executescript(_MEMBER_SCHEMA)
                 connection.executescript(_GENERATION_ROOT_INDEX)
                 connection.executescript(_REVISION_SCHEMA)
+                connection.executescript(_LINKS_SCHEMA)
                 self.invalidate()
             elif schema == _PRE_ROOT_INDEX_SCHEMA:
                 connection.executescript(_GENERATION_ROOT_INDEX)
                 connection.executescript(_REVISION_SCHEMA)
+                connection.executescript(_LINKS_SCHEMA)
                 self.invalidate()
             elif schema == _PRE_REVISION_SCHEMA:
                 connection.executescript(_REVISION_SCHEMA)
+                connection.executescript(_LINKS_SCHEMA)
+                self.invalidate()
+            elif schema == _PRE_LINKS_SCHEMA:
+                connection.executescript(_LINKS_SCHEMA)
                 self.invalidate()
             stamp = self._file_stamp()
             self._writer_identity = None if stamp is None else stamp[:2]
@@ -1749,6 +2018,7 @@ class AcceptedHistoryIndex:
         load_envelopes: EnvelopeLoader,
         *,
         at: AcceptedCoordinate | None = None,
+        load_links: LinkLoader | None = None,
     ) -> Iterator[HistoryReader]:
         try:
             clean = self._clean_snapshot(recovered)
@@ -1788,7 +2058,9 @@ class AcceptedHistoryIndex:
             return
         if _DETACHED_READS.get():
             try:
-                with self._detached_read(recovered, load_envelopes, at=at) as reader:
+                with self._detached_read(
+                    recovered, load_envelopes, at=at, load_links=load_links
+                ) as reader:
                     yield reader
             except sqlite3.DatabaseError as exc:
                 raise ProjectionIntegrityError(
@@ -1817,7 +2089,7 @@ class AcceptedHistoryIndex:
                         ready = self._verified_through(writer, recovered)
                     elif ready is None and self._chain is not None:
                         ready = self._reverified_after_drift(writer)
-                    self._sync(writer, recovered, load_envelopes, ready)
+                    self._sync(writer, recovered, load_envelopes, ready, load_links=load_links)
                     published_stamp = commit_working_write(
                         writer, self._file_stamp, before_commit, snapshots=self._snapshots
                     )
@@ -1905,6 +2177,7 @@ class AcceptedHistoryIndex:
         load_envelopes: EnvelopeLoader,
         *,
         at: AcceptedCoordinate | None,
+        load_links: LinkLoader | None = None,
     ) -> Iterator[HistoryReader]:
         """Serve one read from a private in-memory copy, leaving the working file as it is.
 
@@ -1930,7 +2203,7 @@ class AcceptedHistoryIndex:
                     ready = None if recorded is None else recorded[0]
                     if recorded is not None and before is not None:
                         self._adopt_verified_file(recovered, before, *recorded)
-            self._sync(connection, recovered, load_envelopes, ready)
+            self._sync(connection, recovered, load_envelopes, ready, load_links=load_links)
             reader = HistoryReader(connection, recovered.head.sequence, self._canonical_records)
             reader.resolve(
                 AcceptedCoordinate(
@@ -2014,11 +2287,16 @@ class AcceptedHistoryIndex:
             memory.executescript(_MEMBER_SCHEMA)
             memory.executescript(_GENERATION_ROOT_INDEX)
             memory.executescript(_REVISION_SCHEMA)
+            memory.executescript(_LINKS_SCHEMA)
         elif schema == _PRE_ROOT_INDEX_SCHEMA:
             memory.executescript(_GENERATION_ROOT_INDEX)
             memory.executescript(_REVISION_SCHEMA)
+            memory.executescript(_LINKS_SCHEMA)
         elif schema == _PRE_REVISION_SCHEMA:
             memory.executescript(_REVISION_SCHEMA)
+            memory.executescript(_LINKS_SCHEMA)
+        elif schema == _PRE_LINKS_SCHEMA:
+            memory.executescript(_LINKS_SCHEMA)
         else:
             raise ProjectionIntegrityError("history index schema differs; rebuild required")
         return False
@@ -2029,6 +2307,8 @@ class AcceptedHistoryIndex:
         recovered: RecoveredInstanceState,
         load_envelopes: EnvelopeLoader,
         ready: tuple[int, str, str, str, int] | None,
+        *,
+        load_links: LinkLoader | None = None,
     ) -> None:
         history = recovered.history
         start = 0
@@ -2049,6 +2329,9 @@ class AcceptedHistoryIndex:
         )
         connection.execute(
             "DELETE FROM member_revision_counts WHERE sequence>?", (recovered.head.sequence,)
+        )
+        connection.execute(
+            "DELETE FROM artifact_links WHERE sequence>?", (recovered.head.sequence,)
         )
         connection.execute(
             "DELETE FROM accepted_member_locations WHERE sequence>?", (recovered.head.sequence,)
@@ -2162,6 +2445,21 @@ class AcceptedHistoryIndex:
                     "DELETE FROM accepted_member_locations WHERE sequence=?", (position,)
                 )
                 insert_rows(connection, "accepted_member_locations", members)
+            raw_links = load_links(position) if load_links is not None else ()
+            links = sorted(
+                {
+                    (position, str(target_key), str(source_path), str(link_kind))
+                    for target_key, source_path, link_kind in raw_links
+                }
+            )
+            actual_links = connection.execute(
+                "SELECT * FROM artifact_links WHERE sequence=? "
+                "ORDER BY target_key,source_path,link_kind",
+                (position,),
+            ).fetchall()
+            if actual_links != links:
+                connection.execute("DELETE FROM artifact_links WHERE sequence=?", (position,))
+                insert_rows(connection, "artifact_links", links)
         from cruxible_core.indexes.proposals.proposal_index import refresh_acceptance
 
         # The proposal component's acceptance marker is derived from the

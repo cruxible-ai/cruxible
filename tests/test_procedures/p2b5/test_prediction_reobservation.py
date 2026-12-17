@@ -198,11 +198,14 @@ def test_a_reobservation_of_a_superseded_version_is_not_used(tmp_path: Path) -> 
     instance, owner = _freshness_world(tmp_path)
     first = _predict(instance, owner)
     _reobserve(instance, PREDICTED_AT + timedelta(minutes=30))
-    # The Claim is revised after the window closed, on other observed content.
+    # The Claim is revised after the window closed, replacing its citation with
+    # other observed content so a genuinely new Claim artifact version lands.
     revised_at = PREDICTED_AT + WINDOW + timedelta(minutes=30)
     proposed = service_propose_playbill_claim(
         instance,
-        authoring=_restating(instance, body=b"status: ready\n", start=0, end=6),
+        authoring=_restating(instance, body=b"status: ready\n", start=0, end=6).model_copy(
+            update={"replaces_citations": tuple(c.citation_id for c in first.backing.citations)}
+        ),
         actor_id="owner",
         proposal_name="other-content",
         timestamp=_stamp(revised_at),

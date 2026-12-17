@@ -10,13 +10,15 @@ from pathlib import Path
 
 import pytest
 
+from cruxible_client.contracts._legacy.captures import (
+    CaptureEnvelopeV1,
+    CaptureRunCoordinateV1,
+)
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle
 from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.captures import (
     FOREIGN_SOURCE_COORDINATE_TYPE,
     FOREIGN_SOURCE_SELECTOR_TYPE,
-    CaptureEnvelopeV1,
-    CaptureRunCoordinateV1,
     capture_contract_digest,
     capture_contract_path,
     render_capture_contract,
@@ -54,9 +56,7 @@ from cruxible_core.indexes.evidence.citation_sql import (
 from cruxible_core.indexes.projection import AcceptedCoordinate
 from cruxible_core.storage.cas import ContentAddressedBodyStore
 from tests.core_support._citation_index_oracle import (
-    CaptureCitationInputV1,
     CaptureCitationInputV2,
-    build_evidence_citation_index,
     build_evidence_citation_index_v2,
 )
 from tests.core_support._citation_relations_oracle import build_citation_relation_facts
@@ -359,31 +359,21 @@ def test_coverage_exports_match_frozen_versions_and_recheck_availability(world):
         )
         for claim in claims
     )
-    for version in (1, 2):
-        sql, _envelopes = coverage_rows(world.reader, bodies=world.store, at=AT, version=version)
-        inputs = dict(at=AT, claims=accepted)
-        if version == 1:
-            cold = build_evidence_citation_index(
-                **inputs,
-                captures=tuple(
-                    CaptureCitationInputV1(capture_digest=d, envelope=world.envelopes[d])
-                    for d in sorted((a, b))
-                ),
+    sql, _envelopes = coverage_rows(world.reader, bodies=world.store, at=AT)
+    cold = build_evidence_citation_index_v2(
+        at=AT,
+        claims=accepted,
+        captures=tuple(
+            CaptureCitationInputV2(
+                capture_digest=d,
+                envelope=world.envelopes[d],
+                observation_trust="daemon_fetched",
             )
-        else:
-            cold = build_evidence_citation_index_v2(
-                **inputs,
-                captures=tuple(
-                    CaptureCitationInputV2(
-                        capture_digest=d,
-                        envelope=world.envelopes[d],
-                        observation_trust="daemon_fetched",
-                    )
-                    for d in sorted((a, b))
-                ),
-            )
-        assert sql == cold
-        assert evidence_citation_index_digest(sql) == evidence_citation_index_digest(cold)
+            for d in sorted((a, b))
+        ),
+    )
+    assert sql == cold
+    assert evidence_citation_index_digest(sql) == evidence_citation_index_digest(cold)
     world.store._path(a).unlink()
     assert world.store.availability(a) == "missing"
     unavailable, envelopes = coverage_rows(world.reader, bodies=world.store, at=AT)
@@ -640,6 +630,7 @@ def test_batch_replacement_keeps_shared_captures_until_all_new_uses_are_publishe
     )
     for table in (
         "citation_uses",
+        "claim_inline_citations",
         "citation_group_members",
         "captures",
         "claim_cited_captures",

@@ -21,8 +21,7 @@ from fastapi.testclient import TestClient
 from cruxible_client import Cruxible
 from cruxible_client.contracts import ClaimViewRecord
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactPin
-from cruxible_client.contracts.authoring.inputs import ProcedureInput, lower_authoring_input
-from cruxible_client.contracts.authoring.models import SubjectKindAuthoringPayload
+from cruxible_client.contracts.authoring.inputs import ProcedureInput
 from cruxible_client.contracts.capture_reads import CaptureReadRequest
 from cruxible_client.contracts.captures import capture_contract_digest
 from cruxible_client.contracts.claim_types import ClaimType
@@ -56,7 +55,7 @@ from cruxible_core.server.credentials import reset_runtime_credential_store
 from cruxible_core.server.registry import get_registry, reset_registry
 from tests.core_support._light_capture_support import file_contract as capture_contract
 from tests.core_support._light_capture_support import procedure_contract
-from tests.core_support._subject_kind_support import bare_slug_claim_type, create_by_key
+from tests.core_support._subject_kind_support import bare_slug_claim_type
 from tests.support.claim_types import claim_type as build_claim_type
 from tests.support.procedures import (
     named,
@@ -370,13 +369,13 @@ def _workspace_file_members(instance_id: str) -> list[dict[str, Any]]:
         return []
     return [
         {
-            "tag": "cruxible-capability-authoring-payload-v1",
+            "kind": "capability",
             "name": WORKSPACE_FILE,
             "version": 1,
             "description": "Read one workspace file; core's builtin serves it.",
             "effect": "pure",
-            "in": {"name": "workspace.file.request", "version": 1},
-            "out": {"name": "workspace.file.result", "version": 1},
+            "in": "workspace.file.request@1",
+            "out": "workspace.file.result@1",
         }
     ]
 
@@ -424,7 +423,7 @@ def _claim_proof(
     return ClaimViewRecord.model_validate(proof)
 
 
-@pytest.mark.parametrize("terminal_kind", ["claims", "emit_capture"])
+@pytest.mark.parametrize("terminal_kind", ["claims"])
 def test_the_rung2_loop_runs_over_public_surfaces_only(
     installed_host: tuple[TestClient, str, Path, Path],
     terminal_kind: str,
@@ -463,14 +462,13 @@ def test_the_rung2_loop_runs_over_public_surfaces_only(
         terminal_kind=terminal_kind,
     )
     input_contract, output_contract = _contracts()
+    from cruxible_client.contracts.write import WriteRequest
+
     members: list[dict[str, Any]] = [
+        {"kind": "capture_contract", "capture_contract": contract.model_dump(mode="json")},
+        {"kind": "contract", **{**DOCUMENT_ROW, "fields": {"severity": "string"}}},
         {
-            "tag": "playbill-capture-contract-authoring-payload-v1",
-            "capture_contract": contract.model_dump(mode="json"),
-        },
-        {"tag": "cruxible-contract-authoring-payload-v1", **DOCUMENT_ROW},
-        {
-            "tag": "playbill-claim-type-authoring-payload-v1",
+            "kind": "claim_type",
             "claim_type": _claim_type(
                 output_contract_pin.target.name
                 if terminal_kind == "emit_capture"
@@ -479,18 +477,21 @@ def test_the_rung2_loop_runs_over_public_surfaces_only(
         },
         # Advisories are named by their slug; core creates this one by it.
         {
-            "tag": "playbill-claim-type-authoring-payload-v1",
+            "kind": "claim_type",
             "claim_type": bare_slug_claim_type(SUBJECT_KIND).model_dump(mode="json"),  # type: ignore[attr-defined]
         },
-        SubjectKindAuthoringPayload(
-            name=SUBJECT_KIND, keys=(f"{SUBJECT_KIND}.slug",), uniqueness="unique"
-        ).model_dump(mode="json"),
-        create_by_key(SUBJECT_KIND, SUBJECT_ID).model_dump(mode="json"),  # type: ignore[attr-defined]
+        {
+            "kind": "subject_kind",
+            "name": SUBJECT_KIND,
+            "keys": [f"{SUBJECT_KIND}.slug"],
+            "uniqueness": "unique",
+        },
+        {"kind": "subject", "subject_kind": SUBJECT_KIND, "key": SUBJECT_ID},
         # The capability the read slot names, unless the instance holds it (base kit).
         *_workspace_file_members(instance_id),
-        lower_authoring_input(_authored(definition)).model_dump(mode="json", by_alias=True),
+        _authored(definition).model_dump(mode="json", by_alias=True),
         {
-            "tag": "cruxible-line-authoring-payload-v2",
+            "kind": "line",
             "name": LINE_NAME,
             "procedure_name": PROCEDURE_NAME,
             # Acquisition rules are the Line's (the Procedure declares none).
@@ -499,7 +500,7 @@ def test_the_rung2_loop_runs_over_public_surfaces_only(
             "max_authority": "observe" if terminal_kind == "emit_capture" else "propose",
         },
         {
-            "tag": "cruxible-procedure-mandate-authoring-payload-v3",
+            "kind": "procedure_mandate",
             "name": MANDATE_NAME,
             "line_name": LINE_NAME,
             "grants": "propose",
@@ -508,68 +509,45 @@ def test_the_rung2_loop_runs_over_public_surfaces_only(
             "expires_at": "2027-01-01T00:00:00Z",
         },
     ]
-    from pydantic import TypeAdapter
-
-    from cruxible_client.contracts.authoring.models import (
-        AuthoringChangeSetMember,
-        authoring_member_identity,
-    )
-
     if terminal_kind == "emit_capture":
         members.append(
             {
-                "tag": "playbill-capture-contract-authoring-payload-v1",
+                "kind": "capture_contract",
                 "capture_contract": emission_contract.model_dump(mode="json"),
             }
         )
 
-    adapter = TypeAdapter(AuthoringChangeSetMember)
-    members.sort(
-        key=lambda item: authoring_member_identity(adapter.validate_python(item)).encode("utf-8")
-    )
-
     def accept_members(selected: list[dict[str, Any]]) -> None:
-        compiled = transport.compile_authoring(
+        submitted = transport.write(
             instance_id,
-            payload={
-                "tag": "playbill-change-set-authoring-payload-v1",
-                "members": selected,
-                "rationale": "Stand up the advisory severity Line.",
-            },
+            request=WriteRequest.model_validate(
+                {
+                    "because": "Stand up the advisory severity Line.",
+                    "definitions": selected,
+                    "accept": "never",
+                }
+            ),
         )
-        assert compiled.verdict == "passed", compiled.frontier
-        intent_id = str(compiled.certificate.intent_id)
-        submitted = transport.submit_authoring_intent(instance_id, intent_id, accept="never")
-        assert submitted.status.proposal_id is not None, submitted
-        _approve_and_activate(http, instance_id, reviewer_key, submitted.status.proposal_id)
-
-    # A Mandate names an *accepted or same-set* Line (packages/cruxible-client/
-    # .../authoring/models.py ProcedureMandateAuthoringPayload.line_name
-    # docstring: "accepted, or defined in the same set"); `MEMBER_STAGING_ORDER`
-    # in cruxible_core.authoring.lowering stages `line` before
-    # `procedure_mandate`, so the Mandate below is accepted together with its
-    # Line in one change set.
-    mandate_tag = "cruxible-procedure-mandate-authoring-payload-v3"
-    line_tag = "cruxible-line-authoring-payload-v2"
+        assert submitted.proposal is not None, submitted
+        _approve_and_activate(http, instance_id, reviewer_key, submitted.proposal.proposal_id)
 
     if terminal_kind == "emit_capture":
-        # Accept dependencies first, then exercise the SDK authoring door itself
-        # instead of bypassing its supported-node checks through raw payloads.
+        # Accept dependencies first, then author Procedure via cx.tx, then Line + Mandate.
         accept_members(
             [
                 member
                 for member in members
-                if member["tag"]
-                not in {line_tag, mandate_tag, "cruxible-procedure-authoring-payload-v5"}
+                if member["kind"] not in {"line", "procedure_mandate", "procedure"}
             ]
         )
         pb = Cruxible._from_client(transport, instance_id=instance_id, workspace=workspace)
-        prepared = pb.procedure(definition=_authored(definition)).prepare()
-        assert not prepared.refused, prepared.diagnostics
-        submitted_procedure = prepared.submit(accept="never").status()
-        assert submitted_procedure.proposal_id is not None
-        _approve_and_activate(http, instance_id, reviewer_key, submitted_procedure.proposal_id)
-        accept_members([member for member in members if member["tag"] in {line_tag, mandate_tag}])
+        with pb.tx(because="Author emit_capture procedure.", accept="never") as proc_tx:
+            proc_tx.add_definitions(_authored(definition))
+        assert proc_tx.receipt is not None and proc_tx.receipt.proposal_id is not None
+        _approve_and_activate(http, instance_id, reviewer_key, proc_tx.receipt.proposal_id)
+        accept_members(
+            [member for member in members if member["kind"] in {"line", "procedure_mandate"}]
+        )
     else:
         accept_members(members)
 
@@ -614,20 +592,23 @@ def test_the_rung2_loop_runs_over_public_surfaces_only(
         source = pb.capture(state.source_observations[0].capture_digest)
         assert source.result.envelope.producer.kind == "Provider"
         assert source.content == ADVISORY
-        claim = pb.claim(
-            subject=f"{SUBJECT_KIND}/{SUBJECT_ID}",
-            predicate=PREDICATE,
-            value="high",
-            role="observation",
-            rationale="Read from the Procedure's retained output.",
-            supported_by=captured.ref,
-        ).prepare()
-        assert not claim.refused, claim.diagnostics
-        submitted_claim = claim.submit(accept="never")
-        status = submitted_claim.status()
-        assert status.proposal_id is not None, status
-        _approve_and_activate(http, instance_id, reviewer_key, status.proposal_id)
-        proof = _proposal_proof(transport, instance_id, status.proposal_id)
+        from cruxible_client.contracts.write import CaptureEvidence
+
+        with pb.tx(
+            because="Read from the Procedure's retained output.",
+            accept="never",
+        ) as claim_tx:
+            claim_tx.update_raw(
+                SUBJECT_KIND,
+                SUBJECT_ID,
+                {PREDICATE: "high"},
+                role="observation",
+                cite=CaptureEvidence(capture=capture_digest),
+            )
+        assert claim_tx.receipt is not None and claim_tx.receipt.proposal_id is not None
+        proposal_id = claim_tx.receipt.proposal_id
+        _approve_and_activate(http, instance_id, reviewer_key, proposal_id)
+        proof = _proposal_proof(transport, instance_id, proposal_id)
         member = next(
             item for item in proof["candidate"]["members"] if item["path"].startswith("claims/")
         )

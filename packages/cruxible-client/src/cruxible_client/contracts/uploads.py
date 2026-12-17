@@ -24,7 +24,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from cruxible_client.contracts import ProcedureRunState
-from cruxible_client.contracts.canonical import Sha256Value
+from cruxible_client.contracts.canonical import validate_sha256_tagged
 from cruxible_client.contracts.projection import AcceptedCoordinate
 
 #: The most bytes one part carries: 512 KiB, so a part request stays under a
@@ -93,11 +93,7 @@ class CaptureUploadOpenRequest(_StrictUploadModel):
         description="procedure: run an acquire Procedure; cas: store verified bytes in CAS.",
     )
 
-    @field_validator("sha256")
-    @classmethod
-    def _sha256(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _sha256 = field_validator("sha256")(validate_sha256_tagged)
 
     @field_validator("filename")
     @classmethod

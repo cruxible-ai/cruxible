@@ -36,6 +36,8 @@ from cruxible_client.contracts.candidates import (
     ClosureProof,
     LawEvaluationCoordinate,
     MemberLawEvaluation,
+    MemberLawEvaluationRecord,
+    MemberLawEvaluationV3,
     SemanticCandidate,
     candidate_digest,
     candidate_member_evidence_digest,
@@ -56,7 +58,6 @@ from cruxible_client.contracts.canonical import (
     typed_digest,
 )
 from cruxible_client.contracts.capture_erasure import RecordedCaptureErasure
-from cruxible_client.contracts.capture_layouts import LAYOUT_REF_UNRESOLVED
 from cruxible_client.contracts.captures import (
     AcceptedCaptureContract,
     CaptureContractV1,
@@ -83,10 +84,12 @@ from cruxible_client.contracts.claim_types import (
     claim_type_path,
     evaluate_claim_type_law,
     parse_claim_type,
+    retired_claim_role_violations,
 )
 from cruxible_client.contracts.claims import (
     AcceptedClaim,
     ClaimArtifact,
+    ClaimCitation,
     ClaimFormatError,
     ClaimLawEvidence,
     LiteralClaimObject,
@@ -137,6 +140,8 @@ from cruxible_client.contracts.laws import (
     InstalledAcceptanceLaw,
 )
 from cruxible_client.contracts.merkle import (
+    MANIFEST_MERKLE_DOMAINS,
+    MerkleDomainFamily,
     MerkleManifest,
     build_merkle_manifest,
     update_merkle_manifest,
@@ -176,10 +181,11 @@ from cruxible_client.contracts.procedures.artifacts import (
     AcceptedProcedure,
     ProcedureFormatError,
     evaluate_procedure_law,
+    historical_procedure_runnability,
     parse_procedure,
     procedure_artifact_digest,
-    procedure_runnability,
 )
+from cruxible_client.contracts.procedures.extract import LAYOUT_REF_UNRESOLVED
 from cruxible_client.contracts.procedures.line_specs import (
     AcceptedLineSpec,
     LineSpec,
@@ -380,6 +386,16 @@ class HistoricalArtifactProvider(Protocol):
     ) -> tuple[str, bytes] | None: ...
 
 
+class ClaimEvidencePathsProvider(Protocol):
+    """Paths of live ClaimEvidenceAttachments for one Claim at ``coordinate``."""
+
+    def __call__(
+        self,
+        coordinate: AcceptedCoordinate,
+        claim_identity: str,
+    ) -> tuple[str, ...]: ...
+
+
 @dataclass(frozen=True)
 class _AttestationPrincipalReader:
     coordinate: AcceptedCoordinate
@@ -407,6 +423,7 @@ REMOVED_NOUNS: Final[Mapping[str, str]] = {
 
 
 _ATTESTATION_PATH_RE = re.compile(r"^attestations/[0-9a-f]{2}/[0-9a-f]{64}\.json$")
+_CLAIM_EVIDENCE_PATH_RE = re.compile(r"^claim-evidence/[0-9a-f]{2}/CEV-[0-9a-f]{32}\.json$")
 _CAPTURE_CONTRACT_PATH_RE = re.compile(r"^capture-contracts/[a-z][a-z0-9_.-]{0,255}\.json$")
 # A single-path Provider (the built-in) or one build.
 _PROVIDER_PATH_RE = re.compile(r"^providers/[a-z][a-z0-9_.-]{0,255}(?:/[0-9a-f]{64})?\.json$")
@@ -433,6 +450,7 @@ _DEPENDENCY_CLOSED_PATTERNS: Final = (
     _PROVIDER_PATH_RE,
     _PROCEDURE_MANDATE_PATH_RE,
     _CLAIM_PATH_RE,
+    _CLAIM_EVIDENCE_PATH_RE,
     _PROCEDURE_PATH_RE,
     _LINE_PATH_RE,
     _TRIGGER_PATH_RE,
@@ -1635,14 +1653,19 @@ class EvaluatedTreeState:
 TreeStateProvider = Callable[[Mapping[str, bytes]], EvaluatedTreeState]
 
 
-def build_tree_state(tree: Mapping[str, bytes], *, by_name: bool = False) -> EvaluatedTreeState:
+def build_tree_state(
+    tree: Mapping[str, bytes],
+    *,
+    by_name: bool = False,
+    domains: MerkleDomainFamily[Any] = MANIFEST_MERKLE_DOMAINS,
+) -> EvaluatedTreeState:
     """Derive one tree's whole state by hashing and parsing every member."""
 
     projected = semantic_projection(tree)
     members = PersistentMap(manifest_for_tree(projected))
     return EvaluatedTreeState(
         members=members,
-        merkle=build_merkle_manifest(members),
+        merkle=build_merkle_manifest(members, domains=domains),
         dependencies=build_dependency_index(projected, by_name=by_name),
         claim_subjects=build_claim_subject_index(projected),
     )
@@ -1852,6 +1875,7 @@ class _MemberContext:
     claim_law_provider: ClaimLawEvidenceProvider | None
     attestation_principal_provider: AttestationPrincipalProvider | None
     historical_artifact_provider: HistoricalArtifactProvider | None
+    claim_evidence_paths_provider: ClaimEvidencePathsProvider | None
     candidate_states: Mapping[str, ArtifactDependencyStateV1]
     candidate_dependencies: DependencyIndexV1
     candidate_identities: Mapping[str, tuple[ArtifactIdentity, str]]
@@ -1926,6 +1950,14 @@ def _installed(context: _MemberContext, artifact_tag: str) -> InstalledAcceptanc
                 if not admits_revision_75(context.current.compiler):
                     raise FormatError(
                         f"{artifact_tag} requires compiler revision 75 (provider-credentials); "
+                        "upgrade this instance's compiler first."
+                    )
+            if artifact_tag == "cruxible-provider-v8":
+                from cruxible_core.compiler.compiler import admits_revision_79
+
+                if not admits_revision_79(context.current.compiler):
+                    raise FormatError(
+                        f"{artifact_tag} requires compiler revision 79 (pipeline-code-staging); "
                         "upgrade this instance's compiler first."
                     )
     if context.historical_law_coordinate is None:
@@ -2099,6 +2131,24 @@ def _procedure_member(context: _MemberContext) -> _MemberVerdict:
         try:
             # A newer check than any recorded acceptance law: it judges new
             # proposals only, never a member replayed under its recorded law.
+            if (
+                context.historical_law_coordinate is None
+                and not context.rechecking
+                and not context.replaying_accepted
+            ):
+                from cruxible_client.contracts.procedures.claims import ClaimsNode
+
+                for node in procedure.definition.nodes:
+                    if isinstance(node, ClaimsNode):
+                        for template in node.all_claims():
+                            if template.role == "environment_binding" or (
+                                template.replaces is not None
+                                and "environment_binding" in template.replaces
+                            ):
+                                raise ValueError(
+                                    "role 'environment_binding' is retired for newly authored "
+                                    "Procedure Claim templates"
+                                )
             if context.historical_law_coordinate is None and not context.rechecking:
                 validate_row_references(procedure.definition, lookup)
             validate_claims_templates(procedure.definition, lookup)
@@ -2157,7 +2207,7 @@ def _procedure_member(context: _MemberContext) -> _MemberVerdict:
         result={
             "artifact_digest": law.artifact_digest,
             "definition_digest": procedure.definition_digest,
-            "runnable": procedure_runnability(procedure.definition)[0],
+            "runnable": historical_procedure_runnability(procedure.definition)[0],
             "verdict": "accepted",
         },
         retired=procedure.lifecycle.state == "retired",
@@ -3066,6 +3116,30 @@ def _query_definition_member(context: _MemberContext) -> _MemberVerdict:
         )
         if pair_hop is not None:
             return _MemberVerdict(diagnostics=(pair_hop,))
+        if (
+            context.historical_law_coordinate is None
+            and not context.rechecking
+            and not context.replaying_accepted
+        ):
+            from cruxible_client.contracts.query.grammar import query_filter_uses_retired_claim_role
+
+            filters = (
+                query.where,
+                *(step.where for step in query.traversal),
+                *(include.where for include in query.includes),
+            )
+            if any(query_filter_uses_retired_claim_role(item) for item in filters):
+                return _MemberVerdict(
+                    diagnostics=(
+                        _diagnostic(
+                            "cruxible.query_definition.retired_claim_role",
+                            "QueryDefinition compares against retired Claim role "
+                            "'environment_binding'; use active roles (normative, observation, "
+                            "derivation) in newly authored queries.",
+                            path=context.path,
+                        ),
+                    )
+                )
     if law.artifact_digest is None or law.required_tier is None:
         raise ProposalIntegrityError("accepted QueryDefinition law result is incomplete")
     if predecessor is not None and predecessor.artifact_digest != law.artifact_digest:
@@ -3627,7 +3701,7 @@ def _layout_key_problems(context: _MemberContext, layout: Any) -> tuple[str, ...
     reads: O(rules), never a scan.
     """
 
-    from cruxible_client.contracts.capture_layouts import layout_rule_types
+    from cruxible_client.contracts.procedures.extract import layout_rule_types
     from cruxible_client.contracts.shapes import key_type_problem, key_types
 
     problems: list[str] = []
@@ -3934,6 +4008,92 @@ def _claim_member(context: _MemberContext) -> _MemberVerdict:
     from cruxible_core.compiler.compiler import admits_revision_76
     from cruxible_core.indexes.subject_identity import tree_key_rules
 
+    def _claim_attachment_paths() -> tuple[str, ...]:
+        base_att_paths = (
+            context.claim_evidence_paths_provider(
+                context.accepted_coordinate(),
+                claim.identity.qualified,
+            )
+            if context.claim_evidence_paths_provider is not None
+            else tuple(p for p in context.current_tree if p.startswith("claim-evidence/"))
+        )
+        return tuple(
+            sorted(
+                {
+                    *base_att_paths,
+                    *(p for p in context.scope if p.startswith("claim-evidence/")),
+                }
+            )
+        )
+
+    prior_att_citations: set[str] | None = None
+
+    def _prior_held_citation(citation_id: str) -> bool:
+        nonlocal prior_att_citations
+        if prior_att_citations is None:
+            from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
+
+            prior_att_citations = set()
+            if predecessor is not None:
+                for att_path in _claim_attachment_paths():
+                    att_raw = context.current_tree.get(att_path)
+                    if att_raw is None:
+                        continue
+                    att = parse_claim_evidence(att_raw, path=att_path)
+                    if att.lifecycle.state == "live" and att.claim == claim.identity:
+                        for cit in att.backing.citations:
+                            prior_att_citations.add(cit.citation_id)
+        return citation_id in prior_att_citations
+
+    def _unretired_live_attachments() -> tuple[str, ...]:
+        from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
+
+        remaining: list[str] = []
+        for att_path in _claim_attachment_paths():
+            prev_raw = context.current_tree.get(att_path)
+            if prev_raw is None:
+                continue
+            prev_att = parse_claim_evidence(prev_raw, path=att_path)
+            if prev_att.lifecycle.state != "live" or prev_att.claim != claim.identity:
+                continue
+            cand_raw = context.candidate_tree.get(att_path)
+            if cand_raw is None:
+                continue
+            cand_att = parse_claim_evidence(cand_raw, path=att_path)
+            if cand_att.lifecycle.state == "live":
+                remaining.append(att_path)
+        return tuple(remaining)
+
+    def _effective_rebind_citations() -> tuple[
+        tuple[ClaimCitation, ...], tuple[ClaimCitation, ...]
+    ]:
+        from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
+
+        assert predecessor is not None
+        current_by_id: dict[str, ClaimCitation] = {
+            cit.citation_id: cit for cit in claim.backing.citations
+        }
+        prior_by_id: dict[str, ClaimCitation] = {
+            cit.citation_id: cit for cit in predecessor.claim.backing.citations
+        }
+        for att_path in _claim_attachment_paths():
+            cand_raw = context.candidate_tree.get(att_path)
+            if cand_raw is not None:
+                cand_att = parse_claim_evidence(cand_raw, path=att_path)
+                if cand_att.lifecycle.state == "live" and cand_att.claim == claim.identity:
+                    for cit in cand_att.backing.citations:
+                        current_by_id.setdefault(cit.citation_id, cit)
+            prev_raw = context.current_tree.get(att_path)
+            if prev_raw is not None:
+                prev_att = parse_claim_evidence(prev_raw, path=att_path)
+                if prev_att.lifecycle.state == "live" and prev_att.claim == claim.identity:
+                    for cit in prev_att.backing.citations:
+                        prior_by_id.setdefault(cit.citation_id, cit)
+        return (
+            tuple(current_by_id[k] for k in sorted(current_by_id)),
+            tuple(prior_by_id[k] for k in sorted(prior_by_id)),
+        )
+
     law = evaluate_claim_law(
         claim,
         path=context.path,
@@ -3999,6 +4159,15 @@ def _claim_member(context: _MemberContext) -> _MemberVerdict:
         # citation the Claim already holds).
         claim_rebind=not retiring,
         claim_rebind_held=not retiring and admits_revision_76(context.current.compiler),
+        prior_held_citation=_prior_held_citation
+        if predecessor is not None and not retiring
+        else None,
+        unretired_live_attachments=_unretired_live_attachments
+        if predecessor is not None and not retiring
+        else None,
+        effective_rebind_citations=_effective_rebind_citations
+        if predecessor is not None and not retiring
+        else None,
         # A live Claim: a `none` type's origin-only evidence needs no current
         # replay (adjudication rule v3).
         origin_replay_exempt=not retiring,
@@ -4046,6 +4215,212 @@ def _claim_member(context: _MemberContext) -> _MemberVerdict:
         policy_digests=tuple(sorted(governing_policy_digests)),
         query_receipt_digests=context.claim_admission_query_digests_by_path.get(context.path, ()),
         retired=claim.lifecycle.state == "retired",
+    )
+
+
+def _claim_evidence_member(context: _MemberContext) -> _MemberVerdict:
+    from cruxible_client.contracts.claim_evidence_attachments import (
+        AcceptedClaimEvidence,
+        claim_evidence_digest,
+        evaluate_claim_evidence_law,
+        parse_claim_evidence,
+    )
+    from cruxible_client.contracts.claims import claim_path
+    from cruxible_core.compiler.compiler import admits_revision_77
+    from cruxible_core.indexes.evaluated_state import mapped_values
+
+    if not admits_revision_77(context.current.compiler):
+        return _MemberVerdict(
+            diagnostics=(
+                _diagnostic(
+                    "cruxible.proposal.unregistered_semantic_kind",
+                    "ClaimEvidenceAttachment requires compiler revision 77 or later.",
+                    context.path,
+                ),
+            )
+        )
+    try:
+        attachment = parse_claim_evidence(context.content, path=context.path)
+    except ClaimFormatError as exc:
+        return _MemberVerdict(
+            diagnostics=(
+                _diagnostic("cruxible.claim_evidence.format_invalid", str(exc), context.path),
+            )
+        )
+    predecessor: AcceptedClaimEvidence | None = None
+    if context.parent_content is not None:
+        try:
+            previous = parse_claim_evidence(context.parent_content, path=context.path)
+        except ClaimFormatError as exc:
+            raise ProposalIntegrityError(
+                "accepted ClaimEvidenceAttachment cannot be reproduced"
+            ) from exc
+        predecessor = AcceptedClaimEvidence(
+            path=context.path,
+            attachment=previous,
+            artifact_digest=claim_evidence_digest(previous).tagged,
+        )
+    installed = _installed(context, attachment.artifact_format)
+    if not isinstance(context.bodies, CaptureObjectStoreProtocol):
+        return _MemberVerdict(
+            diagnostics=(
+                _diagnostic(
+                    "cruxible.claim.capture_store_unavailable",
+                    "ClaimEvidenceAttachment evaluation requires the managed evidence CAS.",
+                    context.path,
+                ),
+            )
+        )
+    target_path = claim_path(attachment.claim.name)
+    target_raw = context.candidate_tree.get(target_path)
+    target_claim: AcceptedClaim | None = None
+    if target_raw is not None:
+        try:
+            parsed_claim = parse_claim(target_raw, path=target_path)
+        except ClaimFormatError:
+            parsed_claim = None
+        if parsed_claim is not None:
+            target_claim = AcceptedClaim(
+                path=target_path,
+                claim=parsed_claim,
+                statement_digest=claim_statement_digest(parsed_claim.statement).tagged,
+                artifact_digest=claim_artifact_digest(parsed_claim).tagged,
+            )
+    parent_target_raw = context.current_tree.get(target_path)
+    parent_claim: ClaimArtifact | None = None
+    if parent_target_raw is not None:
+        try:
+            parent_claim = parse_claim(parent_target_raw, path=target_path)
+        except ClaimFormatError:
+            parent_claim = None
+
+    claim_replacing = False
+    if (
+        predecessor is not None
+        and attachment.lifecycle.state == "retired"
+        and target_claim is not None
+        and parent_claim is not None
+        and target_claim.claim.lifecycle.state == "live"
+    ):
+        from cruxible_client.contracts.claim_types import effective_revision_evidence
+        from cruxible_client.contracts.claims import claim_replaces_attachments
+
+        target_type_entry = context.resolved.claim_types.get(
+            target_claim.claim.statement.claim_type.qualified
+        )
+        if target_type_entry is not None:
+            rev_ev = effective_revision_evidence(target_type_entry.claim_type)
+            claim_replacing = claim_replaces_attachments(
+                statement=target_claim.claim.statement,
+                predecessor_statement=parent_claim.statement,
+                revision_evidence=rev_ev,
+            )
+
+    def _surviving_citations() -> tuple[tuple[ClaimCitation, ...], tuple[ClaimCitation, ...]]:
+        assert target_claim is not None
+        current_by_id: dict[str, ClaimCitation] = {
+            cit.citation_id: cit for cit in target_claim.claim.backing.citations
+        }
+        prior_source = parent_claim if parent_claim is not None else target_claim.claim
+        prior_by_id: dict[str, ClaimCitation] = {
+            cit.citation_id: cit for cit in prior_source.backing.citations
+        }
+        base_att_paths = (
+            context.claim_evidence_paths_provider(
+                context.accepted_coordinate(),
+                attachment.claim.qualified,
+            )
+            if context.claim_evidence_paths_provider is not None
+            else tuple(p for p in context.current_tree if p.startswith("claim-evidence/"))
+        )
+        all_att_paths = {
+            *base_att_paths,
+            *(p for p in context.scope if p.startswith("claim-evidence/")),
+        }
+        for att_path in sorted(all_att_paths):
+            cand_raw = context.candidate_tree.get(att_path)
+            if cand_raw is not None:
+                cand_att = parse_claim_evidence(cand_raw, path=att_path)
+                if cand_att.lifecycle.state == "live" and cand_att.claim == attachment.claim:
+                    for cit in cand_att.backing.citations:
+                        current_by_id.setdefault(cit.citation_id, cit)
+            prev_raw = context.current_tree.get(att_path)
+            if prev_raw is not None:
+                prev_att = parse_claim_evidence(prev_raw, path=att_path)
+                if prev_att.lifecycle.state == "live" and prev_att.claim == attachment.claim:
+                    for cit in prev_att.backing.citations:
+                        prior_by_id.setdefault(cit.citation_id, cit)
+        return (
+            tuple(current_by_id[k] for k in sorted(current_by_id)),
+            tuple(prior_by_id[k] for k in sorted(prior_by_id)),
+        )
+
+    law = evaluate_claim_evidence_law(
+        attachment,
+        path=context.path,
+        target_claim=target_claim,
+        predecessor=predecessor,
+        subjects=context.resolved.subjects,
+        claim_types=context.resolved.claim_types,
+        capture_contracts=context.resolved.capture_contracts,
+        capture_store=context.bodies,
+        providers=mapped_values(context.resolved.providers, lambda accepted: accepted.provider),
+        producer_artifact_digests=_producer_versions(
+            context,
+            mapped_values(context.resolved.procedures, lambda accepted: accepted.artifact_digest),
+        ),
+        producer_receipt_resolver=context.producer_receipt_resolver,
+        law_digest=installed.coordinate.digest,
+        evaluation_time=datetime.fromisoformat(context.timestamp.replace("Z", "+00:00")),
+        historical_capture_contract=historical_capture_contract_resolver(
+            context.historical_artifact_provider,
+            context.accepted_coordinate(),
+            indexed=True,
+            staged=context.staged_capture_contracts,
+        ),
+        require_new_citation_proof=not context.replaying_accepted,
+        erasure_records=_erasure_records(context),
+        erasure_contract=_erasure_authority(context),
+        surviving_citations=(
+            _surviving_citations
+            if predecessor is not None and attachment.lifecycle.state == "retired"
+            else None
+        ),
+        claim_replacing=claim_replacing,
+    )
+    if law.verdict == "refused":
+        return _MemberVerdict(diagnostics=tuple(law.diagnostics))
+    if law.artifact_digest is None or law.required_tier is None or law.law_evidence is None:
+        raise ProposalIntegrityError("accepted ClaimEvidenceAttachment law result is incomplete")
+    assert target_claim is not None
+    claim_type = context.resolved.claim_types[
+        target_claim.claim.statement.claim_type.qualified
+    ].claim_type
+    governing_policy_digests = {
+        _canonical_model_digest(
+            "playbill-claim-admission-policy-v1",
+            claim_type.admission_policy,
+        ),
+        _canonical_model_digest(
+            claim_type.evidence_admission_policy.tag,
+            claim_type.evidence_admission_policy,
+        ),
+    }
+    return _accepted(
+        context,
+        installed,
+        predecessor_artifact_digest=None if predecessor is None else predecessor.artifact_digest,
+        candidate_artifact_digest=law.artifact_digest,
+        required_tier=law.required_tier,
+        approval_scope=(),
+        activation_policy="snapshot",
+        result={
+            "artifact_digest": law.artifact_digest,
+            "claim_evidence_attachment": law.law_evidence.model_dump(mode="json"),
+            "verdict": "accepted",
+        },
+        policy_digests=tuple(sorted(governing_policy_digests)),
+        retired=attachment.lifecycle.state == "retired",
     )
 
 
@@ -4196,6 +4571,29 @@ def _claim_type_member(context: _MemberContext) -> _MemberVerdict:
         return _MemberVerdict(diagnostics=tuple(law.diagnostics))
     if law.artifact_digest is None or law.required_tier is None:
         raise ProposalIntegrityError("accepted ClaimType law result is incomplete")
+    if (
+        context.historical_law_coordinate is None
+        and not context.rechecking
+        and not context.replaying_accepted
+    ):
+        retired_fields = retired_claim_role_violations(
+            claim_type,
+            None if predecessor is None else predecessor.claim_type,
+        )
+        if retired_fields:
+            return _MemberVerdict(
+                diagnostics=(
+                    _diagnostic(
+                        "cruxible.claim_type.retired_claim_role",
+                        "ClaimType "
+                        + ", ".join(retired_fields)
+                        + " cannot newly author or widen retired Claim role "
+                        "'environment_binding'; use active roles (normative, observation, "
+                        "derivation).",
+                        path=context.path,
+                    ),
+                )
+            )
     ordered = _ordered_enum_diagnostic(context, (claim_type.value,), family="claim_type")
     if ordered is not None:
         return _MemberVerdict(diagnostics=(ordered,))
@@ -4783,6 +5181,14 @@ _MEMBER_KINDS: Final[tuple[_MemberKind, ...]] = (
         evaluate=_claim_member,
     ),
     _MemberKind(
+        name="claim-evidence",
+        pattern=_CLAIM_EVIDENCE_PATH_RE,
+        removal_code="cruxible.change_set.delete_unsupported",
+        removal_message="ClaimEvidenceAttachments are retired by successor, never removed.",
+        evaluate=_claim_evidence_member,
+        format_code="cruxible.claim_evidence.format_invalid",
+    ),
+    _MemberKind(
         name="claim-type",
         pattern=_CLAIM_TYPE_PATH_RE,
         removal_code="cruxible.change_set.delete_unsupported",
@@ -4835,6 +5241,7 @@ ROLE_DEMOTED_MEMBER_FAMILIES: Final[tuple[str, ...]] = (
     "procedure-mandate",
     "capture-contract",
     "claim",
+    "claim-evidence",
     "claim-type",
     "subject",
     "document",
@@ -5187,10 +5594,15 @@ def _evaluate_scoped_members(
     accepted_referents_provider: AcceptedReferentsProvider | None,
     delegated_mandate_digest: str | None = None,
     historical_artifact_provider: HistoricalArtifactProvider | None = None,
+    claim_evidence_paths_provider: ClaimEvidencePathsProvider | None = None,
     subject_assignment_authority: SubjectAssignmentAuthority | None = None,
     settle_condition: DelegatedAuthorityVerdict | None = None,
     base_tree: Mapping[str, bytes] | None = None,
     base_changes: frozenset[str] | None = None,
+    candidate_record_tag: Literal[
+        "playbill-validated-candidate-v3", "playbill-validated-candidate-v4"
+    ]
+    | None = None,
 ) -> CandidateEvaluation:
     """Judge every scoped member under its own law and close the change set.
 
@@ -5309,11 +5721,13 @@ def _evaluate_scoped_members(
             pair_diagnostics,
             rebased,
         )
+    resolved_candidate_tag = _resolve_candidate_record_tag(current, candidate_record_tag)
     facts = judge_dependency_closure(
         parent=parent.dependencies,
         candidate=candidate_dependencies,
         scope=scope,
         by_name=True,
+        deduplicate_proofs=resolved_candidate_tag == "playbill-validated-candidate-v4",
     )
     if facts.verdict == "refused":
         # Key Claims follow their keyed Subject (maintainer ruling): a succeeded
@@ -5531,6 +5945,7 @@ def _evaluate_scoped_members(
             claim_law_provider=claim_law_provider,
             attestation_principal_provider=attestation_principal_provider,
             historical_artifact_provider=historical_artifact_provider,
+            claim_evidence_paths_provider=claim_evidence_paths_provider,
             candidate_states=candidate_states,
             candidate_dependencies=candidate_dependencies,
             candidate_identities=candidate_identities,
@@ -5800,7 +6215,7 @@ def _evaluate_scoped_members(
         or (accepted and all(item.approval_exempt for item in accepted))
         else _approval_requirements(current_tree)
     )
-    record = _candidate_record_v3(
+    record = _candidate_record(
         accepted,
         closure=closure_evaluation_v3(facts),
         current=current,
@@ -5809,6 +6224,7 @@ def _evaluate_scoped_members(
         manifest_root_value=candidate_state.merkle.root.tagged,
         timestamp=timestamp,
         approval_requirements=approval_requirements,
+        candidate_record_tag=resolved_candidate_tag,
     )
     return CandidateEvaluation(
         candidate_tree,
@@ -5820,16 +6236,47 @@ def _evaluate_scoped_members(
     )
 
 
+def _resolve_candidate_record_tag(
+    current: AcceptedProjectionCoordinate,
+    candidate_record_tag: Literal[
+        "playbill-validated-candidate-v3", "playbill-validated-candidate-v4"
+    ]
+    | None,
+) -> Literal["playbill-validated-candidate-v3", "playbill-validated-candidate-v4"]:
+    """Resolve the candidate record tag gated by the base compiler revision."""
+
+    from cruxible_core.compiler.compiler import admits_revision_77
+
+    if candidate_record_tag is None:
+        return (
+            "playbill-validated-candidate-v4"
+            if admits_revision_77(current.compiler)
+            else "playbill-validated-candidate-v3"
+        )
+    if candidate_record_tag == "playbill-validated-candidate-v4" and not admits_revision_77(
+        current.compiler
+    ):
+        raise ProposalIntegrityError(
+            "playbill-validated-candidate-v4 requires compiler revision 77 or later"
+        )
+    return candidate_record_tag
+
+
 def _multi_member_evidence(
     accepted: list[_AcceptedMember],
     *,
     closure: ClosureEvaluationV3,
     current: AcceptedProjectionCoordinate,
     timestamp: str,
-) -> tuple[tuple[CandidateMemberLawEvidence, ...], tuple[MemberLawEvaluation, ...]]:
+    candidate_record_tag: Literal[
+        "playbill-validated-candidate-v3", "playbill-validated-candidate-v4"
+    ]
+    | None = None,
+) -> tuple[tuple[CandidateMemberLawEvidence, ...], tuple[MemberLawEvaluationRecord, ...]]:
     """Render what the member laws returned as the member/law evidence pair."""
 
-    law_evidence: list[MemberLawEvaluation] = []
+    resolved_tag = _resolve_candidate_record_tag(current, candidate_record_tag)
+    law_evidence: list[MemberLawEvaluationRecord] = []
     members: list[CandidateMemberLawEvidence] = []
     evaluation_coordinate = LawEvaluationCoordinate(
         git_oid=current.git_oid,
@@ -5839,20 +6286,33 @@ def _multi_member_evidence(
     )
     for item in accepted:
         proofs = closure.proofs_for(item.path)
-        evidence = MemberLawEvaluation(
-            path=item.path,
-            law_identifier=item.law_identifier,
-            law_digest=item.law_digest,
-            evaluation_time=timestamp,
-            evaluation_coordinate=evaluation_coordinate,
-            dependency_proof_refs=proofs,
-            policy_digests=item.policy_digests,
-            query_receipt_digests=item.query_receipt_digests,
-            result=item.result,
-        )
-        # Validated entries are sealed (``MemberLawEvaluation._sealed``): each is
-        # encoded and digested once however often the candidate and its receipt
-        # are verified in-process.
+        evidence: MemberLawEvaluationRecord
+        if resolved_tag == "playbill-validated-candidate-v3":
+            evidence = MemberLawEvaluation(
+                path=item.path,
+                law_identifier=item.law_identifier,
+                law_digest=item.law_digest,
+                evaluation_time=timestamp,
+                evaluation_coordinate=evaluation_coordinate,
+                dependency_proof_refs=proofs,
+                policy_digests=item.policy_digests,
+                query_receipt_digests=item.query_receipt_digests,
+                result=item.result,
+            )
+        else:
+            evidence = MemberLawEvaluationV3(
+                path=item.path,
+                law_identifier=item.law_identifier,
+                law_digest=item.law_digest,
+                evaluation_time=timestamp,
+                evaluation_coordinate=evaluation_coordinate,
+                policy_digests=item.policy_digests,
+                query_receipt_digests=item.query_receipt_digests,
+                result=item.result,
+            )
+        # Validated entries are sealed (``MemberLawEvaluation._sealed`` /
+        # ``MemberLawEvaluationV3._sealed``): each is encoded and digested once
+        # however often the candidate and its receipt are verified in-process.
         law_evidence.append(evidence)
         disposition = _member_disposition(
             predecessor_digest=item.predecessor_artifact_digest,
@@ -5900,7 +6360,7 @@ def _law_digests(accepted: list[_AcceptedMember]) -> dict[str, str]:
     }
 
 
-def _candidate_record_v3(
+def _candidate_record(
     accepted: list[_AcceptedMember],
     *,
     closure: ClosureEvaluationV3,
@@ -5910,6 +6370,10 @@ def _candidate_record_v3(
     manifest_root_value: str,
     timestamp: str,
     approval_requirements: tuple[ApprovalRequirement, ...],
+    candidate_record_tag: Literal[
+        "playbill-validated-candidate-v3", "playbill-validated-candidate-v4"
+    ]
+    | None = None,
 ) -> CandidateRecord:
     """Assemble the candidate this build produces: merkle root, edge root.
 
@@ -5917,6 +6381,7 @@ def _candidate_record_v3(
     and every in-process re-verification reuse its encodings and digests.
     """
 
+    resolved_tag = _resolve_candidate_record_tag(current, candidate_record_tag)
     semantic_candidate = SemanticCandidate(
         parent_semantic_root=current.semantic_root,
         candidate_manifest_root=manifest_root_value,
@@ -5930,14 +6395,19 @@ def _candidate_record_v3(
         closure=closure,
         current=current,
         timestamp=timestamp,
+        candidate_record_tag=resolved_tag,
     )
+    is_v3 = resolved_tag == "playbill-validated-candidate-v3"
     record = CandidateRecord(
+        tag=resolved_tag,
         candidate=semantic_candidate,
         candidate_digest=candidate_digest(semantic_candidate).tagged,
         required_tier=_aggregate_tier([item.required_tier for item in accepted]),
         approval_requirements=approval_requirements,
         activation_policy=_aggregate_activation([item.activation_policy for item in accepted]),
         closure_proof=ClosureProof(
+            tag="playbill-closure-proof-v3" if is_v3 else "playbill-closure-proof-v4",
+            strategy="dependency-closure-v3" if is_v3 else "dependency-closure-v4",
             paths=scope,
             dependency_edge_root=closure.dependency_edge_root,
             member_evidence_digest=candidate_member_evidence_digest(members),
@@ -5981,9 +6451,14 @@ def evaluate_proposal_tree(
     accepted_referents_provider: AcceptedReferentsProvider | None = None,
     delegated_mandate_digest: str | None = None,
     historical_artifact_provider: HistoricalArtifactProvider | None = None,
+    claim_evidence_paths_provider: ClaimEvidencePathsProvider | None = None,
     subject_assignment_authority: SubjectAssignmentAuthority | None = None,
     base_changes: frozenset[str] | None = None,
     settle_condition: DelegatedAuthorityVerdict | None = None,
+    candidate_record_tag: Literal[
+        "playbill-validated-candidate-v3", "playbill-validated-candidate-v4"
+    ]
+    | None = None,
 ) -> CandidateEvaluation:
     """Rebase, scope, judge every member, and close: the whole evaluation.
 
@@ -6012,6 +6487,7 @@ def evaluate_proposal_tree(
     a pending candidate is not a replay, whatever law coordinates it carries.
     """
 
+    resolved_candidate_tag = _resolve_candidate_record_tag(current, candidate_record_tag)
     candidate_tree = (
         snapshot_against(proposed_tree, current_tree)
         if not rebased and isinstance(current_tree, SnapshotTree)
@@ -6097,15 +6573,35 @@ def evaluate_proposal_tree(
         coordinate=current.git_oid,
     )
 
+    from cruxible_core.compiler.compiler import merkle_domains_for_compiler
+
+    merkle_domains = merkle_domains_for_compiler(current.compiler)
     parent = (
         parent_state
         if parent_state is not None
         else (
             tree_state_provider(current_tree)
             if tree_state_provider is not None
-            else build_tree_state(current_tree, by_name=True)
+            else build_tree_state(current_tree, by_name=True, domains=merkle_domains)
         )
     )
+    if parent.merkle.domains != merkle_domains:
+        # Generation 0 is pinned to Merkle v1 across compiler revisions, and a
+        # rev 77 -> rev 78 compiler adoption likewise switches interior hashing
+        # once at that boundary; ordinary generations carry the trie forward.
+        with getattr(parent, "scope", nullcontext)():
+            rebuilt_merkle = build_merkle_manifest(parent.members, domains=merkle_domains)
+        if hasattr(parent, "selection"):
+            from cruxible_core.indexes.evaluated_state import indexed_state
+
+            parent = indexed_state(parent.selection, rebuilt_merkle, parent.dependencies.edge_tree)
+        else:
+            parent = EvaluatedTreeState(
+                parent.members,
+                rebuilt_merkle,
+                parent.dependencies,
+                parent.claim_subjects,
+            )
     if not parent.dependencies.by_name:
         # A compiler adoption changes dependency interpretation once. Rebuild
         # only this derived index at that boundary; ordinary generations carry it.
@@ -6154,10 +6650,12 @@ def evaluate_proposal_tree(
             attestation_principal_provider=attestation_principal_provider,
             accepted_referents_provider=accepted_referents_provider,
             historical_artifact_provider=historical_artifact_provider,
+            claim_evidence_paths_provider=claim_evidence_paths_provider,
             principal_registry_provider=principal_registry_provider,
             delegated_mandate_digest=delegated_mandate_digest,
             subject_assignment_authority=subject_assignment_authority,
             settle_condition=settle_condition,
+            candidate_record_tag=resolved_candidate_tag,
         )
 
 
@@ -6254,6 +6752,7 @@ class ProposalService:
         attestation_principal_provider: AttestationPrincipalProvider | None = None,
         accepted_referents_provider: AcceptedReferentsProvider | None = None,
         historical_artifact_provider: HistoricalArtifactProvider | None = None,
+        claim_evidence_paths_provider: ClaimEvidencePathsProvider | None = None,
         subject_assignment_authority: SubjectAssignmentAuthority | None = None,
         prepared_evaluations: PreparedEvaluationAdapter | None = None,
         principal_registry_provider: Callable[
@@ -6286,6 +6785,7 @@ class ProposalService:
         self.attestation_principal_provider = attestation_principal_provider
         self.accepted_referents_provider = accepted_referents_provider
         self.historical_artifact_provider = historical_artifact_provider
+        self.claim_evidence_paths_provider = claim_evidence_paths_provider
         self.subject_assignment_authority = subject_assignment_authority
         self.tree_state_provider = tree_state_provider
         self._accepted_tree_provider = accepted_tree_provider or self.transport.read_tree
@@ -6440,6 +6940,7 @@ class ProposalService:
                 attestation_principal_provider=self.attestation_principal_provider,
                 accepted_referents_provider=self.accepted_referents_provider,
                 historical_artifact_provider=self.historical_artifact_provider,
+                claim_evidence_paths_provider=self.claim_evidence_paths_provider,
                 subject_assignment_authority=self.subject_assignment_authority,
                 delegated_mandate_digest=delegated_mandate_digest,
                 settle_condition=None if settlement is None else settlement.settle_condition,

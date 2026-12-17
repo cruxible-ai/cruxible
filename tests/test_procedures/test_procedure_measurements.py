@@ -189,9 +189,32 @@ def test_measurement_declaration_moves_only_the_definition_envelope_digest() -> 
 
 
 def test_measurement_query_is_an_exact_pin_not_a_line_slot() -> None:
-    definition = _definition((_declaration(),))
+    historical = _definition((_declaration(),))
+    assert procedure_runnability(_artifact(historical).definition)[0] == "unsupported"
 
-    assert procedure_runnability(_artifact(definition).definition) == (
+    contract_in = _pin("contract-in", "Contract", "empty-input/v1")
+    contract_out = _pin("contract-out", "Contract", "result/v1")
+    live = procedure_definition(
+        name="measured-procedure",
+        contract_in=named(contract_in),
+        contract_out=named(contract_out),
+        nodes=(
+            ReadNode(
+                node_id="read",
+                query=named(_pin("query", "QueryDefinition", "accepted-state")),
+                as_="rows",
+                next="finish",
+            ),
+            ProjectNode(
+                node_id="finish",
+                fields={"status": "complete"},
+                as_="result",
+            ),
+        ),
+        measurements=(_declaration(),),
+        hard_caps=procedure_hard_caps(max_wall_clock=_duration(2_000_000)),
+    )
+    assert procedure_runnability(_artifact(live).definition) == (
         "direct",
         (),
     )

@@ -12,10 +12,12 @@ from cruxible_client.contracts._legacy.capture_landing import (
     capture_landing_idempotency_key,
     verify_capture_landing_replay,
 )
-from cruxible_client.contracts.captures import (
-    CaptureEnvelope,
+from cruxible_client.contracts._legacy.captures import (
     CaptureEnvelopeV1,
     CaptureRunCoordinateV1,
+)
+from cruxible_client.contracts.captures import (
+    CaptureEnvelope,
     build_provider_external_capture_v2,
 )
 from tests.core_support._pc_c_support import NOW

@@ -63,11 +63,15 @@ from cruxible_client.contracts.authoring.models import (
 from cruxible_client.contracts.candidates import canonical_candidate_timestamp
 from cruxible_client.contracts.canonical import Sha256Value, canonical_bytes, typed_digest
 from cruxible_client.contracts.captures import (
-    CaptureEnvelopeAny,
     classify_capture_reuse,
     parse_capture_envelope,
 )
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
+from cruxible_client.contracts.claim_evidence_attachments import (
+    CLAIM_EVIDENCE_PREFIX,
+    mandate_namespace_target_paths,
+    prove_required_attachment_retirement,
+)
 from cruxible_client.contracts.claim_types import ClaimType, claim_type_path, parse_claim_type
 from cruxible_client.contracts.claims import (
     SubjectClaimObject,
@@ -114,7 +118,6 @@ from cruxible_core.authoring.lowering import (
     subject_creation_paths,
 )
 from cruxible_core.evidence.claim_reobservations import (
-    ClaimReobservationRefused,
     ClaimReobservationStore,
     ReobservationRequest,
 )
@@ -139,13 +142,13 @@ from cruxible_core.procedures.claims_changes import (
 )
 from cruxible_core.procedures.egress import (
     LINE_CHANGE_SIGNATURE_DOMAIN,
+    ActiveTerminalEgressReceipt,
     LineProposalPreparationV1,
     PreparedTerminalEgressV1,
     TerminalEgressChildReceiptV1,
     TerminalEgressChildReceiptV3,
     TerminalEgressChildReceiptV4,
-    TerminalEgressReceiptV1,
-    TerminalEgressReceiptV3,
+    TerminalEgressReceiptV4,
     TerminalEgressRequestV1,
     TerminalEgressRequestV2,
     TerminalEgressStillCurrentReceiptV1,
@@ -1330,6 +1333,8 @@ def select_procedure_mandate(
     admission: ProcedureRunAdmission,
     accepted_mandates: Mapping[str, ProcedureMandateAny],
     target_paths: tuple[str, ...],
+    base_tree: Mapping[str, bytes] | None = None,
+    candidate_tree: Mapping[str, bytes] | None = None,
     delegation: ProcedureDelegation | None = None,
 ) -> str | None:
     """Bind the one live mandate that covers this request, else the closest.
@@ -1352,6 +1357,15 @@ def select_procedure_mandate(
     line_identity, line_digest = authority_line(admission, delegation)
     if line_identity is None or line_digest is None:
         return None
+    namespace_targets = (
+        mandate_namespace_target_paths(
+            scope=target_paths,
+            current_tree=base_tree,
+            candidate_tree=candidate_tree,
+        )
+        if base_tree is not None and candidate_tree is not None
+        else target_paths
+    )
     ranked: list[tuple[int, bool, str]] = []
     for digest, mandate in sorted(accepted_mandates.items(), key=lambda item: item[0]):
         evaluation = evaluate_procedure_mandate(
@@ -1360,7 +1374,7 @@ def select_procedure_mandate(
                 line_identity=line_identity,
                 line_artifact_digest=line_digest,
                 requested_rung=request.required_rung,  # type: ignore[arg-type]
-                target_paths=target_paths,
+                target_paths=namespace_targets,
                 evaluation_time=evaluation_time,
                 accepted_mandate_digest=digest,
             ),
@@ -1401,6 +1415,11 @@ def select_settle_mandate(
     """
 
     line_identity, line_digest = authority_line(admission, delegation)
+    namespace_targets = mandate_namespace_target_paths(
+        scope=target_paths,
+        current_tree=base_tree,
+        candidate_tree=candidate_tree,
+    )
     covering: list[str] = []
     partial: list[tuple[int, str, tuple[SettleScopeGap, ...]]] = []
     for digest, mandate in sorted(accepted_mandates.items(), key=lambda item: item[0]):
@@ -1414,7 +1433,7 @@ def select_settle_mandate(
                 line_identity=line_identity,
                 line_artifact_digest=line_digest,
                 requested_rung=3,
-                target_paths=target_paths,
+                target_paths=namespace_targets,
                 evaluation_time=request.prepared_at,
                 accepted_mandate_digest=digest,
             ),
@@ -1443,6 +1462,25 @@ def select_settle_mandate(
     if partial:
         _count, digest, gaps = min(partial, key=lambda item: (item[0], item[1]))
         return SettleMandateSelection(digest=digest, outside_scope=gaps)
+    scope_set = frozenset(target_paths)
+    uncovered_attachments: list[dict[str, str | None]] = []
+    for path in target_paths:
+        if not path.startswith(CLAIM_EVIDENCE_PREFIX):
+            continue
+        proof = prove_required_attachment_retirement(
+            path,
+            scope=scope_set,
+            current_tree=base_tree,
+            candidate_tree=candidate_tree,
+        )
+        if not proof.required:
+            uncovered_attachments.append(
+                {
+                    "path": path,
+                    "owner_claim_path": proof.owner_claim_path,
+                    "reason": proof.reason,
+                }
+            )
     claim_types: list[str] = []
     seen_predicates: set[str] = set()
     for path in target_paths:
@@ -1465,12 +1503,21 @@ def select_settle_mandate(
     details: dict[str, object] = {"target_paths": list(target_paths)}
     if claim_types:
         details["claim_types"] = claim_types
-    raise ProposalDeliveryRefused(
-        "settle_mandate_missing",
-        (
+    if uncovered_attachments:
+        details["uncovered_attachments"] = uncovered_attachments
+        summary = "; ".join(f"{item['path']}: {item['reason']}" for item in uncovered_attachments)
+        message = (
+            "No live settle ProcedureMandate covers uncovered ClaimEvidenceAttachment "
+            f"retirement(s): {summary}"
+        )
+    else:
+        message = (
             "No live settle ProcedureMandate for this Procedure covers every changed "
             f"Claim{pred_suffix}."
-        ),
+        )
+    raise ProposalDeliveryRefused(
+        "settle_mandate_missing",
+        message,
         details=details,
     )
 
@@ -1944,6 +1991,8 @@ class ProposalTerminalEgressSink:
                 admission=admission,
                 accepted_mandates=self.accepted_mandates,
                 target_paths=target_paths,
+                base_tree=self.instance.immutable_tree_at(request.accepted_coordinate.git_oid),
+                candidate_tree=lowered.proposed_tree,
                 delegation=self.delegation,
             )
         prepared = PreparedTerminalEgressV1(
@@ -2108,8 +2157,8 @@ class ProposalTerminalEgressSink:
         self,
         request: TerminalEgressRequestV2,
         decision: LineProposalPreparationV1,
-        receipt: TerminalEgressReceiptV3,
-    ) -> TerminalEgressReceiptV3:
+        receipt: TerminalEgressReceiptV4,
+    ) -> TerminalEgressReceiptV4:
         """After a Line's proposal lands: supersede the open one, then record this one.
 
         The open proposal is withdrawn as superseded by this one, under the
@@ -2187,7 +2236,7 @@ class ProposalTerminalEgressSink:
         *,
         request: TerminalEgressRequestV1,
         admission: ProcedureRunAdmission | None = None,
-    ) -> TerminalEgressReceiptV1:
+    ) -> ActiveTerminalEgressReceipt:
         # Submission and settlement share proofs for the duration of delivery,
         # including inherited Captures from runs other than the current run.
         with self.instance.capture_verification_request():
@@ -2198,7 +2247,7 @@ class ProposalTerminalEgressSink:
         *,
         request: TerminalEgressRequestV1,
         admission: ProcedureRunAdmission | None = None,
-    ) -> TerminalEgressReceiptV1:
+    ) -> ActiveTerminalEgressReceipt:
         prepared_nothing = self._prepared.get((request.admission_binding_digest, request.node_id))
         if (
             not isinstance(request, TerminalEgressRequestV2)
@@ -2302,7 +2351,7 @@ class ProposalTerminalEgressSink:
         adapter = ProposalTerminalAdapter(
             service=service, bind_projection=self.instance.bind_accepted_projection
         )
-        receipt: TerminalEgressReceiptV1 = self._deliver_settle(
+        receipt: TerminalEgressReceiptV4 = self._deliver_settle(
             request,
             admission=admission,
             prepared=prepared,
@@ -2316,21 +2365,17 @@ class ProposalTerminalEgressSink:
         # (an independent equivalent submission) is delivered as before but
         # never linked: its reasons are reported unattributed on the receipt.
         line_proposal = prepared.prepared.line_proposal
-        if (
-            line_proposal is not None
-            and isinstance(receipt, TerminalEgressReceiptV3)
-            and request.capped_by is not None
-        ):
+        if line_proposal is not None and request.capped_by is not None:
             receipt = self._supersede_open_proposal(request, line_proposal, receipt)
-        proposal_id = getattr(receipt, "proposal_id", None)
-        if prepared.item_reasons and isinstance(proposal_id, str):
+        proposal_id = receipt.proposal_id
+        if prepared.item_reasons:
             evidence = self.instance.proposal_evidence()
             operation = _intent_id(request)
             if evidence.read_admission(proposal_id).procedure_operation == operation:
                 evidence.write_item_reason_link(proposal_id, operation)
-            elif isinstance(receipt, TerminalEgressReceiptV3):
+            else:
                 receipt = receipt.model_copy(update={"item_reasons_unattributed": True})
-        if refused and isinstance(receipt, TerminalEgressReceiptV3):
+        if refused:
             receipt = receipt.model_copy(
                 update={"children": _with_refused_reobservations(receipt.children, refused)}
             )
@@ -2400,34 +2445,6 @@ class ProposalTerminalEgressSink:
             .items()
         ):
             refused[keys[index]] = exc.reason
-        return refused
-        store = ClaimReobservationStore(self.instance)
-        cited_envelopes: dict[str, CaptureEnvelopeAny] = {}
-        verified_witnesses: dict[object, None] = {}
-        for child in unchanged:
-            if not isinstance(child, TerminalEgressChildReceiptV3):
-                continue  # a reused Subject observes nothing
-            claim_id = PurePosixPath(child.path).stem
-            try:
-                store.record(
-                    claim_id=claim_id,
-                    capture_digest=child.reobserving_capture_digest,
-                    actor_id=request.actor_context.actor_id,
-                    extraction=request.claims_evidence.get(child.item_key),
-                    cited_envelopes=cited_envelopes,
-                    verified_witnesses=verified_witnesses,
-                    call=request.observation_calls.get(child.reobserving_capture_digest),
-                    extracted_value=(
-                        change.value
-                        if isinstance(
-                            (change := request.claims_changes.get(child.item_key)),
-                            CoreReobservationChange,
-                        )
-                        else None
-                    ),
-                )
-            except ClaimReobservationRefused as exc:
-                refused[child.item_key] = exc.reason
         return refused
 
     def recover_existing(
@@ -2520,7 +2537,7 @@ class ProposalTerminalEgressSink:
         prepared: PreparedProposal,
         adapter: ProposalTerminalAdapter,
         existing: ProposalResult | None,
-    ) -> TerminalEgressReceiptV1:
+    ) -> TerminalEgressReceiptV4:
         """Settle under the one covering mandate, or fall back exactly as it declares.
 
         The condition is checked before anything is written, so a failing
@@ -2652,6 +2669,7 @@ class ProposalTerminalEgressSink:
                 candidate_tree=prepared.candidate_tree,
                 accepted_mandates=self.accepted_mandates,
                 rationale=prepared.rationale,
+                base_tree=self.instance.immutable_tree_at(request.accepted_coordinate.git_oid),
                 changed_paths=prepared.prepared.target_paths,
                 delegation=self.delegation,
                 settle_submission=submission,

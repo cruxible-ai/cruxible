@@ -339,12 +339,17 @@ def test_every_shape_the_security_kit_uses_exports_and_lowers_back() -> None:
     parsed = load_vocabulary_file(rendered)
     assert parsed.kinds["security.component"].fields["purl"].key is True
     assert parsed.kinds["security.exposure"].fields["component"].link == "security.component"
+    from cruxible_client.contracts.claim_types import ClaimPrecedence
+
+    assert "environment_binding" not in rendered
     for claim_type in accepted.claim_types.values():
         kind, _, name = claim_type.predicate.rpartition(".")
         entry = parsed.kinds[kind].fields[name]
-        # As a new definition, and as an unchanged edit over the accepted one.
+        # As a new 0.8.0 definition (active 3-role default precedence), and as an
+        # unchanged edit over the accepted historical definition.
         lowered = lower_entry(claim_type.predicate, entry, None)
-        assert claim_type_digest(lowered) == claim_type_digest(claim_type), claim_type.predicate
+        expected_fresh = claim_type.model_copy(update={"precedence": ClaimPrecedence()})
+        assert claim_type_digest(lowered) == claim_type_digest(expected_fresh), claim_type.predicate
         edited = lower_entry(claim_type.predicate, entry, claim_type)
         assert edited.model_copy(update={"lifecycle": claim_type.lifecycle}) == claim_type
 
@@ -400,10 +405,15 @@ def test_an_inverse_with_its_own_horizon_and_meaning_exports_and_lowers_back() -
 
     parsed = load_vocabulary_file(render_vocabulary_file(vocabulary, instance_id="inst_x"))
 
+    from cruxible_client.contracts.claim_types import ClaimPrecedence
+
     entry = parsed.kinds["security.component"].fields["affected_by"]
     assert entry.stated["inverse"]["stale_after"] == "PT604800S"
+    edited = lower_entry(varied.predicate, entry, varied)
+    assert edited.model_copy(update={"lifecycle": varied.lifecycle}) == varied
+    expected_fresh = varied.model_copy(update={"precedence": ClaimPrecedence()})
     assert claim_type_digest(lower_entry(varied.predicate, entry, None)) == claim_type_digest(
-        varied
+        expected_fresh
     )
 
 

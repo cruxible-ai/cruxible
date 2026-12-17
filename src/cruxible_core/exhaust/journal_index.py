@@ -38,6 +38,7 @@ from cruxible_core.exhaust.records import (
 from cruxible_core.indexes.keyset import rows_before
 from cruxible_core.indexes.resident import ResidentConnections
 from cruxible_core.indexes.sql_batch import insert_rows
+from cruxible_core.storage.preview_fence import is_previewing
 from cruxible_core.storage.read_positions import unpositioned_operation
 
 if TYPE_CHECKING:
@@ -230,7 +231,13 @@ CREATE TRIGGER IF NOT EXISTS capture_unattributed_fixed BEFORE UPDATE ON capture
 END;
 """
 _RETIRED_LANDING_GUARDS = ("capture_landing_fixed", "capture_landing_frozen")
-_LANDING_SCHEMA += _LANDING_GUARDS
+# Contract-specific locators cannot order all a source's contracts together.
+# Install on first open of an existing v16 projection, never rebuild its rows.
+_SOURCE_HISTORY_INDEX = """
+CREATE INDEX IF NOT EXISTS source_capture_history
+ ON source_capture_landings(stream_id, source_id, recorded_at DESC, record_id DESC);
+"""
+_LANDING_SCHEMA += _LANDING_GUARDS + _SOURCE_HISTORY_INDEX
 _SCHEMA = (
     """
 CREATE TABLE IF NOT EXISTS initialized (singleton INTEGER PRIMARY KEY);
@@ -907,6 +914,16 @@ _LANDING_CHUNK = 1024
 
 
 @dataclass(frozen=True)
+class SourceCaptureLanding:
+    record_id: int
+    recorded_at: str
+    run_id: str
+    logical_source: str
+    contract_digest: str
+    capture_digest: str
+
+
+@dataclass(frozen=True)
 class SourceLandings:
     """One logical source: its landings per contract digest and its newest landing's record."""
 
@@ -1014,6 +1031,59 @@ class JournalIndex:
         self.path = backend.root / "event-index.sqlite3"
         self.dirty = backend.root / "index-dirty"
 
+    def _open_preview_memory(self) -> sqlite3.Connection:
+        """Open a strictly read-only in-memory snapshot of the journal index during preview.
+
+        Copies any existing index file without creating WAL/SHM sidecars or mutating disk,
+        then catches up any dirty markers in memory without unlinking them on disk.
+        """
+        conn = sqlite3.connect(":memory:", check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            if self.path.is_symlink():
+                raise JournalIntegrityError("journal index must be a regular file")
+            loaded = False
+            if self.path.is_file():
+                wal_path = Path(f"{self.path}-wal")
+                has_wal = wal_path.exists() and wal_path.stat().st_size > 0
+                uri = (
+                    f"file:{self.path}?mode=ro"
+                    if has_wal
+                    else f"file:{self.path}?mode=ro&immutable=1"
+                )
+                try:
+                    source = sqlite3.connect(uri, uri=True, timeout=30.0, check_same_thread=False)
+                    try:
+                        source.backup(conn)
+                    finally:
+                        source.close()
+                    if conn.execute("PRAGMA user_version").fetchone()[0] == _SCHEMA_VERSION:
+                        loaded = True
+                except sqlite3.OperationalError:
+                    loaded = False
+            if not loaded:
+                _rebuild_schema(conn)
+                if self.backend._streams_root.is_dir():
+                    for identity in self.backend._streams_root.glob("*/*/identity.json"):
+                        raw = json.loads(identity.read_bytes())
+                        self._sync(
+                            conn,
+                            JournalStreamIdentityV1.model_validate(raw["stream"]),
+                            raw["partition_id"],
+                        )
+            elif self.dirty.exists():
+                for marker in self.dirty.iterdir():
+                    raw = json.loads(marker.read_bytes())
+                    self._sync(
+                        conn,
+                        JournalStreamIdentityV1.model_validate(raw["stream"]),
+                        raw["partition_id"],
+                    )
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
     def _open(self) -> sqlite3.Connection:
         """Connect, migrate and initialize the index file once for this process."""
 
@@ -1043,6 +1113,7 @@ class JournalIndex:
             if conn.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
                 _rebuild_schema(conn)
             _install_landing_guards(conn)
+            conn.execute(_SOURCE_HISTORY_INDEX)
             conn.execute("INSERT OR IGNORE INTO index_identity VALUES(1,?)", (uuid4().hex,))
             if not conn.execute("SELECT 1 FROM initialized").fetchone():
                 for identity in self.backend._streams_root.glob("*/*/identity.json"):
@@ -1066,7 +1137,18 @@ class JournalIndex:
         The operation's writes commit when the block exits and roll back when it
         raises; a nested block shares the outer block's transaction. Dirty
         partitions are caught up first, as on every open before.
+
+        Inside ``previewing()`` nothing on disk is created, synced, or unlinked:
+        reads run against an in-memory snapshot.
         """
+
+        if is_previewing():
+            conn = self._open_preview_memory()
+            try:
+                yield conn
+            finally:
+                conn.close()
+            return
 
         with _RESIDENT.transaction(
             self.path,
@@ -2231,6 +2313,62 @@ class JournalIndex:
                 if self._project_landings(conn, stream, bodies):
                     return source_landing_page(conn, _key(stream), limit=limit, after=after)
 
+    def source_capture_landings(
+        self,
+        stream: JournalStreamIdentityV1,
+        *,
+        source_id: str,
+        bodies: Any,
+        limit: int,
+        before: tuple[str, int] | None = None,
+    ) -> tuple[str, tuple[SourceCaptureLanding, ...]]:
+        """Seek one source across all contracts. The index identity binds record IDs."""
+        while True:
+            with self.connection() as conn:
+                if not self._project_landings(conn, stream, bodies):
+                    continue
+                identity = str(
+                    conn.execute(
+                        "SELECT identity FROM index_identity WHERE singleton=1"
+                    ).fetchone()[0]
+                )
+                stream_id = _lookup_stream(conn, _key(stream))
+                query = (
+                    "SELECT s.record_id,s.recorded_at,rn.run_id,s.logical_source,"
+                    "s.contract_digest,s.capture_digest "
+                    "FROM source_capture_landings s INDEXED BY source_capture_history "
+                    "JOIN records r ON r.id=s.record_id "
+                    "LEFT JOIN run_names rn ON rn.id=r.run_ref "
+                    "WHERE s.stream_id=? AND s.source_id=? "
+                )
+                order = " ORDER BY s.recorded_at DESC,s.record_id DESC LIMIT ?"
+                rows: list[SourceCaptureLanding] = []
+                # SQLite seeks only to the timestamp for a row-value comparison
+                # with an INTEGER PRIMARY KEY. Seek the rest of a tie separately
+                # so the last page of a large batch costs no more than the first.
+                if before is not None:
+                    rows.extend(
+                        SourceCaptureLanding(*row)
+                        for row in conn.execute(
+                            query + "AND s.recorded_at=? AND s.record_id<?" + order,
+                            (stream_id, source_id, *before, limit),
+                        )
+                    )
+                if len(rows) < limit:
+                    rows.extend(
+                        SourceCaptureLanding(*row)
+                        for row in conn.execute(
+                            query + ("AND s.recorded_at<?" if before else "") + order,
+                            (
+                                stream_id,
+                                source_id,
+                                *(before[:1] if before else ()),
+                                limit - len(rows),
+                            ),
+                        )
+                    )
+                return identity, tuple(rows)
+
     def _project_capture_contract_names(
         self,
         conn: sqlite3.Connection,
@@ -2443,3 +2581,60 @@ class JournalIndex:
                 row = rows[limit - 1]
                 next_cursor = (row["recorded_at"], row["partition_id"], row["sequence"])
             return selected, next_cursor, True
+
+    def landed_captures(
+        self,
+        stream: JournalStreamIdentityV1,
+        *,
+        bodies: Any,
+        resolve_contract: Callable[[str], str | None],
+        after: dict[str, Any],
+        through: dict[str, Any],
+        limit: int,
+    ) -> tuple[tuple[tuple[int, str | None, str, StoredProcedureJournalRecordV1], ...], int, bool]:
+        """Projected ``produced_capture`` records in ``(after, through]`` in append order.
+
+        Reads the landing index once over the delta range via
+        ``capture_selectors_stream_record`` so callers can dispatch newly landed
+        Captures by ``contract_identity`` in O(new landings) instead of scanning
+        every watching contract.
+        """
+        with self.connection() as conn:
+            if not self._project_landings(conn, stream, bodies):
+                return (), int(after["ordinal"]), False
+            if not self._project_capture_contract_names(conn, stream, resolve_contract):
+                return (), int(after["ordinal"]), False
+            generation = conn.execute(
+                "SELECT identity FROM index_identity WHERE singleton=1"
+            ).fetchone()[0]
+            if after["generation"] != generation or through["generation"] != generation:
+                raise JournalIntegrityError(
+                    "live event reader position was invalidated by an index rebuild"
+                )
+            stream_id = _lookup_stream(conn, _key(stream))
+            if stream_id is None:
+                return (), int(through["ordinal"]), True
+            rows = conn.execute(
+                "SELECT c.record_id, c.contract_identity, c.contract_digest, "
+                "r.*, s.stream AS stream, pn.partition_id AS partition_id "
+                "FROM capture_selectors c INDEXED BY capture_selectors_stream_record "
+                "JOIN records r ON r.id=c.record_id "
+                "JOIN streams s ON s.id=r.stream_id "
+                "JOIN partition_names pn ON pn.id=r.part_id "
+                "WHERE c.stream_id=? AND c.record_id>? AND c.record_id<=? "
+                "ORDER BY c.record_id ASC LIMIT ?",
+                (stream_id, after["ordinal"], through["ordinal"], limit + 1),
+            ).fetchall()
+            selected = tuple(
+                (
+                    int(row["record_id"]),
+                    None if row["contract_identity"] is None else str(row["contract_identity"]),
+                    str(row["contract_digest"]),
+                    self.read_row(row),
+                )
+                for row in rows[:limit]
+            )
+            reached = (
+                int(rows[limit - 1]["record_id"]) if len(rows) > limit else int(through["ordinal"])
+            )
+            return selected, reached, True

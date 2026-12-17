@@ -16,7 +16,7 @@ from cruxible_core.cli.main import cli
     "target,names",
     [
         ("Procedure:oncall.debug", '"retire": true'),
-        ("Line:oncall.digest", "cruxible authoring submit"),
+        ("Line:oncall.digest", "governed write"),
         ("ClaimType:oncall.shift.role", "vocabulary file"),
     ],
 )

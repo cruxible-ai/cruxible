@@ -197,7 +197,17 @@ class _World:
             actor=actor, payload=payload, canonical_timestamp=self.timestamp()
         ).intent
         lowered = lower_authoring(self.instance, intent=intent, actor_id="owner")
-        path = next(p for p, _content in lowered.changed_members if p.startswith("claims/"))
+        claim_members = [p for p, _content in lowered.changed_members if p.startswith("claims/")]
+        if claim_members:
+            path = claim_members[0]
+        else:
+            assert claim_ref is not None
+            assert any(
+                p.startswith("claim-evidence/") for p, _content in lowered.changed_members
+            ), lowered.changed_members
+            from cruxible_client.contracts.claims import claim_path
+
+            path = claim_path(claim_ref)
         changed_paths = {p for p, _content in lowered.changed_members}
         result = self.propose(dict(lowered.proposed_tree), name=f"observe-{next(self._clock)}")
         self.activate(result)

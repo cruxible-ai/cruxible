@@ -71,6 +71,9 @@ def _verify_capture_calls() -> tuple[tuple[str, int, frozenset[str], bool], ...]
 def test_every_production_capture_verifier_injects_a_producer_receipt_resolver() -> None:
     calls = _verify_capture_calls()
     assert tuple(path for path, _line, _keywords, _literal_none in calls) == (
+        "packages/cruxible-client/src/cruxible_client/contracts/claim_evidence_attachments.py",
+        # Erased-body verification on an attachment's inherited Capture.
+        "packages/cruxible-client/src/cruxible_client/contracts/claim_evidence_attachments.py",
         "packages/cruxible-client/src/cruxible_client/contracts/claims.py",
         # The second: an inherited Capture whose body was erased (envelope + record).
         "packages/cruxible-client/src/cruxible_client/contracts/claims.py",

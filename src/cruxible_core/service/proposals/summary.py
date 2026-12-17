@@ -13,7 +13,7 @@ import base64
 import hashlib
 import json
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from functools import partial
 from typing import Any
@@ -102,7 +102,72 @@ CREATE TABLE IF NOT EXISTS review_definitions (
  candidate TEXT NOT NULL, position INTEGER NOT NULL, data TEXT NOT NULL,
  PRIMARY KEY(candidate,position)
 );
+CREATE TABLE IF NOT EXISTS review_warm_meta (
+ candidate TEXT PRIMARY KEY, metadata TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS review_warm_meta_prune
+ AFTER DELETE ON review_builds
+BEGIN
+ DELETE FROM review_warm_meta WHERE candidate = OLD.candidate;
+END;
+CREATE TRIGGER IF NOT EXISTS review_warm_meta_invalidate
+ AFTER UPDATE OF metadata ON review_builds
+BEGIN
+ DELETE FROM review_warm_meta WHERE candidate = OLD.candidate;
+END;
 """
+
+_COLD_ONLY_META_KEYS = frozenset(
+    {
+        "cited_captures",
+        "blast_radius_targets",
+        "blast_radius_resolved_at",
+        "blast_radius_resolved",
+        "blast_radius_slots_truncated",
+    }
+)
+
+_WARM_INTERNAL_META_KEYS = frozenset(
+    {
+        "cited_captures_present",
+        "cited_captures_empty",
+        "cited_access_at",
+        "cited_access_withheld",
+        "change_count",
+        "definition_count",
+        "guided_definitions",
+        "blast_radius_version",
+        "blast_radius_ready",
+        "blast_radius_empty",
+        "blast_radius_summary_at",
+        "blast_radius_summary",
+        "provider_code_cache_version",
+        "provider_requires_admin",
+        "provider_code_diffs",
+        "provider_code_diff_paths",
+    }
+)
+
+
+def _build_warm_meta(cold_meta: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract only O(1) warm-review metadata, omitting O(proposal) cold lists."""
+
+    warm: dict[str, Any] = {
+        key: value for key, value in cold_meta.items() if key not in _COLD_ONLY_META_KEYS
+    }
+    cited_captures = cold_meta.get("cited_captures")
+    warm["cited_captures_present"] = isinstance(cited_captures, list)
+    warm["cited_captures_empty"] = isinstance(cited_captures, list) and len(cited_captures) == 0
+    blast_version = cold_meta.get("blast_radius_version")
+    blast_targets = cold_meta.get("blast_radius_targets")
+    resolved_targets = cold_meta.get("blast_radius_resolved")
+    warm["blast_radius_ready"] = (
+        blast_version == _BLAST_RADIUS_CACHE_VERSION
+        and blast_targets is not None
+        and resolved_targets is not None
+    )
+    warm["blast_radius_empty"] = isinstance(blast_targets, list) and len(blast_targets) == 0
+    return warm
 
 
 def _json(value: Any) -> str:
@@ -523,31 +588,187 @@ def _build(
     resolved_at_oid, resolved_blast_targets, slots_truncated = (
         resolve_proposal_slot_targets_at_head(instance, blast_radius_targets)
     )
+    provider_code_cache = _build_provider_code_cache(
+        instance,
+        candidate=candidate,
+        base_oid=base_oid,
+        tree_oid=tree_oid,
+        proposal_id=proposal_id,
+    )
+    cited_sorted = sorted(cited)
+    build_head_oid: str | None = None
+    cited_access_meta: dict[str, Any] = {}
+    if hasattr(instance, "accepted_coordinate"):
+        build_head = instance.accepted_coordinate()
+        build_head_oid = build_head.git_oid
+        if not cited_sorted:
+            cited_access_meta["cited_access_at"] = build_head_oid
+            cited_access_meta["cited_access_withheld"] = None
+        elif hasattr(instance, "body_store"):
+            from cruxible_core.service.evidence.body_access import (
+                NO_RESTRICTED_ACCESS,
+                capture_access_resolver,
+            )
+
+            _items, build_notice = capture_access_resolver(
+                instance, coordinate=build_head
+            ).withheld(cited_sorted, NO_RESTRICTED_ACCESS)
+            if build_notice is None or not build_notice.provenance_unavailable:
+                cited_access_meta["cited_access_at"] = build_head_oid
+                cited_access_meta["cited_access_withheld"] = (
+                    None if build_notice is None else build_notice.model_dump(mode="json")
+                )
+    cold_meta: dict[str, Any] = {
+        **(metadata or {}),
+        **provider_code_cache,
+        "subject_kind_count": len(kinds),
+        "prior_refusal_member_count": prior_refusal_member_count,
+        "cited_captures": cited_sorted,
+        "guided_definitions": sorted(definitions),
+        "blast_radius_version": _BLAST_RADIUS_CACHE_VERSION,
+        "blast_radius_targets": blast_radius_targets,
+        "blast_radius_resolved_at": resolved_at_oid,
+        "blast_radius_resolved": resolved_blast_targets,
+        "blast_radius_slots_truncated": slots_truncated,
+        "change_count": len(change_rows),
+        "definition_count": len(definition_rows),
+    }
+    warm_meta = _build_warm_meta(cold_meta)
+    warm_meta.update(cited_access_meta)
+    if not blast_radius_targets and build_head_oid is not None:
+        warm_meta["blast_radius_summary_at"] = build_head_oid
+        warm_meta["blast_radius_summary"] = None
     connection.execute(
         "INSERT INTO review_builds VALUES (?,?,?,?,?)",
-        (
-            digest,
-            _json(counts),
-            len(groups),
-            finding_count,
-            _json(
-                {
-                    **(metadata or {}),
-                    "subject_kind_count": len(kinds),
-                    "prior_refusal_member_count": prior_refusal_member_count,
-                    "cited_captures": sorted(cited),
-                    "guided_definitions": sorted(definitions),
-                    "blast_radius_version": _BLAST_RADIUS_CACHE_VERSION,
-                    "blast_radius_targets": blast_radius_targets,
-                    "blast_radius_resolved_at": resolved_at_oid,
-                    "blast_radius_resolved": resolved_blast_targets,
-                    "blast_radius_slots_truncated": slots_truncated,
-                    "change_count": len(change_rows),
-                    "definition_count": len(definition_rows),
-                }
-            ),
-        ),
+        (digest, _json(counts), len(groups), finding_count, _json(cold_meta)),
     )
+    connection.execute(
+        "INSERT OR REPLACE INTO review_warm_meta VALUES (?,?)",
+        (digest, _json(warm_meta)),
+    )
+
+
+#: Bump whenever cached provider code diff metadata in ``review_builds.metadata`` changes.
+_PROVIDER_CODE_CACHE_VERSION = 2
+
+
+def _build_provider_code_cache(
+    instance: PlaybillInstance,
+    *,
+    candidate: CandidateRecord,
+    base_oid: str,
+    tree_oid: str,
+    proposal_id: str,
+) -> dict[str, Any]:
+    """Compute provider code review metadata ONCE during cold summary build."""
+
+    provider_paths = tuple(
+        member.path
+        for member in candidate.members
+        if member.path.startswith("providers/") and member.path.endswith(".json")
+    )
+    if not provider_paths:
+        return {
+            "provider_code_cache_version": _PROVIDER_CODE_CACHE_VERSION,
+            "provider_requires_admin": False,
+            "provider_code_diffs": [],
+            "provider_code_diff_paths": {},
+        }
+    line_paths = tuple(
+        member.path
+        for member in candidate.members
+        if member.path.startswith("lines/") and member.path.endswith(".json")
+    )
+    review_paths = (*provider_paths, *line_paths)
+    from cruxible_core.providers.cas_code import build_reviewed_provider_code_diffs
+
+    base = instance.coordinate_for_oid(base_oid)
+    base_blobs = instance.blobs_at(base_oid, review_paths)
+    candidate_blobs = instance.proposal_blobs(tree_oid, review_paths, proposal_id=proposal_id)
+    requires_admin, code_diffs, diff_by_path = build_reviewed_provider_code_diffs(
+        instance,
+        base=base,
+        member_paths=review_paths,
+        base_blobs=base_blobs,
+        candidate_blobs=candidate_blobs,
+        can_read_body=True,
+    )
+    diff_list = [item.model_dump(mode="json") for item in code_diffs]
+    index_by_identity = {
+        (item.provider, item.build, item.action, item.source_digest): idx
+        for idx, item in enumerate(code_diffs)
+    }
+    diff_paths = {
+        path: index_by_identity[(item.provider, item.build, item.action, item.source_digest)]
+        for path, item in diff_by_path.items()
+    }
+    return {
+        "provider_code_cache_version": _PROVIDER_CODE_CACHE_VERSION,
+        "provider_requires_admin": requires_admin,
+        "provider_code_diffs": diff_list,
+        "provider_code_diff_paths": diff_paths,
+    }
+
+
+def _apply_cached_provider_code_diffs(
+    summary: ProposalReviewSummary,
+    *,
+    requires_admin: bool,
+    raw_diffs: Sequence[Mapping[str, Any]],
+    diff_paths: Mapping[str, int],
+    access: BodyAccessContext | None,
+) -> ProposalReviewSummary:
+    """Attach cached ``requires_admin`` and staged Provider diffs in O(|provider members|)."""
+
+    if not requires_admin and not raw_diffs:
+        return summary
+    from cruxible_client.contracts.proposal_summary import (
+        ReviewedProviderCodeDiff,
+        ReviewProviderDefinition,
+    )
+
+    can_read_body = (True if access is None else access.can_read_body) and summary.withheld is None
+    parsed_diffs = tuple(
+        ReviewedProviderCodeDiff.model_validate(item)
+        if can_read_body
+        else ReviewedProviderCodeDiff.model_validate(item).model_copy(
+            update={"diff": None, "diff_truncated": False}
+        )
+        for item in raw_diffs
+    )
+    diff_by_provider_build = {(item.provider, item.build): item for item in parsed_diffs}
+    diff_by_path = {
+        path: parsed_diffs[idx]
+        for path, idx in diff_paths.items()
+        if isinstance(idx, int) and 0 <= idx < len(parsed_diffs)
+    }
+    updated_defs = []
+    defs_changed = False
+    for definition in summary.definitions:
+        if isinstance(definition.detail, ReviewProviderDefinition):
+            matched = diff_by_provider_build.get(
+                (definition.detail.provider, definition.detail.build)
+            )
+            if matched is None:
+                matched = diff_by_path.get(f"providers/{definition.detail.provider}.json")
+            if matched is not None:
+                detail = definition.detail.model_copy(
+                    update={
+                        "source_digest": matched.source_digest or definition.detail.source_digest,
+                        "code_diff": matched.diff,
+                    }
+                )
+                updated_defs.append(definition.model_copy(update={"detail": detail}))
+                defs_changed = True
+                continue
+        updated_defs.append(definition)
+    updates: dict[str, Any] = {
+        "requires_admin": requires_admin,
+        "code_diffs": parsed_diffs,
+    }
+    if defs_changed:
+        updates["definitions"] = tuple(updated_defs)
+    return summary.model_copy(update=updates)
 
 
 def _fallback_blast_radius_targets(
@@ -601,6 +822,19 @@ def _fallback_blast_radius_targets(
     return targets
 
 
+def _blast_radius_summary_dict(blast_radius: BlastRadius | None) -> dict[str, Any] | None:
+    if blast_radius is None:
+        return None
+    return {
+        "direct_count": blast_radius.direct_count,
+        "transitive_count": blast_radius.transitive_count,
+        "affected_subject_count": blast_radius.affected_subject_count,
+        "max_depth_reached": blast_radius.max_depth_reached,
+        "truncated": blast_radius.truncated,
+        "truncated_reason": blast_radius.truncated_reason,
+    }
+
+
 def _rows(
     connection: sqlite3.Connection,
     digest: str,
@@ -642,6 +876,7 @@ def service_review_summary(
     instance: PlaybillInstance,
     *,
     proposal_id: str,
+    evidence_only: bool = False,
     after: str | None = None,
     group: str | None = None,
     rows_after: str | None = None,
@@ -700,7 +935,9 @@ def service_review_summary(
     with closing(sqlite3.connect(path, timeout=60)) as connection:
         initialize_review_projection(connection, _SCHEMA)
         built = connection.execute(
-            "SELECT counts,group_count,finding_count,metadata FROM review_builds WHERE candidate=?",
+            "SELECT b.counts,b.group_count,b.finding_count,w.metadata "
+            "FROM review_builds b LEFT JOIN review_warm_meta w ON w.candidate=b.candidate "
+            "WHERE b.candidate=?",
             (cache_key,),
         ).fetchone()
         if built is None:
@@ -708,8 +945,9 @@ def service_review_summary(
                 # Serialize only cold builders; warm pages take no write lock.
                 connection.execute("BEGIN IMMEDIATE")
                 built = connection.execute(
-                    "SELECT counts,group_count,finding_count,metadata FROM review_builds "
-                    "WHERE candidate=?",
+                    "SELECT b.counts,b.group_count,b.finding_count,w.metadata "
+                    "FROM review_builds b LEFT JOIN review_warm_meta w ON w.candidate=b.candidate "
+                    "WHERE b.candidate=?",
                     (cache_key,),
                 ).fetchone()
                 if built is None:
@@ -754,35 +992,40 @@ def service_review_summary(
                             ),
                         )
                     built = connection.execute(
-                        "SELECT counts,group_count,finding_count,metadata FROM review_builds "
-                        "WHERE candidate=?",
+                        "SELECT b.counts,b.group_count,b.finding_count,w.metadata "
+                        "FROM review_builds b LEFT JOIN review_warm_meta w "
+                        "ON w.candidate=b.candidate WHERE b.candidate=?",
                         (cache_key,),
                     ).fetchone()
         assert built is not None
-        if group is None:
-            key = _after(after, cache_key, "groups", [-2, ""])
-            if (
-                not isinstance(key, list)
-                or len(key) != 2
-                or not isinstance(key[0], int)
-                or not isinstance(key[1], str)
-            ):
-                raise ProposalIntegrityError("Invalid group cursor; use this summary's next_cursor")
-            records = connection.execute(
-                "SELECT priority,id,data FROM review_groups WHERE candidate=? "
-                "AND (priority,id)>(?,?) ORDER BY priority,id LIMIT ?",
-                (cache_key, *key, groups_limit + 1),
-            ).fetchall()
-        else:
-            records = connection.execute(
-                "SELECT priority,id,data FROM review_groups WHERE candidate=? AND id=?",
-                (cache_key, group),
-            ).fetchall()
-            if not records:
-                raise ProposalIntegrityError(
-                    "Unknown summary group; use a group from this candidate"
-                )
         groups = groups or after is not None or group is not None
+        records: list[Any] = []
+        if groups:
+            if group is None:
+                key = _after(after, cache_key, "groups", [-2, ""])
+                if (
+                    not isinstance(key, list)
+                    or len(key) != 2
+                    or not isinstance(key[0], int)
+                    or not isinstance(key[1], str)
+                ):
+                    raise ProposalIntegrityError(
+                        "Invalid group cursor; use this summary's next_cursor"
+                    )
+                records = connection.execute(
+                    "SELECT priority,id,data FROM review_groups WHERE candidate=? "
+                    "AND (priority,id)>(?,?) ORDER BY priority,id LIMIT ?",
+                    (cache_key, *key, groups_limit + 1),
+                ).fetchall()
+            else:
+                records = connection.execute(
+                    "SELECT priority,id,data FROM review_groups WHERE candidate=? AND id=?",
+                    (cache_key, group),
+                ).fetchall()
+                if not records:
+                    raise ProposalIntegrityError(
+                        "Unknown summary group; use a group from this candidate"
+                    )
         result = []
         for _, group_id, raw in records[:groups_limit] if groups else ():
             data = json.loads(raw)
@@ -797,10 +1040,271 @@ def service_review_summary(
                 (cache_key, MAX_SUBJECT_KINDS),
             )
         }
-        metadata = json.loads(built[3])
-        cited_captures = metadata.pop("cited_captures", None)
-        change_count = int(metadata.pop("change_count", 0))
-        definition_count = int(metadata.pop("definition_count", 0))
+        from cruxible_core.service.discovery.blast_radius import (
+            proposal_blast_radius,
+            proposal_blast_radius_with_slot_snapshot,
+        )
+        from cruxible_core.service.evidence.body_access import (
+            NO_RESTRICTED_ACCESS,
+            capture_access_resolver,
+        )
+
+        current_head = (
+            instance.accepted_coordinate() if hasattr(instance, "accepted_coordinate") else None
+        )
+        current_head_oid = None if current_head is None else current_head.git_oid
+        reader = access or NO_RESTRICTED_ACCESS
+
+        warm_raw = built[3]
+        warm_meta: dict[str, Any] | None = json.loads(warm_raw) if warm_raw is not None else None
+
+        blast_warm_hit = False
+        access_warm_hit = False
+        provider_warm_hit = False
+        blast_radius: BlastRadius | None = None
+        precomputed_notice: BodyRestricted | None = None
+        use_precomputed_notice = False
+        cited_captures: object = None
+        cached_requires_admin = False
+        cached_code_diffs: Sequence[Mapping[str, Any]] = ()
+        cached_code_diff_paths: Mapping[str, int] = {}
+
+        if warm_meta is not None:
+            provider_warm_hit = (
+                warm_meta.get("provider_code_cache_version") == _PROVIDER_CODE_CACHE_VERSION
+            )
+            blast_ready = bool(warm_meta.get("blast_radius_ready", False))
+            blast_empty = bool(warm_meta.get("blast_radius_empty", False))
+            if blast_ready and blast_empty:
+                blast_radius = None
+                blast_warm_hit = True
+            elif (
+                not include_blast_radius
+                and current_head_oid is not None
+                and blast_ready
+                and "blast_radius_summary" in warm_meta
+                and warm_meta.get("blast_radius_summary_at") == current_head_oid
+            ):
+                cached_summary = warm_meta.get("blast_radius_summary")
+                blast_radius = (
+                    None if cached_summary is None else BlastRadius.model_validate(cached_summary)
+                )
+                blast_warm_hit = True
+
+            cited_present = bool(warm_meta.get("cited_captures_present", False))
+            cited_empty = bool(warm_meta.get("cited_captures_empty", False))
+            if reader.can_read_restricted:
+                access_warm_hit = True
+            elif not cited_present:
+                precomputed_notice = BodyRestricted(provenance_unavailable=True)
+                use_precomputed_notice = True
+                access_warm_hit = True
+            elif cited_empty:
+                precomputed_notice = None
+                use_precomputed_notice = True
+                access_warm_hit = True
+            elif (
+                current_head_oid is not None
+                and "cited_access_withheld" in warm_meta
+                and warm_meta.get("cited_access_at") == current_head_oid
+            ):
+                cached_notice = warm_meta.get("cited_access_withheld")
+                precomputed_notice = (
+                    None if cached_notice is None else BodyRestricted.model_validate(cached_notice)
+                )
+                use_precomputed_notice = True
+                access_warm_hit = True
+
+        if warm_meta is not None and blast_warm_hit and access_warm_hit and provider_warm_hit:
+            # Pure O(1) warm hit: never fetch or JSON-decode review_builds.metadata.
+            change_count = int(warm_meta.get("change_count", 0))
+            definition_count = int(warm_meta.get("definition_count", 0))
+            guided_defs = warm_meta.get("guided_definitions", ())
+            cached_requires_admin = bool(warm_meta.get("provider_requires_admin", False))
+            cached_code_diffs = warm_meta.get("provider_code_diffs", ())
+            cached_code_diff_paths = warm_meta.get("provider_code_diff_paths", {})
+            metadata = {
+                key: value
+                for key, value in warm_meta.items()
+                if key not in _WARM_INTERNAL_META_KEYS
+            }
+        else:
+            cold_row = connection.execute(
+                "SELECT metadata FROM review_builds WHERE candidate=?",
+                (cache_key,),
+            ).fetchone()
+            assert cold_row is not None
+            cold_meta: dict[str, Any] = json.loads(cold_row[0])
+            cold_updates: dict[str, Any] = {}
+            warm_updates: dict[str, Any] = {}
+
+            change_count = int(cold_meta.get("change_count", 0))
+            definition_count = int(cold_meta.get("definition_count", 0))
+            guided_defs = cold_meta.get("guided_definitions", ())
+            cited_captures = cold_meta.get("cited_captures")
+
+            if cold_meta.get("provider_code_cache_version") != _PROVIDER_CODE_CACHE_VERSION:
+                if hasattr(evidence, "read_candidate"):
+                    rebuilt_cache = _build_provider_code_cache(
+                        instance,
+                        candidate=evidence.read_candidate(digest),
+                        base_oid=evaluation.evaluated_base_oid,
+                        tree_oid=evaluation.evaluated_tree_oid,
+                        proposal_id=admission.proposal_id,
+                    )
+                    cold_updates.update(rebuilt_cache)
+                    cached_requires_admin = bool(rebuilt_cache["provider_requires_admin"])
+                    cached_code_diffs = rebuilt_cache["provider_code_diffs"]
+                    cached_code_diff_paths = rebuilt_cache["provider_code_diff_paths"]
+            else:
+                cached_requires_admin = bool(cold_meta.get("provider_requires_admin", False))
+                cached_code_diffs = cold_meta.get("provider_code_diffs", ())
+                cached_code_diff_paths = cold_meta.get("provider_code_diff_paths", {})
+
+            if not blast_warm_hit:
+                blast_version = cold_meta.get("blast_radius_version")
+                blast_targets = cold_meta.get("blast_radius_targets")
+                resolved_at = cold_meta.get("blast_radius_resolved_at")
+                resolved_targets = cold_meta.get("blast_radius_resolved")
+                slots_truncated = bool(cold_meta.get("blast_radius_slots_truncated", False))
+                if (
+                    blast_version != _BLAST_RADIUS_CACHE_VERSION
+                    or blast_targets is None
+                    or resolved_targets is None
+                ):
+                    if hasattr(evidence, "read_candidate"):
+                        raw_targets = _fallback_blast_radius_targets(
+                            instance,
+                            evidence.read_candidate(digest),
+                            evaluation.evaluated_base_oid,
+                            evaluation.evaluated_tree_oid,
+                            admission.proposal_id,
+                        )
+                        blast_radius, new_at, new_resolved, new_truncated = (
+                            proposal_blast_radius_with_slot_snapshot(
+                                instance, raw_targets, head=current_head
+                            )
+                        )
+                        cold_updates.update(
+                            {
+                                "blast_radius_version": _BLAST_RADIUS_CACHE_VERSION,
+                                "blast_radius_targets": raw_targets,
+                                "blast_radius_resolved_at": new_at,
+                                "blast_radius_resolved": new_resolved,
+                                "blast_radius_slots_truncated": new_truncated,
+                            }
+                        )
+                        if current_head_oid is not None:
+                            warm_updates["blast_radius_summary_at"] = current_head_oid
+                            warm_updates["blast_radius_summary"] = _blast_radius_summary_dict(
+                                blast_radius
+                            )
+                    elif blast_targets:
+                        blast_radius = proposal_blast_radius(
+                            instance, blast_targets, head=current_head
+                        )
+                elif blast_targets:
+                    has_slots = any(
+                        isinstance(item, Mapping) and item.get("kind") == "slot"
+                        for item in blast_targets
+                    )
+                    if has_slots:
+                        if (
+                            current_head_oid is not None
+                            and resolved_at == current_head_oid
+                            and resolved_targets is not None
+                        ):
+                            blast_radius = proposal_blast_radius(
+                                instance,
+                                resolved_targets,
+                                head=current_head,
+                                pre_truncated=slots_truncated,
+                            )
+                        else:
+                            blast_radius, new_at, new_resolved, new_truncated = (
+                                proposal_blast_radius_with_slot_snapshot(
+                                    instance, blast_targets, head=current_head
+                                )
+                            )
+                            cold_updates.update(
+                                {
+                                    "blast_radius_resolved_at": new_at,
+                                    "blast_radius_resolved": new_resolved,
+                                    "blast_radius_slots_truncated": new_truncated,
+                                }
+                            )
+                    else:
+                        blast_radius = proposal_blast_radius(
+                            instance, blast_targets, head=current_head
+                        )
+                    if current_head_oid is not None:
+                        warm_updates["blast_radius_summary_at"] = current_head_oid
+                        warm_updates["blast_radius_summary"] = _blast_radius_summary_dict(
+                            blast_radius
+                        )
+                elif current_head_oid is not None:
+                    warm_updates["blast_radius_summary_at"] = current_head_oid
+                    warm_updates["blast_radius_summary"] = None
+
+            if not access_warm_hit and not reader.can_read_restricted:
+                if isinstance(cited_captures, list):
+                    if not cited_captures:
+                        precomputed_notice = None
+                        use_precomputed_notice = True
+                    else:
+                        _items, computed_notice = capture_access_resolver(
+                            instance, coordinate=current_head
+                        ).withheld([str(item) for item in cited_captures], reader)
+                        precomputed_notice = computed_notice
+                        use_precomputed_notice = True
+                        if current_head_oid is not None and (
+                            computed_notice is None or not computed_notice.provenance_unavailable
+                        ):
+                            warm_updates["cited_access_at"] = current_head_oid
+                            warm_updates["cited_access_withheld"] = (
+                                None
+                                if computed_notice is None
+                                else computed_notice.model_dump(mode="json")
+                            )
+                else:
+                    precomputed_notice = BodyRestricted(provenance_unavailable=True)
+                    use_precomputed_notice = True
+
+            if cold_updates:
+                cold_meta.update(cold_updates)
+
+            if warm_meta is None or cold_updates or warm_updates:
+                persisted_warm = _build_warm_meta(cold_meta)
+                if warm_meta is not None and current_head_oid is not None:
+                    if (
+                        "cited_access_withheld" in warm_meta
+                        and warm_meta.get("cited_access_at") == current_head_oid
+                    ):
+                        persisted_warm["cited_access_at"] = current_head_oid
+                        persisted_warm["cited_access_withheld"] = warm_meta["cited_access_withheld"]
+                    if (
+                        "blast_radius_summary" in warm_meta
+                        and warm_meta.get("blast_radius_summary_at") == current_head_oid
+                    ):
+                        persisted_warm["blast_radius_summary_at"] = current_head_oid
+                        persisted_warm["blast_radius_summary"] = warm_meta["blast_radius_summary"]
+                persisted_warm.update(warm_updates)
+                with connection:
+                    if cold_updates:
+                        connection.execute(
+                            "UPDATE review_builds SET metadata=? WHERE candidate=?",
+                            (_json(cold_meta), cache_key),
+                        )
+                    connection.execute(
+                        "INSERT OR REPLACE INTO review_warm_meta VALUES (?,?)",
+                        (cache_key, _json(persisted_warm)),
+                    )
+
+            metadata = {
+                key: value
+                for key, value in cold_meta.items()
+                if key not in _COLD_ONLY_META_KEYS and key not in _WARM_INTERNAL_META_KEYS
+            }
         if changes_from < 0 or definitions_from < 0:
             raise ProposalIntegrityError(
                 "changes_from and definitions_from are positions: 0 or a page's *_next"
@@ -827,81 +1331,11 @@ def service_review_summary(
         ).fetchall()
         guidance = review_guidance(
             instance,
-            metadata.pop("guided_definitions", ()),
+            guided_defs,
             line=None
             if admission.originating_line is None
             else admission.originating_line.identity.qualified,
         )
-        blast_version = metadata.pop("blast_radius_version", None)
-        blast_targets = metadata.pop("blast_radius_targets", None)
-        resolved_at = metadata.pop("blast_radius_resolved_at", None)
-        resolved_targets = metadata.pop("blast_radius_resolved", None)
-        slots_truncated = bool(metadata.pop("blast_radius_slots_truncated", False))
-        from cruxible_core.service.discovery.blast_radius import (
-            proposal_blast_radius,
-            proposal_blast_radius_with_slot_snapshot,
-        )
-
-        blast_radius = None
-        if (
-            blast_version != _BLAST_RADIUS_CACHE_VERSION
-            or blast_targets is None
-            or resolved_targets is None
-        ):
-            if hasattr(evidence, "read_candidate"):
-                raw_targets = _fallback_blast_radius_targets(
-                    instance,
-                    evidence.read_candidate(digest),
-                    evaluation.evaluated_base_oid,
-                    evaluation.evaluated_tree_oid,
-                    admission.proposal_id,
-                )
-                blast_radius, new_at, new_resolved, new_truncated = (
-                    proposal_blast_radius_with_slot_snapshot(instance, raw_targets)
-                )
-                persisted = json.loads(built[3])
-                persisted["blast_radius_version"] = _BLAST_RADIUS_CACHE_VERSION
-                persisted["blast_radius_targets"] = raw_targets
-                persisted["blast_radius_resolved_at"] = new_at
-                persisted["blast_radius_resolved"] = new_resolved
-                persisted["blast_radius_slots_truncated"] = new_truncated
-                with connection:
-                    connection.execute(
-                        "UPDATE review_builds SET metadata=? WHERE candidate=?",
-                        (_json(persisted), cache_key),
-                    )
-            elif blast_targets:
-                blast_radius = proposal_blast_radius(instance, blast_targets)
-        elif blast_targets:
-            has_slots = any(
-                isinstance(item, Mapping) and item.get("kind") == "slot" for item in blast_targets
-            )
-            if has_slots:
-                current_head = instance.accepted_coordinate()
-                if resolved_at == current_head.git_oid and resolved_targets is not None:
-                    blast_radius = proposal_blast_radius(
-                        instance,
-                        resolved_targets,
-                        head=current_head,
-                        pre_truncated=slots_truncated,
-                    )
-                else:
-                    blast_radius, new_at, new_resolved, new_truncated = (
-                        proposal_blast_radius_with_slot_snapshot(
-                            instance, blast_targets, head=current_head
-                        )
-                    )
-                    persisted = json.loads(built[3])
-                    persisted["blast_radius_resolved_at"] = new_at
-                    persisted["blast_radius_resolved"] = new_resolved
-                    persisted["blast_radius_slots_truncated"] = new_truncated
-                    with connection:
-                        connection.execute(
-                            "UPDATE review_builds SET metadata=? WHERE candidate=?",
-                            (_json(persisted), cache_key),
-                        )
-            else:
-                blast_radius = proposal_blast_radius(instance, blast_targets)
         findings_key = _after(findings_after, cache_key, "findings", -1)
         if not isinstance(findings_key, int):
             raise ProposalIntegrityError("Invalid findings cursor; use findings_next_cursor")
@@ -930,6 +1364,9 @@ def service_review_summary(
         reasons_truncated = len(reason_counts) > MAX_GROUPS
         if reasons_truncated:
             reason_counts.popitem()
+        if evidence_only:
+            # Leave cached, shared metadata untouched for subsequent full reviews.
+            metadata = {**metadata, "item_reasons": [], "item_reason_count": 0}
         summary = ProposalReviewSummary(
             rejection_reason_counts=reason_counts,
             rejection_reason_counts_truncated=reasons_truncated,
@@ -939,7 +1376,9 @@ def service_review_summary(
                 instance.coordinate_for_oid(evaluation.evaluated_base_oid)
             ),
             originating_line=admission.originating_line,
-            rationale=None if admission.rationale is None else _value(admission.rationale),
+            rationale=None
+            if evidence_only or admission.rationale is None
+            else _value(admission.rationale),
             counts=ReviewSummaryCounts.model_validate_json(built[0]),
             subject_kinds=kinds,
             subject_kinds_truncated=metadata["subject_kind_count"] > len(kinds),
@@ -984,13 +1423,28 @@ def service_review_summary(
                 else None
             ),
         )
-    summary = withhold_summary_values(instance, summary, cited_captures, access)
+    summary = withhold_summary_values(
+        instance,
+        summary,
+        cited_captures,
+        access,
+        precomputed_notice=precomputed_notice,
+        use_precomputed_notice=use_precomputed_notice,
+    )
+    summary = _apply_cached_provider_code_diffs(
+        summary,
+        requires_admin=cached_requires_admin,
+        raw_diffs=cached_code_diffs,
+        diff_paths=cached_code_diff_paths,
+        access=access,
+    )
     return _with_changes(
         instance,
         summary,
         admission,
         [json.loads(data) for _, data in change_records[:changes_limit]],
         access,
+        evidence_only=evidence_only,
     )
 
 
@@ -1000,6 +1454,8 @@ def _with_changes(
     admission: Any,
     rows: list[dict[str, Any]],
     access: BodyAccessContext | None,
+    *,
+    evidence_only: bool,
 ) -> ProposalReviewSummary:
     """The page's value changes, each with its citations and item reason.
 
@@ -1012,7 +1468,7 @@ def _with_changes(
         return summary
     withheld = summary.withheld is not None
     evidence = instance.proposal_evidence()
-    operation = None if withheld else evidence.item_reason_operation(admission)
+    operation = None if evidence_only or withheld else evidence.item_reason_operation(admission)
     loaded_reasons = (
         {}
         if operation is None
@@ -1030,6 +1486,7 @@ def _with_changes(
         instance,
         access or BodyAccessContext(principal_id="anonymous"),
         withheld=withheld,
+        evidence_only=evidence_only,
     )
     built_changes = [
         review_change(row, cited=cited, reason=reason, withheld=withheld) for row in rows
@@ -1134,6 +1591,9 @@ def withhold_summary_values(
     summary: ProposalReviewSummary,
     cited_captures: object,
     access: BodyAccessContext | None,
+    *,
+    precomputed_notice: BodyRestricted | None = None,
+    use_precomputed_notice: bool = False,
 ) -> ProposalReviewSummary:
     """A summary without candidate values extracted from restricted Captures (C14).
 
@@ -1153,10 +1613,15 @@ def withhold_summary_values(
     reader = access or NO_RESTRICTED_ACCESS
     if reader.can_read_restricted:
         return summary
-    if isinstance(cited_captures, list):
-        _items, notice = capture_access_resolver(instance).withheld(
-            [str(item) for item in cited_captures], reader
-        )
+    if use_precomputed_notice:
+        notice = precomputed_notice
+    elif isinstance(cited_captures, list):
+        if not cited_captures:
+            notice = None
+        else:
+            _items, notice = capture_access_resolver(instance).withheld(
+                [str(item) for item in cited_captures], reader
+            )
     else:
         notice = BodyRestricted(provenance_unavailable=True)
     if notice is None:

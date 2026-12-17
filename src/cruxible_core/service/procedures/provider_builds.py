@@ -16,7 +16,7 @@ from cruxible_client.contracts.provider_installation import (
 )
 from cruxible_client.contracts.providers import (
     ProviderAny,
-    ProviderBuild,
+    is_provider_build,
     parse_provider,
     provider_digest,
     provider_path,
@@ -112,9 +112,7 @@ def _retired_provider(provider: ProviderAny, *, by_name: bool) -> ProviderAny:
     )
     if by_name:
         return (
-            name_provider(retired)
-            if isinstance(retired, ProviderBuild)
-            else name_signing_provider(retired)
+            name_provider(retired) if is_provider_build(retired) else name_signing_provider(retired)
         )
     return retired
 

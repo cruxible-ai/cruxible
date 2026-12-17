@@ -16,7 +16,11 @@ from cruxible_client.authoring import sdk
 from cruxible_client.contracts.authoring_landing import AuthoringLanded, AuthoringProposed
 from cruxible_client.contracts.orient import OrientResult
 from cruxible_client.contracts.projection import AcceptedCoordinate
-from cruxible_client.contracts.text_display import render_orient, write_outcome_lines
+from cruxible_client.contracts.text_display import (
+    render_intent,
+    render_orient,
+    write_outcome_lines,
+)
 from cruxible_client.contracts.write import WriteOutcome
 
 _OID = "0123456789ab" + "c" * 28
@@ -98,47 +102,26 @@ def test_a_write_outcome_prints_what_the_cli_prints() -> None:
     assert repr([outcome]) == f"[accepted (generation 4, {_OID[:12]})]"
 
 
-def test_a_refused_intent_prints_its_diagnostics(tmp_path: Path) -> None:
-    from cruxible_client import contracts as api
-
-    class _Client:
-        def whoami(self, _instance_id: str) -> object:
-            return SimpleNamespace(coordinate=_COORDINATE)
-
-        def close(self) -> None:
-            return None
-
-    cx = sdk.Cruxible(
-        client=_Client(),  # type: ignore[arg-type]
-        instance_id="inst_demo",
-        workspace=tmp_path,
-        access_profile=sdk.AccessProfile(
-            profile_id="sdk-default",
-            permitted_access_classes=("instance",),
-            disclose_restricted_existence=True,
-        ),
-        clock=lambda: datetime(2026, 11, 14, tzinfo=UTC),
-    ).at(_COORDINATE)
+def test_a_refused_intent_prints_its_diagnostics() -> None:
     diagnostic = SimpleNamespace(
         code="cruxible.claim_type.string_unbounded",
         stage="law",
         offending_element="$.members[0]",
         message="the string field has no bound",
-        repairs=(SimpleNamespace(model_dump=lambda mode: {"description": "use an enum"}),),
+        repairs=(SimpleNamespace(description="use an enum"),),
         owner=None,
         disposition=None,
     )
-    intent = sdk.Intent(
-        cx,
-        None,
-        {"intent_id": "int-1", "intent_revision": 2},
-        preflight=api.AuthoringPreflightResult.model_construct(
-            verdict="refused", frontier=SimpleNamespace(diagnostics=(diagnostic,))
-        ),
+    rendered = render_intent(
+        intent_id="int-1",
+        revision=2,
+        state="refused",
+        proposal_id=None,
+        outcome=None,
+        diagnostics=(diagnostic,),
     )
 
-    assert repr(intent) == "Intent('int-1', revision=2, refused, 1 diagnostics)"
-    assert str(intent).splitlines() == [
+    assert rendered.splitlines() == [
         "intent int-1 revision 2: refused",
         "  cruxible.claim_type.string_unbounded at $.members[0]: the string field has no bound",
         "    repair: use an enum",

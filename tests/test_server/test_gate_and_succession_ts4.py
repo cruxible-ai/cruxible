@@ -10,9 +10,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cruxible_client import Cruxible, Field, Subject
-from cruxible_client.advanced import CaptureContractInput, CaptureContractInputRecord
 from cruxible_client.authoring.pipeline import compile_pipeline_definitions
-from cruxible_client.contracts.authoring.inputs import LineInput, ProcedureMandateInput
+from cruxible_client.contracts.authoring.inputs import (
+    CaptureContractInput,
+    LineInput,
+    ProcedureMandateInput,
+)
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.procedure_mandates import ProcedureMandate
 from cruxible_client.contracts.procedures.authored import ClaimsSubjectSpec, ClaimTemplateSpec
 from cruxible_client.contracts.procedures.line_specs import LineSpec, line_spec_digest
@@ -63,7 +67,7 @@ def test_tx_stage_rejects_non_pipeline_draft(
     cx = _make_sdk(client, instance_id, tmp_path / "ws")
 
     assert not hasattr(cx, "gate")
-    with pytest.raises(TypeError, match=r"PipelineDraft"):
+    with pytest.raises(TypeError, match=r"Pipeline"):
         with cx.tx(because="Reject invalid stage object") as tx:
             assert not hasattr(tx, "gate")
             tx.stage(object())
@@ -202,7 +206,7 @@ def test_single_tx_pipeline_succession_renews_settle_mandate_without_demotion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """T-S4: Procedure succession + Line carry + settle Mandate renewal land in ONE proposal."""
-    from cruxible_client.advanced import ProcedureSequence
+    from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
     from cruxible_client.authoring.procedures import item
     from tests.test_server.test_automation_succession_f53 import (
         _approve_and_activate,
@@ -244,24 +248,27 @@ def test_single_tx_pipeline_succession_renews_settle_mandate_without_demotion(
             ),
         )
 
-        succ = cx.automation("sec.ingest").succeed(
-            procedure=seq_v2,
-            carry_lines=True,
-            renew_mandate=True,
-            mandate_expires="P30D",
-            rationale="T-S4 single-proposal pipeline succession with renewed settle mandate.",
-        )
-        preview = succ.preview()
-        assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
-        assert len(preview.affected_mandates) == 1
-        assert preview.affected_mandates[0].disposition == "renewed_settle"
-        assert preview.affected_mandates[0].old_grants == "settle"
-        assert preview.affected_mandates[0].new_grants == "settle"
-
         gen_before = _gen_seq(instance_id)
-        intent = succ.submit(accept="never")
-        assert intent.proposal_id is not None
-        _approve_and_activate(cx, reviewer_key, intent.proposal_id)
+        with cx.tx(
+            because="T-S4 single-proposal pipeline succession with renewed settle mandate.",
+            accept="never",
+        ) as succ_tx:
+            succ_tx.add_definitions(
+                seq_v2.build(),
+                LineInput(
+                    kind="line",
+                    name="sec.ingest.line",
+                    procedure_name="sec.ingest",
+                    max_authority="settle",
+                ),
+            )
+            succ_tx.renew_mandate(
+                "sec.ingest.mandate",
+                line_name="sec.ingest.line",
+                expires="P30D",
+            )
+        assert succ_tx.receipt is not None and succ_tx.receipt.proposal_id is not None
+        _approve_and_activate(cx, reviewer_key, succ_tx.receipt.proposal_id)
         assert _gen_seq(instance_id) == gen_before + 1
 
         line_after_proof = cx._get("Line:sec.ingest.line", "proof", None, None).proof  # noqa: SLF001
@@ -288,6 +295,17 @@ def test_single_tx_pipeline_succession_renews_settle_mandate_without_demotion(
             key: ClassVar[tuple[str, ...]] = ("slug",)
             slug: str
             status: Literal["affected", "not_affected"]
+
+        class ExtraFinding(Subject):
+            kind: ClassVar[str] = "sec.extra_finding"
+            key: ClassVar[tuple[str, ...]] = ("slug",)
+            slug: str
+            note: str
+
+        with cx.tx(because="Register ExtraFinding vocabulary", accept="never") as ef_tx:
+            ef_tx.schema(ExtraFinding)
+        assert ef_tx.receipt is not None and ef_tx.receipt.proposal_id is not None
+        _approve_and_activate(cx, reviewer_key, ef_tx.receipt.proposal_id)
 
         feed_input = cx.file_input(
             "feed",
@@ -321,12 +339,6 @@ def test_single_tx_pipeline_succession_renews_settle_mandate_without_demotion(
 
         # Renewing a settle Mandate on a successor pipeline that adds a new
         # output kind/predicate must NOT silently widen scope or subject_creation.
-        class ExtraFinding(Subject):
-            kind: ClassVar[str] = "sec.extra_finding"
-            key: ClassVar[tuple[str, ...]] = ("slug",)
-            slug: str
-            note: str
-
         pipe_v4 = cx.pipeline(
             "sec.ingest",
             inputs=[feed_input],
@@ -572,10 +584,10 @@ def test_tx_stage_enforces_stale_preview_instance_binding_and_first_reg_options(
     draft_a = cx.pipeline(
         "sec.race", inputs=[feed], outputs=Advisory.emit(cx), description="Draft A"
     )
-    draft_a.preview()
+    draft_a.plan()
 
-    # P2#6: first registration with mandate=/expires= but no provider=/bindings= refuses.
-    with pytest.raises(PipelineError, match="requires provider= or bindings="):
+    # P2#6: first registration with mandate=/expires= but no code=/provider=/bindings= refuses.
+    with pytest.raises(PipelineError, match="requires code=, provider=, or bindings="):
         with cx.tx(because="Reject silent drop of mandate") as bad_tx:
             bad_tx.stage(draft_a, mandate="settle", expires="P30D")
 

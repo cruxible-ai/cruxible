@@ -27,7 +27,7 @@ from cruxible_core.service.discovery.get import service_playbill_get
 from cruxible_core.service.discovery.runs import procedure_run_card, procedure_run_status
 from cruxible_core.service.evidence.capture_reads import service_read_playbill_capture
 from cruxible_core.storage.cas import ContentAddressedBodyStore
-from tests.support.procedures import procedure_spec, refs
+from tests.support.procedures import procedure_spec
 from tests.test_pilot.support import kev_spec, pilot_world
 from tests.test_procedures.test_claims_terminal import activate, candidate_claims, run
 
@@ -211,15 +211,7 @@ def test_a_running_run_withholds_summaries_after_a_guard_over_restricted_values(
 
     from cruxible_core.service.discovery import runs
 
-    base = kev_spec().model_dump(mode="python", by_alias=True)
-    guard = refs(
-        {
-            "guard": {"op": "gt", "left": "$steps.entries.count", "right": {"literal": 0}},
-            "else": {"halt": "nothing_listed"},
-        }
-    )
-    base["steps"] = [*base["steps"][:-1], guard, base["steps"][-1]]
-    instance, _root, state, digest = _restricted(tmp_path, spec=procedure_spec(base=base))
+    instance, _root, state, digest = _restricted(tmp_path)
     assert state.run_id is not None
     journal = runs.procedure_run_journal(instance)
     assert journal is not None
@@ -251,7 +243,9 @@ def test_a_running_run_withholds_summaries_after_a_guard_over_restricted_values(
     holder = procedure_run_card(
         instance, state.run_id, evaluation_time=at, render=lambda t, d: t, access=KEY
     )
-    assert any(node.kind == "guard" and node.summary is not None for node in holder.nodes)
+    assert any(
+        node.kind in {"extract", "claims"} and node.summary is not None for node in holder.nodes
+    )
 
 
 def test_trigger_fed_runs_inherit_their_admitted_captures_restriction(
@@ -390,6 +384,7 @@ def test_a_mixed_depth_derive_chain_propagates_restriction_through_every_depende
 
     from datetime import UTC, datetime
 
+    from cruxible_client.contracts._legacy.captures import CaptureRunCoordinateV1
     from cruxible_client.contracts.artifacts import ArtifactIdentity
     from cruxible_client.contracts.canonical import ArtifactDigest, Sha256Value, typed_digest
     from cruxible_client.contracts.capture_contract_inputs import (
@@ -397,7 +392,6 @@ def test_a_mixed_depth_derive_chain_propagates_restriction_through_every_depende
         lower_capture_contract_input,
     )
     from cruxible_client.contracts.captures import (
-        CaptureRunCoordinateV1,
         InputReceiptSetManifest,
         build_derived_cas_capture,
         capture_contract_digest,
@@ -636,7 +630,7 @@ def test_restricted_kinds_compile_under_the_body_access_coordinate(tmp_path: Pat
 
     instance, _root = pilot_world(tmp_path, "kev.json", capture_body_access="restricted")
     coordinate = instance.accepted_coordinate()
-    assert CURRENT_COMPILER_REVISION == "grouped-claims-terminal"
+    assert CURRENT_COMPILER_REVISION == "pipeline-code-staging"
     from cruxible_core.service.authoring.documents import AcceptedCoordinate
 
     assert AcceptedCoordinate.from_internal(coordinate).compiler_digest == (
@@ -930,40 +924,6 @@ def test_r5_a_trigger_fed_run_without_versioned_consumption_fails_closed(
         trigger_fire=TriggerFire(trigger=fed.TRIGGER, event=event),
     )
     assert state.run_id is not None
-    assert procedure_run_status(instance, state.run_id, viewer=None, access=READER).withheld is None
-    _legacy_shaped(monkeypatch)
-    _assert_legacy_withheld(instance, state.run_id)
-
-
-def test_r5_a_parent_run_with_children_without_versioned_consumption_fails_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from cruxible_core.governance.actor_context import GovernedActorContext
-    from cruxible_core.service.procedures.procedure_runs import (
-        ProcedureRunRequest,
-        service_run_playbill_procedure,
-    )
-    from tests.core_support._support import initialize_local
-    from tests.test_procedures import test_nested_source_runs as nested
-
-    instance, owner = initialize_local(tmp_path)
-    child, parent = nested.blueprints()
-    nested.accept_blueprint(instance, owner, child)
-    nested.accept_blueprint(instance, owner, parent)
-    state = service_run_playbill_procedure(
-        instance,
-        name="parent",
-        request=ProcedureRunRequest(input={}, parameters={"positive": True}),
-        actor_context=GovernedActorContext(
-            actor_id="owner",
-            actor_type="human_user",
-            org_id=instance.descriptor.instance_id,
-            operation_id="test-nested",
-            timestamp=datetime(2026, 8, 21, 12, 3, tzinfo=UTC),
-        ),
-    )
-    assert state.status == "succeeded" and state.run_id is not None
-    # Proven empty (a pure parent and its children): nothing withheld.
     assert procedure_run_status(instance, state.run_id, viewer=None, access=READER).withheld is None
     _legacy_shaped(monkeypatch)
     _assert_legacy_withheld(instance, state.run_id)

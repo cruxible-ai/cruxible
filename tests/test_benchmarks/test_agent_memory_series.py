@@ -52,10 +52,7 @@ def responder(calls):
         assert "reviewer_context" not in json.dumps(invocation.model_dump())
         assert not (context.workspace / "CLAUDE.md").exists()
         env = context.environment
-        if context.arm.id == "A":
-            assert "CRUXIBLE_MCP_PROFILE" not in env
-        else:
-            assert env["CRUXIBLE_MCP_PROFILE"] == "full"
+        assert "CRUXIBLE_MCP_PROFILE" not in env
         if context.arm.id == "B":
             assert "CRUXIBLE_MCP_TOOLS" not in env  # the full catalog
             assert env["PATH"].split(os.pathsep)[0] == str(context.tooling_dir / "bin")

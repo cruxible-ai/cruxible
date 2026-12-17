@@ -123,3 +123,48 @@ def test_history_rebuild_preserves_ordered_records_and_revisions(
                     assert row.source_record_digest == generation.record_digest
     finally:
         index.close()
+
+
+def test_artifact_links_emit_deltas_without_duplicating_unchanged_edges(tmp_path: Path) -> None:
+    """Revising an accumulating Claim emits only newly added artifact_links rows per generation."""
+    from cruxible_client.contracts.claims import parse_claim
+
+    instance, _owner = seed_write_surface(tmp_path)
+    seq_after: list[int] = []
+    for title in ("alpha", "beta", "gamma", "alpha"):
+        assert _write(instance, _set(WI1, "title", title)).status == "accepted"
+        seq_after.append(instance._recovered.head.sequence)
+
+    head = instance._recovered.head
+    record = head.record
+    assert record is not None
+    (claim_member_path,) = (m.path for m in record.members if m.artifact_kind == "claim")
+    raw = instance._ledger.blobs_at(head.oid, (claim_member_path,))[claim_member_path]
+    claim = parse_claim(raw, path=claim_member_path)
+    captures = claim.backing.capture_digests
+    assert len(captures) == 4
+
+    with instance.accepted_history_reader() as reader:
+        # Every capture from every revision is still discoverable via linked_paths/linked_pairs.
+        for cap in captures:
+            assert claim_member_path in reader.linked_paths(
+                target_keys=(cap,), link_kinds=("claim_capture",)
+            )
+        assert claim_member_path in reader.linked_paths(
+            target_keys=("subjects/project.work_item/wi-1.json",),
+            link_kinds=("claim_subject",),
+        )
+        # Each capture was recorded once at the generation that introduced it (O(R), not O(R^2)).
+        conn = instance._accepted_history_index._write_connection()
+        capture_rows = conn.execute(
+            "SELECT sequence, target_key FROM artifact_links "
+            "WHERE source_path=? AND link_kind='claim_capture'",
+            (claim_member_path,),
+        ).fetchall()
+        assert len(capture_rows) == 4
+        # claim_subject is unchanged across revisions, so it appears only at creation.
+        subject_rows = conn.execute(
+            "SELECT sequence FROM artifact_links WHERE source_path=? AND link_kind='claim_subject'",
+            (claim_member_path,),
+        ).fetchall()
+        assert subject_rows == [(seq_after[0],)]

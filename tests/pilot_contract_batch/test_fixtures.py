@@ -73,7 +73,7 @@ def _never(*_args: object) -> object:
 
 
 def test_the_empty_derive_covers_the_base_kind_and_the_thin_one_does_not() -> None:
-    from cruxible_client.contracts.capture_layouts import (
+    from cruxible_client.contracts.procedures.extract import (
         ABSENT,
         DeclaredCaptureKind,
         LayoutGap,

@@ -18,9 +18,7 @@ from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 from cruxible_client._error_base import CoreError
 from cruxible_client.contracts.canonical import CanonicalValue
 from cruxible_client.contracts.capture_reads import CaptureRead
-from cruxible_client.contracts.errors import CruxibleError
 from cruxible_client.contracts.projection import AcceptedCoordinate
-from cruxible_client.contracts.shapes import FieldType
 from cruxible_client.contracts.temporal import ensure_utc
 
 
@@ -78,7 +76,7 @@ class _ShortRefRepr:
         return f"{type(self).__name__}({self.address!r} @ {self.coordinate.git_oid[:12]})"
 
 
-@dataclass(frozen=True, repr=False, eq=False)
+@dataclass(frozen=True, repr=False)
 class SubjectRef(_ShortRefRepr):
     """One accepted Subject at the coordinate it was read at.
 
@@ -91,34 +89,11 @@ class SubjectRef(_ShortRefRepr):
     kind: ClassVar[RefKind] = RefKind.SUBJECT
 
     def __post_init__(self) -> None:
-        if isinstance(self, PendingSubjectRef) and self.creation is not None:
-            return
         from cruxible_client.contracts.write import subject_reference
 
         canonical = subject_reference(self.address)
         if isinstance(canonical, str) and canonical != self.address:
             object.__setattr__(self, "address", canonical)
-
-    def __eq__(self, other: object) -> bool:
-        if isinstance(self, PendingSubjectRef) or isinstance(other, PendingSubjectRef):
-            return (
-                isinstance(self, PendingSubjectRef)
-                and isinstance(other, PendingSubjectRef)
-                and type(self) is type(other)
-                and self.address == other.address
-                and self.coordinate == other.coordinate
-                and self.creation == other.creation
-            )
-        if type(other) is SubjectRef:
-            return self.address == other.address and self.coordinate == other.coordinate
-        if isinstance(other, SubjectRef):
-            return NotImplemented
-        return NotImplemented
-
-    def __hash__(self) -> int:
-        if isinstance(self, PendingSubjectRef):
-            return hash((self.address, self.coordinate, self.creation))
-        return hash((self.address, self.coordinate))
 
 
 @dataclass(frozen=True, repr=False)
@@ -135,25 +110,6 @@ class ClaimTypeRef(_ShortRefRepr):
 
 
 @dataclass(frozen=True, repr=False)
-class PendingSubjectRef(SubjectRef):
-    """A Subject the same changeset creates or succeeds, referenced before acceptance.
-
-    A `SubjectRef` asserts "this address existed at this coordinate", and
-    preflight verifies exactly that. A pending ref mints no such expectation.
-
-    A creation's ref names its creation member (``creation``, the member
-    identity), never a predicted id: core resolves it, when the set is lowered,
-    to the Subject that member lands on -- the one it creates, or the existing
-    one its key names -- whether the ref is a Claim's subject or a
-    Subject-valued value. Its ``address`` is that member identity. A ref to an
-    existing Subject the set succeeds (to retire it, say) has no ``creation``
-    and that Subject's ``kind/id`` address.
-    """
-
-    creation: str | None = None
-
-
-@dataclass(frozen=True, repr=False)
 class ClaimRef(_ShortRefRepr):
     """One accepted Claim at the coordinate it was read at.
 
@@ -164,17 +120,6 @@ class ClaimRef(_ShortRefRepr):
     address: str
     coordinate: AcceptedCoordinate
     kind: ClassVar[RefKind] = RefKind.CLAIM
-
-
-@dataclass(frozen=True, repr=False)
-class PendingClaimTypeRef(ClaimTypeRef):
-    """A ClaimType the same changeset defines, referenced before acceptance.
-
-    Carries the native value type so a Claim in the same set can
-    be lowered without reading a ClaimType that is not accepted yet.
-    """
-
-    value_type: FieldType
 
 
 @dataclass(frozen=True, repr=False)
@@ -237,6 +182,27 @@ class CaptureRef:
 
     def __repr__(self) -> str:
         return f"CaptureRef({self.handle} {self.citation_role} of {self.contract_address!r})"
+
+
+@dataclass(frozen=True)
+class EvidenceVerificationResult:
+    """Byte comparison at one accepted coordinate. No judgment of evidentiary sufficiency.
+
+    Digests and the zero-based, half-open byte range describe the retained
+    selection. Comparisons are None when unavailable. A verified span can
+    have source_matches=False when other bytes of the source have changed.
+    """
+
+    status: Literal["verified", "mismatch", "restricted", "unavailable"]
+    coordinate: AcceptedCoordinate
+    capture_digest: str | None = None
+    reason: str | None = None
+    source_content_digest: str | None = None
+    selected_bytes_digest: str | None = None
+    byte_range: tuple[int, int] | None = None
+    source_matches: bool | None = None
+    selected_bytes_match: bool | None = None
+    selection_matches: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -394,21 +360,6 @@ class LiteralValue:
 
 
 @dataclass(frozen=True)
-class ExactContent:
-    """Retired Claim input, retained only to raise a typed Documents repair."""
-
-    content: bytes
-
-    def __init__(self, content: bytes | str) -> None:
-        if isinstance(content, str):
-            object.__setattr__(self, "content", content.encode("utf-8"))
-        elif isinstance(content, bytes):
-            object.__setattr__(self, "content", content)
-        else:
-            raise TypeError("exact content must be str or bytes")
-
-
-@dataclass(frozen=True)
 class Duration:
     value: int
 
@@ -441,7 +392,6 @@ class Duration:
 class ClaimRole(str, Enum):
     NORMATIVE = "normative"
     OBSERVATION = "observation"
-    ENVIRONMENT_BINDING = "environment_binding"
     DERIVATION = "derivation"
 
 
@@ -508,83 +458,11 @@ class AccessProfile:
         }
 
 
-@dataclass(frozen=True)
-class CallSite:
-    logical_file: str
-    line: int
-    column: int | None
-    expression: str | None
-
-
-@dataclass(frozen=True)
-class SourceMapEntry:
-    builder_path: str
-    emitted_paths: tuple[str, ...]
-    call_site: CallSite
-
-
-@dataclass(frozen=True)
-class Diagnostic:
-    code: str
-    stage: str
-    offending_element: str
-    message: str
-    repair: tuple[object, ...]
-    owner: str | None
-    disposition: str | None
-    call_site: CallSite | None
-
-
 class SdkError(CoreError, ValueError):
     code = "cruxible.sdk.refused"
 
     def __init__(self, message: str) -> None:
         super().__init__(f"{self.code}: {message}")
-
-
-class AuthoringRefusalError(CruxibleError):
-    """Typed refusal raised when fail-closed ``.submit()`` preflights as refused.
-
-    Carries ``error_code`` / ``code``, ``diagnostics``, ``offending_element``,
-    ``repair_line``, and the underlying ``intent``; pass ``raise_on_refusal=False``
-    to return the refused ``Intent`` instead of raising.
-    """
-
-    def __init__(self, intent: Any) -> None:
-        self.intent = intent
-        diags: tuple[Diagnostic, ...] = tuple(getattr(intent, "diagnostics", ()))
-        self.diagnostics = diags
-        first = diags[0] if diags else None
-        self.error_code = first.code if first is not None else "cruxible.authoring.refused"
-        self.offending_element = first.offending_element if first is not None else None
-        self.field_path = self.offending_element
-        self.detail = first.message if first is not None else "authoring submission was refused"
-        repair_line: str | None = None
-        if first is not None and first.repair:
-            first_repair = first.repair[0]
-            if isinstance(first_repair, dict):
-                desc = first_repair.get("description")
-                if isinstance(desc, str) and desc:
-                    repair_line = desc
-        self.repair_line = repair_line
-        text = f"{self.error_code}: {self.detail}"
-        if self.offending_element is not None:
-            text += f" (at {self.offending_element})"
-        if len(diags) > 1:
-            text += f" (+{len(diags) - 1} more diagnostic(s))"
-        if repair_line is not None:
-            text += f" {repair_line}" if text.endswith(".") else f". {repair_line}"
-        super().__init__(text)
-
-    @property
-    def code(self) -> str:
-        """Canonical ``cruxible.<family>.<name>`` refusal code."""
-        return self.error_code
-
-    @property
-    def message(self) -> str:
-        """Primary refusal message."""
-        return self.detail
 
 
 class CapabilityNotServed(SdkError):
@@ -632,60 +510,6 @@ class AbsentSubject(SdkError):
             f"w.write(w.{subject_kind}.define(<key>, ...), because=...) (core assigns "
             "the id, and a key a live Subject holds lands on it), or find the id the "
             f"daemon accepted with cx.query({subject_kind!r}, ...)."
-        )
-
-
-class LiteralValueTypeError(SdkError):
-    """A typed literal minted under one ClaimType was passed to another."""
-
-    code = "cruxible.sdk.literal_value_claim_type_mismatch"
-
-    def __init__(self, *, minted_under: str, passed_to: str) -> None:
-        self.minted_under = minted_under
-        self.passed_to = passed_to
-        super().__init__(
-            f"this value was minted under ClaimType {minted_under!r} and cannot state a "
-            f"Claim under ClaimType {passed_to!r}. Repair: take the value from "
-            f"the predicate you are stating -- world.{passed_to}."
-        )
-
-
-class ExactContentTypeError(SdkError):
-    """Exact-content Claims are retired; prose belongs in Documents."""
-
-    code = "cruxible.sdk.exact_content_retired"
-
-    def __init__(self, *, predicate: str) -> None:
-        self.predicate = predicate
-        super().__init__(
-            f"Exact-content Claim {predicate!r} is retired: prose lives in Documents; "
-            "cite a Document section."
-        )
-
-
-class ClaimRoleNotPermittedError(SdkError):
-    """A Claim role its ClaimType does not permit, refused before anything is sent."""
-
-    code = "cruxible.sdk.claim_role_not_permitted"
-
-    def __init__(
-        self,
-        *,
-        predicate: str,
-        role: str,
-        permitted_roles: tuple[str, ...],
-        call_site: CallSite | None = None,
-    ) -> None:
-        self.predicate = predicate
-        self.role = role
-        self.permitted_roles = permitted_roles
-        self.call_site = call_site
-        location = (
-            "" if call_site is None else f" (role= at {call_site.logical_file}:{call_site.line})"
-        )
-        super().__init__(
-            f"ClaimType {predicate!r} does not permit role {role!r}{location}. "
-            f"Repair: pass one of its permitted roles: {', '.join(permitted_roles)}."
         )
 
 
@@ -762,36 +586,28 @@ __all__ = [
     "AbsentSubject",
     "AccessProfile",
     "ActivationPolicy",
-    "AuthoringRefusalError",
-    "CallSite",
     "CanonicalValue",
     "CapabilityNotServed",
     "Cardinality",
     "ClaimRef",
     "ClaimRole",
     "ClaimTypeRef",
-    "Diagnostic",
     "Disposition",
     "Duration",
     "EffectivePeriod",
-    "ExactContent",
-    "ExactContentTypeError",
     "IncompatibleDaemonVersion",
     "ClaimValueError",
     "LiteralValue",
-    "LiteralValueTypeError",
-    "PendingClaimTypeRef",
-    "PendingSubjectRef",
     "SdkError",
     "ProcedureRef",
     "QueryRef",
     "RefKind",
     "CaptureRef",
     "CaptureView",
+    "EvidenceVerificationResult",
     "RunSourceCapture",
     "ReferenceKindError",
     "ReferentSensitivity",
-    "SourceMapEntry",
     "SourceAnchorNotFound",
     "SourceAnchorNotUnique",
     "SourceRef",

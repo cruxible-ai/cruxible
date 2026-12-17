@@ -11,24 +11,25 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable
 from pathlib import Path
+from typing import Annotated, ClassVar
 
-from cruxible_client import Cruxible
+from cruxible_client import Cruxible, Field, Subject, cite
 from cruxible_client.advanced import (
-    Cardinality,
-    ClaimRole,
-    Disposition,
     Duration,
     LocalEd25519ApprovalSigner,
-    ReferentSensitivity,
     ReviewedProposal,
 )
 from cruxible_client.authoring.signing import ApprovalSigner
-from cruxible_client.contracts.policies import ClaimAdmissionPolicy, ClaimResolutionPolicy
 
 SUBJECT = "sdk.demo/patch-sla"
-SLUG = "sdk.demo.slug"
 PREDICATE = "sdk.demo.patch_sla"
 SOURCE = "corpus.sdk-demo"
+
+
+class DemoItem(Subject):
+    kind: ClassVar[str] = "sdk.demo"
+    slug: Annotated[str, Field(key=True)]
+    patch_sla: Annotated[int, Field(role="normative", permitted_roles=("normative",))]
 
 
 def run(
@@ -54,48 +55,11 @@ def run(
         encoding="utf-8",
     )
     source.write_text("Patch within forty-eight hours.\n", encoding="utf-8")
-    # Core names every new Subject: demo items are named by their slug (one
-    # key, unique), so creating sdk.demo/patch-sla means creating it by that key.
-    slug = cx.claim_type(
-        predicate=SLUG,
-        subject_kinds=("sdk.demo",),
-        value_type="string{min_len: 1, max_len: 256}",
-        cardinality=Cardinality.ONE,
-        permitted_roles=(ClaimRole.NORMATIVE,),
-        referent_sensitivity=ReferentSensitivity.IDENTITY,
-        admission_policy=ClaimAdmissionPolicy(),
-        resolution_policy=ClaimResolutionPolicy(
-            cardinality="one", eligible_verdicts=("supported",), selector="only_contender"
-        ),
-        pins=(),
-        evidence_freshness=None,
-        canonical_form=("nfkc", "trim", "collapse_whitespace", "casefold"),
-    )
-    claim_type = cx.claim_type(
-        predicate=PREDICATE,
-        subject_kinds=("sdk.demo",),
-        value_type="int",
-        cardinality=Cardinality.ONE,
-        permitted_roles=(ClaimRole.NORMATIVE,),
-        referent_sensitivity=ReferentSensitivity.IDENTITY,
-        # The runbook's citation needs no rule: the field's default rule admits
-        # own words and catalogued workspace files.
-        admission_policy=ClaimAdmissionPolicy(),
-        resolution_policy=ClaimResolutionPolicy(
-            cardinality="one", eligible_verdicts=("supported",), selector="only_contender"
-        ),
-        pins=(),
-        evidence_freshness=None,
-    )
 
-    def settle(intent):
-        if intent.refused:
-            raise ValueError(f"Preflight refused: {intent.diagnostics}")
-        intent.submit(accept="never")
-        proposal = intent.proposal
-        if proposal is None:
+    def settle(proposal_id: str | None):
+        if proposal_id is None:
             raise ValueError("Submission did not produce a proposal")
-        proposal_id = proposal.proposal_id
+        proposal = cx.proposal(proposal_id)
         reviewed = proposal.review()
         if not review_decision(reviewed):
             raise RuntimeError(f"Left proposal {proposal_id} pending after review")
@@ -116,38 +80,32 @@ def run(
             raise ValueError("Expected one supported demo contender after acceptance")
         return rows[0]
 
-    opening = cx.changes(rationale="Name demo items, then state the first deadline.")
-    opening.claim_type(slug)
-    opening.subject_kind(name="sdk.demo", keys=(SLUG,), uniqueness="unique")
-    subject = opening.subject(cx.new_subject("sdk.demo", key="patch-sla"))
-    # A pending reference to the creation; core assigns SUBJECT when it lowers.
-    assert subject is not None and subject.creation is not None
-    opening.claim_type(claim_type)
-    opening.claim(
-        subject=subject,
-        predicate=claim_type.predicate,
-        value=48,
-        role=ClaimRole.NORMATIVE,
-        rationale="Runbook gives the initial deadline.",
-        supported_by=cx.file("sdk-demo.md").anchor("forty-eight hours"),
-    )
-    first = settle(opening.prepare())
+    with cx.tx(
+        because="Name demo items, then state the first deadline.", accept="never"
+    ) as opening:
+        opening.schema(DemoItem)
+        opening.put(
+            DemoItem(slug="patch-sla", patch_sla=48),
+            cite=cite("sdk-demo.md", anchor="forty-eight hours"),
+        )
+    assert opening.receipt is not None
+    first = settle(opening.receipt.proposal_id)
     cx.audit()  # Free deterministic audit worklist.
     source.write_text("Patch within forty-nine hours.\n", encoding="utf-8")
     drift = cx.next(expiring_within=Duration.days(count=7))
     assert any(row.reason == "citation_drifted" for row in drift.items)
-    repaired = settle(
-        cx.claim(
-            subject=SUBJECT,
-            predicate=PREDICATE,
-            value=49,
-            role=ClaimRole.NORMATIVE,
-            rationale="The source deadline changed; revise the same Claim with new evidence.",
-            supported_by=cx.file("sdk-demo.md").anchor("forty-nine hours"),
-            revises=first.claim_id,
-            dispositions={first.claim_id: Disposition.CONTRADICT},
-        ).prepare()
-    )
+    with cx.tx(
+        because="The source deadline changed; revise the same Claim with new evidence.",
+        accept="never",
+    ) as repair:
+        repair.update(
+            DemoItem,
+            "patch-sla",
+            patch_sla=49,
+            cite=cite("sdk-demo.md", anchor="forty-nine hours"),
+        )
+    assert repair.receipt is not None
+    repaired = settle(repair.receipt.proposal_id)
     assert repaired.claim_id == first.claim_id and repaired.value == 49
     after = cx.next(expiring_within=Duration.days(count=7))
     assert not any(row.reason == "citation_drifted" for row in after.items)

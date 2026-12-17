@@ -1,59 +1,26 @@
-"""Advertised MCP curation for the tool set."""
+"""Advertised MCP tool curation (permission tiers and optional allowlist)."""
 
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Mapping
 
 from cruxible_core.errors import ConfigError
 from cruxible_core.runtime.permissions import TOOL_PERMISSIONS, PermissionMode
 
-PROFILE_FULL = "full"
-PROFILE_DEFAULT = "default"
-
-_PROFILES = (PROFILE_DEFAULT, PROFILE_FULL)
-
-#: The everyday agent loop: map state, read it, write it, and settle. Agents read
-#: state only through orient, query and get; the full grammar (query_spec, the
-#: since change feed, authoring, Procedures, Lines) is in the full
-#: profile.
-_DEFAULT_TOOLS = frozenset(
-    {
-        # the three read verbs and the work queue
-        "cruxible_orient",
-        "cruxible_query",
-        "cruxible_get",
-        "cruxible_next",
-        # the write verbs; the authoring_* intent tools stay in the full profile
-        "cruxible_set",
-        "cruxible_retire",
-        "cruxible_write",
-        # proposals through activation
-        "cruxible_proposal_list",
-        "cruxible_proposal_review",
-        "cruxible_proposal_approve",
-        "cruxible_proposal_activate",
-        # identity and versions
-        "cruxible_whoami",
-        "cruxible_server_info",
-    }
-)
-
-_PROFILE_TOOLS: dict[str, frozenset[str] | None] = {
-    PROFILE_FULL: None,
-    PROFILE_DEFAULT: _DEFAULT_TOOLS,
-}
+_LEGACY_DEFAULT_PROFILE = "default"
 
 
 @dataclass(frozen=True)
 class ToolCuration:
-    profile: str
+    """Narrowing applied to the single 20-tool MCP surface."""
+
     allowlist: frozenset[str] | None = None
 
     @property
     def active(self) -> bool:
-        return self.profile != PROFILE_FULL or self.allowlist is not None
+        return self.allowlist is not None
 
 
 def _parse_tool_list(raw: str | None) -> frozenset[str] | None:
@@ -68,15 +35,27 @@ def _parse_tool_list(raw: str | None) -> frozenset[str] | None:
 def resolve_tool_curation(
     environ: Mapping[str, str] | None = None,
 ) -> ToolCuration:
-    env = environ or os.environ
-    profile = env.get("CRUXIBLE_MCP_PROFILE", PROFILE_DEFAULT).strip().lower()
-    if profile not in _PROFILES:
-        valid = ", ".join(_PROFILES)
-        raise ConfigError(f"Invalid CRUXIBLE_MCP_PROFILE='{profile}'. Valid values: {valid}")
+    env = os.environ if environ is None else environ
+    raw_profile = env.get("CRUXIBLE_MCP_PROFILE")
+    if raw_profile is not None:
+        profile = raw_profile.strip().lower()
+        if profile == "full":
+            raise ConfigError(
+                "CRUXIBLE_MCP_PROFILE='full' has been retired: MCP serves a single "
+                "20-tool surface (specialized administration and authoring stay on the "
+                "CLI and Python SDK). Unset CRUXIBLE_MCP_PROFILE and use "
+                "CRUXIBLE_MCP_TOOLS to narrow tools."
+            )
+        if profile != _LEGACY_DEFAULT_PROFILE:
+            raise ConfigError(
+                f"Invalid CRUXIBLE_MCP_PROFILE='{profile}'. The profile split has been "
+                "retired; unset CRUXIBLE_MCP_PROFILE (or set 'default') and use "
+                "CRUXIBLE_MCP_TOOLS to narrow tools."
+            )
     allowlist = _parse_tool_list(
         env.get("CRUXIBLE_MCP_TOOLS") or env.get("CRUXIBLE_MCP_TOOL_ALLOWLIST")
     )
-    return ToolCuration(profile=profile, allowlist=allowlist)
+    return ToolCuration(allowlist=allowlist)
 
 
 def advertised_tool_names(
@@ -86,9 +65,6 @@ def advertised_tool_names(
     curation: ToolCuration,
 ) -> set[str]:
     permitted = {name for name in registered_tools if mode >= TOOL_PERMISSIONS[name]}
-    profile_tools = _PROFILE_TOOLS[curation.profile]
-    if profile_tools is not None:
-        permitted &= set(profile_tools)
     if curation.allowlist is not None:
         unknown = set(curation.allowlist) - registered_tools
         if unknown:

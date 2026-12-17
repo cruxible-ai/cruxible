@@ -1,11 +1,17 @@
 """The result of trying to land an authored change in the submit call."""
 
-from typing import Annotated, Literal, TypeAlias
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Annotated, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from cruxible_client.contracts._repr import one_line_repr
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.repairs import RepairOperation
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from cruxible_client.contracts.write import WriteOutcome
 
 AuthoringAccept: TypeAlias = Literal["if_allowed", "never"]
 
@@ -27,12 +33,7 @@ class AuthoringLanded(BaseModel):
 
         return "\n".join(landing_lines(self))
 
-    def __repr__(self) -> str:
-        """The first line of what the CLI prints (S1); ``model_dump()`` is the model."""
-
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 class AuthoringProposed(BaseModel):
@@ -65,12 +66,7 @@ class AuthoringProposed(BaseModel):
 
         return "\n".join(landing_lines(self))
 
-    def __repr__(self) -> str:
-        """The first line of what the CLI prints (S1); ``model_dump()`` is the model."""
-
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 class AuthoringRefused(BaseModel):
@@ -98,12 +94,7 @@ class AuthoringRefused(BaseModel):
 
         return "\n".join(landing_lines(self))
 
-    def __repr__(self) -> str:
-        """The first line of what the CLI prints (S1); ``model_dump()`` is the model."""
-
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 AuthoringLanding: TypeAlias = Annotated[
@@ -127,3 +118,44 @@ def landing_for_surface(
     delegated = (outcome.next or "").startswith(DELEGATED_PREFIX)
     line = render_repair(outcome.next_repair, surface=surface)
     return outcome.model_copy(update={"next": f"{DELEGATED_PREFIX}{line}" if delegated else line})
+
+
+def landing_from_write_outcome(outcome: WriteOutcome) -> AuthoringLanding:
+    """Adapt a ``POST /write`` ``WriteOutcome`` into an ``AuthoringLanding`` summary."""
+
+    if outcome.status in ("accepted", "unchanged"):
+        if outcome.accepted_coordinate is None:
+            raise ValueError(
+                "WriteOutcome is missing accepted_coordinate (request full_coordinate=True)"
+            )
+        return AuthoringLanded(
+            proposal_id=None if outcome.proposal is None else outcome.proposal.proposal_id,
+            accepted_coordinate=outcome.accepted_coordinate,
+            unchanged=(outcome.status == "unchanged"),
+        )
+    if outcome.status == "awaiting_approval":
+        reason = (
+            outcome.approval.reason
+            if outcome.approval is not None
+            else "independent_approval_required"
+        )
+        messages = {
+            "independent_approval_required": (
+                "Proposed; independent approval is required before activation."
+            ),
+            "activation_not_permitted": ("Proposed; this caller's tier cannot activate proposals."),
+            "accept_never": "Proposed only (accept=never).",
+        }
+        return AuthoringProposed(
+            proposal_id=None if outcome.proposal is None else outcome.proposal.proposal_id,
+            reason=reason,
+            message=messages.get(reason, "Proposed; awaiting approval before activation."),
+            next=outcome.next,
+        )
+    message = outcome.refusal.message if outcome.refusal is not None else "Write refused."
+    next_step = (
+        outcome.refusal.repair
+        if outcome.refusal is not None and outcome.refusal.repair is not None
+        else outcome.next
+    )
+    return AuthoringRefused(message=message, next=next_step)

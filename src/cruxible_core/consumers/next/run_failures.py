@@ -138,6 +138,14 @@ def catch_up(instance: Any, *, steps: int = STEPS) -> None:
 
     from cruxible_core.service.procedures.procedure_runs import _journal, _stream
 
+    with _STATE.open(instance, create=False) as ro:
+        if ro is not None:
+            known, after = ro.execute("SELECT identity,record_id FROM progress").fetchone()
+        else:
+            known, after = "", 0
+    identity, page = _page(instance, int(after))
+    if not page and (identity == known or int(after) == 0):
+        return
     journal, _root = _journal(instance)
     stream = _stream(instance)
     for _step in range(steps):
@@ -145,11 +153,14 @@ def catch_up(instance: Any, *, steps: int = STEPS) -> None:
             assert connection is not None
             known, after = connection.execute("SELECT identity,record_id FROM progress").fetchone()
             identity, page = _page(instance, int(after))
-            if identity != known and after:
+            reset = identity != known and bool(after)
+            if reset:
                 # Positions belong to one index identity: start over, from nothing.
                 connection.execute("DELETE FROM failed")
                 connection.execute("DELETE FROM ran")
                 identity, page = _page(instance, 0)
+            if not page and not reset and (identity == known or int(after) == 0):
+                return
             for _position, stored in page:
                 record = stored.record
                 if record.line_spec_digest is None or record.run_id is None:
@@ -183,9 +194,10 @@ def catch_up(instance: Any, *, steps: int = STEPS) -> None:
                         ),
                     )
             through = page[-1][0] if page else (after if identity == known else 0)
-            connection.execute(
-                "UPDATE progress SET identity=?,record_id=?", (identity, int(through))
-            )
+            if page or reset or identity != known or int(through) != int(after):
+                connection.execute(
+                    "UPDATE progress SET identity=?,record_id=?", (identity, int(through))
+                )
         if len(page) < BATCH:
             return
 

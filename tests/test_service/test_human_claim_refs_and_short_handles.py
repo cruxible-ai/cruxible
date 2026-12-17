@@ -646,9 +646,9 @@ def test_next_stale_repair_priority_and_unambiguous_handles_on_many_valued_field
                     )
                 else:
                     assert item.repair.command == f'cruxible_get(ref="{alpha_handle}")'
-                    assert (
-                        retire_alts[0].command
-                        == f'cruxible_retire(target="{title_handle}", because="<TEXT>")'
+                    assert retire_alts[0].command == (
+                        f'cruxible_write(changes=[{{"op": "retire", "target": "{title_handle}"}}], '
+                        'because="<TEXT>")'
                     )
                 ev = service_playbill_get(
                     instance,

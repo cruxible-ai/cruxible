@@ -21,7 +21,7 @@ from cruxible_core.documents.workspace_file import WorkspaceFileReadRefused
 from cruxible_core.errors import AuthenticationError
 from cruxible_core.governance.actor_context import GovernedActorContext
 from cruxible_core.runtime.permissions import (
-    TOOL_PERMISSIONS,
+    PERMISSION_REQUIREMENTS,
     PermissionMode,
     clamp_to_capability_ceiling,
     get_capability_ceiling,
@@ -46,7 +46,7 @@ from cruxible_core.service.procedures.line_dispatch import (
 
 #: Arming lets the daemon dispatch on the caller's behalf for as long as the arm
 #: holds, so the arming credential must keep the tier arming itself needs.
-ARM_PERMISSION = TOOL_PERMISSIONS["cruxible_line_enable"]
+ARM_PERMISSION = PERMISSION_REQUIREMENTS["cruxible_line_enable"]
 
 #: Occurrences one automatic pass admits before yielding to other Lines.
 AUTOMATIC_DISPATCH_LIMIT = 10

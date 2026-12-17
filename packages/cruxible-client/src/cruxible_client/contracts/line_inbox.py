@@ -38,6 +38,7 @@ from cruxible_client.contracts._read_limits import (
     INBOX_LIST_DEFAULT_LIMIT,
     INBOX_LIST_MAX_LIMIT,
 )
+from cruxible_client.contracts._repr import one_line_repr
 from cruxible_client.contracts.canonical import (
     CanonicalValue,
     canonical_bytes,
@@ -302,10 +303,7 @@ class InboxItem(_StrictInboxModel):
 
         return "\n".join(inbox_item_lines(self))
 
-    def __repr__(self) -> str:
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 class InboxDismissRequest(_StrictInboxModel):

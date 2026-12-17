@@ -291,7 +291,7 @@ def test_an_instance_with_no_scheduled_action_names_a_trigger_to_author(tmp_path
     # Accepted state always runs the compiler this daemon installs.
     assert status.compiler.state == "current"
     assert status.compiler.detail["running_compiler_digest"] == CURRENT_COMPILER.rule_digest
-    assert status.compiler.detail["running_compiler_revision"] == "grouped-claims-terminal"
+    assert status.compiler.detail["running_compiler_revision"] == "pipeline-code-staging"
     # With its seeded Triggers retired, the instance schedules no internal action.
     assert status.triggers.state == "unscheduled"
     assert status.triggers.repair is not None
@@ -573,7 +573,7 @@ def test_an_internal_action_no_trigger_schedules_is_status_with_an_authoring_rep
     assert facet.repair.target == "prediction.anchor_retry"
     assert facet.repair.required_change == "author_a_trigger_aimed_at_the_unscheduled_action"
     assert (facet.repair.operation, facet.repair.arguments) == (
-        "cruxible.authoring.example",
+        "cruxible.write",
         {"example": "trigger"},
     )
     assert _attention(unscheduled) == (("triggers", facet),)

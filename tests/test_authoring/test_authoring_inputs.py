@@ -7,14 +7,19 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
-from cruxible_client.authoring.bind import bind_working_selection_input
-from cruxible_client.authoring.examples import query_claims_by_type_example
+from cruxible_client.authoring.examples import (
+    AUTHORING_EXAMPLE_FACTORIES,
+    query_claims_by_type_example,
+)
+from cruxible_client.authoring.sdk_types import Disposition
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.authoring.inputs import (
+    AuthoringInput,
     AuthoringInputError,
     ChangeSetInput,
+    ClaimDispositionInput,
     ClaimInput,
     ExistingCaptureInput,
     LiteralObjectInput,
@@ -22,6 +27,7 @@ from cruxible_client.contracts.authoring.inputs import (
     WorkingSelectionInput,
     lower_authoring_input,
 )
+from cruxible_client.contracts.authoring.models import AuthoringExistingClaimDisposition
 from cruxible_client.contracts.captures import (
     DIRECT_SELF_ASSERTED_CAPTURE_CONTRACT,
     capture_contract_digest,
@@ -45,10 +51,10 @@ from cruxible_core.claims.claim_type_inputs import (
 )
 from cruxible_core.proposals.proposals import AuthenticatedActor
 from cruxible_core.service.authoring.documents import service_inspect_playbill_proposal
-from cruxible_core.service.claims.claim_types import service_propose_playbill_claim_type_input
 from cruxible_core.service.evidence.evidence import service_evaluate_playbill_claim_verdict
 from tests.core_support._candidate_support import submit_subject_candidate
 from tests.core_support._claim_type_support import claim_type_input_example
+from tests.core_support._definition_proposal_support import propose_claim_type_input_fixture
 from tests.core_support._knowledge_loop_support import accept_proposal
 from tests.core_support._retirement_support import retire_claim
 from tests.core_support._support import initialize_local
@@ -230,7 +236,8 @@ def test_create_and_compile_refuse_working_selection_with_bind_repair(
         )
 
     assert raised.value.field_path == "input.source"
-    assert "authoring bind" in raised.value.repair
+    assert "cruxible write" in raised.value.repair
+    assert "authoring bind" not in raised.value.repair
 
 
 def test_a_spec_lowers_with_the_contracts_its_graph_names_and_no_digests(
@@ -297,7 +304,7 @@ def test_claim_type_template_proposes_without_policy_lint_in_a_fresh_world(
 ) -> None:
     instance, _owner = initialize_local(tmp_path)
 
-    result = service_propose_playbill_claim_type_input(
+    result = propose_claim_type_input_fixture(
         instance,
         input=claim_type_input_template(),
         actor_id="owner",
@@ -362,7 +369,7 @@ def test_fresh_template_claim_reaches_supported_through_flow_a(
     template = claim_type_input_template().model_copy(
         update={"permitted_roles": ("normative", "observation")}
     )
-    claim_type_proposal = service_propose_playbill_claim_type_input(
+    claim_type_proposal = propose_claim_type_input_fixture(
         instance,
         input=template,
         actor_id="owner",
@@ -392,7 +399,18 @@ def test_fresh_template_claim_reaches_supported_through_flow_a(
         ),
     )
 
-    payload = bind_working_selection_input(
+    import base64
+    import hashlib
+
+    from cruxible_client.contracts.authoring.models import (
+        WorkingAnchorWindow,
+        WorkingDigestCoordinate,
+        WorkingSelectionObservation,
+    )
+
+    content = b"status: ready\n"
+    selected = b"status: ready"
+    base_payload = lower_authoring_input(
         ClaimInput(
             kind="claim",
             subject="project.work_item/replace-me",
@@ -400,14 +418,28 @@ def test_fresh_template_claim_reaches_supported_through_flow_a(
             object=LiteralObjectInput(kind="literal", value="ready"),
             role="observation",
             rationale="The accepted work source reports ready.",
-            source=WorkingSelectionInput(
-                kind="working_selection",
+            source=SelfSourceInput(kind="self_source", body="status: ready"),
+        )
+    )
+    payload = base_payload.model_copy(
+        update={
+            "citation_role": "evidence",
+            "source": WorkingSelectionObservation(
                 source_id="repo.replace-me",
+                coordinate=WorkingDigestCoordinate(
+                    source_content_digest="sha256:" + hashlib.sha256(content).hexdigest(),
+                    source_byte_length=len(content),
+                ),
+                selected_content_base64=base64.b64encode(selected).decode("ascii"),
+                selected_bytes_digest="sha256:" + hashlib.sha256(selected).hexdigest(),
+                selector=WorkingAnchorWindow(
+                    anchor="status: ready",
+                    start_byte=0,
+                    end_byte=len(selected),
+                    observed_occurrence_count=1,
+                ),
             ),
-            citation_role="evidence",
-        ),
-        content=b"status: ready\n",
-        anchor="status: ready",
+        }
     )
     coordinator = _coordinator(instance)
     actor = AuthenticatedActor(actor_id="owner")
@@ -595,7 +627,7 @@ def test_a_zero_attestation_threshold_lints_as_a_disabled_rule(tmp_path: Path) -
         }
     )
 
-    result = service_propose_playbill_claim_type_input(
+    result = propose_claim_type_input_fixture(
         instance,
         input=value,
         actor_id="owner",
@@ -654,7 +686,7 @@ def test_subject_kind_omitted_uniqueness_lowers_to_unique(tmp_path: Path) -> Non
 
 def test_subject_kind_and_claim_type_description_lints_reach_preflight(tmp_path: Path) -> None:
     from cruxible_client.contracts.authoring.inputs import ClaimTypeInput, SubjectKindInput
-    from cruxible_core.runtime.playbill_api import _authoring_preflight_result
+    from cruxible_core.service.authoring.lints import lint_authoring_payload
 
     instance, _owner = initialize_local(tmp_path)
     key = lower_claim_type_input(
@@ -681,17 +713,22 @@ def test_subject_kind_and_claim_type_description_lints_reach_preflight(tmp_path:
         actor = AuthenticatedActor(actor_id="owner")
         result = coordinator.compile(actor=actor, payload=payload, canonical_timestamp=TIMESTAMP)
         assert result.verdict == "passed", result
-        served = _authoring_preflight_result(
-            coordinator, actor=actor, result=result, payload=payload
+        assert result.certificate is not None
+        at = result.certificate.accepted_coordinate
+        coordinate = instance.resolve_accepted_coordinate(
+            git_oid=at.git_oid,
+            semantic_root=at.semantic_root,
+            generation_root=at.generation_root,
+            compiler_digest=at.compiler_digest,
         )
+        lint = lint_authoring_payload(instance, payload, coordinate=coordinate)
         if described:
-            assert served.lint is None
+            assert lint is None
         else:
-            assert served.lint is not None
+            assert lint is not None
             # One warning per definition, each naming the definition it is about.
             assert [
-                (warning.artifact, warning.code, warning.field_path)
-                for warning in served.lint.warnings
+                (warning.artifact, warning.code, warning.field_path) for warning in lint.warnings
             ] == [
                 (
                     "ClaimType:catalog.part.name",
@@ -704,3 +741,21 @@ def test_subject_kind_and_claim_type_description_lints_reach_preflight(tmp_path:
                     "$.description",
                 ),
             ]
+
+
+def test_every_example_is_constructed_as_a_valid_authoring_union_member() -> None:
+    adapter = TypeAdapter(AuthoringInput)
+
+    for factory in AUTHORING_EXAMPLE_FACTORIES.values():
+        model = factory()
+        assert adapter.validate_python(model.model_dump(mode="json")) == model
+
+
+def test_supersede_is_not_a_claim_input_or_governed_disposition() -> None:
+    values = {"claim_id": "CLM-" + "a" * 32, "disposition": "supersede"}
+
+    with pytest.raises(ValidationError, match="not_tested.*support.*contradict.*unsure"):
+        ClaimDispositionInput.model_validate(values)
+    with pytest.raises(ValidationError, match="not_tested.*support.*contradict.*unsure"):
+        AuthoringExistingClaimDisposition.model_validate(values)
+    assert "supersede" not in {member.value for member in Disposition}

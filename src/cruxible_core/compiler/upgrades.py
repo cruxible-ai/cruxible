@@ -6,7 +6,7 @@ from typing import Protocol, cast
 
 from cruxible_client.contracts.candidates import (
     CandidateMemberLawEvidence,
-    MemberLawEvaluation,
+    MemberLawEvaluationRecord,
 )
 from cruxible_client.contracts.compiler_upgrade import (
     COMPILER_UPGRADE_PATH,
@@ -24,14 +24,16 @@ from cruxible_core.compiler.compiler import (
     COMPILER_REVISION_74,
     COMPILER_REVISION_75,
     COMPILER_REVISION_76,
+    COMPILER_REVISION_77,
+    COMPILER_REVISION_78,
     CURRENT_COMPILER,
     compiler_revision_label,
 )
 from cruxible_core.indexes.projection import AcceptedProjectionCoordinate
 
 #: Explicit forward edges: (source, target) -> the law that judges the
-#: transition. Revisions 73 (0.5.x), 74 (0.6.x), 75, and 76 (rc/0.7.0) move to
-#: revision 77; historical edges stay installed so prior upgrades replay
+#: transition. Revisions 73 (0.5.x), 74 (0.6.x), 75–77 (0.7.x), and 78 (0.8.0)
+#: move to revision 79; historical edges stay installed so prior upgrades replay
 #: cleanly, and no edge leads back.
 _UPGRADE_EDGES: Mapping[tuple[CompilerCoordinate, CompilerCoordinate], InstalledAcceptanceLaw] = (
     MappingProxyType(
@@ -42,10 +44,21 @@ _UPGRADE_EDGES: Mapping[tuple[CompilerCoordinate, CompilerCoordinate], Installed
             (COMPILER_REVISION_73, COMPILER_REVISION_76): COMPILER_UPGRADE_ACCEPTANCE_LAW,
             (COMPILER_REVISION_74, COMPILER_REVISION_76): COMPILER_UPGRADE_ACCEPTANCE_LAW,
             (COMPILER_REVISION_75, COMPILER_REVISION_76): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_73, COMPILER_REVISION_77): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_74, COMPILER_REVISION_77): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_75, COMPILER_REVISION_77): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_76, COMPILER_REVISION_77): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_73, COMPILER_REVISION_78): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_74, COMPILER_REVISION_78): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_75, COMPILER_REVISION_78): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_76, COMPILER_REVISION_78): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_77, COMPILER_REVISION_78): COMPILER_UPGRADE_ACCEPTANCE_LAW,
             (COMPILER_REVISION_73, CURRENT_COMPILER): COMPILER_UPGRADE_ACCEPTANCE_LAW,
             (COMPILER_REVISION_74, CURRENT_COMPILER): COMPILER_UPGRADE_ACCEPTANCE_LAW,
             (COMPILER_REVISION_75, CURRENT_COMPILER): COMPILER_UPGRADE_ACCEPTANCE_LAW,
             (COMPILER_REVISION_76, CURRENT_COMPILER): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_77, CURRENT_COMPILER): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_78, CURRENT_COMPILER): COMPILER_UPGRADE_ACCEPTANCE_LAW,
         }
     )
 )
@@ -141,7 +154,7 @@ def compiler_after_record(record: CompilerBoundRecord) -> CompilerCoordinate:
         return source
     if len(members) != 1 or upgrades[0].path != COMPILER_UPGRADE_PATH:
         raise SettlementIntegrityError("compiler upgrade must be a sole-purpose generation")
-    evidence = cast(tuple[MemberLawEvaluation, ...], getattr(record, "law_evidence", ()))
+    evidence = cast(tuple[MemberLawEvaluationRecord, ...], getattr(record, "law_evidence", ()))
     if len(evidence) != 1:
         raise SettlementIntegrityError("compiler upgrade law evidence is missing")
     target = CompilerCoordinate.model_validate(evidence[0].result["target_compiler"])

@@ -207,11 +207,7 @@ def test_principal_display_name_is_sanitized_and_invalid_ref_is_a_typed_400(
 
 @pytest.mark.parametrize(
     "entrypoint",
-    (
-        playbill_api.playbill_propose_document,
-        playbill_api.playbill_propose_builtin_claim_type,
-        playbill_api.playbill_propose_claim_type_input,
-    ),
+    (playbill_api.playbill_propose_document,),
 )
 def test_every_proposal_route_keeps_the_typed_validation_boundary(
     entrypoint: object,
@@ -264,23 +260,26 @@ def test_policy_read_is_a_real_http_behavior(
         assert item["field_path"] == "/schedule"
 
 
-def test_friendly_change_set_duplicate_is_a_typed_http_400(
+def test_friendly_change_set_duplicate_is_a_typed_write_refusal(
     playbill_http: tuple[TestClient, str, Path],
 ) -> None:
     client, instance_id, _private_key_path = playbill_http
     query = query_claims_by_type_example().model_dump(mode="json")
 
     response = client.post(
-        f"/api/v1/{instance_id}/authoring/compile",
+        f"/api/v1/{instance_id}/write",
         json={
-            "tag": "playbill-authoring-input-compile-request-v1",
-            "input": {"kind": "change_set", "members": [query, query]},
+            "because": "Duplicate definitions in write.",
+            "definitions": [query, query],
+            "dry_run": True,
         },
     )
 
-    assert response.status_code == 400, response.text
-    assert response.json()["error_type"] == "AuthoringInputError"
-    assert response.json()["error_code"] == ("cruxible.authoring.change_set_duplicate_identity")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "would_refuse", body
+    assert body["refusal"]["code"] == "cruxible.write.invalid_definition"
+    assert "cruxible.authoring.change_set_duplicate_identity" in body["refusal"]["message"]
 
 
 def test_residual_proposal_ref_validation_is_a_typed_http_400(

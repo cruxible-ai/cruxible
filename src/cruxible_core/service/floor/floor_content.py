@@ -438,26 +438,3 @@ def render_change_artifacts(
             notes=row_notes,
         )
     return files, rows
-
-
-def render_changes(
-    instance: PlaybillInstance,
-    history: HistoryReader,
-    rationales: Mapping[int, tuple[str, ...]],
-) -> dict[int, bytes]:
-    """Render the change file of each sequence in ``rationales``, with its rationale.
-
-    The members come from the history index and the time from the accepted
-    commit (the ledger stamps it from the candidate's own timestamp), so no
-    change-set record is re-read.
-    """
-
-    files, _rows = render_change_artifacts(
-        instance,
-        history,
-        json_rationales=rationales,
-        index_rationales={},
-        claims={},
-        notes={},
-    )
-    return files

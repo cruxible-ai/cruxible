@@ -16,7 +16,7 @@ import pytest
 import cruxible_client.contracts.captures as capture_contracts
 import cruxible_core.compiler.compiler as compiler_module
 from cruxible_client.contracts.canonical import AcceptanceLawDigest, canonical_digest, typed_digest
-from cruxible_client.contracts.errors import ReseedRequired
+from cruxible_client.contracts.errors import ProposalIntegrityError, ReseedRequired
 from cruxible_client.contracts.laws import (
     ACCEPTANCE_LAWS,
     APPROVAL_POLICY_ACCEPTANCE_LAW,
@@ -24,6 +24,7 @@ from cruxible_client.contracts.laws import (
     CAPABILITY_ACCEPTANCE_LAW,
     CAPTURE_CONTRACT_ACCEPTANCE_LAW,
     CLAIM_ACCEPTANCE_LAW,
+    CLAIM_EVIDENCE_ACCEPTANCE_LAW,
     CLAIM_LAW,
     CLAIM_TYPE_ACCEPTANCE_LAW,
     COMPILER_UPGRADE_ACCEPTANCE_LAW,
@@ -31,15 +32,11 @@ from cruxible_client.contracts.laws import (
     DOCUMENT_ACCEPTANCE_LAW,
     EXHAUST_PROMOTION_ACCEPTANCE_LAW,
     LIGHT_CAPTURE_CONTRACT_LAW,
-    LINE_V6_ACCEPTANCE_LAW,
     LINE_V9_ACCEPTANCE_LAW,
     NAMED_PROVIDER_IDENTITY_LAW,
     NAMED_REFERENCE_LAWS,
     NOTE_ACCEPTANCE_LAW,
     PRINCIPAL_LIFECYCLE_ACCEPTANCE_LAW,
-    PROCEDURE_MANDATE_ACCEPTANCE_LAW,
-    PROCEDURE_MANDATE_V2_ACCEPTANCE_LAW,
-    PROCEDURE_MANDATE_V3_ACCEPTANCE_LAW,
     PROCEDURE_MANDATE_V4_ACCEPTANCE_LAW,
     PROCEDURE_RUNTIME_POLICY_ACCEPTANCE_LAW,
     PROVIDER_ACCEPTANCE_LAW,
@@ -47,6 +44,7 @@ from cruxible_client.contracts.laws import (
     PROVIDER_V2_ACCEPTANCE_LAW,
     PROVIDER_V3_ACCEPTANCE_LAW,
     PROVIDER_V7_ACCEPTANCE_LAW,
+    PROVIDER_V8_ACCEPTANCE_LAW,
     QUERY_DEFINITION_V4_ACCEPTANCE_LAW,
     RESOLUTION_CONTRACT_ACCEPTANCE_LAW,
     RUNBOOK_ACCEPTANCE_LAW,
@@ -75,13 +73,6 @@ LAW_COORDINATES: tuple[
         "cruxible-provider-v4",
         1,
         "sha256:526170687d3add19411e11fc7d9cc7e74c7a6305e1ad564a8ba8b5c5c30de05f",
-    ),
-    (
-        LINE_V6_ACCEPTANCE_LAW,
-        "playbill.line.v6",
-        "playbill-line-v6",
-        1,
-        "sha256:4e145cfe2c8250d7851d9383137686cc6591d2b5219cd12b18e271db555b3b97",
     ),
     (
         SUBJECT_KIND_ACCEPTANCE_LAW,
@@ -124,6 +115,13 @@ LAW_COORDINATES: tuple[
         "playbill-claim-attestation-envelope-v2",
         1,
         "sha256:9dd4ea044be49926f2d5d82e5d265b83e10dafbd7868631ef4d95fc607effd2b",
+    ),
+    (
+        CLAIM_EVIDENCE_ACCEPTANCE_LAW,
+        "cruxible.claim-evidence.v1",
+        "cruxible-claim-evidence-v1",
+        1,
+        "sha256:a0e7a35a07c8e29f8d43603d8797cff0b8a5dbf9fac85a30ab1055ef53015322",
     ),
     (
         NOTE_ACCEPTANCE_LAW,
@@ -210,20 +208,6 @@ LAW_COORDINATES: tuple[
         "sha256:70cabd3f8e60587e32339678a041f906a0059f443451c6afb3478556f5ae0640",
     ),
     (
-        PROCEDURE_MANDATE_V2_ACCEPTANCE_LAW,
-        "playbill.procedure-mandate.v2",
-        "playbill-procedure-mandate-v2",
-        1,
-        "sha256:5caa3dded0dc3c3c2c02eac605f95f8eb18ddd2a34b5701d18f9c20e10fc6124",
-    ),
-    (
-        PROCEDURE_MANDATE_ACCEPTANCE_LAW,
-        "playbill.procedure-mandate.v1",
-        "playbill-procedure-mandate-v1",
-        1,
-        "sha256:dc874c06567d0405554a80cbc12f2f586765b9c6fcbe03a60634b72a06312ae9",
-    ),
-    (
         EXHAUST_PROMOTION_ACCEPTANCE_LAW,
         "playbill.exhaust-promotion.v1",
         "playbill-exhaust-promotion-v1",
@@ -295,13 +279,6 @@ LAW_COORDINATES += (
         "sha256:949d9d7219df87ef73187c23a5db31bb346c808b1f60e77680fcde6b3f38ddac",
     ),
     (
-        PROCEDURE_MANDATE_V3_ACCEPTANCE_LAW,
-        "cruxible.procedure-mandate.v3",
-        "cruxible-procedure-mandate-v3",
-        1,
-        "sha256:dc26f33bab27da535fe802668a957e8218c5ce5c39347cee07992965255b0522",
-    ),
-    (
         PROCEDURE_MANDATE_V4_ACCEPTANCE_LAW,
         "cruxible.procedure-mandate.v4",
         "cruxible-procedure-mandate-v4",
@@ -347,6 +324,13 @@ LAW_COORDINATES += (
         1,
         "sha256:f0e121c184adf9ea02368e2d55332138244309ca6be80decf44c182ead44802d",
     ),
+    (
+        PROVIDER_V8_ACCEPTANCE_LAW,
+        "cruxible.provider.v8",
+        "cruxible-provider-v8",
+        1,
+        "sha256:8f5046fbdb2e528e7c62b1da3342e5b70d0759cb32859108942e44b87a933d0b",
+    ),
 )
 
 
@@ -376,6 +360,14 @@ def test_playbill_acceptance_law_coordinates_are_exact() -> None:
     assert len(seen_coordinates) == len(seen_tags) == len(LAW_COORDINATES)
     assert set(ACCEPTANCE_LAWS._by_coordinate) == seen_coordinates
     assert set(ACCEPTANCE_LAWS._current_by_tag) == seen_tags
+    for pruned_tag in (
+        "playbill-line-v6",
+        "playbill-procedure-mandate-v1",
+        "playbill-procedure-mandate-v2",
+        "cruxible-procedure-mandate-v3",
+    ):
+        with pytest.raises(ProposalIntegrityError, match="no acceptance law"):
+            ACCEPTANCE_LAWS.resolve_member(artifact_tag=pruned_tag)
     # Superseded coordinates retained for exact replay of their receipts only.
     assert set(ACCEPTANCE_LAWS._historical) == {
         (
@@ -390,21 +382,45 @@ def test_playbill_acceptance_law_coordinates_are_exact() -> None:
 
 
 def test_playbill_compiler_coordinate_is_exact() -> None:
-    expected = "sha256:3da9edb39c9f5c1b18ed9230dac27ace21396932ece9b3eade955a59113cd9cc"
+    expected = "sha256:e7955078fd63b90738733fbf78795fb08c74ba0ce15187c87c5b5477733eb1c5"
     computed = "sha256:" + canonical_digest(
         "playbill-compiler-v1",
         {
             "implementation": "python-reference",
             "schema_version": 1,
             "projection_content": "claims-procedures-runtime-v1",
-            "semantic_revision": 77,
+            "semantic_revision": 79,
             "candidate_card_renderer_digest": CARD_RENDERER_DIGEST,
-            "revision_name": "grouped-claims-terminal",
+            "revision_name": "pipeline-code-staging",
         },
     )
     assert computed == expected
     assert CURRENT_COMPILER.rule_digest == expected
     assert current_compiler_coordinate() == CURRENT_COMPILER
+
+    expected_78 = "sha256:9bcb37e65741310af018466b79072b69d98279e73daa0d6cef62e8bfdbec0af3"
+    computed_78 = "sha256:" + canonical_digest(
+        "playbill-compiler-v1",
+        {
+            "implementation": "python-reference",
+            "schema_version": 1,
+            "projection_content": "claims-procedures-runtime-v1",
+            "semantic_revision": 78,
+            "candidate_card_renderer_digest": CARD_RENDERER_DIGEST,
+            "revision_name": "merkle-node-v2",
+        },
+    )
+    assert computed_78 == expected_78
+    assert compiler_module.COMPILER_REVISION_78.rule_digest == expected_78
+    assert compiler_revision_label(compiler_module.COMPILER_REVISION_78) == "merkle-node-v2"
+    require_installed_compiler(compiler_module.COMPILER_REVISION_78)
+
+    expected_77 = "sha256:3da9edb39c9f5c1b18ed9230dac27ace21396932ece9b3eade955a59113cd9cc"
+    assert compiler_module.COMPILER_REVISION_77.rule_digest == expected_77
+    assert compiler_revision_label(compiler_module.COMPILER_REVISION_77) == (
+        "grouped-claims-terminal"
+    )
+    require_installed_compiler(compiler_module.COMPILER_REVISION_77)
 
     expected_76 = "sha256:1cd91e24eb7a5822da7bde9f3425e67ac03972722c2cf3c9543594eef2b9fcce"
     assert compiler_module.COMPILER_REVISION_76.rule_digest == expected_76
@@ -487,8 +503,8 @@ def test_the_release_installs_the_current_compiler_and_its_upgrade_source() -> N
     An earlier build's coordinate is refused, not replayed (no 0.3.2 porting).
     """
 
-    assert CURRENT_COMPILER_REVISION == "grouped-claims-terminal"
-    assert compiler_revision_label(CURRENT_COMPILER) == "grouped-claims-terminal"
+    assert CURRENT_COMPILER_REVISION == "pipeline-code-staging"
+    assert compiler_revision_label(CURRENT_COMPILER) == "pipeline-code-staging"
     for earlier_digest in (
         # Revision 72: before a retiring query's traversal skipped the kinds it walks.
         "sha256:f537406e1e88e7a0d5ebd1950156c03723dff0569fe29a1a7fa41585c8823680",
@@ -565,5 +581,7 @@ def test_the_release_installs_the_current_compiler_and_its_upgrade_source() -> N
         "COMPILER_REVISION_74",
         "COMPILER_REVISION_75",
         "COMPILER_REVISION_76",
+        "COMPILER_REVISION_77",
+        "COMPILER_REVISION_78",
         "CURRENT_COMPILER",
     }

@@ -198,7 +198,11 @@ def validate_node_input_plane(
 ) -> None:
     """Refuse any attempt to relabel evidence between the three input planes."""
 
-    expected = _PLANE_FOR_NODE[node.kind]
+    expected = (
+        "landed_capture"
+        if isinstance(node, ReadNode) and node.reads_source
+        else _PLANE_FOR_NODE[node.kind]
+    )
     actual = (
         "accepted_state"
         if run_input.kind in {"accepted_state_v2", "accepted_claim"}

@@ -17,7 +17,7 @@ from pydantic import (
 )
 
 from cruxible_client.contracts.artifacts import ArtifactIdentity
-from cruxible_client.contracts.canonical import ArtifactDigest, Sha256Value
+from cruxible_client.contracts.canonical import ArtifactDigest, validate_sha256_tagged
 from cruxible_client.contracts.temporal import ensure_utc, format_datetime
 
 
@@ -76,11 +76,7 @@ class TriggerEventReference(_WindowModel):
     sequence: int = Field(ge=1, description="Reads SETTLEMENT ORDER.")
     record_digest: str
 
-    @field_validator("record_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("record_digest")(validate_sha256_tagged)
 
 
 class FixedWindow(_WindowModel):

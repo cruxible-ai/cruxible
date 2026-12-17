@@ -362,7 +362,7 @@ def test_accepted_only_attestation_is_usable_by_procedure_measurement(tmp_path: 
         proposal_name="measurement-attestation",
     )
     assert not instance.claim_attestation_evidence_store().events()
-    row = _rows(_measure(instance, procedure, names=("hot-arm-attested",)))["hot-arm-attested"]
+    row = _rows(_measure(instance, procedure, names=("hot-node-attested",)))["hot-node-attested"]
     assert row.resolution is not None and row.resolution.verdict == "satisfied"
     assert row.resolution.value["count"] == 1
     assert row.resolution.value["items"][0]["source"] == "acceptance"

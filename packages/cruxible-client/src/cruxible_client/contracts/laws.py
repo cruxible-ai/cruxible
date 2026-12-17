@@ -18,10 +18,10 @@ APPROVAL_POLICY_LAW_IDENTIFIER = "playbill.approval-policy.v1"
 PROCEDURE_RUNTIME_POLICY_LAW_IDENTIFIER = "playbill.procedure-runtime-policy.v1"
 CLAIM_TYPE_LAW_IDENTIFIER = "cruxible.claim-type.v10"
 CLAIM_LAW_IDENTIFIER = "playbill.claim.v4"
+CLAIM_EVIDENCE_LAW_IDENTIFIER = "cruxible.claim-evidence.v1"
 CAPTURE_CONTRACT_LAW_IDENTIFIER = "playbill.capture-contract.v1"
 PROVIDER_LAW_IDENTIFIER = "playbill.provider.v1"
 PROVIDER_LAW_V2_IDENTIFIER = "playbill.provider.v2"
-PROCEDURE_MANDATE_LAW_IDENTIFIER = "playbill.procedure-mandate.v1"
 EXHAUST_PROMOTION_LAW_IDENTIFIER = "playbill.exhaust-promotion.v1"
 PRINCIPAL_LIFECYCLE_LAW_IDENTIFIER = "playbill.principal-lifecycle.v1"
 SUBJECT_LAW_IDENTIFIER = "playbill.subject.v1"
@@ -171,6 +171,11 @@ CLAIM_LAW = _artifact_law_coordinate(
     "playbill-claim-v4",
     semantic_revision=3,
 )
+CLAIM_EVIDENCE_LAW = _artifact_law_coordinate(
+    CLAIM_EVIDENCE_LAW_IDENTIFIER,
+    "cruxible-claim-evidence-v1",
+    semantic_revision=1,
+)
 # The one ClaimType law: a default role must be permitted and never derivation,
 # a declared evidence requirement must be satisfiable by the type's rules, and
 # an inverse must name a unit (never exact content), evidence rules the type
@@ -189,11 +194,6 @@ PROVIDER_LAW = _artifact_law_coordinate(
 PROVIDER_LAW_V2 = _artifact_law_coordinate(
     PROVIDER_LAW_V2_IDENTIFIER,
     "playbill-provider-v2",
-    semantic_revision=1,
-)
-PROCEDURE_MANDATE_LAW = _artifact_law_coordinate(
-    PROCEDURE_MANDATE_LAW_IDENTIFIER,
-    "playbill-procedure-mandate-v1",
     semantic_revision=1,
 )
 EXHAUST_PROMOTION_LAW = _artifact_law_coordinate(
@@ -343,21 +343,6 @@ PROVIDER_V2_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
     artifact_kind="provider",
     artifact_tag="playbill-provider-v2",
 )
-PROCEDURE_MANDATE_V2_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
-    coordinate=_artifact_law_coordinate(
-        "playbill.procedure-mandate.v2", "playbill-procedure-mandate-v2", semantic_revision=1
-    ),
-    artifact_kind="procedure-mandate",
-    artifact_tag="playbill-procedure-mandate-v2",
-)
-#: A Mandate pins one exact Line (ruling C3).
-PROCEDURE_MANDATE_V3_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
-    coordinate=_artifact_law_coordinate(
-        "cruxible.procedure-mandate.v3", "cruxible-procedure-mandate-v3", semantic_revision=1
-    ),
-    artifact_kind="procedure-mandate",
-    artifact_tag="cruxible-procedure-mandate-v3",
-)
 #: A Mandate grants authority within the Procedure's hard caps; the Line owns
 #: the operating budget, so no Mandate carries a resource ceiling (B4-0).
 PROCEDURE_MANDATE_V4_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
@@ -366,11 +351,6 @@ PROCEDURE_MANDATE_V4_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
     ),
     artifact_kind="procedure-mandate",
     artifact_tag="cruxible-procedure-mandate-v4",
-)
-PROCEDURE_MANDATE_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
-    coordinate=PROCEDURE_MANDATE_LAW,
-    artifact_kind="procedure-mandate",
-    artifact_tag="playbill-procedure-mandate-v1",
 )
 EXHAUST_PROMOTION_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
     coordinate=EXHAUST_PROMOTION_LAW,
@@ -418,15 +398,6 @@ SOURCE_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
 )
 
 
-# A Line with no embedded trigger. Retiring it, or changing the event it
-# accepts, cannot strand live Triggers aimed at it: they move in the same set.
-LINE_V6_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
-    coordinate=_artifact_law_coordinate(
-        "playbill.line.v6", "playbill-line-v6", semantic_revision=1
-    ),
-    artifact_kind="line",
-    artifact_tag="playbill-line-v6",
-)
 # A SubjectKind declares how Subjects of one kind are identified: by key parts
 # (each a key ClaimType -- live, literal, one-valued, about that kind only --
 # and a pinned identity normalizer from the fixed core set) or by minted ids.
@@ -525,6 +496,14 @@ PROVIDER_V7_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
     artifact_kind="provider",
     artifact_tag="cruxible-provider-v7",
 )
+# A Provider build staging executable code in CAS (stdlib .py fast path or .whl) with source_digest.
+PROVIDER_V8_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
+    coordinate=_artifact_law_coordinate(
+        "cruxible.provider.v8", "cruxible-provider-v8", semantic_revision=1
+    ),
+    artifact_kind="provider",
+    artifact_tag="cruxible-provider-v8",
+)
 # A Line binding provider operation secret slots. Lines without secret bindings stay v8.
 LINE_V9_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
     coordinate=_artifact_law_coordinate(
@@ -537,7 +516,7 @@ LINE_V9_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
 #: entry: each is written only for content the named format cannot hold.
 NAMED_REFERENCE_SUCCESSOR_FORMATS: dict[str, frozenset[str]] = {
     "query-definition": frozenset({"cruxible-query-definition-v4"}),
-    "provider": frozenset({"cruxible-provider-v7"}),
+    "provider": frozenset({"cruxible-provider-v7", "cruxible-provider-v8"}),
     "line": frozenset({"cruxible-line-v9"}),
 }
 
@@ -560,11 +539,18 @@ NAMED_PROVIDER_IDENTITY_LAW = InstalledAcceptanceLaw(
     artifact_tag="cruxible-provider-identity-v3",
 )
 
+CLAIM_EVIDENCE_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
+    coordinate=CLAIM_EVIDENCE_LAW,
+    artifact_kind="claim-evidence",
+    artifact_tag="cruxible-claim-evidence-v1",
+)
+
 ACCEPTANCE_LAWS = AcceptanceLawRegistry(
     (
         *NAMED_REFERENCE_LAWS,
         QUERY_DEFINITION_V4_ACCEPTANCE_LAW,
         PROVIDER_V7_ACCEPTANCE_LAW,
+        PROVIDER_V8_ACCEPTANCE_LAW,
         LINE_V9_ACCEPTANCE_LAW,
         NAMED_PROVIDER_IDENTITY_LAW,
         LIGHT_CAPTURE_CONTRACT_LAW,
@@ -579,19 +565,16 @@ ACCEPTANCE_LAWS = AcceptanceLawRegistry(
         SOURCE_ACCEPTANCE_LAW,
         RESOLUTION_CONTRACT_ACCEPTANCE_LAW,
         CLAIM_ACCEPTANCE_LAW,
+        CLAIM_EVIDENCE_ACCEPTANCE_LAW,
         CLAIM_TYPE_ACCEPTANCE_LAW,
         DOCUMENT_ACCEPTANCE_LAW,
         EXHAUST_PROMOTION_ACCEPTANCE_LAW,
         PRINCIPAL_LIFECYCLE_ACCEPTANCE_LAW,
-        LINE_V6_ACCEPTANCE_LAW,
         SUBJECT_KIND_ACCEPTANCE_LAW,
         CONTRACT_ACCEPTANCE_LAW,
         CAPABILITY_ACCEPTANCE_LAW,
         PROVIDER_ACCEPTANCE_LAW,
         PROVIDER_V2_ACCEPTANCE_LAW,
-        PROCEDURE_MANDATE_ACCEPTANCE_LAW,
-        PROCEDURE_MANDATE_V2_ACCEPTANCE_LAW,
-        PROCEDURE_MANDATE_V3_ACCEPTANCE_LAW,
         PROCEDURE_MANDATE_V4_ACCEPTANCE_LAW,
         SUBJECT_ACCEPTANCE_LAW,
         COMPILER_UPGRADE_ACCEPTANCE_LAW,

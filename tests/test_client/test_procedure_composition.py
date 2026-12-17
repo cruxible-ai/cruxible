@@ -12,7 +12,6 @@ from cruxible_client.authoring.procedures import (
     item,
     lower_procedure_spec,
 )
-from cruxible_client.authoring.sdk import Cruxible
 from cruxible_client.contracts.authoring.inputs import lower_authoring_input
 from cruxible_client.contracts.capabilities import Capability
 from cruxible_client.contracts.procedures.authored import ProcedureSpecError
@@ -67,8 +66,7 @@ def test_a_sequence_states_one_spec_and_previews_it_with_the_shared_lowering():
     built = plan.build()
     assert built.spec == plan.spec() == preview.spec
     assert built.spec.steps[1].input == step_ref("first")
-    draft = Cruxible.procedure(object(), definition=plan)
-    assert draft.payload == lower_authoring_input(built)
+    assert lower_authoring_input(built).definition["name"] == "demo"
     current = lower_procedure_spec(built.spec)
     assert current.definition["nodes"][1]["slot"] == PROVIDER_SLOT
     assert current.definition["graph_format"] == 8
@@ -132,7 +130,7 @@ def test_undeclared_slot_refuses_before_authoring():
     assert not preview.ready_for_prepare
     assert any(d.code == "procedure_slot_undeclared" for d in preview.errors)
     with pytest.raises(ProcedureCompositionError):
-        Cruxible.procedure(object(), definition=plan)
+        plan.build()
 
 
 def test_existing_node_identities_survive_sequence_adoption():
@@ -266,34 +264,37 @@ def test_a_sequence_declares_hard_caps_only():
     assert lowered["hard_caps"]["max_provider_calls"] == LIMITS.provider_calls
 
 
-def test_sdk_changeset_carries_procedure_line_and_mandate_together():
+def test_write_request_carries_procedure_line_and_mandate_together():
     from datetime import UTC, datetime
 
-    from cruxible_client.authoring.sdk import ChangeSetDraft
-    from cruxible_client.contracts.authoring.inputs import ProcedureMandateInput
+    from cruxible_client.contracts.authoring.inputs import (
+        LineInput,
+        ProcedureMandateInput,
+        lower_authoring_input,
+    )
     from cruxible_client.contracts.authoring.models import authoring_member_identity
+    from cruxible_client.contracts.write import WriteRequest
 
-    pb = object.__new__(Cruxible)  # These public builders do not require transport.
     plan = sequence()
     project(plan, "result", fields={"count": 1})
-    changes = (
-        ChangeSetDraft(pb)
-        .procedure(definition=plan)
-        .line(name="demo", procedure="demo", max_authority="observe")
+    req = WriteRequest(
+        because="Stage procedure, line, and mandate together.",
+        definitions=(
+            plan.build(),
+            LineInput(kind="line", name="demo", procedure_name="demo", max_authority="observe"),
+            ProcedureMandateInput(
+                kind="procedure_mandate",
+                name="demo",
+                line_name="demo",
+                grants="propose",
+                namespace=("captures",),
+                valid_from=datetime(2026, 9, 19, tzinfo=UTC),
+                expires_at=datetime(2026, 10, 19, tzinfo=UTC),
+            ),
+        ),
     )
-    changes.procedure_mandate(
-        ProcedureMandateInput(
-            kind="procedure_mandate",
-            name="demo",
-            line_name="demo",
-            grants="propose",
-            namespace=("captures",),
-            valid_from=datetime(2026, 9, 19, tzinfo=UTC),
-            expires_at=datetime(2026, 10, 19, tzinfo=UTC),
-        )
-    )
-    compiled = changes._compiled()
-    assert {authoring_member_identity(m) for m in compiled.payload.members} == {
+    lowered = [lower_authoring_input(defn) for defn in req.definitions]
+    assert {authoring_member_identity(m) for m in lowered} == {
         "Procedure:demo",
         "Line:demo",
         "ProcedureMandate:demo",
@@ -303,6 +304,7 @@ def test_sdk_changeset_carries_procedure_line_and_mandate_together():
 def test_sequence_through_sdk_authoring_acceptance_and_existing_executor(tmp_path):
     from datetime import UTC, datetime
 
+    from cruxible_client.contracts.authoring.inputs import lower_authoring_input
     from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
     from cruxible_core.governance.actor_context import GovernedActorContext
     from cruxible_core.proposals.proposals import AuthenticatedActor
@@ -321,10 +323,10 @@ def test_sequence_through_sdk_authoring_acceptance_and_existing_executor(tmp_pat
     actor = AuthenticatedActor(actor_id="owner")
     plan = sequence()
     project(plan, "result", fields={"count": 7})
-    draft = Cruxible.procedure(object(), definition=plan)
+    payload = lower_authoring_input(plan.build())
     coordinator = AuthoringIntentCoordinator.for_instance(instance)
     compiled = coordinator.compile(
-        actor=actor, payload=draft.payload, canonical_timestamp="2026-09-19T12:00:00.000000Z"
+        actor=actor, payload=payload, canonical_timestamp="2026-09-19T12:00:00.000000Z"
     )
     assert compiled.verdict == "passed", compiled.frontier
     intent = coordinator.list_pending(actor=actor).intents[0]

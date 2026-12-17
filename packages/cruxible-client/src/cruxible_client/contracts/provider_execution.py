@@ -12,6 +12,7 @@ from cruxible_client.contracts.canonical import (
     Sha256Value,
     normalize_canonical,
     typed_digest,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.capabilities import CapabilityRef, is_reserved_capability_name
 from cruxible_client.contracts.capability_fit import FitKind
@@ -680,11 +681,7 @@ class ProcedureDerivedSourceRequest(_StrictProviderExecutionModel):
     def _request(cls, value: object) -> object:
         return normalize_canonical(value)
 
-    @field_validator("request_digest")
-    @classmethod
-    def _request_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _request_digest = field_validator("request_digest")(validate_sha256_tagged)
 
     @model_validator(mode="after")
     def _correspondence(self) -> ProcedureDerivedSourceRequest:

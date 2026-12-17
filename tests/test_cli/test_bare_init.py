@@ -678,14 +678,15 @@ def test_cosign_setup_on_an_existing_owner_only_instance(
         "--signer-key", str(owner_key), "--yes",
     )  # fmt: skip
     assert added.exit_code == 0, added.output
-    example = _run("authoring", "example", "approval-policy")
-    assert example.exit_code == 0, example.output
+    from cruxible_client.authoring.examples import authoring_example
+
+    policy_def = authoring_example("approval-policy").model_dump(mode="json")
+    assert policy_def["approval_policy"]["mode"] == "independent_approval_required"
     policy = daemon / "policy.json"
-    policy.write_text(example.stdout[example.stdout.index("{") :])
-    assert json.loads(policy.read_text())["approval_policy"]["mode"] == (
-        "independent_approval_required"
+    policy.write_text(
+        json.dumps({"because": "Require independent approval.", "definitions": [policy_def]})
     )
-    submitted = _run("authoring", "submit", str(policy))
+    submitted = _run("write", str(policy))
     assert submitted.exit_code == 0, submitted.output
     shown = _run("orient", "--section", "policies", "--json")
     assert "independent_approval_required" in shown.stdout, shown.output

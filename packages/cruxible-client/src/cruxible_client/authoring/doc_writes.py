@@ -32,6 +32,7 @@ from cruxible_client.authoring.sdk_types import (
 )
 from cruxible_client.authoring.selectors import (
     FileSelector,
+    StaleFileSelectionError,
     catalog_file_paths,
     catalogued_path,
     source_content_for_observation,
@@ -1103,13 +1104,82 @@ def _write_workspace(
             # Claim an edited section drifted (and sees this write's own edits).
             if isinstance(ev, SectionEvidence | FileEvidence):
                 cited = ev.file if isinstance(ev, SectionEvidence) else ev.path
+                prior_obs = ev.observation
+                locked_obs = (
+                    prior_obs
+                    if prior_obs is not None
+                    and isinstance(prior_obs.coordinate, WorkingDigestCoordinate)
+                    else None
+                )
                 state = load(cited, citing=True)
                 if state.current is None:
+                    if locked_obs is not None:
+                        assert isinstance(locked_obs.coordinate, WorkingDigestCoordinate)
+                        raise StaleFileSelectionError(
+                            path=cited,
+                            expected_digest=locked_obs.coordinate.source_content_digest,
+                            current_digest=None,
+                            reason="file is missing from the workspace at commit time",
+                        )
                     raise DocSectionError(
                         "file_missing",
                         f"No file {cited} in the workspace.",
                         repair="Cite a file that exists, by its path from the workspace root",
                     )
+
+                def _assert_locked_unchanged(new_obs: WorkingSelectionObservation) -> None:
+                    if locked_obs is None:
+                        return
+                    assert isinstance(locked_obs.coordinate, WorkingDigestCoordinate)
+                    expected_digest = locked_obs.coordinate.source_content_digest
+                    actual_digest = (
+                        new_obs.coordinate.source_content_digest
+                        if isinstance(new_obs.coordinate, WorkingDigestCoordinate)
+                        else None
+                    )
+                    if (
+                        new_obs.source_id != locked_obs.source_id
+                        or new_obs.coordinate != locked_obs.coordinate
+                        or new_obs.selected_bytes_digest != locked_obs.selected_bytes_digest
+                        or new_obs.selector != locked_obs.selector
+                    ):
+                        raise StaleFileSelectionError(
+                            path=cited,
+                            expected_digest=expected_digest,
+                            current_digest=actual_digest,
+                            reason=(
+                                "selection no longer matches the bytes or source recorded when "
+                                "cx.file(...) created it"
+                            ),
+                        )
+
+                if locked_obs is not None:
+                    assert isinstance(locked_obs.coordinate, WorkingDigestCoordinate)
+                    actual_file_digest = "sha256:" + hashlib.sha256(state.current).hexdigest()
+                    if (
+                        actual_file_digest != locked_obs.coordinate.source_content_digest
+                        or len(state.current) != locked_obs.coordinate.source_byte_length
+                    ):
+                        raise StaleFileSelectionError(
+                            path=cited,
+                            expected_digest=locked_obs.coordinate.source_content_digest,
+                            current_digest=actual_file_digest,
+                            reason=(
+                                "changed before commit (either on disk or by an edit in the "
+                                "same transaction)"
+                            ),
+                        )
+                    if locked_obs.source_id and state.source_id != locked_obs.source_id:
+                        raise StaleFileSelectionError(
+                            path=cited,
+                            expected_digest=locked_obs.coordinate.source_content_digest,
+                            current_digest=actual_file_digest,
+                            reason=(
+                                f"resolved to source {state.source_id!r} instead of "
+                                f"{locked_obs.source_id!r}"
+                            ),
+                        )
+
                 selector = FileSelector(state.path, state.source_id, state.current)
                 if isinstance(ev, SectionEvidence):
                     selection = selector.section(*ev.section)
@@ -1118,10 +1188,12 @@ def _write_workspace(
                         or bool(edit.section and ev.section[: len(edit.section)] == edit.section)
                         for edit in state.edits
                     )
-                    state.citations[ev.section] = selection.observation().selected_content
+                    new_obs = selection.observation()
+                    _assert_locked_unchanged(new_obs)
+                    state.citations[ev.section] = new_obs.selected_content
                     return ev.model_copy(
                         update={
-                            "observation": selection.observation(),
+                            "observation": new_obs,
                             "own_words": authored if ev.own_words is None else ev.own_words,
                             "file": state.source_id,
                         }
@@ -1162,6 +1234,7 @@ def _write_workspace(
                             whole=True,
                         ),
                     )
+                    _assert_locked_unchanged(observation)
                     return ev.model_copy(update={"observation": observation})
                 if ev.lines is not None:
                     start, end = ev.lines
@@ -1177,7 +1250,9 @@ def _write_workspace(
                         raise DocSectionError(
                             "lines_invalid", f"{cited}:{start}-{end}: {exc}"
                         ) from exc
-                    return ev.model_copy(update={"observation": selection.observation()})
+                    new_obs = selection.observation()
+                    _assert_locked_unchanged(new_obs)
+                    return ev.model_copy(update={"observation": new_obs})
                 try:
                     selection = selector.anchor(ev.anchor)
                 except SourceAnchorNotFound as exc:
@@ -1195,7 +1270,9 @@ def _write_workspace(
                         "(a longer phrase, a whole line, or the line with its "
                         "indentation)",
                     ) from exc
-                return ev.model_copy(update={"observation": selection.observation()})
+                new_obs = selection.observation()
+                _assert_locked_unchanged(new_obs)
+                return ev.model_copy(update={"observation": new_obs})
             return ev
 
         for change in request.changes:
@@ -1212,6 +1289,8 @@ def _write_workspace(
                     if observed_item is not evidence:
                         change = change.model_copy(update={"evidence": observed_item})
             changes.append(change)
+    except StaleFileSelectionError:
+        raise
     except (ValueError, OSError) as exc:
         # Each code carries its own repair; a refusal whose message already says
         # what to do (a protected path, an invalid section) carries none.

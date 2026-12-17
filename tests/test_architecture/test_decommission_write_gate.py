@@ -96,6 +96,7 @@ DECLARED_WRITE_GATES: dict[str, frozenset[str]] = {
             # plane a dead instance keeps serving.
             "PlaybillInstance.clear_ledger_mirror",
             "PlaybillInstance.set_ledger_mirror",
+            "PlaybillInstance.set_work_lease_policy",
         }
     ),
     "cruxible_core/authoring/coordinator.py": frozenset(
@@ -143,6 +144,7 @@ DECLARED_WRITE_GATES: dict[str, frozenset[str]] = {
     "cruxible_core/service/discovery/block_observations.py": frozenset(
         {"service_observe_playbill_blocks"}
     ),
+    "cruxible_core/service/discovery/work_leases.py": frozenset({"service_work_lease"}),
     "cruxible_core/service/procedures/measurements.py": frozenset(
         {"service_measure_playbill_procedure"}
     ),

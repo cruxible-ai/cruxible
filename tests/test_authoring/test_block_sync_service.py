@@ -516,8 +516,8 @@ def test_a_moved_statement_reaches_next_and_sync_without_either_rewriting_the_pa
         owner,
         actor,
         claim_id=original.semantic_identity,
-        value="done",
-        body=b"done final\n",
+        value="blocked",
+        body=b"blocked final\n",
         timestamp="2026-08-21T12:00:03.000000Z",
     )
     accepted_before = instance.accepted_coordinate()

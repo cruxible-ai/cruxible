@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import base64
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, ClassVar, Literal
 
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client import Cruxible, CruxibleClient
-from cruxible_client.contracts.authoring.inputs import SourceInput, lower_authoring_input
+from cruxible_client import Cruxible, CruxibleClient, Field, Subject
+from cruxible_client.contracts.authoring.inputs import CaptureContractInput, SourceInput
 from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.captures import parse_capture_envelope
 from cruxible_client.contracts.sources import RemoteSourceSpec
@@ -26,6 +27,17 @@ OPEN_PAYLOAD = b"open-source-summary-payload"
 RESTRICTED_PAYLOAD = b"restricted-secret-summary-payload-42-bytes"
 
 
+class _SecItem(Subject):
+    """Item citing a restricted Capture."""
+
+    kind: ClassVar[str] = "sec.item"
+    slug: Annotated[str, Field(key=True, min_len=1, max_len=64)]
+    status: Annotated[
+        Literal["open", "closed"],
+        Field(role="observation", contracts=(RESTRICTED_FOREIGN_CONTRACT,)),
+    ]
+
+
 def _seed_open_and_restricted_sources(
     http: TestClient, instance_id: str, tmp_path: Path
 ) -> tuple[str, str, str]:
@@ -37,76 +49,57 @@ def _seed_open_and_restricted_sources(
         workspace=tmp_path,
         clock=lambda: datetime.now(UTC),
     )
-    cs = cx.change_set(rationale="Seed open and restricted CaptureContracts and Sources.")
-    cs.capture_contract(
-        CaptureContractInputRecord(
-            name=OPEN_CONTRACT,
-            shape="http_response",
-            grade="observed",
-            max_bytes=4096,
-            body_access="open",
-        )
-    )
-    cs.capture_contract(
-        CaptureContractInputRecord(
-            name=RESTRICTED_CONTRACT,
-            shape="http_response",
-            grade="observed",
-            max_bytes=4096,
-            body_access="restricted",
-            erasable=True,
-        )
-    )
-    cs.capture_contract(
-        CaptureContractInputRecord(
-            name=RESTRICTED_FOREIGN_CONTRACT,
-            shape="foreign_span",
-            grade="observed",
-            max_bytes=4096,
-            body_access="restricted",
-        )
-    )
-    cs.field("sec.item", "slug", "string{min_len: 1, max_len: 64}", key=True)
-    cs.field(
-        "sec.item",
-        "status",
-        "enum[open, closed]",
-        default_role="observation",
-        evidence=(RESTRICTED_FOREIGN_CONTRACT,),
-    )
-    cs.subject_kind(name="sec.item", description="Item citing a restricted Capture.")
-    cs._member(  # noqa: SLF001
-        lower_authoring_input(
+    with cx.tx(because="Seed open and restricted CaptureContracts and Sources.") as seed_tx:
+        seed_tx.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name=OPEN_CONTRACT,
+                    shape="http_response",
+                    grade="observed",
+                    max_bytes=4096,
+                    body_access="open",
+                ),
+            ),
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name=RESTRICTED_CONTRACT,
+                    shape="http_response",
+                    grade="observed",
+                    max_bytes=4096,
+                    body_access="restricted",
+                    erasable=True,
+                ),
+            ),
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name=RESTRICTED_FOREIGN_CONTRACT,
+                    shape="foreign_span",
+                    grade="observed",
+                    max_bytes=4096,
+                    body_access="restricted",
+                ),
+            ),
             SourceInput(
                 kind="source",
                 source_id="src-open",
                 spec=RemoteSourceSpec(uri="https://feeds.example.com/open.json"),
-            )
-        ),
-        {"kind": "source", "source_id": "src-open"},
-    )
-    cs._member(  # noqa: SLF001
-        lower_authoring_input(
+            ),
             SourceInput(
                 kind="source",
                 source_id="src-restricted",
                 spec=RemoteSourceSpec(uri="https://feeds.example.com/restricted.json"),
-            )
-        ),
-        {"kind": "source", "source_id": "src-restricted"},
-    )
-    cs._member(  # noqa: SLF001
-        lower_authoring_input(
+            ),
             SourceInput(
                 kind="source",
                 source_id="src-restricted-cited",
                 spec=RemoteSourceSpec(uri="https://feeds.example.com/restricted-cited.json"),
-            )
-        ),
-        {"kind": "source", "source_id": "src-restricted-cited"},
-    )
-    submitted = cs.submit(accept="if_allowed")
-    assert submitted.outcome is not None and submitted.outcome.status == "landed", submitted
+            ),
+        )
+        seed_tx.schema(_SecItem)
+    assert seed_tx.receipt is not None and seed_tx.receipt.status == "accepted", seed_tx.receipt
 
     adm_open = http.post(
         f"/api/v1/{instance_id}/sources/src-open/admit-capture",
@@ -202,7 +195,10 @@ def test_source_summary_matches_c14_disclosure_across_real_http_routes(
         def _spy_store_read(
             self: ContentAddressedBodyStore, digest: str, *, access: BodyAccessContext
         ) -> bytes:
-            storage_reads.append(digest)
+            # Exclude asynchronous background consumer catch-up (next/facts, next/evidence)
+            # so this spy observes strictly the HTTP request path under test.
+            if not threading.current_thread().name.startswith("cruxible-consumer-"):
+                storage_reads.append(digest)
             return orig_store_read(self, digest, access=access)
 
         monkeypatch.setattr(ContentAddressedBodyStore, "read", _spy_store_read)
@@ -416,6 +412,75 @@ def test_erased_restricted_capture_matches_c14_visibility_across_tiers(
         card_gw_body = card_gw.json()["card"]
         assert card_gw_body["status"] == "unavailable"
         assert card_gw_body["erased"]["because"] == "Rotated secret payload."
+    finally:
+        monkeypatch.delenv("CRUXIBLE_MODE")
+        reset_permissions()
+
+
+def test_source_capture_history_keysets_and_disclosure(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_core.mcp import handlers
+
+    http, iid, _ = playbill_http
+    open_digest, restricted_digest, _ = _seed_open_and_restricted_sources(http, iid, tmp_path)
+    client = CruxibleClient(base_url="http://cruxible")
+    client._client = http  # type: ignore[assignment]
+    monkeypatch.setattr(handlers, "_get_client", lambda: client)
+    digests = [open_digest]
+    for data in (OPEN_PAYLOAD, b'{"other":true}', OPEN_PAYLOAD):
+        result = client.admit_source_capture(
+            iid,
+            "src-open",
+            {
+                "capture_contract": OPEN_CONTRACT,
+                "observed_at": "2025-01-01T00:00:00Z",
+                "content_base64": base64.b64encode(data).decode("ascii"),
+            },
+        )
+        digests.append(result.capture_digest)
+    assert digests[1] == digests[3] != digests[2]
+    first = handlers.handle_playbill_source_capture_landings(iid, "src-open", limit=1)
+    assert first.next_cursor and len(first.landings) == 1
+    rest = client.source_capture_landings(iid, "src-open", cursor=first.next_cursor, limit=3)
+    assert rest.next_cursor is None
+    rows = first.landings + rest.landings
+    assert [x.ref for x in rows] == [f"Capture:{x}" for x in reversed(digests)]
+    assert [x.size for x in rows] == [
+        len(OPEN_PAYLOAD),
+        len(b'{"other":true}'),
+        len(OPEN_PAYLOAD),
+        len(OPEN_PAYLOAD),
+    ]
+    assert len({x.record_id for x in rows}) == 4
+    assert rows == tuple(sorted(rows, key=lambda x: (x.landed_at, x.record_id), reverse=True))
+    assert not client.source_capture_landings(iid, "missing").landings
+    url = f"/api/v1/{iid}/sources/src-restricted/landings"
+    assert http.get(url, params={"cursor": first.next_cursor}).status_code == 400
+    assert http.get(url, params={"limit": 0}).status_code == 422
+    (authorized,) = client.source_capture_landings(iid, "src-restricted").landings
+    assert authorized.size == len(RESTRICTED_PAYLOAD) and authorized.observed_at
+    monkeypatch.setenv("CRUXIBLE_MODE", "read_only")
+    reset_permissions()
+    try:
+        reads = []
+        original = ContentAddressedBodyStore.read
+
+        def spy(
+            self: ContentAddressedBodyStore, digest: str, *, access: BodyAccessContext
+        ) -> bytes:
+            if not threading.current_thread().name.startswith("cruxible-consumer-"):
+                reads.append(digest)
+            return original(self, digest, access=access)
+
+        monkeypatch.setattr(ContentAddressedBodyStore, "read", spy)
+        response = http.get(url)
+        assert response.status_code == 200, response.text
+        (restricted,) = response.json()["landings"]
+        assert restricted["ref"] == f"Capture:{restricted_digest}"
+        assert restricted["status"] == "available"
+        assert {"observed_at", "size", "status_detail", "erased"}.isdisjoint(restricted)
+        assert reads == []
     finally:
         monkeypatch.delenv("CRUXIBLE_MODE")
         reset_permissions()

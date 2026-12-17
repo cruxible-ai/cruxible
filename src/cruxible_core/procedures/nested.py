@@ -1,9 +1,8 @@
-"""Exact nested invocation bindings; no public author supplies these coordinates."""
+"""Historical nested invocation delegation verification (InvokeNode execution is retired)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
 
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactPin
 from cruxible_client.contracts.errors import ExecutionError
@@ -15,15 +14,10 @@ from cruxible_client.contracts.procedures.models import (
     ProcedureHardCaps,
     caps_budget,
 )
-from cruxible_client.contracts.procedures.results import procedure_acquisition_plan_digest
 from cruxible_core.procedures.egress import EffectiveRungV1
 from cruxible_core.procedures.execution import (
-    PreparedProcedureRun,
     ProcedureParentBindingV1,
     ProcedureRunAdmission,
-    ProcedureRunResultV1,
-    admission_fields,
-    seal_procedure_run_admission,
 )
 from cruxible_core.procedures.reference_binding import resolved_pin
 
@@ -69,22 +63,19 @@ def constrained_budget(
             child.max_result_bytes, remaining.max_result_bytes, caps.max_result_bytes
         ),
         max_items=_minimum(child.max_items, remaining.max_items, caps.max_items),
-        # Reads are cumulative across the parent and its children: the child
-        # gets what the parent has left of its read rows.
         max_read_rows=_minimum(child.max_read_rows, remaining.max_read_rows, caps.max_read_rows),
     )
 
 
 @dataclass(frozen=True)
 class ParentInvocationContext:
-    """Constructed by the executing parent, never deserialized from an SDK request."""
+    """Reconstructed from a historical parent invocation for delegation verification."""
 
     admission: ProcedureRunAdmission
     accepted: AcceptedProcedure
     node: InvokeNode
     remaining: ProcedureBudget
     rung: EffectiveRungV1 | None
-    deadline_ns: int | None = None
 
     @property
     def binding(self) -> ProcedureParentBindingV1:
@@ -105,83 +96,6 @@ class ParentInvocationContext:
                 *(() if grandparent is None else grandparent.activation_policies),
                 self.admission.activation_policy,
             ),
-        )
-
-    def child_rung(self, accepted: AcceptedProcedure) -> EffectiveRungV1 | None:
-        if self.rung is None:
-            return None
-        terms = tuple(
-            term.model_copy(
-                update={"rung": min(term.rung, accepted.procedure.definition.terminal_capability)}
-            )
-            if term.term == "procedure_terminal_capability"
-            else term
-            for term in self.rung.terms
-        )
-        lowest = min(term.rung for term in terms)
-        return EffectiveRungV1.model_validate(
-            {
-                **self.rung.model_dump(mode="python"),
-                "procedure_definition_digest": accepted.procedure.definition_digest,
-                "terms": terms,
-                "effective_rung": lowest,
-                "limiting_term": next(term.term for term in terms if term.rung == lowest),
-            }
-        )
-
-    def bind(self, prepared: PreparedProcedureRun) -> PreparedProcedureRun:
-        """Reuse the shared planner, then bind its child admission to this occurrence.
-
-        The child keeps its own plan, inputs and constrained budget, and takes
-        the root's actor, lane, authority coordinates, investigation and
-        trigger, plus the delegation binding naming this exact occurrence.
-        """
-
-        parent = self.admission
-        plan = prepared.acquisition_plan
-        if plan is None:
-            raise ExecutionError("a nested child is planned by the shared external planner")
-        plan = plan.model_copy(
-            update={
-                "line_identity": parent.line_identity,
-                "line_spec_digest": parent.line_spec_digest,
-                "occurrence_id": parent.occurrence_id,
-            }
-        )
-        plan_digest = procedure_acquisition_plan_digest(plan)
-        inherited = {
-            name: getattr(parent, name)
-            for name in (
-                "invocation_origin",
-                "actor_context",
-                "line_identity",
-                "line_spec_digest",
-                "occurrence_id",
-                "sensitivity_policy_digest",
-                "mandate_coordinate_digest",
-                "calibration_coordinate_digest",
-                "taint_labels",
-                "epsilon_member",
-                "investigation",
-                "trigger_binding",
-                "attempt",
-            )
-        }
-        admission = seal_procedure_run_admission(
-            {
-                **admission_fields(prepared.admission),
-                **inherited,
-                "parent_binding": self.binding,
-                "acquisition_plan_digest": plan_digest,
-            }
-        )
-        return PreparedProcedureRun.model_validate(
-            {
-                **prepared.model_dump(mode="python", exclude={"tag", "admission"}),
-                "admission": admission,
-                "acquisition_plan": plan,
-                "acquisition_plan_digest": plan_digest,
-            }
         )
 
     def verify(self, child: ProcedureRunAdmission, accepted: AcceptedProcedure) -> None:
@@ -222,12 +136,7 @@ class ParentInvocationContext:
 
 @dataclass(frozen=True)
 class ProcedureDelegation:
-    """In-process proof from a checked parent frame, absent from every wire API.
-
-    Re-check the actual accepted Invoke node, exact versions, admitted actor,
-    authority coordinates and constrained budget whenever a terminal uses it.
-    An admission's claimed ancestry alone never authorizes a terminal.
-    """
+    """Verified historical parent frame proof for retained child runs."""
 
     context: ParentInvocationContext
     child: AcceptedProcedure
@@ -257,21 +166,7 @@ def authority_procedure(
 def authority_line(
     admission: ProcedureRunAdmission, delegation: ProcedureDelegation | None = None
 ) -> tuple[ArtifactIdentity | None, str | None]:
-    """The exact Line a run's terminal authority comes from (ruling C3).
-
-    A nested run inherits its root's Line (the delegation re-checks the parent
-    frame first); a direct run has none, so no Mandate covers it.
-    """
+    """The exact Line a run's terminal authority comes from (ruling C3)."""
 
     authority_procedure(admission, delegation)
     return admission.line_identity, admission.line_spec_digest
-
-
-class NestedProcedureRunner(Protocol):
-    def preflight(self, accepted: AcceptedProcedure, admission: ProcedureRunAdmission) -> None:
-        """Verify all child capabilities before the parent's first effect."""
-        ...
-
-    def run(
-        self, context: ParentInvocationContext, value: object, parameters: object
-    ) -> ProcedureRunResultV1: ...

@@ -39,9 +39,23 @@ from cruxible_core.claims.claim_type_inputs import (
     lower_claim_type_input,
 )
 from cruxible_core.claims.claim_type_migrations import resolve_claim_type_succession
-from cruxible_core.service.claims.claim_types import refuse_new_workspace_rules
 from tests.core_support._support import initialize_local
 from tests.support.claim_types import claim_type as build_claim_type
+
+
+def refuse_new_workspace_rules(claim_type, tree) -> None:  # type: ignore[no-untyped-def]
+    from cruxible_client.contracts.claim_type_inputs import (
+        refuse_added_family_rules,
+        refuse_added_per_file_rules,
+    )
+    from cruxible_client.contracts.claim_types import claim_type_path, parse_claim_type
+
+    path = claim_type_path(claim_type.predicate)
+    held = tree.get(path)
+    prior = None if held is None else parse_claim_type(held, path=path).evidence_admission_policy
+    refuse_added_per_file_rules(claim_type.predicate, claim_type.evidence_admission_policy, prior)
+    refuse_added_family_rules(claim_type.predicate, claim_type.evidence_admission_policy, prior)
+
 
 PREDICATE = "catalog.part.lead_time"
 PAGE = foreign_source_capture_contract("quotes")

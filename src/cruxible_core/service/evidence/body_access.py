@@ -24,10 +24,12 @@ check fails closed. A caller holding ``cruxible_body_read_restricted``
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import re
 import threading
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -352,6 +354,80 @@ def citation_access(resolver: CaptureAccessResolver, access: BodyAccessContext) 
 #: How an in-process caller that passes no access reads: bodies, no restricted key.
 NO_RESTRICTED_ACCESS = BodyAccessContext(principal_id="playbill-service", can_read_body=True)
 
+#: Request-scoped caller body access propagated into nested admission/verdict reads
+#: so unindexed withheld Captures never open their CAS envelopes on summary/proof/evidence.
+_ACTIVE_BODY_ACCESS: contextvars.ContextVar[BodyAccessContext | None] = contextvars.ContextVar(
+    "cruxible_active_body_access", default=None
+)
+
+
+def active_body_access() -> BodyAccessContext | None:
+    """Return the active request's caller ``BodyAccessContext``, if scoped."""
+    return _ACTIVE_BODY_ACCESS.get()
+
+
+@contextlib.contextmanager
+def scoped_body_access(access: BodyAccessContext | None) -> Iterator[None]:
+    """Bind caller ``BodyAccessContext`` for the duration of one read request."""
+    effective = NO_RESTRICTED_ACCESS if access is None else access
+    token = _ACTIVE_BODY_ACCESS.set(effective)
+    try:
+        yield
+    finally:
+        _ACTIVE_BODY_ACCESS.reset(token)
+
+
+def unindexed_withheld_digests(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    digests: Iterable[str],
+    *,
+    access: BodyAccessContext | None,
+    projection: ProjectionHandle | None = None,
+    resolver: CaptureAccessResolver | None = None,
+) -> frozenset[str]:
+    """Return Capture digests among ``digests`` that fail closed as unindexed-withheld (C14).
+
+    Purely queries maintained metadata (envelope index + CaptureContracts), never
+    opening any CAS envelope or body.
+    """
+    effective = NO_RESTRICTED_ACCESS if access is None else access
+    if effective.can_read_restricted:
+        return frozenset()
+    wanted = tuple(dict.fromkeys(str(d) for d in digests if d))
+    if not wanted:
+        return frozenset()
+    active_resolver = (
+        resolver
+        if resolver is not None
+        else capture_access_resolver(instance, coordinate, projection=projection)
+    )
+    withheld_map, _notice = active_resolver.withheld(wanted, effective)
+    return frozenset(
+        digest
+        for digest, item in withheld_map.items()
+        if item.contract_digest is None or item.kind is None
+    )
+
+
+def fallback_capture_source_label(
+    contract: Any | None,
+    *,
+    producer_qualified: str | None = None,
+) -> str | None:
+    """Derive a safe logical source label from CaptureContract metadata without CAS reads."""
+    if contract is not None:
+        raw_logical = getattr(contract, "logical_source_identities", None)
+        if isinstance(raw_logical, tuple) and len(raw_logical) == 1:
+            return str(raw_logical[0])
+        identity = getattr(contract, "identity", None)
+        name = getattr(identity, "name", None)
+        if isinstance(name, str):
+            for prefix in ("cruxible.snapshot-source.", "playbill.foreign-source."):
+                if name.startswith(prefix) and len(name) > len(prefix):
+                    return name[len(prefix) :]
+    return producer_qualified
+
 
 #: The marker a withheld piece of evidence carries in a served Claim view.
 WITHHELD_MARK = "body_restricted"
@@ -403,7 +479,9 @@ def redact_claim_evidence(
     Accepted statement values stay. Removed, in every nested copy (facts, law
     evidence, history, review members, proposal records):
 
-    - exact spans over a withheld Capture's commitment (``every_span``: all);
+    - exact spans over a withheld Capture's commitment (or every span when
+      ``every_span`` is set because a withheld Capture's commitment could not
+      be established — fail closed);
     - an evidence basis naming a withheld Capture (extracted, capture,
       measured) keeps only its basis, Capture digest and the ``withheld`` mark:
       record locators, field paths, record keys, extract specs, declared fields
@@ -417,7 +495,10 @@ def redact_claim_evidence(
 
     def walk(item: object) -> object:
         return redact_claim_evidence(
-            item, captures=captures, commitments=commitments, every_span=every_span
+            item,
+            captures=captures,
+            commitments=commitments,
+            every_span=every_span,
         )
 
     if isinstance(value, list):
@@ -510,14 +591,18 @@ def withhold_evidence_payload(
     """
 
     resolver = resolver or capture_access_resolver(instance, coordinate)
-    withheld, notice = resolver.withheld(named_captures(payload), access or NO_RESTRICTED_ACCESS)
+    all_captures = named_captures(payload)
+    withheld, notice = resolver.withheld(all_captures, access or NO_RESTRICTED_ACCESS)
     if notice is None:
         return payload, None
     commitments, complete = withheld_commitments(
         instance, coordinate, withheld, projection=resolver.projection
     )
     redacted = redact_claim_evidence(
-        payload, captures=set(withheld), commitments=commitments, every_span=not complete
+        payload,
+        captures=set(withheld),
+        commitments=commitments,
+        every_span=not complete,
     )
     assert isinstance(redacted, dict)
     return redacted, notice
@@ -529,11 +614,15 @@ __all__ = [
     "CaptureKindAccess",
     "CaptureKindVersion",
     "WITHHELD_MARK",
+    "active_body_access",
     "body_restricted_notice",
     "capture_access_resolver",
     "citation_access",
+    "fallback_capture_source_label",
     "named_captures",
     "redact_claim_evidence",
+    "scoped_body_access",
+    "unindexed_withheld_digests",
     "withhold_evidence_payload",
     "withheld_commitments",
 ]

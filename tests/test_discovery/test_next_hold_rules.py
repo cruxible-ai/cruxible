@@ -69,6 +69,9 @@ def _holds(*, seen: set[tuple[str, str]], holds: dict, current: dict, blob=None)
         identity: SimpleNamespace(statement=SimpleNamespace(predicate="project.work_item.status"))
         for identity in current
     }
+    value._predicates = {  # type: ignore[attr-defined]
+        identity: "project.work_item.status" for identity in current
+    }
     value._hold_for = {}  # type: ignore[attr-defined]
     value._seen = {}  # type: ignore[attr-defined]
     value._holds = holds  # type: ignore[attr-defined]

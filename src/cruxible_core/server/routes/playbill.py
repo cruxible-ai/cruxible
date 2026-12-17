@@ -14,10 +14,6 @@ from cruxible_client.contracts.attestation_evidence import (
     ClaimAttestationEvidenceRequest,
     ClaimAttestationEvidenceResult,
 )
-from cruxible_client.contracts.authoring.models import (
-    AuthoringCompileSubmitRequest,
-    AuthoringIntentCompileRequest,
-)
 from cruxible_client.contracts.backlinks import BacklinksRequest, BacklinksResult
 from cruxible_client.contracts.capture_erasure import CaptureEraseRequest, CaptureEraseResult
 from cruxible_client.contracts.capture_reads import CaptureRead, CaptureReadRequest
@@ -73,8 +69,6 @@ from cruxible_client.contracts.uploads import (
     CaptureUploadSession,
 )
 from cruxible_client.contracts.write import (
-    RetireRequest,
-    SetRequest,
     WriteOutcome,
     WriteRequest,
 )
@@ -88,10 +82,6 @@ from cruxible_core.server.playbill_request_models import (
     ApprovalChallengeRequest,
     ApprovalRequest,
     AuditRequest,
-    AuthoringInputCompileRequest,
-    AuthoringInputSubmitRequest,
-    AuthoringPreflightRequest,
-    AuthoringSubmitRequest,
     BlockDeclareRequest,
     BlockDepublishRequest,
     BlockObserveRequest,
@@ -109,15 +99,15 @@ from cruxible_core.server.playbill_request_models import (
     ProposalReadmitRequest,
     ProposalRejectRequest,
     ProposalWithdrawRequest,
-    ProposeBuiltinClaimTypeRequest,
-    ProposeCaptureContractRequest,
-    ProposeClaimTypeInputRequest,
     ProposeDocumentRequest,
     ProposePrincipalRequest,
     ResolveCoverageRequest,
     ReviewRequest,
     RotateDaemonKeyRequest,
     StoreBodyRequest,
+    WorkLeaseClaimRequest,
+    WorkLeaseReleaseRequest,
+    WorkLeaseRenewRequest,
 )
 from cruxible_core.server.routes import resolve_server_instance_id
 from cruxible_core.service.procedures.procedure_runs import (
@@ -353,6 +343,20 @@ def capture_upload_complete(
 def capture_upload_complete_cas(instance_id: str, upload_id: str) -> contracts.CasObjectResult:
     return playbill_api.playbill_capture_upload_complete_cas(
         resolve_server_instance_id(instance_id), upload_id
+    )
+
+
+@router.get(
+    "/{instance_id}/sources/{source_id}/landings", response_model=contracts.SourceCaptureLandings
+)
+def source_capture_landings(
+    instance_id: str,
+    source_id: str,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    cursor: Annotated[str | None, Query(max_length=4096)] = None,
+) -> contracts.SourceCaptureLandings:
+    return playbill_api.playbill_source_capture_landings(
+        resolve_server_instance_id(instance_id), source_id, limit=limit, cursor=cursor
     )
 
 
@@ -672,6 +676,7 @@ def review_proposal(
         proposal_id,
         include_body=req.include_body,
         detail=req.detail,
+        evidence_only=req.evidence_only,
         summary_after=req.summary_after,
         summary_group=req.summary_group,
         rows_after=req.rows_after,
@@ -815,52 +820,6 @@ def propose_files(
 
 
 @router.post(
-    "/{instance_id}/capture-contracts/proposals", response_model=contracts.ProposalInspection
-)
-def propose_capture_contract(
-    instance_id: str, req: ProposeCaptureContractRequest
-) -> contracts.ProposalInspection:
-    return playbill_api.playbill_propose_capture_contract(
-        resolve_server_instance_id(instance_id),
-        input=req.input,
-        proposal_name=req.proposal_name,
-        base=req.base,
-        dry_run=req.dry_run,
-        at=req.at,
-        accept=req.accept,
-    )
-
-
-@router.post(
-    "/{instance_id}/claim-types/proposals",
-    response_model=contracts.ClaimTypeInputProposalResult,
-)
-def propose_claim_type(
-    instance_id: str,
-    req: ProposeBuiltinClaimTypeRequest | ProposeClaimTypeInputRequest,
-) -> contracts.ClaimTypeInputProposalResult:
-    if isinstance(req, ProposeClaimTypeInputRequest):
-        return playbill_api.playbill_propose_claim_type_input(
-            resolve_server_instance_id(instance_id),
-            input=req.input,
-            proposal_name=req.proposal_name,
-            base=req.base,
-            dry_run=req.dry_run,
-            at=req.at,
-            accept=req.accept,
-        )
-    return playbill_api.playbill_propose_builtin_claim_type(
-        resolve_server_instance_id(instance_id),
-        builtin=req.builtin,
-        proposal_name=req.proposal_name,
-        base=req.base,
-        dry_run=req.dry_run,
-        at=req.at,
-        accept=req.accept,
-    )
-
-
-@router.post(
     "/{instance_id}/claim-types/migrations",
     response_model=contracts.ClaimTypeMigrationResponse,
 )
@@ -958,122 +917,6 @@ def run_action(
     )
 
 
-@router.get(
-    "/{instance_id}/authoring/intents",
-    response_model=contracts.AuthoringIntentListRecord,
-)
-def list_pending_authoring_intents(
-    instance_id: str,
-) -> contracts.AuthoringIntentListRecord:
-    return playbill_api.playbill_authoring_list(resolve_server_instance_id(instance_id))
-
-
-@router.post(
-    "/{instance_id}/authoring/compile",
-    response_model=contracts.AuthoringPreflightResult,
-)
-def compile_authoring(
-    instance_id: str,
-    req: AuthoringIntentCompileRequest | AuthoringInputCompileRequest,
-) -> contracts.AuthoringPreflightResult:
-    if isinstance(req, AuthoringInputCompileRequest):
-        return playbill_api.playbill_authoring_compile_input(
-            resolve_server_instance_id(instance_id),
-            input=req.input,
-            intent_id=req.intent_id,
-        )
-    return playbill_api.playbill_authoring_compile(
-        resolve_server_instance_id(instance_id),
-        payload=req.payload,
-        intent_id=req.intent_id,
-        reference_expectations=req.reference_expectations,
-        program_stamp=req.program_stamp,
-    )
-
-
-@router.get(
-    "/{instance_id}/authoring/intents/{intent_id}",
-    response_model=contracts.AuthoringIntentViewRecord,
-)
-def get_authoring_intent(
-    instance_id: str,
-    intent_id: str,
-) -> contracts.AuthoringIntentViewRecord:
-    return playbill_api.playbill_authoring_get(resolve_server_instance_id(instance_id), intent_id)
-
-
-@router.post(
-    "/{instance_id}/authoring/intents/{intent_id}/preflight",
-    response_model=contracts.AuthoringPreflightResult,
-)
-def preflight_authoring_intent(
-    instance_id: str,
-    intent_id: str,
-    _req: AuthoringPreflightRequest,
-) -> contracts.AuthoringPreflightResult:
-    return playbill_api.playbill_authoring_preflight(
-        resolve_server_instance_id(instance_id), intent_id
-    )
-
-
-@router.post(
-    "/{instance_id}/authoring/submit",
-    response_model=contracts.AuthoringSubmitResultRecord | contracts.AuthoringPreflightResult,
-)
-def compile_and_submit_authoring(
-    instance_id: str,
-    req: AuthoringCompileSubmitRequest | AuthoringInputSubmitRequest,
-) -> contracts.AuthoringSubmitResultRecord | contracts.AuthoringPreflightResult:
-    """Compile and submit one payload; a dry-run input answers with its preflight."""
-
-    if isinstance(req, AuthoringInputSubmitRequest):
-        if req.dry_run:
-            return playbill_api.playbill_authoring_preview_input(
-                resolve_server_instance_id(instance_id), input=req.input
-            )
-        return playbill_api.playbill_authoring_submit_input(
-            resolve_server_instance_id(instance_id),
-            input=req.input,
-            intent_id=req.intent_id,
-            accept=req.accept,
-        )
-    return playbill_api.playbill_authoring_compile_and_submit(
-        resolve_server_instance_id(instance_id),
-        payload=req.payload,
-        reference_expectations=req.reference_expectations,
-        program_stamp=req.program_stamp,
-        intent_id=req.intent_id,
-        accept=req.accept,
-    )
-
-
-@router.post(
-    "/{instance_id}/authoring/intents/{intent_id}/submit",
-    response_model=contracts.AuthoringSubmitResultRecord,
-)
-def submit_authoring_intent(
-    instance_id: str,
-    intent_id: str,
-    req: AuthoringSubmitRequest,
-) -> contracts.AuthoringSubmitResultRecord:
-    return playbill_api.playbill_authoring_submit(
-        resolve_server_instance_id(instance_id), intent_id, accept=req.accept
-    )
-
-
-@router.get(
-    "/{instance_id}/authoring/intents/{intent_id}/status",
-    response_model=contracts.CandidateStatusRecord,
-)
-def authoring_intent_status(
-    instance_id: str,
-    intent_id: str,
-) -> contracts.CandidateStatusRecord:
-    return playbill_api.playbill_authoring_status(
-        resolve_server_instance_id(instance_id), intent_id
-    )
-
-
 @router.post(
     "/{instance_id}/blocks/observe",
     response_model=contracts.BlockObserveResult,
@@ -1148,21 +991,9 @@ def get_batch(instance_id: str, req: GetBatchRequest, extended: bool = False) ->
     )
 
 
-@router.post("/{instance_id}/set", response_model=WriteOutcome)
-def set_value(instance_id: str, req: SetRequest) -> WriteOutcome:
-    """Put one value in one field of one Subject; a refusal is an outcome, not an error."""
-    return playbill_api.playbill_set(resolve_server_instance_id(instance_id), request=req)
-
-
-@router.post("/{instance_id}/retire", response_model=WriteOutcome)
-def retire(instance_id: str, req: RetireRequest) -> WriteOutcome:
-    """End one live Claim, named by ID or by its Subject and field."""
-    return playbill_api.playbill_retire(resolve_server_instance_id(instance_id), request=req)
-
-
 @router.post("/{instance_id}/write", response_model=WriteOutcome)
 def write(instance_id: str, req: WriteRequest) -> WriteOutcome:
-    """Apply create, set, add and retire changes as one change set."""
+    """Apply definitions, document edits, and value changes as one atomic change set."""
     return playbill_api.playbill_write(resolve_server_instance_id(instance_id), request=req)
 
 
@@ -1211,6 +1042,14 @@ def query_playbill(
     req: contracts.QueryRequest,
 ) -> contracts.QueryResultRecord:
     return playbill_api.playbill_query(resolve_server_instance_id(instance_id), request=req)
+
+
+@router.post("/{instance_id}/sql", response_model=contracts.SqlReadResponse)
+def sql_playbill(
+    instance_id: str,
+    req: contracts.SqlReadRequest,
+) -> contracts.SqlReadResponse:
+    return playbill_api.playbill_sql(resolve_server_instance_id(instance_id), request=req)
 
 
 @router.get(
@@ -1381,6 +1220,36 @@ def procedure_run_status(
 
 
 @router.post(
+    "/{instance_id}/procedure-runs/{run_id}/replay",
+    response_model=contracts.ProcedureRunReplayResult,
+)
+def procedure_run_replay(
+    instance_id: str,
+    run_id: str,
+    req: contracts.ProcedureRunReplayRequest | None = None,
+) -> contracts.ProcedureRunReplayResult:
+    del req
+    return playbill_api.playbill_procedure_run_replay(
+        resolve_server_instance_id(instance_id),
+        run_id,
+    )
+
+
+@router.get(
+    "/{instance_id}/procedure-runs/{run_id}/replay-inputs",
+    response_model=contracts.ProcedureRunReplayInputs,
+)
+def procedure_run_replay_inputs(
+    instance_id: str,
+    run_id: str,
+) -> contracts.ProcedureRunReplayInputs:
+    return playbill_api.playbill_procedure_run_replay_inputs(
+        resolve_server_instance_id(instance_id),
+        run_id,
+    )
+
+
+@router.post(
     "/{instance_id}/procedures/{name}/measurements",
     response_model=contracts.ProcedureMeasureResult,
 )
@@ -1424,6 +1293,45 @@ def procedure_readings(
         name,
         request=req,
     )
+
+
+@router.post("/{instance_id}/next/claim", response_model=contracts.WorkLeaseResult)
+def next_claim(instance_id: str, req: WorkLeaseClaimRequest) -> contracts.WorkLeaseResult:
+    return playbill_api.playbill_next_claim(
+        resolve_server_instance_id(instance_id), req.item_id, ttl_seconds=req.ttl_seconds
+    )
+
+
+@router.post("/{instance_id}/next/renew", response_model=contracts.WorkLeaseResult)
+def next_renew(instance_id: str, req: WorkLeaseRenewRequest) -> contracts.WorkLeaseResult:
+    return playbill_api.playbill_next_renew(
+        resolve_server_instance_id(instance_id),
+        req.item_id,
+        ttl_seconds=req.ttl_seconds,
+        lease_token=req.lease_token,
+    )
+
+
+@router.post("/{instance_id}/next/release", response_model=contracts.WorkLeaseResult)
+def next_release(instance_id: str, req: WorkLeaseReleaseRequest) -> contracts.WorkLeaseResult:
+    return playbill_api.playbill_next_release(
+        resolve_server_instance_id(instance_id),
+        req.item_id,
+        lease_token=req.lease_token,
+        force=req.force,
+    )
+
+
+@router.get("/{instance_id}/next/lease-policy", response_model=contracts.WorkLeasePolicy)
+def get_work_lease_policy(instance_id: str) -> contracts.WorkLeasePolicy:
+    return playbill_api.playbill_get_work_lease_policy(resolve_server_instance_id(instance_id))
+
+
+@router.post("/{instance_id}/next/lease-policy", response_model=contracts.WorkLeasePolicy)
+def set_work_lease_policy(
+    instance_id: str, req: contracts.WorkLeasePolicy
+) -> contracts.WorkLeasePolicy:
+    return playbill_api.playbill_set_work_lease_policy(resolve_server_instance_id(instance_id), req)
 
 
 @router.post(

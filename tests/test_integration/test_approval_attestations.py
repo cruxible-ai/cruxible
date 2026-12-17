@@ -55,6 +55,7 @@ def _candidate(
     )
     semantic = record.candidate.model_copy(update={"parent_semantic_root": parent})
     return CandidateRecord(
+        tag="playbill-validated-candidate-v3",
         candidate=semantic,
         candidate_digest=candidate_digest(semantic).tagged,
         required_tier=record.required_tier,

@@ -96,8 +96,6 @@ from cruxible_client.contracts.procedures.models import (
     ProcedureBudget,
     ProcedureDefinition,
     ProcedureHardCaps,
-    RepeatBodyNode,
-    RepeatNode,
     authority_for_rung,
     caps_budget,
     required_authority,
@@ -175,7 +173,7 @@ from cruxible_client.contracts.provider_operations import LineBinding
 from cruxible_client.contracts.provider_registration import DeclaredOperation
 from cruxible_client.contracts.providers import (
     AcceptedProvider,
-    ProviderV2,
+    is_runtime_provider,
 )
 from cruxible_client.contracts.repairs import (
     RUNNABLE_REFUSAL_REPAIRS,
@@ -233,7 +231,7 @@ from cruxible_core.procedures.claims_context import AcceptedClaimsContext
 from cruxible_core.procedures.egress import (
     EPHEMERAL_RUN_RUNG_CEILING,
     SERVED_AUTHORITY_TERMS,
-    CaptureTerminalEgressSink,
+    ActiveTerminalEgressReceipt,
     PreparedTerminalEgressV1,
     TerminalEgressError,
     TerminalEgressReceiptV1,
@@ -275,6 +273,7 @@ from cruxible_core.procedures.execution import (
 from cruxible_core.procedures.inbox_delivery import InboxTerminalEgressSink
 from cruxible_core.procedures.line_admission import LINE_ARM_ADMISSION_GATE
 from cruxible_core.procedures.proposal_delivery import (
+    IDENTITY_REFERENCE_UNSTABLE,
     ProposalTerminalEgressSink,
 )
 from cruxible_core.procedures.reference_binding import (
@@ -293,6 +292,7 @@ from cruxible_core.procedures.terminal_payloads import (
     join_source_capture_associations,
     join_terminal_egress_read,
 )
+from cruxible_core.procedures.terminal_services import ProposalDeliveryRefused
 from cruxible_core.providers.operation_index import (
     accepted_capability_side,
     memoized_slot_fitter,
@@ -310,7 +310,6 @@ from cruxible_core.runtime.permissions import PermissionMode, get_capability_cei
 from cruxible_core.runtime.phase_timing import line_run_phase, line_run_timing
 from cruxible_core.runtime.request_scope import projection_request
 from cruxible_core.service.procedures.capture_observations import InstanceCaptureObservations
-from cruxible_core.service.procedures.nested_runs import ServedNestedProcedureRunner
 from cruxible_core.service.procedures.procedures import (
     PlaybillProcedureStateTapReader,
     service_execute_direct_procedure,
@@ -326,7 +325,6 @@ from cruxible_core.service.read_refusals import nearest as read_nearest
 from cruxible_core.storage.cas import BodyAccessContext
 from cruxible_core.storage.material_reservations import (
     ProcedureMaterialReservationStore,
-    ReservedCaptureStore,
     reserve_admission_material_body,
 )
 from cruxible_core.triggers.cadence import timer_due
@@ -432,7 +430,7 @@ class LineMandateRequired(ProcedureSurfaceError):
         super().__init__(
             f"{self.code}: Line {line!r} can propose or settle, and Procedure {procedure!r} "
             "has no current accepted ProcedureMandate, so every run would refuse; author "
-            "and accept one (`cruxible authoring example procedure-mandate`) "
+            "and accept one (`cruxible write` with a `procedure_mandate` definition) "
             "before enabling"
         )
         self.repair = RUNNABLE_REFUSAL_REPAIRS["line_mandate_required"]
@@ -712,6 +710,8 @@ class ProcedureRunStateV2(_StrictProcedureSurfaceModel):
     trigger_binding: LineTriggerBinding | None = None
     tag: Literal["playbill-procedure-run-state-v2"] = "playbill-procedure-run-state-v2"
     run_id: str | None
+    #: The authorizing mandate at the run's coordinate, when uniquely identifiable.
+    mandate_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
     procedure_identity: ArtifactIdentity
     procedure_artifact_digest: str
     bound_coordinate: AcceptedCoordinate
@@ -1191,8 +1191,8 @@ def line_triggers(
     return tuple(triggers)
 
 
-# Per instance root and Trigger version: the instant that version was accepted.
-_TRIGGER_ACCEPTED_AT: OrderedDict[tuple[str, str], datetime] = OrderedDict()
+# Per instance root, accepted generation oid, and Trigger version: acceptance instant.
+_TRIGGER_ACCEPTED_AT: OrderedDict[tuple[str, str, str], datetime] = OrderedDict()
 _TRIGGER_ACCEPTED_AT_CAPACITY = 4096
 
 
@@ -1200,14 +1200,11 @@ def trigger_accepted_at(instance: PlaybillInstance, trigger: AcceptedTrigger) ->
     """When this exact Trigger version was accepted: the floor of every instant it fires.
 
     No Trigger fires retroactively, so its timer starts here and a successor's
-    starts again from its own acceptance. Accepted history is immutable, so the
-    instant is read once per version.
+    starts again from its own acceptance. Keying by the accepted occurrence's
+    ``git_oid`` prevents an instance recreated at the same root with identical
+    Trigger bytes from inheriting the previous instance's acceptance instant.
     """
 
-    key = (str(instance.root), trigger.artifact_digest)
-    cached = memo_get(_TRIGGER_ACCEPTED_AT, key)
-    if cached is not None:
-        return cached
     with instance.accepted_history_reader() as history:
         occurrence = history.artifact(
             trigger.artifact_digest, identity=trigger.trigger.identity.qualified
@@ -1215,6 +1212,10 @@ def trigger_accepted_at(instance: PlaybillInstance, trigger: AcceptedTrigger) ->
         if occurrence is None:
             raise ExecutionError("Trigger version has no accepted occurrence")
         generation = history.generation(occurrence.occurrence_sequence)
+    key = (str(instance.root), generation.git_oid, trigger.artifact_digest)
+    cached = memo_get(_TRIGGER_ACCEPTED_AT, key)
+    if cached is not None:
+        return cached
     accepted_at = instance.accepted_evaluation_time(generation.git_oid)
     memo_put(_TRIGGER_ACCEPTED_AT, key, accepted_at, capacity=_TRIGGER_ACCEPTED_AT_CAPACITY)
     return accepted_at
@@ -1736,55 +1737,8 @@ def _line_state_materials(
 
 def _provider_nodes(
     definition: ProcedureDefinition,
-) -> tuple[tuple[CallNode | RepeatBodyNode, str | None], ...]:
-    result: list[tuple[CallNode | RepeatBodyNode, str | None]] = []
-    for node in definition.nodes:
-        if isinstance(node, CallNode):
-            result.append((node, None))
-        elif isinstance(node, RepeatNode):
-            result.extend((body, node.node_id) for body in node.body if body.operation == "call")
-    return tuple(result)
-
-
-def _plan_nested_secret_plans(
-    bindings: Mapping[str, LineBinding] | None,
-    *,
-    provider_runtime_operator: ProviderRuntimeOperatorProtocol | None,
-    pre_admitted_secret_plans: Mapping[str, ProviderSecretResolutionPlan] | None = None,
-) -> dict[str, ProviderSecretResolutionPlan]:
-    """Resolve (or validate pre-admitted) secret plans for all invoked descendant slots."""
-
-    if pre_admitted_secret_plans:
-        nested_pre = sorted(
-            ((path, plan) for path, plan in pre_admitted_secret_plans.items() if "." in path),
-            key=lambda item: item[0].encode("utf-8"),
-        )
-        if nested_pre:
-            if provider_runtime_operator is None:
-                raise ProviderLocalRuntimeRefused(
-                    "provider_unavailable", "No daemon Provider runtime operator is installed."
-                )
-            validate_fn = getattr(provider_runtime_operator, "validate_secret_plan", None)
-            if callable(validate_fn):
-                for _path, plan in nested_pre:
-                    validate_fn(plan)
-            return dict(nested_pre)
-    if not bindings:
-        return {}
-    nested_with_secrets = sorted(
-        ((path, binding) for path, binding in bindings.items() if "." in path and binding.secrets),
-        key=lambda item: item[0].encode("utf-8"),
-    )
-    if not nested_with_secrets:
-        return {}
-    if provider_runtime_operator is None:
-        raise ProviderLocalRuntimeRefused(
-            "provider_unavailable", "No daemon Provider runtime operator is installed."
-        )
-    return {
-        path: provider_runtime_operator.admit_secret_plan(binding.secrets)
-        for path, binding in nested_with_secrets
-    }
+) -> tuple[tuple[CallNode, str | None], ...]:
+    return tuple((node, None) for node in definition.nodes if isinstance(node, CallNode))
 
 
 def _plan_external_occurrences(
@@ -1823,7 +1777,7 @@ def _plan_external_occurrences(
             raise ExecutionError(
                 f"the bound build for node {node.node_id!r} is not live at this coordinate"
             ) from exc
-        if not isinstance(provider.provider, ProviderV2):
+        if not is_runtime_provider(provider.provider):
             raise ExecutionError(f"node {node.node_id!r} binds a build without a runtime")
         operation = binding.operation
         implementation = next(
@@ -2009,9 +1963,19 @@ def procedure_acquisition_rules(
     accepted: AcceptedProcedure,
     line_rules: Mapping[str, LineAcquisitionRule] | None = None,
 ) -> dict[str, AcquisitionRule]:
-    """The run's acquisition rule per capture output: the Line's, else the core default."""
+    """The run's acquisition rule per capture output: Line > Source binding > core default."""
 
-    return resolve_acquisition_rules(_source_input_names(accepted), line_rules=line_rules or {})
+    from cruxible_core.service.procedures.source_inputs import (
+        _effective_binding_rule,
+        governed_source_bindings,
+    )
+
+    rules = resolve_acquisition_rules(_source_input_names(accepted), line_rules=line_rules or {})
+    for binding in governed_source_bindings(accepted):
+        output_key = binding.get("output_key")
+        if isinstance(output_key, str) and output_key in rules:
+            rules[output_key] = _effective_binding_rule(rules, output_key, binding)
+    return rules
 
 
 def _plan_selection_decision(
@@ -2598,6 +2562,69 @@ def _selected_captures(
             for capture in member["decision"].get("selected_capture_digests") or ()
         )
     return selected
+
+
+def _run_mandate_name(
+    instance: PlaybillInstance,
+    admission: ProcedureRunAdmission,
+    terminals: Iterable[ProcedureTerminalEgress],
+) -> str | None:
+    """Resolve the selected grant without changing receipts or rebuilding old projections.
+
+    The admission digest binds a *set*, not a mandate. A proposal terminal
+    names its precise grant. Without one, only a matching singleton is unambiguous.
+    """
+    if admission.line_identity is None or admission.mandate_coordinate_digest is None:
+        return None
+    selected = {
+        item.procedure_mandate_digest for item in terminals if item.procedure_mandate_digest
+    }
+    if len(selected) > 1:
+        return None
+    coordinate_for_oid = getattr(instance, "coordinate_for_oid", None)
+    if coordinate_for_oid is None:
+        return None
+    try:
+        coordinate = coordinate_for_oid(admission.accepted_coordinate.git_oid)
+        with instance.bind_retained_accepted_projection(coordinate) as projection:
+            instant = utc_microseconds(admission.admitted_at)
+            rows = projection.typed.connection.execute(
+                "SELECT identity,artifact_digest FROM procedure_mandates "
+                "WHERE line_identity=? AND line_digest=? AND lifecycle='live' "
+                "AND valid_from_us<=? AND expires_at_us>? "
+                + ("AND artifact_digest=? " if selected else "")
+                + "LIMIT 2",
+                (
+                    admission.line_identity.qualified,
+                    admission.line_spec_digest,
+                    instant,
+                    instant,
+                    *selected,
+                ),
+            ).fetchall()
+            if len(rows) != 1:
+                return None
+            identity, digest = rows[0]
+            if (
+                not selected
+                and typed_digest(
+                    Sha256Value,
+                    "playbill-line-mandate-coordinate-v1",
+                    {
+                        "accepted_coordinate": admission.accepted_coordinate.model_dump(
+                            mode="json"
+                        ),
+                        "mandates": [digest],
+                    },
+                ).tagged
+                != admission.mandate_coordinate_digest
+            ):
+                return None
+            mandate = projection.typed.source(identity)
+            return mandate.identity.name if isinstance(mandate, ProcedureMandate) else None
+    except (CruxibleError, OSError, sqlite3.Error):
+        # The operational lookup is optional. A receipt remains verifiable after eviction.
+        return None
 
 
 def _state_from_records(
@@ -3298,6 +3325,7 @@ def _state_from_records(
         if item.claims_diagnostics_inbox_truncation is not None
     )
     return ProcedureRunStateV2(
+        mandate_name=_run_mandate_name(instance, admission, terminal_egress.values()),
         counts=(
             None
             if status == "running"
@@ -3719,11 +3747,6 @@ def _plan_direct_external_run(
             pre_admitted_secret_plans=local_pre_admitted,
             supplied_source_inputs=supplied_source_inputs,
         )
-        nested_secret_plans = _plan_nested_secret_plans(
-            all_bindings,
-            provider_runtime_operator=provider_runtime_operator,
-            pre_admitted_secret_plans=pre_admitted_secret_plans,
-        )
     except ProviderLocalRuntimeRefused as exc:
         status, terminal = _provider_admission_terminal(
             exc,
@@ -3786,7 +3809,6 @@ def _plan_direct_external_run(
             selection_decision_digest=selection_digest,
             external_occurrences=external_occurrences,
             ephemeral_spec_digest=ephemeral_spec_digest,
-            nested_secret_plans=nested_secret_plans,
         )
     except ValidationError as exc:
         # A planned occurrence whose effect class cannot occupy its node (a
@@ -3822,6 +3844,7 @@ def _prepare_direct_external_run(
     all_bindings: Mapping[str, LineBinding] | None = None,
     pre_admitted_secret_plans: Mapping[str, ProviderSecretResolutionPlan] | None = None,
     can_read_restricted: bool = True,
+    workspace_file_reader: WorkspaceFileReader | None = None,
 ) -> (
     tuple[
         PreparedProcedureRun,
@@ -3864,6 +3887,7 @@ def _prepare_direct_external_run(
                 max_bytes=budget.max_capture_bytes,
                 actor_context=actor_context,
                 can_read_restricted=can_read_restricted,
+                workspace_file_reader=workspace_file_reader,
             )
         )
         in_contract = accepted_contract_resolver(instance, coordinate)(
@@ -4214,6 +4238,7 @@ def service_run_playbill_procedure(
                 parameters=request.parameters,
                 all_bindings=spec_bindings,
                 can_read_restricted=can_read_restricted,
+                workspace_file_reader=workspace_file_reader,
             )
             if isinstance(planned, ProcedureRunStateV2):
                 return planned
@@ -4283,19 +4308,6 @@ def service_run_playbill_procedure(
             ephemeral_spec_digest=ephemeral_spec_digest,
         )
         direct_egress_sink = _LineTerminalEgressSink(
-            capture=CaptureTerminalEgressSink(
-                store=ReservedCaptureStore(
-                    bodies=instance.body_store(),
-                    reservations=ProcedureMaterialReservationStore(
-                        instance.body_store().reservation_root
-                    ),
-                    admission=prepared.admission,
-                    event_kind="terminal_egress",
-                ),
-                contracts=capture_contracts,
-                producer=accepted.procedure.identity,
-                producer_binding_digest=accepted.artifact_digest,
-            ),
             proposal=ProposalTerminalEgressSink(instance=instance, accepted_mandates={}),
         )
     direct_reservations = []
@@ -4352,22 +4364,6 @@ def service_run_playbill_procedure(
                 instance=instance, evaluation_time=evaluation_time
             ),
             clock=_DeterministicClock(evaluation_time),
-            nested_runner=ServedNestedProcedureRunner(
-                instance,
-                coordinate,
-                head_at_admission,
-                evaluation_time,
-                provider_runtime_operator,
-                workspace_file_reader,
-                _DeterministicClock(evaluation_time),
-                bindings=spec_bindings,
-                acquisition=dict(request.acquisition),
-                secret_plans=(
-                    dict(prepared.acquisition_plan.nested_secret_plans)
-                    if prepared.acquisition_plan is not None
-                    else {}
-                ),
-            ),
         )
     except ProcedureBoundaryRefused as exc:
         return _direct_refusal_state(
@@ -4480,17 +4476,67 @@ def _accepted_line_mandates(
         return tuple(result)
 
 
+def _slug_collision(
+    instance: PlaybillInstance,
+    request: TerminalEgressRequestV1,
+    refusal: ProposalDeliveryRefused,
+) -> ProposalDeliveryRefused | None:
+    """Distinguish a reducer copying a Subject id from an intentional identity change."""
+    from cruxible_client.contracts.subject_kinds import render_key_slug
+    from cruxible_core.indexes.subject_identity import live_key_claims, single_key
+
+    details = refusal.details
+    if not isinstance(details, dict) or details.get("code") != IDENTITY_REFERENCE_UNSTABLE:
+        return None
+    coordinate_for_oid = getattr(instance, "coordinate_for_oid", None)
+    if coordinate_for_oid is None:
+        return None
+    base = coordinate_for_oid(request.accepted_coordinate.git_oid)
+    tree = instance.immutable_tree_at(base.git_oid)
+    with instance.bind_accepted_projection(base) as projection:
+        for change in details["references"]:
+            reference = change["reference"]
+            kind = reference["subject_kind"]
+            values = reference["key"]
+            if len(values) != 1:
+                continue
+            slug = next(iter(values.values()))
+            if not isinstance(slug, str) or change["final"] != f"subjects/{kind}/{slug}.json":
+                continue
+            key = single_key(tree, kind)
+            if key is None:
+                continue
+            held = live_key_claims(projection.typed.connection, change["final"], key.predicate)
+            if len(held) != 1:
+                continue
+            authored = held[0][1]
+            if (
+                isinstance(authored, str)
+                and authored != slug
+                and render_key_slug((authored,)) == slug
+            ):
+                repair = (
+                    "Emit the authored key (row['id'] / row['key']), "
+                    "not normalized row['subject_id']."
+                )
+                return ProposalDeliveryRefused(
+                    refusal.code,
+                    f"The emitted {kind} slug {slug!r} collides with the authored key "
+                    f"{authored!r}. {repair}",
+                    details={**details, "slug": slug, "authored_key": authored, "repair": repair},
+                )
+    return None
+
+
 class _LineTerminalEgressSink:
     """Dispatch each served terminal to its existing authority-owning sink."""
 
     def __init__(
         self,
         *,
-        capture: CaptureTerminalEgressSink,
         proposal: ProposalTerminalEgressSink,
         inbox: InboxTerminalEgressSink | None = None,
     ) -> None:
-        self.capture = capture
         self.proposal = proposal
         self.inbox = inbox
         self.finding_kinds = () if inbox is None else inbox.finding_kinds
@@ -4535,19 +4581,23 @@ class _LineTerminalEgressSink:
         derivations: Mapping[str, Collection[str]] | None = None,
         capture_root_cache: CaptureRootCache | None = None,
     ) -> PreparedTerminalEgressV1:
-        return self.proposal.prepare_terminal_egress(
-            request=request,
-            admission=admission,
-            manifests=manifests,
-            derivations=derivations,
-            capture_root_cache=capture_root_cache,
-        )
+        try:
+            return self.proposal.prepare_terminal_egress(
+                request=request,
+                admission=admission,
+                manifests=manifests,
+                derivations=derivations,
+                capture_root_cache=capture_root_cache,
+            )
+        except ProposalDeliveryRefused as exc:
+            diagnostic = _slug_collision(self.proposal.instance, request, exc)
+            if diagnostic is None:
+                raise
+            raise diagnostic from exc
 
     def deliver_terminal_egress(
         self, *, request: TerminalEgressRequestV1, admission: ProcedureRunAdmission | None = None
-    ) -> TerminalEgressReceiptV1:
-        if request.kind == "emit_capture":
-            return self.capture.deliver_terminal_egress(request=request)
+    ) -> ActiveTerminalEgressReceipt:
         return self.proposal.deliver_terminal_egress(request=request, admission=admission)
 
 
@@ -4746,6 +4796,23 @@ def _run_playbill_line_body(
         ),
         caller_rung=caller_rung,
     )
+    readiness = _readiness(accepted, coordinate=coordinate)
+    if readiness.runnable == "unsupported":
+        return _line_refusal_state(
+            accepted,
+            accepted_line,
+            coordinate=coordinate,
+            head_at_admission=head_at_admission,
+            evaluation_time=evaluation_time,
+            code="unsupported_node",
+            message="Procedure contains node kinds no run lane executes.",
+            details={
+                "runnable": readiness.runnable,
+                "unsupported_nodes": [
+                    item.model_dump(mode="json") for item in readiness.unsupported_nodes
+                ],
+            },
+        )
     if (
         expected_line_artifact_digest is not None
         and accepted_line.artifact_digest != expected_line_artifact_digest
@@ -5224,6 +5291,7 @@ def _run_playbill_line_body(
             actor_context=actor_context.model_copy(update={"timestamp": evaluation_time}),
             already_bound={item.input.input_name: item for item in landed_materials},
             can_read_restricted=True,
+            workspace_file_reader=workspace_file_reader,
         )
     except TriggerCaptureRefused as exc:
         return _line_refusal_state(
@@ -5258,10 +5326,6 @@ def _run_playbill_line_body(
             runtime_policy=runtime_policy,
             budget=budget,
             extra_supplied_source_inputs=extra_supplied,
-        )
-        nested_secret_plans = _plan_nested_secret_plans(
-            accepted_line.line.bindings,
-            provider_runtime_operator=provider_runtime_operator,
         )
     except ProviderLocalRuntimeRefused as exc:
         status, terminal = _provider_admission_terminal(
@@ -5359,7 +5423,6 @@ def _run_playbill_line_body(
             selection_decision=selection,
             selection_decision_digest=selection_digest,
             external_occurrences=external_occurrences,
-            nested_secret_plans=nested_secret_plans,
         )
     except ValidationError as exc:
         # Same binding-closure defect as the direct-run planner: a planned
@@ -5591,19 +5654,7 @@ def _run_playbill_line_body(
                 )
             }
         )
-        capture_store = ReservedCaptureStore(
-            bodies=instance.body_store(),
-            reservations=ProcedureMaterialReservationStore(instance.body_store().reservation_root),
-            admission=prepared.admission,
-            event_kind="terminal_egress",
-        )
         egress_sink = _LineTerminalEgressSink(
-            capture=CaptureTerminalEgressSink(
-                store=capture_store,
-                contracts=capture_contracts,
-                producer=accepted.procedure.identity,
-                producer_binding_digest=accepted.artifact_digest,
-            ),
             proposal=ProposalTerminalEgressSink(
                 instance=instance, accepted_mandates=dict(run_mandates)
             ),
@@ -5669,19 +5720,6 @@ def _run_playbill_line_body(
                     instance=instance, evaluation_time=evaluation_time
                 ),
                 clock=_DeterministicClock(evaluation_time),
-                nested_runner=ServedNestedProcedureRunner(
-                    instance,
-                    coordinate,
-                    head_at_admission,
-                    evaluation_time,
-                    provider_runtime_operator,
-                    workspace_file_reader,
-                    _DeterministicClock(evaluation_time),
-                    mandates=dict(run_mandates),
-                    bindings=dict(accepted_line.line.bindings),
-                    acquisition=dict(accepted_line.line.acquisition),
-                    secret_plans=dict(nested_secret_plans),
-                ),
             )
         except ProcedureBoundaryRefused as exc:
             return _line_refusal_state(
@@ -5696,9 +5734,6 @@ def _run_playbill_line_body(
             )
         finally:
             LINE_ARM_ADMISSION_GATE.reset(admission_gate)
-        if result.status == "succeeded":
-            # The terminal and finalization are durable before staged bodies are released.
-            capture_store.release()
         return _state_from_records(
             instance,
             run_id=prepared.admission.run_id,

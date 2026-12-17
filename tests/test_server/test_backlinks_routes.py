@@ -82,17 +82,31 @@ def test_sdk_guides_link_holds_the_context_coordinate(playbill_http, tmp_path):
     noted = cx.note("notes.md", text="# Guide\nText.\n", about=(f"{KIND}/wi-1",), because="x")
     assert noted.status == "accepted", noted
     target = f"ClaimType:{KIND}.status"
+    from cruxible_client.authoring.sdk import Cruxible
+
     pinned = cx.at(cx.coordinate)
-    # The head moves past the pinned context.
+    stale_unpinned = Cruxible._from_client(  # noqa: SLF001
+        cx._client,  # noqa: SLF001
+        instance_id=cx._instance_id,  # noqa: SLF001
+        workspace=workspace,
+    )
+    stale_unpinned._coordinate = cx.coordinate  # noqa: SLF001
+    # The head moves past both the pinned session and stale_unpinned's cached coordinate.
     moved = cx.note("other.md", text="# Other\nMore.\n", about=(f"{KIND}/wi-2",), because="y")
     assert moved.status == "accepted", moved
     files_yaml = workspace / ".cruxible" / "files.yaml"
     assert not files_yaml.exists()
     with pytest.raises(Exception, match="state_moved"):
         pinned.link("notes.md", guides=(target,))
+    # A pinned session refuses conflicting at=None rather than silently escaping its pin.
+    with pytest.raises(ValueError, match="pinned"):
+        pinned.link("notes.md", guides=(target,), at=None)
     assert not files_yaml.exists()
-    # at=None deliberately opts out of the pin; the current context holds the head.
-    assert pinned.link("notes.md", guides=(target,), at=None).catalog_written
+    with pytest.raises(Exception, match="state_moved"):
+        stale_unpinned.link("notes.md", guides=(target,))
+    assert not files_yaml.exists()
+    # On an unpinned context, at=None deliberately opts out of the stale cached coordinate.
+    assert stale_unpinned.link("notes.md", guides=(target,), at=None).catalog_written
     assert files_yaml.exists()
 
 
@@ -111,17 +125,38 @@ def test_same_write_subject_and_note_via_world_sdk_and_cli_json(
     http, instance_id, _ = playbill_http
 
     # Register one minted kind alongside the seeded keyed project.work_item kind.
-    minted_kind = "project.finding"
-    kind_changes = cx.changes(rationale="Register minted finding kind.")
-    kind_changes.field(
-        minted_kind,
-        "summary",
-        "string{min_len: 1, max_len: 200}",
-        description="Finding summary.",
+    from cruxible_client.contracts.authoring.inputs import ClaimTypeInput, SubjectKindInput
+    from cruxible_client.contracts.claim_type_inputs import (
+        ClaimTypeInputRecord,
+        lower_claim_type_input,
     )
-    kind_changes.subject_kind(name=minted_kind, minted=True)
-    seeded_kind = kind_changes.submit()
-    assert seeded_kind.outcome is not None and seeded_kind.outcome.status == "landed"
+
+    minted_kind = "project.finding"
+    summary_ct = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": f"{minted_kind}.summary",
+                "allowed_subject_kinds": [minted_kind],
+                "value": "string{min_len: 1, max_len: 200}",
+                "cardinality": "one",
+                "permitted_roles": ["normative"],
+                "default_role": "normative",
+                "description": "Finding summary.",
+            }
+        ),
+        tree={},
+    )
+    with cx.tx(because="Register minted finding kind.") as seed_tx:
+        seed_tx.add_definitions(
+            SubjectKindInput(
+                kind="subject_kind",
+                name=minted_kind,
+                minted=True,
+                description="Minted finding subject.",
+            ),
+            ClaimTypeInput(kind="claim_type", claim_type=summary_ct),
+        )
+    assert seed_tx.receipt is not None and seed_tx.receipt.status == "accepted"
     cx.refresh()
     # 1. SDK cx.tx(): minted Subject + Note with dry_run / submit parity.
     with cx.tx(because="Preview minted + note.", dry_run=True) as dry_tx:

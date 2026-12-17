@@ -47,6 +47,8 @@ from cruxible_core.cli.commands._common import (
     _echo_creation_write_target,
     _emit_brief,
     _emit_json,
+    _emit_json_refusal,
+    _emit_json_refusal_error,
     _interactive_terminal,
     _remember_principal_settings,
     _require_instance_id,
@@ -159,6 +161,9 @@ from cruxible_core.cli.commands.read_commands import (
 from cruxible_core.cli.commands.read_commands import (
     since as since,
 )
+from cruxible_core.cli.commands.read_commands import (
+    sql as sql,
+)
 from cruxible_core.cli.context import load_cli_context
 from cruxible_core.cli.handles import echo_human, full_ids_option, full_ids_requested
 from cruxible_core.cli.inspect_export import inline_option
@@ -202,7 +207,6 @@ if TYPE_CHECKING:
         local_attestation_signer_from_environment,
         principal_records,
     )
-    from cruxible_client.authoring.bind import bind_catalogued_selection_input
     from cruxible_client.authoring.blocks import (
         repin_projection_block,
         sync_projection_blocks,
@@ -212,14 +216,7 @@ if TYPE_CHECKING:
         resolve_context,
     )
     from cruxible_client.authoring.doc_writes import write_workspace
-    from cruxible_client.authoring.examples import (
-        AUTHORING_EXAMPLE_FACTORIES,
-        AUTHORING_EXAMPLE_NAMES,
-        AuthoringExampleName,
-        authoring_example,
-        authoring_example_note,
-        document_example,
-    )
+    from cruxible_client.authoring.examples import document_example
     from cruxible_client.authoring.files import (
         compile_client_file_context,
         load_file_catalog,
@@ -260,20 +257,9 @@ if TYPE_CHECKING:
     from cruxible_client.contracts._root import ProposalReview
     from cruxible_client.contracts.artifacts import parse_artifact_identity
     from cruxible_client.contracts.attestations import ApprovalStatement
-    from cruxible_client.contracts.authoring.inputs import (
-        AuthoringInput,
-        ClaimInput,
-    )
     from cruxible_client.contracts.authoring.models import BlockSyncResult
     from cruxible_client.contracts.authoring_landing import AuthoringAccept
-    from cruxible_client.contracts.builtin_claim_types import (
-        BuiltinClaimTypeName,
-    )
     from cruxible_client.contracts.canonical import canonical_bytes
-    from cruxible_client.contracts.capture_contract_inputs import (
-        CaptureContractInputRecord,
-        capture_contract_input_template,
-    )
     from cruxible_client.contracts.claim_attestations import ClaimStance
     from cruxible_client.contracts.codes import normalize_code
     from cruxible_client.contracts.compiler_upgrade_landing import (
@@ -293,10 +279,6 @@ if TYPE_CHECKING:
     )
     from cruxible_client.contracts.get_text import (
         attestation_counts_text as _attestation_counts_text,
-    )
-    from cruxible_client.contracts.get_text import (
-        history_lines,
-        proposed_reason_lines,
     )
     from cruxible_client.contracts.get_text import (
         run_node_line as _run_node_line,
@@ -392,10 +374,6 @@ if TYPE_CHECKING:
         write_kit_directory,
     )
     from cruxible_core.adapters.block_detach import detach_projection_pages
-    from cruxible_core.claims.claim_type_inputs import (
-        ClaimTypeInputRecord,
-        claim_type_input_template,
-    )
     from cruxible_core.claims.claim_type_migrations import ClaimTypeMigrationRequest
     from cruxible_core.cli.principal_settings import (
         PRINCIPAL_SETTINGS_FILE,
@@ -439,18 +417,11 @@ ResultT = TypeVar("ResultT")
 _server_call = _dispatch_server_call
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
-    "AUTHORING_EXAMPLE_FACTORIES": (
-        "cruxible_client.authoring.examples",
-        "AUTHORING_EXAMPLE_FACTORIES",
-    ),
-    "AUTHORING_EXAMPLE_NAMES": ("cruxible_client.authoring.examples", "AUTHORING_EXAMPLE_NAMES"),
     "AcceptedCoordinate": ("cruxible_core.indexes.projection", "AcceptedCoordinate"),
     "AddChange": ("cruxible_client.contracts.write", "AddChange"),
     "AppendSection": ("cruxible_client.contracts.write", "AppendSection"),
     "ApprovalStatement": ("cruxible_client.contracts.attestations", "ApprovalStatement"),
     "AuthoringAccept": ("cruxible_client.contracts.authoring_landing", "AuthoringAccept"),
-    "AuthoringExampleName": ("cruxible_client.authoring.examples", "AuthoringExampleName"),
-    "AuthoringInput": ("cruxible_client.contracts.authoring.inputs", "AuthoringInput"),
     "BUILTIN_CLAIM_TYPES": ("cruxible_client.contracts.builtin_claim_types", "BUILTIN_CLAIM_TYPES"),
     "BaseModel": ("pydantic", "BaseModel"),
     "BlockSyncResult": ("cruxible_client.contracts.authoring.models", "BlockSyncResult"),
@@ -459,10 +430,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
         "BuiltinClaimTypeName",
     ),
     "CanonicalEncodingError": ("cruxible_client.contracts.errors", "CanonicalEncodingError"),
-    "CaptureContractInputRecord": (
-        "cruxible_client.contracts.capture_contract_inputs",
-        "CaptureContractInputRecord",
-    ),
     "Change": ("cruxible_client.contracts.write", "Change"),
     "ClaimInput": ("cruxible_client.contracts.authoring.inputs", "ClaimInput"),
     "ClaimStance": ("cruxible_client.contracts.claim_attestations", "ClaimStance"),
@@ -594,23 +561,13 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "_run_node_line": ("cruxible_client.contracts.get_text", "run_node_line"),
     "add_kit_files": ("cruxible_client.kits", "add_kit_files"),
     "as_write_request": ("cruxible_client.contracts.write", "as_write_request"),
-    "authoring_example": ("cruxible_client.authoring.examples", "authoring_example"),
-    "authoring_example_note": ("cruxible_client.authoring.examples", "authoring_example_note"),
     "awaiting_text": ("cruxible_client.contracts.text_display", "awaiting_text"),
-    "bind_catalogued_selection_input": (
-        "cruxible_client.authoring.bind",
-        "bind_catalogued_selection_input",
-    ),
     "bindings_from_mapping": ("cruxible_core.coverage.workspace", "bindings_from_mapping"),
     "bundled_kit_reference": ("cruxible_core.kits.base_kit", "bundled_kit_reference"),
     "canonical_bytes": ("cruxible_client.contracts.canonical", "canonical_bytes"),
     "canonical_proposal_ref_name": (
         "cruxible_client.contracts.proposal_models",
         "canonical_proposal_ref_name",
-    ),
-    "capture_contract_input_template": (
-        "cruxible_client.contracts.capture_contract_inputs",
-        "capture_contract_input_template",
     ),
     "capture_handle": ("cruxible_client.contracts.write", "capture_handle"),
     "check_kit_updates": ("cruxible_client.kits", "check_kit_updates"),
@@ -642,7 +599,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
         "cruxible_core.governance.keys",
         "generate_client_principal_key",
     ),
-    "history_lines": ("cruxible_client.contracts.get_text", "history_lines"),
     "init_resume_marker": ("cruxible_core.governance.init_custody", "init_resume_marker"),
     "install_provider_wheel": ("cruxible_core.cli.provider_wheels", "install_provider_wheel"),
     "is_canonical_principal_id": (
@@ -675,7 +631,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     ),
     "principal_records": ("cruxible_client.authoring.attestations", "principal_records"),
     "printable": ("cruxible_client._error_base", "printable"),
-    "proposed_reason_lines": ("cruxible_client.contracts.get_text", "proposed_reason_lines"),
     "read_kit_build_files": ("cruxible_client.kits", "read_kit_build_files"),
     "rebind_evidence": ("cruxible_client.authoring.write_evidence", "rebind_evidence"),
     "render_coverage_manifest": ("cruxible_core.coverage.render", "render_coverage_manifest"),
@@ -773,70 +728,6 @@ def _ensure(*names: str) -> None:
             g[name] = getattr(importlib.import_module(mod_name), attr)
 
 
-if TYPE_CHECKING:
-    _ChoiceBase = click.Choice[str]
-else:
-    _ChoiceBase = click.Choice
-
-
-class _LazyChoice(_ChoiceBase):
-    """Click Choice whose choices load only when the command parses or renders help."""
-
-    def __init__(self, loader: Callable[[], Sequence[str]]) -> None:
-        self._loader = loader
-        self._loaded: tuple[str, ...] | None = None
-        super().__init__(())
-
-    @property
-    def choices(self) -> Sequence[str]:
-        if self._loaded is None:
-            self._loaded = tuple(self._loader())
-        return self._loaded
-
-    @choices.setter
-    def choices(self, value: Sequence[str]) -> None:
-        if value:
-            self._loaded = tuple(value)
-
-
-class _AuthoringExampleChoice(_LazyChoice):
-    """Click Choice accepting snake_case kind names (e.g. procedure_mandate) beside kebab-case."""
-
-    def convert(self, value: Any, param: click.Parameter | None, ctx: click.Context | None) -> Any:
-        if isinstance(value, str):
-            choices = self.choices
-            if value not in choices:
-                dashed = value.replace("_", "-")
-                if dashed in choices:
-                    value = dashed
-        return super().convert(value, param, ctx)
-
-
-class _AlwaysJsonCommand(click.Command):
-    """Command that always outputs JSON; guide callers who pass ``--json``."""
-
-    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
-        raw_args = list(args)
-        try:
-            return super().parse_args(ctx, args)
-        except click.NoSuchOption as exc:
-            if exc.option_name == "--json":
-                names: list[str] = []
-                current: click.Context | None = ctx
-                while current is not None and current.parent is not None:
-                    if current.command.name:
-                        names.append(current.command.name)
-                    current = current.parent
-                command = " ".join(("cruxible", *reversed(names)))
-                cleaned = [arg for arg in raw_args if arg != "--json"]
-                rerun = " ".join((command, *cleaned)).strip()
-                ctx.fail(
-                    f"No such option: --json. `{command}` always outputs JSON; omit --json.\n"
-                    f"Repair: {rerun}"
-                )
-            raise
-
-
 class _HintedGroup(click.Group):
     """Click group with repair hints for missing subcommands and optional command aliases."""
 
@@ -900,16 +791,7 @@ def _read_mapping_or_inline(value: str) -> dict[str, Any]:
     return _read_mapping(value)
 
 
-_AUTHORING_INPUT_ADAPTER_CACHE: TypeAdapter[AuthoringInput] | None = None
 _CLAIM_TYPE_MIGRATION_ADAPTER_CACHE: TypeAdapter[ClaimTypeMigrationRequest] | None = None
-
-
-def _authoring_input_adapter() -> TypeAdapter[AuthoringInput]:
-    global _AUTHORING_INPUT_ADAPTER_CACHE
-    if _AUTHORING_INPUT_ADAPTER_CACHE is None:
-        _ensure("AuthoringInput", "TypeAdapter")
-        _AUTHORING_INPUT_ADAPTER_CACHE = TypeAdapter(AuthoringInput)
-    return _AUTHORING_INPUT_ADAPTER_CACHE
 
 
 def _claim_type_migration_adapter() -> TypeAdapter[ClaimTypeMigrationRequest]:
@@ -927,29 +809,9 @@ def __getattr__(name: str) -> Any:
         return _write_file_v1_cls()
     if name == "_LineEvaluateDispatched":
         return _line_evaluate_dispatched_cls()
-    if name == "_AUTHORING_INPUT_ADAPTER":
-        return _authoring_input_adapter()
     if name == "_CLAIM_TYPE_MIGRATION_ADAPTER":
         return _claim_type_migration_adapter()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def _authoring_examples_for(payload: Mapping[str, Any]) -> tuple[str, ...]:
-    _ensure("AUTHORING_EXAMPLE_FACTORIES")
-    kind = payload.get("kind")
-    if kind == "procedure":
-        return ("procedure",)
-    if kind == "query_definition":
-        return ("query-definition", "query-claims-by-type")
-    if kind != "claim":
-        return tuple(AUTHORING_EXAMPLE_FACTORIES)
-    source = payload.get("source")
-    if isinstance(source, Mapping):
-        if source.get("kind") == "working_selection":
-            return ("claim-flow-a",)
-        if source.get("kind") == "self_source":
-            return ("claim-self-source",)
-    return ("claim-flow-a", "claim-self-source")
 
 
 def _validation_path(location: tuple[object, ...]) -> str:
@@ -960,24 +822,6 @@ def _validation_path(location: tuple[object, ...]) -> str:
         elif isinstance(item, str) and not item.startswith("playbill-"):
             rendered += f".{item}"
     return rendered
-
-
-def _read_authoring_input(path: str) -> AuthoringInput:
-    _ensure("ValidationError")
-    payload = _read_mapping(path)
-    try:
-        return _authoring_input_adapter().validate_python(payload)
-    except ValidationError as exc:
-        examples = ", ".join(
-            f"cruxible authoring example {name}" for name in _authoring_examples_for(payload)
-        )
-        errors = "; ".join(
-            f"{_validation_path(tuple(item['loc']))}: {item['msg']}"
-            for item in exc.errors(include_url=False)
-        )
-        raise click.ClickException(
-            f"Invalid authoring input: {errors}. Matching example: {examples}"
-        ) from exc
 
 
 def _explicit_workspace_root(value: str) -> Path:
@@ -1149,7 +993,7 @@ def playbill_group() -> None:
     """Govern Documents through Cruxible's proposal and acceptance ledger."""
 
 
-for _read_command in (backlinks, get_by_ref, next_work, orient, query_group, since):
+for _read_command in (backlinks, get_by_ref, next_work, orient, query_group, since, sql):
     playbill_group.add_command(_read_command)
 
 
@@ -2633,55 +2477,64 @@ def install_provider(
     _ensure("ProviderInstallRequest", "install_provider_wheel")
     if only and not move:
         raise click.UsageError("--only names Lines to move; it requires --move")
-    if package_or_wheel.endswith(".whl"):
-        if lock_path is None:
-            raise click.UsageError("a local wheel requires --lock")
-        if dry_run:
-            raise click.UsageError(
-                "--dry-run previews an install by name; a local wheel is transferred to the "
-                "daemon before anything can be evaluated"
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.provider.install_refused",
+        default_repair="Inspect the provider package/wheel and policy requirements, then retry.",
+        invalid_code="cruxible.provider.install_invalid",
+        invalid_prefix="Invalid provider install request",
+    ):
+        if package_or_wheel.endswith(".whl"):
+            if lock_path is None:
+                raise click.UsageError("a local wheel requires --lock")
+            if dry_run:
+                raise click.UsageError(
+                    "--dry-run previews an install by name; a local wheel is transferred to the "
+                    "daemon before anything can be evaluated"
+                )
+            result = _server_call(
+                lambda client, instance_id: install_provider_wheel(
+                    client,
+                    instance_id,
+                    wheel=Path(package_or_wheel),
+                    lock=lock_path,
+                    dependency_wheels=dependencies,
+                    extras=extras,
+                    control_domain=control_domain,
+                    reverify=reverify,
+                    move=move,
+                    move_only=only,
+                    offline=offline,
+                    at=at,
+                ),
+                command_name="cruxible provider install",
             )
-        result = _server_call(
-            lambda client, instance_id: install_provider_wheel(
-                client,
-                instance_id,
-                wheel=Path(package_or_wheel),
-                lock=lock_path,
-                dependency_wheels=dependencies,
-                extras=extras,
+        else:
+            if lock_path is not None or dependencies:
+                raise click.UsageError("--lock and --dependency apply to a local wheel")
+            package, pinned, version = package_or_wheel.partition("==")
+            request = ProviderInstallRequest(
+                package=package,
+                version=version if pinned else None,
+                extras=tuple(sorted(set(extras))),
                 control_domain=control_domain,
                 reverify=reverify,
                 move=move,
-                move_only=only,
+                move_only=tuple(sorted(set(only))),
                 offline=offline,
+                dry_run=dry_run,
                 at=at,
-            ),
-            command_name="cruxible provider install",
-        )
-    else:
-        if lock_path is not None or dependencies:
-            raise click.UsageError("--lock and --dependency apply to a local wheel")
-        package, pinned, version = package_or_wheel.partition("==")
-        request = ProviderInstallRequest(
-            package=package,
-            version=version if pinned else None,
-            extras=tuple(sorted(set(extras))),
-            control_domain=control_domain,
-            reverify=reverify,
-            move=move,
-            move_only=tuple(sorted(set(only))),
-            offline=offline,
-            dry_run=dry_run,
-            at=at,
-        )
-        result = _server_call(
-            lambda client, instance_id: client.install_provider(instance_id, request),
-            command_name="cruxible provider install",
-        )
+            )
+            result = _server_call(
+                lambda client, instance_id: client.install_provider(instance_id, request),
+                command_name="cruxible provider install",
+            )
     if output_json:
         _emit_json(result.model_dump(mode="json"))
     else:
         _echo_provider_install(result)
+    if result.status == "blocked":
+        raise SystemExit(1)
 
 
 def _echo_provider_install(result: ProviderInstallResult) -> None:
@@ -2763,26 +2616,6 @@ def _echo_provider_install(result: ProviderInstallResult) -> None:
         "refuse daemon network fetches."
     ),
 )
-@click.option(
-    "--pipeline",
-    default=None,
-    help=(
-        "Bind a plain reducer file to an accepted pipeline Procedure (synthesizes the "
-        "@derive wrapper against its pure slot Contracts at one accepted coordinate)."
-    ),
-)
-@click.option(
-    "--capability",
-    metavar="NAME@N",
-    help="Publish for this accepted version of the pipeline reducer Capability.",
-)
-@click.option(
-    "--fn",
-    default=None,
-    help=(
-        "Top-level reducer function name in FILE when using --pipeline (default: sole public def)."
-    ),
-)
 @change_control_options
 @json_option
 @handle_errors
@@ -2799,59 +2632,60 @@ def publish_provider(  # noqa: PLR0913
     build_dependencies: tuple[Path, ...],
     declares: Path | None,
     offline: bool,
-    pipeline: str | None,
-    capability: str | None,
-    fn: str | None,
     dry_run: bool | None,
     at: str | None,
     output_json: bool,
 ) -> None:
-    """Build FILE's @derive operations or a --pipeline reducer into a provider and install it.
+    """Build FILE's standalone @derive operations into a provider and install it.
 
     The Contracts and CaptureKinds the operations reach come from this instance
     (and --declares); the wheel is locked and built here, then installed as
     `provider install WHEEL --lock` would. Without --version the version derives
     from the file, so an edit is a new build and an unchanged file the same one.
-    With --pipeline NAME a plain Python reducer function is bound to NAME's pure
-    slot at one accepted coordinate without writing @derive boilerplate.
     With --move the build's registration and the Lines moved to it are one
     proposal: an observation-only settle grant across a pure build keeps settle.
+    For declarative pipelines, stage reducer code directly via
+    `cruxible pipeline stage` or `tx.stage(pipe, ...)`.
     """
 
     from cruxible_core.cli.provider_publish import publish_provider_file
 
     if only and not move:
         raise click.UsageError("--only names Lines to move; it requires --move")
-    if capability is not None and pipeline is None:
-        raise click.UsageError("--capability requires --pipeline")
-    if fn is not None and pipeline is None:
-        raise click.UsageError("--fn selects a reducer function; it requires --pipeline")
-    result = _server_call(
-        lambda client, instance_id: publish_provider_file(
-            client,
-            instance_id,
-            file,
-            name=name,
-            version=version,
-            move=move,
-            only=tuple(sorted(set(only))),
-            control_domain=control_domain,
-            runtime_wheel=runtime_wheel,
-            wheelhouse=wheelhouse,
-            dependency_wheels=dependencies,
-            build_dependency_wheels=build_dependencies,
-            declares=declares,
-            offline=offline,
-            dry_run=dry_run,
-            at=at,
-            pipeline=pipeline,
-            capability=capability,
-            fn=fn,
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.provider.publish_refused",
+        default_repair=(
+            "Fix the provider source or packaging options and retry `cruxible provider publish`."
         ),
-        command_name="cruxible provider publish",
-    )
+        invalid_code="cruxible.provider.publish_invalid",
+        invalid_prefix="Invalid provider publish request",
+    ):
+        result = _server_call(
+            lambda client, instance_id: publish_provider_file(
+                client,
+                instance_id,
+                file,
+                name=name,
+                version=version,
+                move=move,
+                only=tuple(sorted(set(only))),
+                control_domain=control_domain,
+                runtime_wheel=runtime_wheel,
+                wheelhouse=wheelhouse,
+                dependency_wheels=dependencies,
+                build_dependency_wheels=build_dependencies,
+                declares=declares,
+                offline=offline,
+                dry_run=dry_run,
+                at=at,
+            ),
+            command_name="cruxible provider publish",
+        )
     if output_json:
         _emit_json(result.as_json())
+        if result.install.status == "blocked":
+            raise SystemExit(1)
         return
     package = result.package
     click.echo(
@@ -2859,6 +2693,8 @@ def publish_provider(  # noqa: PLR0913
         + ", ".join(package.operations)
     )
     _echo_provider_install(result.install)
+    if result.install.status == "blocked":
+        raise SystemExit(1)
 
 
 @provider_group.command("retire")
@@ -2869,11 +2705,20 @@ def publish_provider(  # noqa: PLR0913
 def retire_provider(build: str, dry_run: bool | None, at: str | None, output_json: bool) -> None:
     """Retire NAME/BUILD when no live definition pins it; keep its runtime environment."""
     _ensure("ProviderRetireRequest", "printable")
-    request = ProviderRetireRequest(build=build, dry_run=dry_run, at=at)
-    result = _server_call(
-        lambda client, instance_id: client.retire_provider(instance_id, request),
-        command_name="cruxible provider retire",
-    )
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.provider.retire_refused",
+        default_repair=(
+            "List registered provider builds with `cruxible orient --section providers`."
+        ),
+        invalid_code="cruxible.provider.retire_invalid",
+        invalid_prefix="Invalid provider retire request",
+    ):
+        request = ProviderRetireRequest(build=build, dry_run=dry_run, at=at)
+        result = _server_call(
+            lambda client, instance_id: client.retire_provider(instance_id, request),
+            command_name="cruxible provider retire",
+        )
     if output_json:
         _emit_json(result.model_dump(mode="json"))
     else:
@@ -2887,6 +2732,8 @@ def retire_provider(build: str, dry_run: bool | None, at: str | None, output_jso
         if result.proposal_id:
             click.echo(f"Proposal: {result.proposal_id}")
         echo_preview_next(result.status, result.coordinate)
+    if result.status == "blocked":
+        raise SystemExit(1)
 
 
 @provider_group.command("move")
@@ -2917,13 +2764,22 @@ def move_provider(
     pure and non-widening keeps settle, and its enabled Line stays enabled.
     """
     _ensure("ProviderMoveRequest")
-    request = ProviderMoveRequest(
-        provider=provider, to=to, only=tuple(sorted(set(only))), dry_run=dry_run, at=at
-    )
-    result = _server_call(
-        lambda client, instance_id: client.move_provider(instance_id, request),
-        command_name="cruxible provider move",
-    )
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.provider.move_refused",
+        default_repair=(
+            "Inspect provider builds and Lines with `cruxible orient --section providers`."
+        ),
+        invalid_code="cruxible.provider.move_invalid",
+        invalid_prefix="Invalid provider move request",
+    ):
+        request = ProviderMoveRequest(
+            provider=provider, to=to, only=tuple(sorted(set(only))), dry_run=dry_run, at=at
+        )
+        result = _server_call(
+            lambda client, instance_id: client.move_provider(instance_id, request),
+            command_name="cruxible provider move",
+        )
     if output_json:
         _emit_json(result.model_dump(mode="json"))
     else:
@@ -2934,6 +2790,8 @@ def move_provider(
         if result.proposal_id:
             click.echo(f"Proposal: {result.proposal_id}")
         echo_preview_next(result.status, result.coordinate)
+    if result.status == "blocked":
+        raise SystemExit(1)
 
 
 def _echo_provider_repins(repins: Any, stops: Any, carries: Any = ()) -> None:
@@ -3013,13 +2871,13 @@ def _echo_automation_template(
         # tailors a copy in the workspace and submits that.
         click.echo(
             f"automation template: {on_disk} (never installed: copy it into your "
-            f"workspace, tailor the copy, then cruxible authoring submit {shlex.quote(name)})"
+            f"workspace, tailor the copy, then cruxible write {shlex.quote(name)})"
         )
     else:
         click.echo(
             f"automation template: {path} (never installed: cruxible kit pull {reference} "
             f"--out DIR writes it, and --json output carries its content; copy it into your "
-            f"workspace, tailor the copy, then cruxible authoring submit {shlex.quote(name)})"
+            f"workspace, tailor the copy, then cruxible write {shlex.quote(name)})"
         )
 
 
@@ -4089,22 +3947,36 @@ def adopt_kit(
     if render:
         _emit_json(payload)
         return
+    from cruxible_client.contracts.authoring_landing import landing_from_write_outcome
+    from cruxible_client.contracts.write import WriteRequest
+
     label = f"{kit.kit_id}:{recipe.name}"
     members = [member for member in payload["members"] if isinstance(member, Mapping)]
+    rationale = parsed.rationale or f"kit adopt {label} ({kit.kit_id} {kit.version})"
     submit = yes or no_accept
     if not submit:
         preview = _server_call(
-            lambda client, instance_id: client.preview_authoring_input(instance_id, input=payload),
+            lambda client, instance_id: client.write(
+                instance_id,
+                request=WriteRequest(
+                    because=rationale,
+                    definitions=parsed.members,
+                    dry_run=True,
+                    surface="cli",
+                    full_coordinate=True,
+                ),
+            ),
             command_name="cruxible kit adopt",
         )
         if output_json:
             _emit_json(preview.model_dump(mode="json"))
-            _exit_if_preflight_refused(preview)
+            if preview.refused:
+                raise click.exceptions.Exit(1)
             return
         click.echo(
             f"{label} ({kit.version}): would "
-            f"{'submit' if preview.verdict == 'passed' else 'refuse'}"
-            + (" (unchanged: matches accepted state)" if preview.unchanged else "")
+            f"{'refuse' if preview.refused else 'submit'}"
+            + (" (unchanged: matches accepted state)" if preview.status == "unchanged" else "")
         )
         click.echo(f"  {printable(_adopt_target_line())}")
         groups: dict[str, list[str]] = {}
@@ -4120,13 +3992,17 @@ def adopt_kit(
                 click.echo(f"  {printable(_member_label(member))}")
                 for row in details:
                     click.echo(f"    {printable(row)}")
-        for diagnostic in preview.frontier.diagnostics:
-            click.echo(
-                f"  {diagnostic.code} at {printable(diagnostic.offending_element)}: "
-                f"{printable(diagnostic.message)}"
-            )
-        if preview.verdict != "passed" or preview.unchanged:
-            _exit_if_preflight_refused(preview)
+        if preview.frontier is not None and preview.frontier.diagnostics:
+            for diagnostic in preview.frontier.diagnostics:
+                click.echo(
+                    f"  {diagnostic.code} at {printable(diagnostic.offending_element)}: "
+                    f"{printable(diagnostic.message)}"
+                )
+        elif preview.refusal is not None:
+            click.echo(f"  {preview.refusal.code}: {printable(preview.refusal.message)}")
+        if preview.refused:
+            raise click.exceptions.Exit(1)
+        if preview.status == "unchanged":
             return
         rerun = " ".join(
             shlex.quote(part)
@@ -4147,17 +4023,50 @@ def adopt_kit(
             click.echo(f"Not submitted. Submit it later: {rerun} --yes")
             return
 
-    def call(client: CruxibleClient, instance_id: str) -> contracts.AuthoringSubmitResultRecord:
+    def call(client: CruxibleClient, instance_id: str) -> WriteOutcome:
         accept: AuthoringAccept = "never" if no_accept else "if_allowed"
-        return client.submit_authoring_input(instance_id, input=payload, accept=accept)
+        return client.write(
+            instance_id,
+            request=WriteRequest(
+                because=rationale,
+                definitions=parsed.members,
+                accept=accept,
+                surface="cli",
+                full_coordinate=True,
+            ),
+        )
 
     submitted = _server_call(call, command_name="cruxible kit adopt")
     if output_json:
         _emit_json(submitted.model_dump(mode="json"))
     else:
         click.echo(f"{label} ({kit.version}): {len(members)} member(s)")
-        _echo_submit_brief(submitted)
-    if isinstance(submitted.outcome, contracts.AuthoringRefused):
+        if submitted.refused:
+            if submitted.refusal is not None:
+                click.echo(
+                    f"refused: {submitted.refusal.code}: {printable(submitted.refusal.message)}",
+                    err=True,
+                )
+                if submitted.refusal.repair:
+                    click.echo(f"repair: {printable(submitted.refusal.repair)}", err=True)
+            else:
+                click.echo("refused", err=True)
+        else:
+            landing = landing_from_write_outcome(submitted)
+            if landing.status == "landed":
+                click.echo(
+                    f"outcome: accepted at {landing.accepted_coordinate.git_oid[:12]}"
+                    + (" (unchanged)" if landing.unchanged else "")
+                )
+                if landing.proposal_id:
+                    click.echo(f"proposal: {landing.proposal_id}")
+            elif landing.status == "proposed":
+                click.echo(f"outcome: proposed ({landing.reason})")
+                if landing.proposal_id:
+                    click.echo(f"proposal: {landing.proposal_id}")
+                if landing.next:
+                    click.echo(f"next: {printable(landing.next)}")
+    if submitted.refused:
         raise click.exceptions.Exit(1)
 
 
@@ -4293,22 +4202,33 @@ def propose_document(
     if proposal_name is None:
         raise click.UsageError("--name is required with --envelope")
     assert envelope is not None
-    shell = _read_model(envelope, DocumentShell)
-    result = _server_call(
-        lambda client, instance_id: client.propose_document(
-            instance_id,
-            shell=shell.model_dump(mode="json"),
-            proposal_name=proposal_name,
-            dry_run=dry_run,
-            at=at,
-            accept="never" if no_accept else "if_allowed",
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.document.propose_refused",
+        default_repair=(
+            "Fix the Document envelope or target name and retry `cruxible document propose`."
         ),
-        command_name="cruxible document propose",
-    )
+        invalid_code="cruxible.document.propose_invalid",
+        invalid_prefix="Invalid Document proposal",
+    ):
+        shell = _read_model(envelope, DocumentShell)
+        result = _server_call(
+            lambda client, instance_id: client.propose_document(
+                instance_id,
+                shell=shell.model_dump(mode="json"),
+                proposal_name=proposal_name,
+                dry_run=dry_run,
+                at=at,
+                accept="never" if no_accept else "if_allowed",
+            ),
+            command_name="cruxible document propose",
+        )
     if output_json:
         _emit_json(result.model_dump(mode="json"))
     else:
         _echo_proposal(result, result.lint)
+    if _proposal_inspection_refused(result):
+        raise SystemExit(1)
 
 
 @playbill_group.group("capture")
@@ -4631,20 +4551,31 @@ def readmit_proposal(
     ``--full`` with ``--json`` for the complete wire result.
     """
 
-    result = _server_call(
-        lambda client, instance_id: client.readmit_proposal(
-            instance_id,
-            client.resolve_proposal_selector(instance_id, proposal_id).proposal_id,
-            dry_run=dry_run,
-            at=at,
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.proposal.readmit_refused",
+        default_repair=(
+            "Inspect the source proposal with `cruxible get <PROPOSAL_ID>` or list "
+            "proposals with `cruxible proposal list`."
         ),
-        command_name="cruxible proposal readmit",
-    )
+    ):
+        result = _server_call(
+            lambda client, instance_id: client.readmit_proposal(
+                instance_id,
+                client.resolve_proposal_selector(instance_id, proposal_id).proposal_id,
+                dry_run=dry_run,
+                at=at,
+            ),
+            command_name="cruxible proposal readmit",
+        )
+    refused = result.proposal is not None and _proposal_inspection_refused(result.proposal)
     if output_json:
         if full_output or result.proposal is None:
             _emit_json(result.model_dump(mode="json"))
         else:
             _emit_json(_compact_readmit_json(result))
+        if refused:
+            raise SystemExit(1)
         return
     if result.proposal is None:
         echo_human(
@@ -4660,12 +4591,18 @@ def readmit_proposal(
             digests=(result.source_proposal_id,),
         )
         echo_preview_next(result.proposal.status, result.proposal.accepted_coordinate)
+        if refused:
+            _echo_proposal_diagnostics(result.proposal)
+            raise SystemExit(1)
         return
     admitted_id = admission.get("proposal_id")
     echo_human(
         f"{evaluation.get('verdict')}  {admitted_id}  from {result.source_proposal_id}",
         digests=(result.source_proposal_id, admitted_id if isinstance(admitted_id, str) else None),
     )
+    if refused:
+        _echo_proposal_diagnostics(result.proposal)
+        raise SystemExit(1)
 
 
 @proposal_group.command("withdraw")
@@ -4790,6 +4727,12 @@ def reject_proposal(
     "governance and attestation coverage.",
 )
 @click.option(
+    "--evidence-only",
+    is_flag=True,
+    default=False,
+    help="Omit author rationale, item reasons, and self-source citation text.",
+)
+@click.option(
     "--changes-from",
     default=None,
     type=click.IntRange(0),
@@ -4853,6 +4796,7 @@ def review_proposal(
     item_reasons_limit: int | None,
     output_json: bool,
     detail: bool,
+    evidence_only: bool,
     summary_after: str | None,
     summary_group: str | None,
     rows_after: str | None,
@@ -4931,6 +4875,8 @@ def review_proposal(
             extra_kwargs["include_changes"] = False
         if not (detail or want_blast_radius):
             extra_kwargs["include_blast_radius"] = False
+        if evidence_only:
+            extra_kwargs["evidence_only"] = True
         return client.review_proposal(
             instance_id,
             resolved_id,
@@ -6172,53 +6118,63 @@ def propose_files(
         portable_catalog or local_catalog or root_alias or repository_root
     ):
         raise click.UsageError("a --bundle is proposed as written; it takes no catalog options")
-    frozen = None if bundle_path is None else _read_model(bundle_path, FileCompilationBundle)
-    catalog_and_root = (
-        None
-        if frozen is not None
-        else _file_catalog_and_root(portable_catalog, local_catalog, repository_root)
-    )
     resolved_target: list[str] = []
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.files.propose_refused",
+        default_repair="Check catalogued files with `cruxible files check` and retry.",
+        invalid_code="cruxible.files.propose_invalid",
+        invalid_prefix="Invalid file proposal",
+    ):
+        frozen = None if bundle_path is None else _read_model(bundle_path, FileCompilationBundle)
+        catalog_and_root = (
+            None
+            if frozen is not None
+            else _file_catalog_and_root(portable_catalog, local_catalog, repository_root)
+        )
 
-    def call(client: CruxibleClient, instance_id: str) -> contracts.ProposalInspection:
-        bundle = frozen
-        catalog: FileCatalog | None = None
-        root: Path | None = None
-        aliases: dict[str, Path] = {}
-        if bundle is None:
-            assert catalog_and_root is not None
-            catalog, root = catalog_and_root
-            aliases = _root_aliases(root_alias)
-            bundle = _compile_remote_context(
-                client,
-                instance_id,
+        def call(client: CruxibleClient, instance_id: str) -> contracts.ProposalInspection:
+            bundle = frozen
+            catalog: FileCatalog | None = None
+            root: Path | None = None
+            aliases: dict[str, Path] = {}
+            if bundle is None:
+                assert catalog_and_root is not None
+                catalog, root = catalog_and_root
+                aliases = _root_aliases(root_alias)
+                bundle = _compile_remote_context(
+                    client,
+                    instance_id,
+                    catalog=catalog,
+                    repository_root=root,
+                    aliases=aliases,
+                )
+            target = resolve_propose_file(
+                file,
+                bundle=bundle,
                 catalog=catalog,
                 repository_root=root,
                 aliases=aliases,
+                client=client,
+                instance_id=instance_id,
             )
-        target = resolve_propose_file(
-            file,
-            bundle=bundle,
-            catalog=catalog,
-            repository_root=root,
-            aliases=aliases,
-            client=client,
-            instance_id=instance_id,
-        )
-        resolved_target.append(target)
-        return client.propose_file_bundle(
-            instance_id,
-            bundle=bundle.model_dump(mode="json"),
-            file=target,
-            proposal_name=proposal_name,
-            dry_run=dry_run,
-            at=at,
-            accept="never" if no_accept else "if_allowed",
-        )
+            resolved_target.append(target)
+            return client.propose_file_bundle(
+                instance_id,
+                bundle=bundle.model_dump(mode="json"),
+                file=target,
+                proposal_name=proposal_name,
+                dry_run=dry_run,
+                at=at,
+                accept="never" if no_accept else "if_allowed",
+            )
 
-    result = _server_call(call, command_name="cruxible files propose")
+        result = _server_call(call, command_name="cruxible files propose")
+    refused = _proposal_inspection_refused(result)
     if output_json:
         _emit_json(result.model_dump(mode="json"))
+        if refused:
+            raise SystemExit(1)
         return
     admission = result.proposal.get("admission")
     proposal_id = admission.get("proposal_id") if isinstance(admission, dict) else None
@@ -6227,6 +6183,9 @@ def propose_files(
     if proposal_id:
         click.echo(f"Proposal: {proposal_id}")
     _echo_landing(result.outcome)
+    if refused:
+        _echo_proposal_diagnostics(result)
+        raise SystemExit(1)
     echo_preview_next(result.status, result.accepted_coordinate)
 
 
@@ -6452,41 +6411,52 @@ def add_principal(
         assert rp_id is not None
         assert origin is not None
         assert credential_id is not None
-        try:
-            webauthn_record = PrincipalRecord(
-                principal_id=principal_id,
-                algorithm="webauthn-es256-v1",
-                public_key=public_key_hex,
-                kind=principal_kind,
-                webauthn=WebAuthnCredentialBinding(
-                    rp_id=rp_id,
-                    origin=origin,
-                    credential_id=credential_id,
-                    require_user_verification=not no_user_verification,
-                ),
-            )
-        except Exception as exc:
-            raise click.ClickException(str(exc)) from exc
+        with _json_refusals(
+            output_json,
+            default_code="cruxible.principal.add_refused",
+            default_repair=(
+                "Verify the WebAuthn principal parameters and retry `cruxible principal add`."
+            ),
+            invalid_code="cruxible.principal.add_invalid",
+            invalid_prefix="Invalid principal registration",
+        ):
+            try:
+                webauthn_record = PrincipalRecord(
+                    principal_id=principal_id,
+                    algorithm="webauthn-es256-v1",
+                    public_key=public_key_hex,
+                    kind=principal_kind,
+                    webauthn=WebAuthnCredentialBinding(
+                        rp_id=rp_id,
+                        origin=origin,
+                        credential_id=credential_id,
+                        require_user_verification=not no_user_verification,
+                    ),
+                )
+            except Exception as exc:
+                raise click.ClickException(str(exc)) from exc
 
-        def _call_webauthn(
-            client: CruxibleClient, instance_id: str
-        ) -> contracts.ProposalInspection:
-            require_authoring_compatibility(client)
-            return client.propose_principal_change(
-                instance_id,
-                principal=webauthn_record.model_dump(mode="json"),
-                proposal_name=ref_name,
-                dry_run=dry_run,
-                at=at,
-            )
+            def _call_webauthn(
+                client: CruxibleClient, instance_id: str
+            ) -> contracts.ProposalInspection:
+                require_authoring_compatibility(client)
+                return client.propose_principal_change(
+                    instance_id,
+                    principal=webauthn_record.model_dump(mode="json"),
+                    proposal_name=ref_name,
+                    dry_run=dry_run,
+                    at=at,
+                )
 
-        webauthn_result = _server_call(_call_webauthn, command_name="cruxible principal add")
+            webauthn_result = _server_call(_call_webauthn, command_name="cruxible principal add")
         if output_json:
             _emit_json(webauthn_result.model_dump(mode="json"))
         elif dry_run:
             _emit_principal_preview(webauthn_result, output_json=False)
         else:
             _echo_proposal(webauthn_result, webauthn_result.lint, principal_change=True)
+        if _proposal_inspection_refused(webauthn_result):
+            raise SystemExit(1)
         return
 
     if (
@@ -6503,15 +6473,20 @@ def add_principal(
     signer_key_path = None if signer_key is None else Path(signer_key).expanduser()
     mode = cast(contracts.RuntimeCredentialPermissionMode, permission_mode)
     if dry_run:
-        preview = _preview_principal_change(
-            principal_id=principal_id,
-            kind=principal_kind,
-            key_dir=custody,
-            proposal_name=ref_name,
-            at=at,
-            refuse_existing=True,
-            signer_key_path=signer_key_path,
-        )
+        with _json_refusals(
+            output_json,
+            default_code="cruxible.principal.add_refused",
+            default_repair="List registered principals with `cruxible principal list`.",
+        ):
+            preview = _preview_principal_change(
+                principal_id=principal_id,
+                kind=principal_kind,
+                key_dir=custody,
+                proposal_name=ref_name,
+                at=at,
+                refuse_existing=True,
+                signer_key_path=signer_key_path,
+            )
         _emit_principal_preview(preview, output_json=output_json)
         return
 
@@ -6554,6 +6529,8 @@ def add_principal(
             proposal=proposed,
             proposal_id=_admitted_proposal_id(proposed),
         )
+        if _proposal_inspection_refused(proposed):
+            return outcome
         if signer_key_path is None or outcome.proposal_id is None:
             return outcome
         if identity is None:
@@ -6593,7 +6570,47 @@ def add_principal(
             outcome.credential = minted
         return outcome
 
-    outcome = _server_call(call, command_name="cruxible principal add")
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.principal.add_refused",
+        default_repair=(
+            "List registered principals with `cruxible principal list` and check custody."
+        ),
+    ):
+        outcome = _server_call(call, command_name="cruxible principal add")
+    refused = _proposal_inspection_refused(outcome.proposal)
+    if refused:
+        refused_next = (
+            [f"inspect the refused proposal with `cruxible get {outcome.proposal_id}`"]
+            if outcome.proposal_id is not None
+            else ["fix the refusal diagnostics above and retry `cruxible principal add`"]
+        )
+        if output_json:
+            _emit_json(
+                {
+                    "principal_id": principal_id,
+                    "status": "refused",
+                    "refused": True,
+                    "proposal_id": outcome.proposal_id,
+                    "private_key_path": str(outcome.material.private_key_path),
+                    "settings_path": None,
+                    "credential": None,
+                    "next_steps": refused_next,
+                    "proposal": outcome.proposal.model_dump(mode="json"),
+                }
+            )
+            raise SystemExit(1)
+        click.echo(f"Principal {principal_id}: refused", err=True)
+        if outcome.proposal_id is not None:
+            click.echo(f"Proposal: {outcome.proposal_id}", err=True)
+        _echo_proposal_diagnostics(outcome.proposal)
+        click.echo(
+            f"Private key retained locally at: {outcome.material.private_key_path}",
+            err=True,
+        )
+        for step in refused_next:
+            click.echo(f"Next: {step}", err=True)
+        raise SystemExit(1)
     token = None if outcome.credential is None else outcome.credential.token
     settings = write_principal_settings(
         custody,
@@ -7450,21 +7467,29 @@ def _principal_successor(
                 at=at,
             )
 
-    result = (
-        _preview_principal_change(
-            principal_id=target_id,
-            kind=None,
-            key_dir=Path(key_dir).expanduser(),
-            proposal_name=proposal_name,
-            at=at,
-            refuse_existing=False,
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.principal.change_refused",
+        default_repair=(
+            "List registered principals with `cruxible principal list` and check custody."
+        ),
+    ):
+        result = (
+            _preview_principal_change(
+                principal_id=target_id,
+                kind=None,
+                key_dir=Path(key_dir).expanduser(),
+                proposal_name=proposal_name,
+                at=at,
+                refuse_existing=False,
+            )
+            if dry_run
+            else _server_call(call, command_name="cruxible principal change")
         )
-        if dry_run
-        else _server_call(call, command_name="cruxible principal change")
-    )
+    refused = _proposal_inspection_refused(result)
     settings = (
         _successor_settings(target_id, Path(key_dir).expanduser(), *generated[0], command=command)
-        if generated
+        if generated and not refused
         else None
     )
     if output_json:
@@ -7472,8 +7497,12 @@ def _principal_successor(
         if settings is not None:
             payload["settings_path"] = str(settings)
         _emit_json(payload)
+        if refused:
+            raise SystemExit(1)
         return
     _echo_proposal(result, result.lint, principal_change=True)
+    if refused:
+        raise SystemExit(1)
     if settings is not None:
         click.echo(f"Settings for the new key: {settings}")
         click.echo(f"Once the change is active, load them with: set -a; . {settings}; set +a")
@@ -7563,13 +7592,20 @@ def rotate_principal(
                 at=at,
             )
 
-        result = _server_call(_rotate_daemon, command_name="cruxible principal rotate")
+        with _json_refusals(
+            output_json,
+            default_code="cruxible.principal.rotate_refused",
+            default_repair="Inspect the daemon principal with `cruxible principal list`.",
+        ):
+            result = _server_call(_rotate_daemon, command_name="cruxible principal rotate")
         if output_json:
             _emit_json(result.model_dump(mode="json"))
         elif dry_run:
             _emit_principal_preview(result, output_json=False)
         else:
             _echo_proposal(result, result.lint, principal_change=True)
+        if _proposal_inspection_refused(result):
+            raise SystemExit(1)
         return
 
     if key_dir is None:
@@ -7646,206 +7682,23 @@ def revoke_principal(
             at=at,
         )
 
-    result = _server_call(call, command_name="cruxible principal revoke")
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.principal.revoke_refused",
+        default_repair="List registered principals with `cruxible principal list`.",
+    ):
+        result = _server_call(call, command_name="cruxible principal revoke")
     if output_json:
         _emit_json(result.model_dump(mode="json"))
     else:
         _echo_proposal(result, result.lint, principal_change=True)
+    if _proposal_inspection_refused(result):
+        raise SystemExit(1)
 
 
 @playbill_group.group("claim-type")
 def claim_type_group() -> None:
-    """Propose and read the governed predicate vocabulary."""
-
-
-_CLAIM_TYPE_INVERSE_HINT = (
-    'Optional: "inverse": {"key": {"kind": "slot"}, "evidence_rules": ["RULE_ID"]} records '
-    "absence (a none) on Captures one of those rules admits; a many-valued type keys it "
-    '{"kind": "object"} or {"kind": "object_key", "predicate": KEY}; "stale_after": "P7D" '
-    "overrides its freshness."
-)
-
-
-@playbill_group.group("capture-contract")
-def capture_contract_group() -> None:
-    """Author the shape and policies of captured evidence."""
-
-
-@capture_contract_group.command("propose")
-@click.option(
-    "--input",
-    "input_path",
-    type=PayloadFile(),
-    help="CaptureContractInputRecord: name and shape; edits state only what changes.",
-)
-@click.option(
-    "--template", is_flag=True, help="Print a minimal input without contacting the daemon."
-)
-@click.option("--expanded", is_flag=True, help="With --template, include the defaults.")
-@click.option("--name", "proposal_name")
-@click.option("--no-accept", is_flag=True, help="Propose only; do not land the change.")
-@change_control_options
-@json_option
-@handle_errors
-def propose_capture_contract(
-    input_path: str | None,
-    template: bool,
-    expanded: bool,
-    proposal_name: str | None,
-    no_accept: bool,
-    dry_run: bool | None,
-    at: str | None,
-    output_json: bool,
-) -> None:
-    """Propose one CaptureContract; it lands when policy and your tier allow."""
-    _ensure("CaptureContractInputRecord", "capture_contract_input_template")
-    if (input_path is None) == (not template):
-        raise click.UsageError("provide exactly one of --input or --template")
-    if expanded and not template:
-        raise click.UsageError("--expanded applies only to --template")
-    if template:
-        _emit_json(capture_contract_input_template(expanded=expanded))
-        return
-    assert input_path is not None
-    record = CaptureContractInputRecord.model_validate(_read_mapping(input_path))
-    result = _server_call(
-        lambda client, instance_id: client.propose_capture_contract_input(
-            instance_id,
-            input=record.model_dump(mode="json", exclude_unset=True),
-            proposal_name=proposal_name or record.name,
-            dry_run=dry_run,
-            at=at,
-            accept="never" if no_accept else "if_allowed",
-        ),
-        command_name="cruxible capture-contract propose",
-    )
-    if output_json:
-        _emit_json(result.model_dump(mode="json"))
-    else:
-        _echo_proposal(result, None)
-
-
-@claim_type_group.command("propose")
-@click.option(
-    "--input",
-    "input_path",
-    type=PayloadFile(),
-    help=(
-        "A ClaimTypeInputRecord. A new ClaimType states predicate and cardinality. "
-        "allowed_subject_kinds defaults to the predicate prefix before its last dot. "
-        "value declares a native Contract field type (default string{max_len: 256}); "
-        "Subject links use subject<K1 | K2>. Prose lives in Documents. "
-        "String values default canonical_form to [nfc, trim]. "
-        "permitted_roles defaults to [default_role] or [normative]; exactly [observation] "
-        "defaults evidence_requirement to captured and needs evidence: [CONTRACT, ...]. "
-        "Other roles default to self: one rule admitting own words and workspace file and "
-        "section citations; evidence: [CONTRACT, ...] adds the shaped contracts. No "
-        "admission requirements; supported, current resolution. An edit states only what "
-        "changes: an omitted field keeps the accepted value. State canonical_form [] for "
-        "no transforms (also needed for a non-string field that keys a SubjectKind). "
-        "State inverse (key, evidence_rules, "
-        "optional stale_after) for a type that records absence: a none. Durations take "
-        "ISO-8601 (P30D)."
-    ),
-)
-@click.option(
-    "--template",
-    is_flag=True,
-    help="Print a minimal ClaimTypeInputRecord without contacting the daemon (stderr names "
-    "the optional inverse field).",
-)
-@click.option(
-    "--expanded",
-    is_flag=True,
-    help="With --template: print every default the minimal record takes.",
-)
-@click.option(
-    "--builtin",
-    type=_LazyChoice(lambda: sorted(_lazy("BUILTIN_CLAIM_TYPES"))),
-    help="Adopt a built-in ClaimType this instance does not hold yet (new instances start "
-    "with them).",
-)
-@click.option("--name", "proposal_name")
-@click.option("--no-accept", is_flag=True, help="Propose only; do not land the change.")
-@change_control_options
-@json_option
-@handle_errors
-def propose_claim_type(
-    input_path: str | None,
-    template: bool,
-    expanded: bool,
-    builtin: str | None,
-    proposal_name: str | None,
-    no_accept: bool,
-    dry_run: bool | None,
-    at: str | None,
-    output_json: bool,
-) -> None:
-    """Propose one ClaimType; it lands when policy and your tier allow.
-
-    An edit of a ClaimType that live Claims use carries them to the new
-    version. --no-accept keeps the proposal for someone to activate.
-    """
-    _ensure(
-        "BuiltinClaimTypeName",
-        "ClaimTypeInputRecord",
-        "ValidationError",
-        "claim_type_input_template",
-    )
-
-    if sum((input_path is not None, template, builtin is not None)) != 1:
-        raise click.UsageError("provide exactly one of --input, --template or --builtin")
-    if expanded and not template:
-        raise click.UsageError("--expanded applies only to --template")
-    accept: AuthoringAccept = "never" if no_accept else "if_allowed"
-    if template:
-        _emit_json(claim_type_input_template(expanded=expanded).model_dump(mode="json"))
-        click.echo(_CLAIM_TYPE_INVERSE_HINT, err=True)
-        return
-    if builtin is not None:
-        builtin_result = _server_call(
-            lambda client, instance_id: client.propose_builtin_claim_type(
-                instance_id,
-                builtin=cast(BuiltinClaimTypeName, builtin),
-                proposal_name=proposal_name or f"builtin-{builtin.replace('.', '-')}",
-                dry_run=dry_run,
-                at=at,
-                accept=accept,
-            ),
-            command_name="cruxible claim-type propose",
-        )
-        if output_json:
-            _emit_json(builtin_result.model_dump(mode="json"))
-            return
-        _echo_proposal(builtin_result.proposal, builtin_result.lint)
-        return
-    assert input_path is not None
-    try:
-        claim_type_input = ClaimTypeInputRecord.model_validate(_read_mapping(input_path))
-    except ValidationError as exc:
-        raise click.ClickException(
-            "Invalid ClaimType input: "
-            + "; ".join(
-                f"{_validation_path(tuple(item['loc']))}: {item['msg']}"
-                for item in exc.errors(include_url=False)
-            )
-            + ". `cruxible claim-type propose --template` prints a minimal record"
-        ) from exc
-    input_result = _server_call(
-        lambda client, instance_id: client.propose_claim_type_input(
-            instance_id,
-            input=claim_type_input.model_dump(mode="json"),
-            proposal_name=proposal_name or claim_type_input.predicate,
-            dry_run=dry_run,
-            at=at,
-            accept=accept,
-        ),
-        command_name="cruxible claim-type propose",
-    )
-    if output_json:
-        _emit_json(input_result.model_dump(mode="json"))
-        return
-    _echo_proposal(input_result.proposal, input_result.lint)
+    """Upgrade and retire the governed predicate vocabulary."""
 
 
 def _claim_type_lint_meaning(code: str) -> str:
@@ -7923,6 +7776,146 @@ def _echo_landing(outcome: contracts.AuthoringLanding | None, warnings: Sequence
         click.echo(line)
 
 
+def _proposal_inspection_refused(inspection: contracts.ProposalInspection) -> bool:
+    """Whether a live proposal inspection ended in refusal (never preview ``would_block``)."""
+    if inspection.outcome is not None and inspection.outcome.status == "refused":
+        return True
+    if inspection.status != "admitted":
+        return False
+    evaluation = inspection.proposal.get("evaluation")
+    return isinstance(evaluation, Mapping) and evaluation.get("verdict") == "refused"
+
+
+def _echo_proposal_diagnostics(inspection: contracts.ProposalInspection) -> None:
+    """Render evaluation diagnostics from a refused ProposalInspection to stderr."""
+    _ensure("printable")
+
+    evaluation = inspection.proposal.get("evaluation")
+    diagnostics = evaluation.get("diagnostics", ()) if isinstance(evaluation, Mapping) else ()
+    for item in diagnostics:
+        if not isinstance(item, Mapping):
+            continue
+        code = item.get("code") or "cruxible.proposal.refused"
+        message = printable(str(item.get("message", "")))
+        where_raw = item.get("offending_element") or item.get("path")
+        where = f" at {printable(str(where_raw))}" if where_raw else ""
+        click.echo(f"  {code}{where}: {message}", err=True)
+        repair = item.get("repair")
+        if isinstance(repair, str) and repair.strip():
+            click.echo(f"    repair: {printable(repair.strip())}", err=True)
+
+
+@contextmanager
+def _json_refusals(
+    output_json: bool,
+    *,
+    default_code: str,
+    default_repair: str | None = None,
+    invalid_code: str | None = None,
+    invalid_prefix: str = "Invalid request",
+    invalid_repair: str | None = None,
+) -> Iterator[None]:
+    """Convert raised CoreError/ValidationError/ClickException to JSON refusal under --json."""
+    if not output_json:
+        yield
+        return
+    _ensure("ValidationError", "validation_summary")
+    from cruxible_client.errors import CoreError as ClientCoreError
+    from cruxible_core.errors import CoreError as LocalCoreError
+
+    try:
+        yield
+    except (ClientCoreError, LocalCoreError) as exc:
+        _emit_json_refusal_error(
+            exc,
+            default_code=default_code,
+            default_repair=default_repair,
+        )
+    except ValidationError as exc:
+        summary = validation_summary(exc)
+        _emit_json_refusal(
+            code=invalid_code or default_code,
+            message=f"{invalid_prefix}: {summary}",
+            errors=_model_field_errors(exc),
+            repair=invalid_repair or default_repair,
+        )
+    except click.UsageError:
+        raise
+    except click.ClickException as exc:
+        _emit_json_refusal(
+            code=invalid_code or default_code,
+            message=exc.format_message(),
+            repair=invalid_repair or default_repair,
+        )
+
+
+def _format_repair_replacement(replacement: object) -> str:
+    """Format a RepairAlternative replacement value cleanly for stderr diagnostics."""
+    if isinstance(replacement, str):
+        return replacement
+    return json.dumps(replacement, sort_keys=True, ensure_ascii=False)
+
+
+def _echo_frontier_repairs(
+    frontier: Any,
+    *,
+    already_shown_next: str | None = None,
+) -> None:
+    """Print actionable repair alternatives from a DiagnosticFrontier to stderr."""
+    _ensure("printable")
+
+    if frontier is None:
+        return
+    diagnostics = getattr(frontier, "diagnostics", ()) or ()
+    seen: set[str] = set()
+    if already_shown_next:
+        seen.add(already_shown_next.strip())
+    for item in diagnostics:
+        for alt in getattr(item, "repairs", ()) or ():
+            desc = getattr(alt, "description", None)
+            if isinstance(desc, str):
+                cleaned = desc.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    click.echo(f"  repair: {printable(cleaned)}", err=True)
+            replacement = getattr(alt, "replacement", None)
+            if replacement is not None:
+                rendered = _format_repair_replacement(replacement).strip()
+                if rendered:
+                    click.echo(f"    replacement: {printable(rendered)}", err=True)
+
+
+def _echo_write_refusal_details(result: Any) -> None:
+    """Render full refusal diagnostics (frontier + refusal + repair) for a WriteOutcome."""
+    _ensure("printable")
+
+    frontier = getattr(result, "frontier", None)
+    diagnostics = () if frontier is None else (getattr(frontier, "diagnostics", ()) or ())
+    if diagnostics:
+        for item in diagnostics:
+            where = f" at {printable(item.offending_element)}" if item.offending_element else ""
+            click.echo(f"  {item.code}{where}: {printable(item.message)}", err=True)
+            for alt in item.repairs:
+                if alt.description:
+                    click.echo(f"    repair: {printable(alt.description)}", err=True)
+                if alt.replacement is not None:
+                    rendered = _format_repair_replacement(alt.replacement).strip()
+                    if rendered:
+                        click.echo(f"      replacement: {printable(rendered)}", err=True)
+    elif result.refusal is not None:
+        where = "" if result.refusal.change is None else f" (change {result.refusal.change})"
+        click.echo(
+            f"  {result.refusal.code}{where}: {printable(result.refusal.message)}",
+            err=True,
+        )
+        if result.refusal.candidates:
+            click.echo(f"    nearest: {', '.join(result.refusal.candidates)}", err=True)
+        if result.refusal.repair:
+            click.echo(f"    repair: {printable(result.refusal.repair)}", err=True)
+    if getattr(result, "next", None):
+        click.echo(f"  next: {printable(result.next)}", err=True)
+
+
 @claim_type_group.command("retire")
 @click.argument("predicates", nargs=-1, required=True, metavar="PREDICATE...")
 @click.option("--because", required=True, help="Why the field is retired; the change's rationale.")
@@ -7948,14 +7941,14 @@ def retire_claim_type(
     """Retire one or more fields (ClaimTypes) as one change set.
 
     Each field's live Claims retire with it (--reason); it lands when policy
-    and your tier allow, like any change set. The SDK spelling is
-    ``cx.changes(rationale=...).retire_claim_type(predicate)``.
+    and your tier allow, like any change set.
     """
-    _ensure("printable")
-
-    from cruxible_client.contracts.authoring.inputs import ChangeSetInput, ClaimTypeSuccessionInput
+    from cruxible_client.contracts.authoring.inputs import ClaimTypeSuccessionInput
+    from cruxible_client.contracts.authoring_landing import landing_from_write_outcome
     from cruxible_client.contracts.claim_types import ClaimType, retired_successor
+    from cruxible_client.contracts.errors import ReadRefusalError
     from cruxible_client.contracts.get_reads import GetRequest
+    from cruxible_client.contracts.write import WriteRequest
 
     def call(client: CruxibleClient, instance_id: str) -> Any:
         members = []
@@ -7963,7 +7956,12 @@ def retire_claim_type(
             proof = client.get(
                 instance_id, request=GetRequest(ref=f"ClaimType:{predicate}", detail="proof")
             ).proof
-            assert proof is not None
+            if not isinstance(proof, Mapping) or "envelope" not in proof:
+                raise ReadRefusalError(
+                    "cruxible.claim_type.not_found",
+                    f"ClaimType:{predicate} has no accepted definition envelope.",
+                    repair_line="List live ClaimTypes with `cruxible query ClaimType`.",
+                )
             members.append(
                 ClaimTypeSuccessionInput(
                     kind="claim_type_succession",
@@ -7971,62 +7969,143 @@ def retire_claim_type(
                     retire_dependents=cast(Any, reason),
                 )
             )
-        payload = ChangeSetInput(
-            kind="change_set", members=tuple(members), rationale=because
-        ).model_dump(mode="json")
-        if dry_run:
-            return client.preview_authoring_input(instance_id, input=payload)
-        return client.submit_authoring_input(
-            instance_id, input=payload, accept="never" if no_accept else "if_allowed"
+        return client.write(
+            instance_id,
+            request=WriteRequest(
+                because=because,
+                definitions=tuple(members),
+                dry_run=dry_run,
+                accept="never" if no_accept else "if_allowed",
+                surface="cli",
+                full_coordinate=True,
+            ),
         )
 
-    result = _server_call(call, command_name="cruxible claim-type retire")
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.claim_type.retire_refused",
+        default_repair="Check live ClaimTypes with `cruxible query ClaimType`.",
+        invalid_code="cruxible.claim_type.retire_invalid",
+        invalid_prefix="Invalid ClaimType retirement",
+        invalid_repair="Provide a non-empty --because rationale and valid ClaimType predicates.",
+    ):
+        result = _server_call(call, command_name="cruxible claim-type retire")
+
     if output_json:
         _emit_json(result.model_dump(mode="json"))
+        if result.refused:
+            raise SystemExit(1)
         return
-    if isinstance(result, contracts.AuthoringPreflightResult):
-        click.echo(f"would {'pass' if result.verdict == 'passed' else 'refuse'}")
-        for item in result.frontier.diagnostics:
-            click.echo(f"  {item.code}: {printable(item.message)}")
+    if dry_run:
+        if result.refused:
+            click.echo("would refuse", err=True)
+            _echo_write_refusal_details(result)
+            raise SystemExit(1)
+        click.echo("would pass")
         return
-    reason_line = _submit_refusal_reason(result)
-    if reason_line is not None:
-        click.echo(f"refused: {reason_line}")
-        return
-    _echo_landing(result.outcome, result.warnings)
+    if result.refused:
+        click.echo("refused", err=True)
+        _echo_write_refusal_details(result)
+        raise SystemExit(1)
+    _echo_landing(landing_from_write_outcome(result))
 
 
 @claim_type_group.command("migrate")
 @click.argument("request_file", type=PayloadFile())
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="Preflight the migration without creating a proposal or writing state.",
+)
 @click.option("--no-accept", is_flag=True, help="Propose only; do not land the change.")
 @json_option
 @handle_errors
-def migrate_claim_type(request_file: str, no_accept: bool, output_json: bool) -> None:
+def migrate_claim_type(
+    request_file: str,
+    dry_run: bool,
+    no_accept: bool,
+    output_json: bool,
+) -> None:
     """Propose one ClaimType successor and every dependent disposition atomically.
 
     A submitted migration lands when policy and your tier allow, like a change
     set; --no-accept (or "accept": "never" in the request) keeps the proposal.
-    To retire fields, ``cruxible claim-type retire`` needs no request file.
+    Pass --dry-run to preflight the migration and inspect dependents without
+    creating a proposal or writing state. To retire fields, ``cruxible
+    claim-type retire`` needs no request file.
     """
-    _ensure("ValidationError", "validation_summary")
+    _ensure("ValidationError", "printable", "validation_summary")
+    from cruxible_client.errors import CoreError as ClientCoreError
 
     try:
-        request = _claim_type_migration_adapter().validate_python(_read_mapping(request_file))
+        raw_request = _read_mapping(request_file)
+    except click.ClickException as exc:
+        if output_json:
+            _emit_json_refusal(
+                code="cruxible.claim_type.migration_invalid",
+                message=exc.format_message(),
+                repair=(
+                    "Supply a JSON or YAML ClaimTypeMigrationRequest mapping "
+                    "with mode, successor, and dependents."
+                ),
+            )
+        raise
+
+    if dry_run and raw_request.get("mode") in (None, "submit", "preflight"):
+        raw_request = {**raw_request, "mode": "preflight"}
+
+    try:
+        request = _claim_type_migration_adapter().validate_python(raw_request)
     except ValidationError as exc:
-        raise click.ClickException(
-            f"Invalid ClaimType migration: {validation_summary(exc)}"
-        ) from exc
+        summary = validation_summary(exc)
+        if output_json:
+            _emit_json_refusal(
+                code="cruxible.claim_type.migration_invalid",
+                message=f"Invalid ClaimType migration: {summary}",
+                errors=_model_field_errors(exc),
+                repair=(
+                    "Fix the migration request fields (mode, successor, dependents) and retry "
+                    "with `--dry-run`."
+                ),
+            )
+        raise click.ClickException(f"Invalid ClaimType migration: {summary}") from exc
+
+    if dry_run:
+        request = request.model_copy(update={"mode": "preflight"})
     if no_accept:
         request = request.model_copy(update={"accept": "never"})
-    result = _server_call(
-        lambda client, instance_id: client.migrate_claim_type(
-            instance_id,
-            request=request.model_dump(mode="json"),
-        ),
-        command_name="cruxible claim-type migrate",
-    )
+
+    try:
+        result = _server_call(
+            lambda client, instance_id: client.migrate_claim_type(
+                instance_id,
+                request=request.model_dump(mode="json"),
+            ),
+            command_name="cruxible claim-type migrate",
+        )
+    except ClientCoreError as exc:
+        if output_json:
+            _emit_json_refusal_error(
+                exc,
+                default_code="cruxible.claim_type.migration_refused",
+                default_repair=(
+                    "Inspect live dependents with `cruxible claim-type migrate FILE --dry-run` "
+                    "and provide valid dispositions for every dependent."
+                ),
+            )
+        raise
+
+    if result.tag == "playbill-claim-type-migration-preflight-v1":
+        refused = any(
+            bool(dep.get("diagnostics")) for dep in result.dependents if isinstance(dep, Mapping)
+        )
+    else:
+        refused = _proposal_inspection_refused(result.proposal)
+
     if output_json:
         _emit_json(result.model_dump(mode="json"))
+        if refused:
+            raise SystemExit(1)
         return
     if result.tag == "playbill-claim-type-migration-preflight-v1":
         click.echo("ClaimType migration preflight")
@@ -8040,6 +8119,8 @@ def migrate_claim_type(request_file: str, no_accept: bool, output_json: bool) ->
                 f"  {identity.get('kind', 'Claim')}:{identity_name}"
                 f" ({dependent.get('artifact_kind', 'claim')})"
             )
+            for diag in dependent.get("diagnostics", ()):
+                click.echo(f"    diagnostic: {printable(str(diag))}", err=True)
     else:
         click.echo("ClaimType migration proposal")
         click.echo(f"Operation: {result.operation_digest}")
@@ -8049,8 +8130,10 @@ def migrate_claim_type(request_file: str, no_accept: bool, output_json: bool) ->
         click.echo(f"Proposal: {proposal_id}")
         if result.proposal.outcome is not None:
             _echo_landing(result.proposal.outcome, result.proposal.warnings)
-        else:
+        elif not refused:
             click.echo(f"Next: cruxible proposal approve {proposal_id}")
+        if refused:
+            _echo_proposal_diagnostics(result.proposal)
     click.echo("Semantic delta:")
     if not result.semantic_delta:
         click.echo("  (no semantic field changes)")
@@ -8074,6 +8157,8 @@ def migrate_claim_type(request_file: str, no_accept: bool, output_json: bool) ->
             click.echo(
                 f"  {warning.field_path}: {warning.code}" + _claim_type_lint_meaning(warning.code)
             )
+    if refused:
+        raise SystemExit(1)
 
 
 @playbill_group.group("claim")
@@ -8478,540 +8563,6 @@ def _attestation_shown(
     return "the Claim's evidence does not list the event"
 
 
-@playbill_group.group("authoring")
-def authoring_group() -> None:
-    """Author definitions as governed changes: a payload in, a proposal out.
-
-    \b
-    One call:    authoring submit PAYLOAD        (compile, preflight and submit)
-    Preview:     authoring submit PAYLOAD --dry-run
-    Staged work: authoring compile PAYLOAD, then compile PAYLOAD --intent-id ID
-                 as often as needed, and submit --intent-id ID (an intent
-                 the head moved past advances when it checks clean there)
-    Templates:   authoring example [NAME]
-    Find work:   authoring list, authoring get ID, authoring status ID
-
-    PAYLOAD is a tagless authoring input file, or - for stdin. Value changes
-    (set, add, retire, write) take the shorter value lane instead.
-    """
-
-
-@authoring_group.command("example")
-@click.argument(
-    "name",
-    required=False,
-    metavar="[NAME]",
-    type=_AuthoringExampleChoice(lambda: _lazy("AUTHORING_EXAMPLE_NAMES")),
-)
-@click.option(
-    "--attestation-claim-id",
-    help="Claim ID an attestation-door example revises (with --capture-digest).",
-)
-@click.option(
-    "--capture-digest",
-    help="Capture digest an attestation-door example cites (with --attestation-claim-id).",
-)
-@handle_errors
-def authoring_example_command(
-    name: str | None,
-    attestation_claim_id: str | None,
-    capture_digest: str | None,
-) -> None:
-    """Print one model-generated authoring payload template, or list the names.
-
-    \b
-    With NAME, prints that example as one JSON document on stdout (any note goes
-    to stderr), ready to edit and pass to `authoring compile -` or
-    `authoring submit -`. Both kebab-case (`procedure-mandate`) and snake_case
-    (`procedure_mandate`) names are accepted. Without NAME, lists every example
-    name. Nothing is sent to the daemon.
-
-    \b
-    Input kind family: claim | procedure |
-    subject | subject_kind | subject_succession | query_definition |
-    approval_policy | procedure_runtime_policy | procedure_mandate |
-    capture_contract | line | trigger | runbook | source | contract |
-    capability | change_set (tagless).
-
-    \b
-    Change-set member kind family: claim | claim_type | claim_type_succession |
-    claim_retirement | subject | subject_kind | subject_succession |
-    query_definition | procedure_mandate | capture_contract | line | trigger |
-    runbook | source | contract | capability | procedure.
-    claim_type, claim_type_succession and
-    claim_retirement are member kinds only -- none is a top-level input.
-    approval_policy and procedure_runtime_policy are the reverse: the member
-    union parses either, but a change set refuses either, so author each as its
-    own singleton input.
-
-    \b
-    One payload is one changeset: a change_set input carries any mix of those
-    member kinds, lowers once, and admits or refuses whole, typed to the member
-    index that offends. `change-set` prints a mixed set and
-    `claim-type-succession` a vocabulary evolution; `procedure`, `line`,
-    `trigger` and `procedure-mandate` are accepted together as members of one
-    change set.
-    """
-    _ensure(
-        "AUTHORING_EXAMPLE_NAMES",
-        "AuthoringExampleName",
-        "authoring_example",
-        "authoring_example_note",
-    )
-
-    if name is None:
-        if attestation_claim_id is not None or capture_digest is not None:
-            raise click.UsageError("--attestation-claim-id/--capture-digest require NAME")
-        for example_name in AUTHORING_EXAMPLE_NAMES:
-            click.echo(example_name)
-        return
-    try:
-        example = authoring_example(
-            cast(AuthoringExampleName, name),
-            claim_id=attestation_claim_id,
-            capture_digest=capture_digest,
-        )
-    except ValueError as exc:
-        raise click.UsageError(str(exc)) from exc
-    click.echo(
-        json.dumps(
-            example.model_dump(mode="json", by_alias=True),
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
-        )
-    )
-    note = authoring_example_note(cast(AuthoringExampleName, name))
-    if note is not None:
-        # Beside the payload, never in it: stdout stays one JSON document.
-        click.echo(f"# {note}", err=True)
-
-
-@authoring_group.command("get")
-@click.argument("intent_id")
-@handle_errors
-def get_authoring_intent(intent_id: str) -> None:
-    """Read one of your authoring intents: payload, base, last preflight and status.
-
-    With `authoring list`, this is how staged work is picked up again after the
-    conversation that started it is gone.
-    """
-
-    result = _server_call(
-        lambda client, instance_id: client.get_authoring_intent(instance_id, intent_id),
-        command_name="cruxible authoring get",
-    )
-    _emit_json(result.model_dump(mode="json"))
-
-
-@authoring_group.command("list")
-@handle_errors
-def list_pending_authoring_intents() -> None:
-    """List your authoring intents that are still in progress, newest state each."""
-
-    result = _server_call(
-        lambda client, instance_id: client.list_pending_authoring_intents(instance_id),
-        command_name="cruxible authoring list",
-    )
-    _emit_json(result.model_dump(mode="json"))
-
-
-@authoring_group.command("compile")
-@click.argument("payload", type=PayloadFile())
-@click.option(
-    "--intent-id",
-    default=None,
-    help="Revise this staged intent instead of creating one; the daemon keeps every revision.",
-)
-@handle_errors
-def compile_authoring(payload: str, intent_id: str | None) -> None:
-    """Stage PAYLOAD as an intent and run every check on it, without submitting.
-
-    PAYLOAD is a tagless authoring input file, or - for stdin (`authoring
-    example` prints templates). Without --intent-id, compile creates a new
-    intent and reports its ID in certificate.intent_id; with --intent-id, the
-    payload replaces that intent's payload. The result is the complete
-    preflight: verdict, certificate and every diagnostic. A refused preflight
-    also names its diagnostics on stderr and exits 1, as submit does. Nothing is
-    proposed until `authoring submit --intent-id ID`; for one-shot work,
-    `authoring submit PAYLOAD` compiles and submits in one call.
-    """
-
-    # Parsed before any daemon call: a malformed payload names its field path
-    # and the matching example without needing a reachable daemon.
-    parsed_input = _read_authoring_input(payload)
-    result = _server_call(
-        lambda client, instance_id: client.compile_authoring_input(
-            instance_id,
-            input=parsed_input.model_dump(mode="json"),
-            intent_id=intent_id,
-        ),
-        command_name="cruxible authoring compile",
-    )
-    _emit_json(result.model_dump(mode="json"))
-    _exit_if_preflight_refused(result)
-
-
-@authoring_group.command("bind")
-@click.option("--file", "source_path", required=True, type=click.Path(exists=True, dir_okay=False))
-@click.option("--anchor", required=True)
-@click.option("--window-lines", type=click.IntRange(min=0), default=None)
-@click.option(
-    "--occurrence",
-    type=click.IntRange(min=1),
-    default=None,
-    help="Select the 1-based anchor occurrence when the anchor is not unique.",
-)
-@click.option(
-    "--payload-file",
-    required=True,
-    type=PayloadFile(),
-    help="Claim stub whose source holds only the working tag and the catalog source_id.",
-)
-@click.option(
-    "--workspace-root",
-    default=None,
-    type=click.Path(file_okay=False),
-    help="The workspace whose file catalog names --file (default: this worktree).",
-)
-@handle_errors
-def bind_authoring_selection(
-    source_path: str,
-    anchor: str,
-    window_lines: int | None,
-    occurrence: int | None,
-    payload_file: str,
-    workspace_root: str | None,
-) -> None:
-    """Bind a Claim to one exact anchor in a local file, then compile it.
-
-    The payload file is a Claim stub whose source names only the working tag and
-    a logical source_id, which must be the name the workspace's file catalog
-    gives --file. Bind reads --file, finds --anchor (--occurrence picks one of
-    several matches, --window-lines widens the cited window), derives the exact
-    observation and compiles the Claim as a new staged intent.
-    """
-    _ensure("ClaimInput", "bind_catalogued_selection_input")
-
-    if workspace_root is not None:
-        workspace = Path(workspace_root).expanduser().resolve()
-    else:
-        resolution = _local_workspace_root()
-        _emit_git_workspace_note(resolution)
-        workspace = resolution.workspace_root or Path.cwd().resolve()
-    parsed_input = _read_authoring_input(payload_file)
-    if not isinstance(parsed_input, ClaimInput):
-        raise click.ClickException("authoring bind accepts only a claim input")
-
-    from cruxible_client.authoring.bind import (
-        AuthoringBindAmbiguityError,
-        AuthoringBindAnchorNotFoundError,
-        AuthoringBindError,
-    )
-
-    local_resolved = None
-    try:
-        local_resolved = bind_catalogued_selection_input(
-            parsed_input,
-            workspace=workspace,
-            path=Path(source_path).expanduser().resolve(),
-            anchor=anchor,
-            window_lines=window_lines,
-            occurrence=occurrence,
-        )
-    except (AuthoringBindAnchorNotFoundError, AuthoringBindAmbiguityError):
-        raise
-    except AuthoringBindError:
-        local_resolved = None
-
-    def _bind_and_compile(client: Any, instance_id: str) -> Any:
-        payload = local_resolved
-        if payload is None:
-            payload = bind_catalogued_selection_input(
-                parsed_input,
-                workspace=workspace,
-                path=Path(source_path).expanduser().resolve(),
-                anchor=anchor,
-                window_lines=window_lines,
-                occurrence=occurrence,
-                client=client,
-                instance_id=instance_id,
-            )
-        return client.compile_authoring(
-            instance_id,
-            payload=payload.model_dump(mode="json"),
-            intent_id=None,
-        )
-
-    result = _server_call(
-        _bind_and_compile,
-        command_name="cruxible authoring bind",
-    )
-    _emit_json(result.model_dump(mode="json"))
-
-
-@authoring_group.command("preflight")
-@click.argument("intent_id")
-@brief_option
-@handle_errors
-def preflight_authoring_intent(intent_id: str, output_brief: bool) -> None:
-    """Re-run every check on a staged intent.
-
-    A refused intent whose base is behind the accepted head is checked again at
-    the head and, when it passes there, advances to it; one with a payload fault
-    stays refused and is revised with `authoring compile PAYLOAD --intent-id ID`.
-    A refused preflight names its diagnostics on stderr and exits 1, as submit does.
-    """
-
-    result = _server_call(
-        lambda client, instance_id: client.preflight_authoring_intent(instance_id, intent_id),
-        command_name="cruxible authoring preflight",
-    )
-    if output_brief:
-        codes = [item.code for item in result.frontier.diagnostics]
-        if result.unchanged:
-            # S2: identical to accepted state; a submit would propose nothing.
-            _emit_brief(outcome="unchanged", ids={"intent": intent_id}, next_command=None)
-            return
-        _emit_brief(
-            outcome=result.verdict + (f" ({', '.join(codes)})" if codes else ""),
-            ids={"intent": intent_id},
-            next_command=(
-                f"cruxible authoring submit --intent-id {intent_id}"
-                if result.verdict == "passed"
-                else f"cruxible authoring compile - --intent-id {intent_id}  # repaired payload"
-            ),
-        )
-    else:
-        _emit_json(result.model_dump(mode="json"))
-    _exit_if_preflight_refused(result)
-
-
-@authoring_group.command("submit")
-@click.argument(
-    "payload",
-    required=False,
-    metavar="[PAYLOAD]",
-    type=PayloadFile(),
-)
-@click.option(
-    "--intent-id",
-    default=None,
-    help="Submit this staged intent; with PAYLOAD, revise it to PAYLOAD first.",
-)
-@click.option(
-    "--dry-run",
-    is_flag=True,
-    default=False,
-    help="Return the preflight submitting PAYLOAD would run, with every refusal; save nothing.",
-)
-@click.option("--no-accept", is_flag=True, help="Submit a proposal without activating it.")
-@brief_option
-@full_ids_option
-@json_option
-@handle_errors
-def submit_authoring_intent(
-    payload: str | None,
-    intent_id: str | None,
-    dry_run: bool,
-    no_accept: bool,
-    output_brief: bool,
-    output_json: bool,
-) -> None:
-    """Compile, check and submit PAYLOAD as one proposal, or submit a staged intent.
-
-    \b
-    authoring submit PAYLOAD                  compile and submit in one call
-    authoring submit PAYLOAD --dry-run        every refusal, nothing saved (exits 1 if refused)
-    authoring submit --intent-id ID           submit a staged intent
-    authoring submit PAYLOAD --intent-id ID   revise a staged intent, then submit
-
-    PAYLOAD is a tagless authoring input file, or - for stdin. A refused
-    preflight returns the unsubmitted intent with its diagnostics; a passing one
-    lands immediately when policy and caller allow. Otherwise the typed result
-    names why it stopped and the next step. --no-accept keeps the proposal.
-    The full record prints as JSON; a refused preflight prints the brief block
-    (outcome, ids, reason, next) instead, with the record behind --json.
-    """
-
-    if payload is None and intent_id is None:
-        raise click.UsageError("provide PAYLOAD, --intent-id, or both")
-    if dry_run and (payload is None or intent_id is not None):
-        raise click.UsageError("--dry-run previews a new PAYLOAD and takes no --intent-id")
-    # Parsed before any daemon call: a malformed payload names its field path
-    # and the matching example without needing a reachable daemon.
-    parsed = None if payload is None else _read_authoring_input(payload).model_dump(mode="json")
-    if dry_run:
-        assert parsed is not None
-        preview = _server_call(
-            lambda client, instance_id: client.preview_authoring_input(instance_id, input=parsed),
-            command_name="cruxible authoring submit",
-        )
-        if output_brief:
-            codes = [item.code for item in preview.frontier.diagnostics]
-            _emit_brief(
-                outcome=f"would {'pass' if preview.verdict == 'passed' else 'refuse'}"
-                + (f" ({', '.join(codes)})" if codes else ""),
-                ids={},
-                next_command=(
-                    f"cruxible authoring submit {shlex.quote(payload or '')}"
-                    if preview.verdict == "passed" and payload != "-"
-                    else None
-                ),
-            )
-        else:
-            _emit_json(preview.model_dump(mode="json"))
-        _exit_if_preflight_refused(preview)
-        return
-
-    def call(client: CruxibleClient, instance_id: str) -> contracts.AuthoringSubmitResultRecord:
-        accept: AuthoringAccept = "never" if no_accept else "if_allowed"
-        if parsed is None:
-            assert intent_id is not None
-            return client.submit_authoring_intent(instance_id, intent_id, accept=accept)
-        return client.submit_authoring_input(
-            instance_id, input=parsed, intent_id=intent_id, accept=accept
-        )
-
-    submitted = _server_call(call, command_name="cruxible authoring submit")
-    refused = isinstance(submitted.outcome, contracts.AuthoringRefused)
-    if output_brief or (refused and not output_json):
-        _echo_submit_brief(submitted)
-    else:
-        _emit_json(submitted.model_dump(mode="json"))
-    if refused:
-        # Nothing was proposed: a script reading the exit code must not see success.
-        raise click.exceptions.Exit(1)
-
-
-def _echo_submit_brief(submitted: contracts.AuthoringSubmitResultRecord) -> None:
-    """The brief block of one authoring submit: outcome, ids, reason, next."""
-
-    outcome = submitted.outcome
-    if isinstance(outcome, contracts.AuthoringLanded):
-        headline = "accepted"
-        coordinate: str | None = outcome.accepted_coordinate.git_oid
-        reason = None
-        next_command = _landed_line_next(submitted.members)
-    else:
-        headline = (
-            f"refused ({outcome.reason})"
-            if isinstance(outcome, contracts.AuthoringRefused)
-            else f"submitted ({submitted.status.state})"
-        )
-        coordinate = None
-        reason = outcome.message
-        next_command = outcome.next
-    proposal_id = getattr(outcome, "proposal_id", None)
-    if isinstance(proposal_id, str) and next_command is not None:
-        next_command = _shorten_proposal_ids(next_command, (proposal_id,))
-    _emit_brief(
-        outcome=headline,
-        ids={
-            "intent": str(submitted.intent.get("intent_id")),
-            "proposal": _short_proposal_id(proposal_id) if isinstance(proposal_id, str) else None,
-            "coordinate": coordinate,
-        },
-        reason=_submit_refusal_reason(submitted) or reason,
-        next_command=next_command,
-    )
-
-
-def _landed_line_next(members: Sequence[Mapping[str, Any]]) -> str | None:
-    """A landed change that created Lines: enabling them is the next step. O(members)."""
-
-    names = [
-        str(member["path"]).removeprefix("lines/").removesuffix(".json")
-        for member in members
-        if str(member.get("path", "")).startswith("lines/")
-        and member.get("disposition") == "create"
-    ]
-    return " && ".join(f"cruxible line enable {shlex.quote(name)}" for name in names) or None
-
-
-def _submit_refusal_reason(submitted: Any) -> str | None:
-    """Render the complete typed preflight refusal on one transcript line."""
-
-    if submitted.status.state != "preflight_refused" or not isinstance(submitted.intent, Mapping):
-        return None
-    return _preflight_refusal_reason(submitted.intent.get("last_preflight"))
-
-
-def _exit_if_preflight_refused(result: contracts.AuthoringPreflightResult) -> None:
-    """Every authoring command refuses alike: the refusal line on stderr, exit 1.
-
-    The record (or brief) is already on stdout; a script or agent reading the
-    exit code of compile, preflight or a dry run must not see success.
-    """
-
-    if result.verdict != "passed":
-        click.echo(
-            f"refused: {_preflight_refusal_reason(result.model_dump(mode='json'))}", err=True
-        )
-        raise click.exceptions.Exit(1)
-
-
-def _preflight_refusal_reason(preflight: object) -> str:
-    """One transcript line for a refused preflight: every diagnostic and blocked check."""
-
-    frontier = preflight.get("frontier") if isinstance(preflight, Mapping) else None
-    diagnostics = frontier.get("diagnostics") if isinstance(frontier, Mapping) else None
-    blocked_checks = frontier.get("blocked_checks") if isinstance(frontier, Mapping) else None
-    if not isinstance(diagnostics, list | tuple) and not isinstance(blocked_checks, list | tuple):
-        return "preflight refused without a delivered diagnostic"
-    rendered: list[str] = []
-    shown: set[str] = set()
-    for diagnostic in diagnostics if isinstance(diagnostics, list | tuple) else ():
-        if not isinstance(diagnostic, Mapping):
-            continue
-        code = diagnostic.get("code")
-        message = diagnostic.get("message")
-        if not isinstance(code, str) or not isinstance(message, str):
-            continue
-        one_line_message = " ".join(message.split())
-        # A message that already leads with its code is not prefixed twice.
-        rendered.append(
-            one_line_message if one_line_message.startswith(code) else f"{code}: {one_line_message}"
-        )
-        shown.add(code)
-    for blocked in blocked_checks if isinstance(blocked_checks, list | tuple) else ():
-        if not isinstance(blocked, Mapping):
-            continue
-        check = blocked.get("check")
-        reason = blocked.get("reason")
-        blocked_by = blocked.get("blocked_by")
-        if (
-            not isinstance(check, str)
-            or not isinstance(reason, str)
-            or not isinstance(blocked_by, list | tuple)
-            or not all(isinstance(dependency, str) for dependency in blocked_by)
-        ):
-            continue
-        if blocked_by and set(blocked_by) <= shown:
-            continue  # blocked only by a refusal printed above: nothing new to say
-        dependencies = ", ".join(blocked_by)
-        one_line_reason = " ".join(reason.split())
-        rendered.append(f"blocked {check} by {dependencies}: {one_line_reason}")
-    return "; ".join(rendered) or "preflight refused without a delivered diagnostic"
-
-
-@authoring_group.command("status")
-@click.argument("intent_id")
-@handle_errors
-def authoring_intent_status(intent_id: str) -> None:
-    """Read what still separates an intent from acceptance.
-
-    The answer names each remaining condition (a refusal to repair, an approval
-    to collect, an activation to run) without acting for the actor who owns it.
-    """
-
-    result = _server_call(
-        lambda client, instance_id: client.authoring_intent_status(instance_id, intent_id),
-        command_name="cruxible authoring status",
-    )
-    _emit_json(result.model_dump(mode="json"))
-
-
 # -- the write verbs: set, retire, write --------------------------------------------
 
 
@@ -9035,11 +8586,14 @@ def _write_file_v1_cls() -> type[Any]:
             SubjectRef as _SubjectRef,
         )
         from cruxible_client.contracts.write import (
+            WriteDefinitionInput as _WriteDefinitionInput,
+        )
+        from cruxible_client.contracts.write import (
             WriteSourceRegistration as _WriteSourceRegistration,
         )
 
         class _WriteFileV1(_BaseModel):
-            """What ``cruxible write FILE`` reads: the changes, and why."""
+            """What ``cruxible write FILE`` reads: definitions, docs, sources, changes, and why."""
 
             model_config = _ConfigDict(extra="forbid")
 
@@ -9050,6 +8604,7 @@ def _write_file_v1_cls() -> type[Any]:
                 default=None,
                 description="The Subject (kind/id) of every change that names none.",
             )
+            definitions: list[_WriteDefinitionInput] = _Field(default_factory=list, max_length=500)
             changes: list[_Change] = _Field(default_factory=list, max_length=500)
             docs: list[_DocOp] = _Field(default_factory=list, max_length=500)
             sources: list[_WriteSourceRegistration] = _Field(default_factory=list, max_length=500)
@@ -9057,6 +8612,7 @@ def _write_file_v1_cls() -> type[Any]:
         _WriteFileV1.model_rebuild(
             _types_namespace={
                 "_SubjectRef": _SubjectRef,
+                "_WriteDefinitionInput": _WriteDefinitionInput,
                 "_Change": _Change,
                 "_DocOp": _DocOp,
                 "_WriteSourceRegistration": _WriteSourceRegistration,
@@ -9488,7 +9044,7 @@ def set_value(
         )
         return
     outcome = _server_call(
-        lambda client, instance_id: client.set(instance_id, request=request),
+        lambda client, instance_id: client.write(instance_id, request=as_write_request(request)),
         command_name="cruxible set",
     )
     _finish_write(outcome, output_json=output_json)
@@ -9711,7 +9267,7 @@ def retire(
     Subjects whose value it is must be re-pointed or retired first (the refusal
     lists each). To merge, alias the survivor with this Subject's id first.
     """
-    _ensure("RetireRequest")
+    _ensure("RetireRequest", "as_write_request")
 
     if value is not None and field is None:
         raise click.UsageError("VALUE needs FIELD: cruxible retire SUBJECT FIELD VALUE")
@@ -9743,7 +9299,7 @@ def retire(
         example='cruxible retire dev.item/tidy-cli#status --because "Wrong."',
     )
     outcome = _server_call(
-        lambda client, instance_id: client.retire(instance_id, request=request),
+        lambda client, instance_id: client.write(instance_id, request=as_write_request(request)),
         command_name="cruxible retire",
     )
     _finish_write(outcome, output_json=output_json)
@@ -10000,6 +9556,7 @@ def write_changes(
     request = _write_request(
         WriteRequest,
         {
+            "definitions": parsed.definitions,
             "changes": changes,
             "docs": parsed.docs,
             "sources": parsed.sources,
@@ -10391,18 +9948,6 @@ def section_read(locator: str, workspace_root: str, output_json: bool) -> None:
                 for name in result.subsections
             )
         )
-
-
-def _echo_history(history: Any) -> None:
-    _ensure("history_lines")
-    for line in history_lines(history):
-        click.echo(line)
-
-
-def _echo_proposed_reason(reason: Any) -> None:
-    _ensure("proposed_reason_lines")
-    for line in proposed_reason_lines(reason):
-        click.echo(line)
 
 
 @playbill_group.group("block")
@@ -10847,11 +10392,23 @@ def propose_compiler_upgrade(
             signer_id=signer_id,
         )
 
-    result = _server_call(call, command_name="cruxible compiler upgrade")
+    with _json_refusals(
+        output_json,
+        default_code="cruxible.compiler_upgrade.refused",
+        default_repair=(
+            "Check the current compiler coordinate with `cruxible orient` or pass `--to <DIGEST>`."
+        ),
+    ):
+        result = _server_call(call, command_name="cruxible compiler upgrade")
+    refused = _proposal_inspection_refused(result.proposal) or (
+        result.outcome is not None and getattr(result.outcome, "reason", None) == "refused"
+    )
     if output_json:
         _emit_json(result.model_dump(mode="json"))
     else:
         _echo_compiler_upgrade(result)
+    if refused:
+        raise SystemExit(1)
 
 
 def _signing_key(
@@ -11091,12 +10648,6 @@ def _cli_repair(repair: Any) -> str:
     _ensure("render_repair")
 
     return render_repair(repair, surface="cli")
-
-
-def _inbox_counts_text(counts: Any) -> str:
-    from cruxible_client.contracts.text_display import inbox_counts_text
-
-    return inbox_counts_text(counts)
 
 
 def _counts_text(counts: Any) -> str:
@@ -11651,12 +11202,6 @@ def inbox_group() -> None:
     with the same payload is counted and keeps its decision (`linked (+N
     since)`); a changed payload is a new item.
     """
-
-
-def _inbox_row(envelope: Any) -> str:
-    from cruxible_client.contracts.text_display import inbox_row
-
-    return inbox_row(envelope)
 
 
 @inbox_group.command("list")
@@ -12244,7 +11789,8 @@ def grant_line(
     """
     _ensure("ValidationError", "printable")
 
-    from cruxible_client.contracts.authoring.inputs import ChangeSetInput, ProcedureMandateInput
+    from cruxible_client.contracts.authoring.inputs import ProcedureMandateInput
+    from cruxible_client.contracts.authoring_landing import landing_from_write_outcome
     from cruxible_client.contracts.observation_settle import (
         OBSERVATION_SETTLE_NAMESPACE,
         ObservationSettleRefusal,
@@ -12253,6 +11799,7 @@ def grant_line(
         ProcedureMandateError,
         procedure_mandate_path,
     )
+    from cruxible_client.contracts.write import WriteRequest
 
     if not settle_observations:
         raise click.UsageError("name the grant: --settle-observations")
@@ -12281,15 +11828,16 @@ def grant_line(
         scope = _observation_grant_scope(client, instance_id, line, mandate)
         if isinstance(scope, ObservationSettleRefusal):
             return scope, None
-        payload = ChangeSetInput(
-            kind="change_set",
-            members=(mandate,),
-            rationale=f"Settle the observations Line {line} writes.",
-        ).model_dump(mode="json")
-        if dry_run:
-            return scope, client.preview_authoring_input(instance_id, input=payload)
-        return scope, client.submit_authoring_input(
-            instance_id, input=payload, accept="never" if no_accept else "if_allowed"
+        return scope, client.write(
+            instance_id,
+            request=WriteRequest(
+                because=f"Settle the observations Line {line} writes.",
+                definitions=(mandate,),
+                dry_run=dry_run,
+                accept="never" if no_accept else "if_allowed",
+                surface="cli",
+                full_coordinate=True,
+            ),
         )
 
     scope, result = _server_call(call, command_name="cruxible line grant")
@@ -12308,19 +11856,33 @@ def grant_line(
                 "result": result.model_dump(mode="json"),
             }
         )
-        if isinstance(result, contracts.AuthoringPreflightResult) and result.verdict != "passed":
+        if result.refused:
             raise click.exceptions.Exit(1)
         return
     _echo_observation_grant(mandate, scope)
-    if isinstance(result, contracts.AuthoringPreflightResult):
-        click.echo(f"would {'pass' if result.verdict == 'passed' else 'refuse'}")
-        _exit_if_preflight_refused(result)
+    if dry_run:
+        click.echo(f"would {'refuse' if result.refused else 'pass'}")
+        if result.refused:
+            if result.refusal is not None:
+                click.echo(
+                    f"refused: {result.refusal.code}: {printable(result.refusal.message)}",
+                    err=True,
+                )
+                if result.refusal.repair:
+                    click.echo(f"repair: {printable(result.refusal.repair)}", err=True)
+            raise click.exceptions.Exit(1)
         return
-    reason_line = _submit_refusal_reason(result)
-    if reason_line is not None:
-        click.echo(f"refused: {reason_line}", err=True)
+    if result.refused:
+        if result.refusal is not None:
+            click.echo(
+                f"refused: {result.refusal.code}: {printable(result.refusal.message)}", err=True
+            )
+            if result.refusal.repair:
+                click.echo(f"repair: {printable(result.refusal.repair)}", err=True)
+        else:
+            click.echo("refused", err=True)
         raise click.exceptions.Exit(1)
-    _echo_landing(result.outcome, result.warnings)
+    _echo_landing(landing_from_write_outcome(result))
 
 
 @line_group.command("evaluate")
@@ -12644,9 +12206,7 @@ def dispatch_line(
     "output_full",
     is_flag=True,
     default=False,
-    help=(
-        "With --json, emit the full raw ProcedureRunState receipt instead of the compact summary."
-    ),
+    help="Debugging only. With --json, emit the full raw ProcedureRunState receipt.",
 )
 @inline_option
 @json_option
@@ -12768,11 +12328,14 @@ def _compact_line_run_payload(
             "status": result.get("status"),
             "procedure": procedure,
             "coordinate": git_oid[:12],
+            "coordinate_oid": git_oid,
             "evaluation_time": result.get("evaluation_time"),
         }
         run_id = result.get("run_id")
         if run_id is not None:
             payload["run_id"] = run_id
+        if result.get("mandate_name") is not None:
+            payload["mandate_name"] = result["mandate_name"]
         if result.get("receipt_digest") is not None:
             payload["receipt_digest"] = result["receipt_digest"]
         for key in ("counts", "gate_outcome", "completeness", "terminal", "withheld"):
@@ -12850,10 +12413,13 @@ def _compact_line_run_payload(
         "status": result.status,
         "procedure": procedure,
         "coordinate": result.bound_coordinate.git_oid[:12],
+        "coordinate_oid": result.bound_coordinate.git_oid,
         "evaluation_time": result.evaluation_time,
     }
     if result.run_id is not None:
         payload["run_id"] = result.run_id
+    if result.mandate_name is not None:
+        payload["mandate_name"] = result.mandate_name
     if result.receipt_digest is not None:
         payload["receipt_digest"] = result.receipt_digest
     if result.counts is not None:
@@ -13175,11 +12741,16 @@ def world_stub(out_path: str | None) -> None:
     if out_path is None:
         click.echo(rendered, nl=False)
         return
-    target = Path(out_path).expanduser()
-    if target.parent != Path("."):
-        target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(rendered, encoding="utf-8")
-    click.echo(f"Wrote {target}")
+    from cruxible_client.authoring.schema_stub import write_schema_stub_to
+
+    try:
+        target, companion = write_schema_stub_to(Path(out_path), rendered)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if companion is not None:
+        click.echo(f"Wrote {target} and {companion}")
+    else:
+        click.echo(f"Wrote {target}")
 
 
 @playbill_group.group("vocabulary")
@@ -13231,6 +12802,25 @@ def export_vocabulary(force: bool, output_json: bool) -> None:
     click.echo(str(result))
 
 
+def _vocabulary_error_default_repair(exc: Exception, *, for_apply: bool) -> str:
+    """Select an actionable, edit-preserving repair hint for vocabulary CLI errors."""
+    if getattr(exc, "error_code", None) == "cruxible.vocabulary.mapping_required":
+        return (
+            "Add an explicit mapping or retirement for each dropped enum member in the "
+            "vocabulary file (for example `member: {becomes: <new>}` or "
+            "`member: {retire: superseded}`), then rerun `cruxible vocabulary plan`."
+        )
+    if for_apply:
+        return (
+            "Fix the vocabulary file, check it with `cruxible vocabulary plan`, "
+            "then retry `cruxible vocabulary apply`."
+        )
+    return (
+        "Fix the vocabulary file and rerun `cruxible vocabulary plan` "
+        "(save pending edits before running `cruxible vocabulary export --force`)."
+    )
+
+
 @vocabulary_group.command("plan")
 @click.argument("file", required=False)
 @json_option
@@ -13243,17 +12833,34 @@ def plan_vocabulary(file: str | None, output_json: bool) -> None:
     as they are.
     """
     _ensure("vocabulary_plan_for")
+    from cruxible_client.errors import CoreError as ClientCoreError
 
-    workspace = _vocabulary_workspace("cruxible vocabulary plan")
-    plan = _server_call(
-        lambda client, instance_id: vocabulary_plan_for(
-            client, instance_id, workspace=workspace, path=_vocabulary_path(file)
-        ),
-        command_name="cruxible vocabulary plan",
-    )
+    try:
+        workspace = _vocabulary_workspace("cruxible vocabulary plan")
+        plan = _server_call(
+            lambda client, instance_id: vocabulary_plan_for(
+                client, instance_id, workspace=workspace, path=_vocabulary_path(file)
+            ),
+            command_name="cruxible vocabulary plan",
+        )
+    except ClientCoreError as exc:
+        if output_json:
+            _emit_json_refusal_error(
+                exc,
+                default_code="cruxible.vocabulary.refused",
+                default_repair=_vocabulary_error_default_repair(exc, for_apply=False),
+            )
+        raise
+    refused = plan.preflight.verdict == "refused"
     if output_json:
         _emit_json(plan.model_dump(mode="json"))
+        if refused:
+            raise SystemExit(1)
         return
+    if refused:
+        click.echo(str(plan), err=True)
+        _echo_frontier_repairs(plan.preflight.frontier)
+        raise SystemExit(1)
     click.echo(str(plan))
 
 
@@ -13268,22 +12875,42 @@ def apply_vocabulary(
 ) -> None:
     """Submit the vocabulary file's changes as one change set; lands when policy allows."""
     _ensure("vocabulary_apply_for")
+    from cruxible_client.errors import CoreError as ClientCoreError
 
-    workspace = _vocabulary_workspace("cruxible vocabulary apply")
-    result = _server_call(
-        lambda client, instance_id: vocabulary_apply_for(
-            client,
-            instance_id,
-            workspace=workspace,
-            path=_vocabulary_path(file),
-            rationale=rationale,
-            accept="never" if no_accept else "if_allowed",
-        ),
-        command_name="cruxible vocabulary apply",
-    )
+    try:
+        workspace = _vocabulary_workspace("cruxible vocabulary apply")
+        result = _server_call(
+            lambda client, instance_id: vocabulary_apply_for(
+                client,
+                instance_id,
+                workspace=workspace,
+                path=_vocabulary_path(file),
+                rationale=rationale,
+                accept="never" if no_accept else "if_allowed",
+            ),
+            command_name="cruxible vocabulary apply",
+        )
+    except ClientCoreError as exc:
+        if output_json:
+            _emit_json_refusal_error(
+                exc,
+                default_code="cruxible.vocabulary.refused",
+                default_repair=_vocabulary_error_default_repair(exc, for_apply=True),
+            )
+        raise
+    refused = result.status == "refused"
     if output_json:
         _emit_json(result.model_dump(mode="json"))
+        if refused:
+            raise SystemExit(1)
         return
+    if refused:
+        click.echo(str(result), err=True)
+        _echo_frontier_repairs(
+            result.frontier or result.plan.preflight.frontier,
+            already_shown_next=result.next,
+        )
+        raise SystemExit(1)
     click.echo(str(result))
 
 
@@ -13610,6 +13237,233 @@ def resolve_coverage(
     )
     for line in rendered:
         click.echo(line)
+
+
+@playbill_group.group("pipeline")
+def pipeline_group() -> None:
+    """Plan, test, stage, and replay declarative Python Pipelines."""
+
+
+@pipeline_group.command("plan")
+@click.argument("target", metavar="TARGET")
+@click.option(
+    "--write-types",
+    is_flag=True,
+    default=False,
+    help="Explicitly regenerate optional TypedDict reducer row types for TARGET.",
+)
+@click.option(
+    "--types-out",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Custom output path when --write-types is set.",
+)
+@click.option("--line-name", default=None, help="Line name for grant preview.")
+@click.option(
+    "--mandate",
+    type=click.Choice(["propose", "settle", "none"]),
+    default=None,
+    help="Mandate mode for grant preview.",
+)
+@click.option("--expires", default=None, help="Mandate validity duration (e.g. P30D).")
+@click.option(
+    "--code",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="Override reducer code path (.py or .whl).",
+)
+@click.option(
+    "--binding",
+    "bindings",
+    multiple=True,
+    metavar="SLOT=PROVIDER#OP",
+    help="Explicit provider binding override.",
+)
+@click.option("--json", "output_json", is_flag=True, default=False, help="Output JSON.")
+@handle_errors
+def pipeline_plan_cmd(
+    target: str,
+    write_types: bool,
+    types_out: Path | None,
+    line_name: str | None,
+    mandate: str | None,
+    expires: str | None,
+    code: Path | None,
+    bindings: tuple[str, ...],
+    output_json: bool,
+) -> None:
+    """Diagnose resolved pipeline bindings, grant preview, and generated type drift."""
+    from cruxible_core.cli.pipeline_cli import run_pipeline_plan
+
+    run_pipeline_plan(
+        target=target,
+        write_types=write_types,
+        types_out=types_out,
+        line_name=line_name,
+        mandate=mandate,
+        expires=expires,
+        code=code,
+        bindings=bindings,
+        as_json=output_json,
+    )
+
+
+@pipeline_group.command("test")
+@click.argument("target", metavar="TARGET")
+@click.option(
+    "--isolated",
+    is_flag=True,
+    default=False,
+    help="Run purely locally with zero daemon or workspace reads.",
+)
+@click.option(
+    "--inputs",
+    "inputs_file",
+    type=PayloadFile(),
+    default=None,
+    help="JSON file (or - for stdin) mapping input names to local fixtures or overrides.",
+)
+@click.option(
+    "--from-run",
+    default=None,
+    metavar="RUN_ID",
+    help="Evaluate candidate TARGET against a historical run's pinned inputs.",
+)
+@click.option(
+    "--evaluation-time",
+    default=None,
+    metavar="ISO8601",
+    help="Evaluation timestamp for local simulation.",
+)
+@click.option("--json", "output_json", is_flag=True, default=False, help="Output JSON.")
+@handle_errors
+def pipeline_test_cmd(
+    target: str,
+    isolated: bool,
+    inputs_file: str | None,
+    from_run: str | None,
+    evaluation_time: str | None,
+    output_json: bool,
+) -> None:
+    """Simulate a pipeline locally (daemon-backed, --isolated, or --from-run)."""
+    from cruxible_core.cli.pipeline_cli import run_pipeline_test
+
+    run_pipeline_test(
+        target=target,
+        isolated=isolated,
+        inputs_file=inputs_file,
+        from_run=from_run,
+        evaluation_time=evaluation_time,
+        as_json=output_json,
+    )
+
+
+@pipeline_group.command("stage")
+@click.argument("target", metavar="TARGET")
+@click.option(
+    "--expect-new",
+    is_flag=True,
+    default=False,
+    help="Refuse with zero writes if the pipeline already exists in accepted state.",
+)
+@click.option(
+    "--expect-existing",
+    is_flag=True,
+    default=False,
+    help="Refuse with zero writes if the pipeline does not yet exist in accepted state.",
+)
+@click.option("--because", default=None, help="Governance rationale for the staged proposal.")
+@click.option("--line-name", default=None, help="Line name to bind or carry.")
+@click.option(
+    "--mandate",
+    type=click.Choice(["propose", "settle", "none"]),
+    default=None,
+    help="Mandate mode for the staged Line.",
+)
+@click.option("--expires", default=None, help="Mandate validity duration (e.g. P30D).")
+@click.option("--expires-at", default=None, help="Mandate expiry timestamp (ISO-8601).")
+@click.option("--valid-from", default=None, help="Mandate valid-from timestamp (ISO-8601).")
+@click.option(
+    "--renew-mandate",
+    is_flag=True,
+    default=False,
+    help="Renew the existing Mandate on revision.",
+)
+@click.option(
+    "--replace-mandate",
+    default=None,
+    help="Retire named Mandate and mint a fresh replacement.",
+)
+@click.option("--mandate-name", default=None, help="Explicit Mandate name.")
+@click.option(
+    "--code",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="Override reducer code path (.py or .whl).",
+)
+@click.option(
+    "--binding",
+    "bindings",
+    multiple=True,
+    metavar="SLOT=PROVIDER#OP",
+    help="Explicit provider binding override.",
+)
+@click.option("--dry-run", is_flag=True, default=False, help="Preview without creating a proposal.")
+@click.option("--json", "output_json", is_flag=True, default=False, help="Output JSON.")
+@handle_errors
+def pipeline_stage_cmd(
+    target: str,
+    expect_new: bool,
+    expect_existing: bool,
+    because: str | None,
+    line_name: str | None,
+    mandate: str | None,
+    expires: str | None,
+    expires_at: str | None,
+    valid_from: str | None,
+    renew_mandate: bool,
+    replace_mandate: str | None,
+    mandate_name: str | None,
+    code: Path | None,
+    bindings: tuple[str, ...],
+    dry_run: bool,
+    output_json: bool,
+) -> None:
+    """Stage pipeline creation or revision as a governed proposal (approval stays separate)."""
+    from cruxible_core.cli.pipeline_cli import run_pipeline_stage
+
+    run_pipeline_stage(
+        target=target,
+        expect_new=expect_new,
+        expect_existing=expect_existing,
+        because=because,
+        line_name=line_name,
+        mandate=mandate,
+        expires=expires,
+        expires_at=expires_at,
+        valid_from=valid_from,
+        renew_mandate=renew_mandate,
+        replace_mandate=replace_mandate,
+        mandate_name=mandate_name,
+        code=code,
+        bindings=bindings,
+        dry_run=dry_run,
+        as_json=output_json,
+    )
+
+
+@pipeline_group.command("replay")
+@click.argument("run_id", metavar="RUN_ID")
+@click.option("--json", "output_json", is_flag=True, default=False, help="Output JSON.")
+@handle_errors
+def pipeline_replay_cmd(
+    run_id: str,
+    output_json: bool,
+) -> None:
+    """Re-execute a recorded run's pinned original Provider code (read-only)."""
+    from cruxible_core.cli.pipeline_cli import run_pipeline_replay
+
+    run_pipeline_replay(run_id=run_id, as_json=output_json)
 
 
 __all__ = ["playbill_group"]

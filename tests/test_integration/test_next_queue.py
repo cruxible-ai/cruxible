@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import get_args
+from typing import Any, get_args
 
 import pytest
 
 from cruxible_client import contracts
+from cruxible_client.contracts._legacy.captures import CaptureEnvelopeV1
 from cruxible_client.contracts.canonical import Sha256Value, typed_digest
 from cruxible_client.contracts.captures import (
     FOREIGN_SOURCE_COORDINATE_TYPE,
     FOREIGN_SOURCE_SELECTOR_TYPE,
-    CaptureEnvelopeV1,
     parse_capture_envelope,
 )
 from cruxible_client.contracts.claims import (
@@ -579,9 +579,11 @@ def test_malformed_capture_snapshot_never_hides_another_citations_repair(
     observed_digest = typed_digest(Sha256Value, "playbill-next-observed-source-v1", {}).tagged
     calls = 0
 
-    def synthetic_capture(content: bytes) -> CaptureEnvelopeV1:
+    from cruxible_core.storage.capture_metadata import capture_envelope as real_capture_envelope
+
+    def synthetic_capture(store: Any, digest: str, *, access: Any) -> CaptureEnvelopeV1:
         nonlocal calls
-        envelope = parse_capture_envelope(content)
+        envelope = real_capture_envelope(store, digest, access=access)
         calls += 1
         source = ExternalSourceReference(
             source_identity="corpus.malformed" if calls == 1 else "corpus.healthy",
@@ -602,9 +604,7 @@ def test_malformed_capture_snapshot_never_hides_another_citations_repair(
         )
         return envelope.model_copy(update={"source": source})
 
-    monkeypatch.setattr(
-        "cruxible_core.service.discovery.next.parse_capture_envelope", synthetic_capture
-    )
+    monkeypatch.setattr("cruxible_core.service.discovery.next.capture_envelope", synthetic_capture)
     inventory = _citation_commitments(
         instance,
         coordinate=AcceptedCoordinate.from_internal(instance.accepted_coordinate()),

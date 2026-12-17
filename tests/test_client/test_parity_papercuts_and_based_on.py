@@ -12,15 +12,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cruxible_client import (
+    CaptureView,
     Cruxible,
     Field,
     Subject,
 )
-from cruxible_client.advanced import (
-    CaptureRef,
-    CaptureView,
-    ClaimRef,
-)
+from cruxible_client.advanced import ClaimRef
+from cruxible_client.authoring.sdk_types import CaptureRef
 from cruxible_client.contracts import AcceptedCoordinate
 from cruxible_client.contracts.errors import ProposalIntegrityError
 from cruxible_client.contracts.get_reads import GetSubjectEvidence
@@ -368,8 +366,8 @@ def _setup_status_feed_line(
     from cruxible_client.contracts.capture_contract_inputs import (
         CaptureContractInputRecord as _CCRec,
     )
-    from cruxible_client.contracts.capture_layouts import CaptureLayout
     from cruxible_client.contracts.procedures.authored import CallStep, ClaimsStep
+    from cruxible_client.contracts.procedures.extract import CaptureLayout
     from tests.core_support._light_capture_support import JSON_DECODING
     from tests.support.layouts import record_set, thin_step
     from tests.support.procedures import procedure_spec, ref

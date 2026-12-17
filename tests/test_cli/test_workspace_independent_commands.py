@@ -98,12 +98,9 @@ def _invoke(*args: str) -> Any:
 def test_workspace_independent_commands_run_from_an_other_owned_folder(
     other_owned_folder: Path,
 ) -> None:
-    listed = _invoke("authoring", "example")
-    assert listed.exit_code == 0, listed.output
-    assert BOUNDARY not in listed.output
-
     schema = _invoke("write", "--schema")
     assert schema.exit_code == 0, schema.output
+    assert BOUNDARY not in schema.output
     assert json.loads(schema.stdout)
 
     # A daemon lifecycle change on a daemon named explicitly passes the gate (and

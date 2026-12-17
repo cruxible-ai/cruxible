@@ -23,7 +23,20 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from cruxible_client.authoring.floor_apply import write_workspace_file
 from cruxible_client.authoring.schema import kind_to_class_name, safe_python_field_name
-from cruxible_client.contracts.claim_types import ClaimType
+from cruxible_client.contracts.claim_type_inputs import (
+    ClaimTypeEvidenceRulesRequired,
+    default_evidence_policy,
+    default_resolution_policy,
+    format_human_iso_duration,
+    identity_evidence_policy,
+)
+from cruxible_client.contracts.claim_type_structure import active_claim_roles
+from cruxible_client.contracts.claim_types import ClaimPrecedence, ClaimType
+from cruxible_client.contracts.errors import FormatError
+from cruxible_client.contracts.policies import (
+    ClaimEvidenceAdmissionPolicy,
+    ClaimResolutionPolicy,
+)
 from cruxible_client.contracts.public_names import public_name
 from cruxible_client.contracts.shapes import (
     BoolType,
@@ -77,6 +90,7 @@ _RESERVED_STUB_NAMES = frozenset(
     {
         "Annotated",
         "Any",
+        "ClaimPolicy",
         "ClassVar",
         "Field",
         "Literal",
@@ -141,8 +155,9 @@ def _render_type_expr(
     class_names: Mapping[str, str],
     enum_aliases: Mapping[tuple[str, ...], str],
     imports: set[str],
-) -> tuple[str, list[str]]:
-    """Return ``(python_type_expr, field_kwargs)`` for one Cruxible ``FieldType``."""
+    include_list_value: bool = True,
+) -> tuple[str, str, list[str]]:
+    """Return ``(subject_type_expr, patch_type_expr, field_kwargs)`` for one ``FieldType``."""
     kwargs: list[str] = []
     if isinstance(field_type, StringType):
         if field_type.min_len is not None:
@@ -151,36 +166,37 @@ def _render_type_expr(
             kwargs.append(f"max_len={field_type.max_len}")
         if field_type.pattern is not None:
             kwargs.append(f"pattern={json.dumps(field_type.pattern)}")
-        return "str", kwargs
+        return "str", "str", kwargs
     if isinstance(field_type, BoolType):
-        return "bool", kwargs
+        return "bool", "bool", kwargs
     if isinstance(field_type, IntType):
         if field_type.min is not None:
             kwargs.append(f"min={field_type.min}")
         if field_type.max is not None:
             kwargs.append(f"max={field_type.max}")
-        return "int", kwargs
+        return "int", "int", kwargs
     if isinstance(field_type, NumberType):
         if field_type.min is not None:
             kwargs.append(f"min={field_type.min!r}")
         if field_type.max is not None:
             kwargs.append(f"max={field_type.max!r}")
-        return "float", kwargs
+        return "float", "float", kwargs
     if isinstance(field_type, DateTimeType):
         imports.add("datetime")
-        return "datetime", kwargs
+        return "datetime", "datetime", kwargs
     if isinstance(field_type, DateType):
         imports.add("date")
-        return "date", kwargs
+        return "date", "date", kwargs
     if isinstance(field_type, EnumType):
         if field_type.ordered:
             kwargs.append("ordered=True")
         alias = enum_aliases.get(field_type.members)
         if alias is not None:
-            return alias, kwargs
+            return alias, alias, kwargs
         imports.add("Literal")
         members = ", ".join(json.dumps(member) for member in field_type.members)
-        return f"Literal[{members}]", kwargs
+        expr = f"Literal[{members}]"
+        return expr, expr, kwargs
     if isinstance(field_type, SubjectType):
         imports.add("Ref")
         targets = " | ".join(
@@ -188,19 +204,27 @@ def _render_type_expr(
             for target in sorted(field_type.subject_kinds)
             if target in class_names
         )
-        return (f"Ref[{targets}]" if targets else "Ref[Subject]"), kwargs
+        expr = f"Ref[{targets}]" if targets else "Ref[Subject]"
+        return expr, expr, kwargs
     if isinstance(field_type, ListType):
-        inner_expr, _inner_kwargs = _render_type_expr(
+        inner_subject_expr, inner_patch_expr, inner_kwargs = _render_type_expr(
             field_type.item,
             class_names=class_names,
             enum_aliases=enum_aliases,
             imports=imports,
+            include_list_value=False,
         )
-        kwargs.append("list_value=True")
+        if inner_kwargs:
+            imports.add("Annotated")
+            imports.add("Field")
+            inner_field = f"Field({', '.join(inner_kwargs)})"
+            inner_subject_expr = f"Annotated[{inner_subject_expr}, {inner_field}]"
+        if include_list_value:
+            kwargs.append("list_value=True")
         kwargs.append(f"max_items={field_type.max_items}")
-        return f"list[{inner_expr}]", kwargs
+        return f"list[{inner_subject_expr}]", f"list[{inner_patch_expr}]", kwargs
     imports.add("Any")
-    return "Any", kwargs
+    return "Any", "Any", kwargs
 
 
 def _render_wire_type_expr(
@@ -243,6 +267,239 @@ def _collect_ref_kinds(field_type: FieldType, out: set[str]) -> None:
         _collect_ref_kinds(field_type.item, out)
 
 
+def _py_literal(value: object) -> str:
+    """Format a canonical JSON-like Python value deterministically with double-quoted strings."""
+    if value is None or isinstance(value, bool | int):
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, tuple):
+        if not value:
+            return "()"
+        if len(value) == 1:
+            return f"({_py_literal(value[0])},)"
+        return "(" + ", ".join(_py_literal(item) for item in value) + ")"
+    if isinstance(value, list):
+        return "[" + ", ".join(_py_literal(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        parts = [f"{json.dumps(str(k))}: {_py_literal(v)}" for k, v in value.items()]
+        return "{" + ", ".join(parts) + "}"
+    return repr(value)
+
+
+def _strip_wire_tags(value: object) -> object:
+    """Drop redundant wire ``tag`` fields and map reserved contract names to public spelling."""
+    if isinstance(value, Mapping):
+        kind, name = value.get("kind"), value.get("name")
+        if kind in ("CaptureContract", "Contract") and isinstance(name, str):
+            return {**value, "name": public_name(f"{kind}:{name}").partition(":")[2]}
+        return {k: _strip_wire_tags(v) for k, v in value.items() if k != "tag"}
+    if isinstance(value, list):
+        return [_strip_wire_tags(item) for item in value]
+    return value
+
+
+def _render_policy_kwargs(ct: ClaimType) -> tuple[list[str], bool]:
+    """Return ``(kwargs_list, needs_claim_policy)`` for one accepted ClaimType.
+
+    When a ClaimType uses only basic ``Field(...)`` metadata (roles, evidence,
+    contracts, canonical_form, referent_sensitivity), ``needs_claim_policy`` is
+    False so default and simple schemas stay maximally compact. When any richer
+    ClaimPolicy setting differs from canonical defaults (freshness, resolution
+    policy, precedence, admission policy, attestation consequence policy,
+    unsure_hold_for, completeness, inverse, or custom evidence admission rules),
+    all policy settings are rendered together inside ``ClaimPolicy(...)`` so
+    re-importing the stub round-trips cleanly through ``tx.schema(...)``.
+    """
+    basic_role = (
+        ct.default_role
+        if ct.default_role is not None and ct.default_role != "environment_binding"
+        else None
+    )
+    has_retired_permitted = "environment_binding" in ct.permitted_roles
+    implicit_permitted = (ct.default_role or "normative",)
+    nondefault_permitted = (
+        tuple(ct.permitted_roles)
+        if not has_retired_permitted and tuple(ct.permitted_roles) != implicit_permitted
+        else None
+    )
+    implicit_evidence = "captured" if set(ct.permitted_roles) == {"observation"} else "self"
+    nondefault_evidence = (
+        ct.evidence_requirement if ct.evidence_requirement != implicit_evidence else None
+    )
+    nondefault_rev_evidence = ct.revision_evidence if ct.revision_evidence != "replace" else None
+    shaped_contracts = tuple(
+        sorted(
+            {
+                public_name(item.target.name)
+                for rule in ct.evidence_admission_policy.rules
+                if rule.rule_id == "evidence"
+                for item in rule.capture_contracts
+            },
+            key=lambda item: item.encode("utf-8"),
+        )
+    )
+    default_cf = ("nfc", "trim") if isinstance(ct.value, (StringType, EnumType)) else ()
+    nondefault_cf = tuple(ct.canonical_form) if tuple(ct.canonical_form) != default_cf else None
+    nondefault_sens = ct.referent_sensitivity if ct.referent_sensitivity != "identity" else None
+
+    # Check whether evidence_admission_policy matches default_evidence_policy(...)
+    custom_evidence_policy: dict[str, Any] | None = None
+    has_retired_ev_rule = any(
+        "environment_binding" in rule.claim_roles for rule in ct.evidence_admission_policy.rules
+    )
+    if not has_retired_ev_rule:
+        active_roles = active_claim_roles(ct.permitted_roles)
+        matches_default = False
+        # Field / ClaimPolicy forbids combining evidence_requirement="none" with contracts=;
+        # fall back to explicit evidence_admission_policy whenever a "none" type has shaped rules.
+        if not (ct.evidence_requirement == "none" and shaped_contracts):
+            try:
+                default_raw = default_evidence_policy(
+                    active_roles, ct.evidence_requirement, shaped_contracts
+                )
+                expected_ev = ClaimEvidenceAdmissionPolicy.model_validate(
+                    identity_evidence_policy(default_raw, identities={})
+                )
+                matches_default = expected_ev == ct.evidence_admission_policy
+            except (ClaimTypeEvidenceRulesRequired, FormatError, ValueError):
+                matches_default = False
+        if not matches_default:
+            rules_out: list[dict[str, Any]] = []
+            for rule in ct.evidence_admission_policy.rules:
+                rule_dict: dict[str, Any] = {
+                    "rule_id": rule.rule_id,
+                    "claim_roles": list(rule.claim_roles),
+                    "admission": rule.admission,
+                    "subject_binding": rule.subject_binding,
+                }
+                if rule.capture_contracts:
+                    contracts_out: list[Any] = []
+                    for cc in rule.capture_contracts:
+                        pub = public_name(cc.target.name)
+                        if cc.logical_sources:
+                            contracts_out.append(
+                                {"contract": pub, "logical_sources": list(cc.logical_sources)}
+                            )
+                        else:
+                            contracts_out.append(pub)
+                    rule_dict["capture_contracts"] = contracts_out
+                if rule.capture_contract_families:
+                    rule_dict["capture_contract_families"] = list(rule.capture_contract_families)
+                if rule.attestation_requirement != "none":
+                    rule_dict["attestation_requirement"] = rule.attestation_requirement
+                rules_out.append(rule_dict)
+            custom_evidence_policy = {"rules": rules_out}
+
+    # Check richer ClaimPolicy settings
+    policy_only: list[str] = []
+    if ct.evidence_freshness is not None:
+        stale = format_human_iso_duration(ct.evidence_freshness.stale_after.microseconds)
+        policy_only.append(f"evidence_stale_after={json.dumps(stale)}")
+    if ct.unsure_hold_for is not None:
+        hold = format_human_iso_duration(ct.unsure_hold_for.microseconds)
+        policy_only.append(f"unsure_hold_for={json.dumps(hold)}")
+
+    default_res = ClaimResolutionPolicy.model_validate(default_resolution_policy(ct.cardinality))
+    res = ct.resolution_policy
+    if res.conflict_result != default_res.conflict_result:
+        policy_only.append(f"conflict_result={json.dumps(res.conflict_result)}")
+    if res.eligible_verdicts != default_res.eligible_verdicts:
+        policy_only.append(f"eligible_verdicts={_py_literal(res.eligible_verdicts)}")
+    if res.required_basis_kinds != default_res.required_basis_kinds:
+        policy_only.append(f"required_basis_kinds={_py_literal(res.required_basis_kinds)}")
+    if res.require_current != default_res.require_current:
+        policy_only.append(f"require_current={_py_literal(res.require_current)}")
+    if res.selector != default_res.selector:
+        policy_only.append(f"selector={json.dumps(res.selector)}")
+
+    default_prec = ClaimPrecedence()
+    has_retired_prec = (
+        "environment_binding" in ct.precedence.roles
+        or "environment_binding" in ct.precedence.revisable_by_procedures
+    )
+    if not has_retired_prec and ct.precedence != default_prec:
+        prec_dict: dict[str, Any] = {}
+        if ct.precedence.roles != default_prec.roles:
+            prec_dict["roles"] = list(ct.precedence.roles)
+        if ct.precedence.revisable_by_procedures != default_prec.revisable_by_procedures:
+            prec_dict["revisable_by_procedures"] = list(ct.precedence.revisable_by_procedures)
+        if prec_dict:
+            policy_only.append(f"precedence={_py_literal(prec_dict)}")
+
+    if ct.admission_policy.corroboration_requirements:
+        corrobs = tuple(
+            _strip_wire_tags(req.model_dump(mode="json"))
+            for req in ct.admission_policy.corroboration_requirements
+        )
+        policy_only.append(f"corroboration_requirements={_py_literal(corrobs)}")
+    if ct.admission_policy.freeze_requirements:
+        freezes = tuple(
+            _strip_wire_tags(req.model_dump(mode="json"))
+            for req in ct.admission_policy.freeze_requirements
+        )
+        policy_only.append(f"freeze_requirements={_py_literal(freezes)}")
+
+    if ct.attestation_consequence_policy is not None:
+        acp_dict = _strip_wire_tags(ct.attestation_consequence_policy.model_dump(mode="json"))
+        policy_only.append(f"attestation_consequence_policy={_py_literal(acp_dict)}")
+
+    if ct.requires_complete_input:
+        policy_only.append(f"requires_complete_input={_py_literal(ct.requires_complete_input)}")
+    if ct.incomplete_fallback is not None:
+        policy_only.append(f"incomplete_fallback={_py_literal(ct.incomplete_fallback)}")
+
+    if ct.inverse is not None:
+        inv_dict: dict[str, Any] = {
+            "key": ct.inverse.key.model_dump(mode="json"),
+            "evidence_rules": list(ct.inverse.evidence_rules),
+        }
+        if ct.inverse.stale_after is not None:
+            inv_dict["stale_after"] = format_human_iso_duration(ct.inverse.stale_after.microseconds)
+        if ct.inverse.description is not None:
+            inv_dict["description"] = ct.inverse.description
+        policy_only.append(f"inverse={_py_literal(inv_dict)}")
+
+    if custom_evidence_policy is not None:
+        policy_only.append(f"evidence_admission_policy={_py_literal(custom_evidence_policy)}")
+
+    if not policy_only:
+        flat: list[str] = []
+        if basic_role is not None:
+            flat.append(f"role={json.dumps(basic_role)}")
+        if nondefault_permitted is not None:
+            flat.append(f"permitted_roles={_py_literal(nondefault_permitted)}")
+        if nondefault_evidence is not None:
+            flat.append(f"evidence={json.dumps(nondefault_evidence)}")
+        if nondefault_rev_evidence is not None:
+            flat.append(f"revision_evidence={json.dumps(nondefault_rev_evidence)}")
+        if shaped_contracts:
+            flat.append(f"contracts={_py_literal(shaped_contracts)}")
+        if nondefault_cf is not None:
+            flat.append(f"canonical_form={_py_literal(nondefault_cf)}")
+        if nondefault_sens is not None:
+            flat.append(f"referent_sensitivity={json.dumps(nondefault_sens)}")
+        return flat, False
+
+    cp_kwargs: list[str] = []
+    if basic_role is not None:
+        cp_kwargs.append(f"default_role={json.dumps(basic_role)}")
+    if nondefault_permitted is not None:
+        cp_kwargs.append(f"permitted_roles={_py_literal(nondefault_permitted)}")
+    if nondefault_evidence is not None:
+        cp_kwargs.append(f"evidence_requirement={json.dumps(nondefault_evidence)}")
+    if nondefault_rev_evidence is not None:
+        cp_kwargs.append(f"revision_evidence={json.dumps(nondefault_rev_evidence)}")
+    if shaped_contracts and custom_evidence_policy is None:
+        cp_kwargs.append(f"contracts={_py_literal(shaped_contracts)}")
+    cp_kwargs.extend(policy_only)
+    if nondefault_cf is not None:
+        cp_kwargs.append(f"canonical_form={_py_literal(nondefault_cf)}")
+    if nondefault_sens is not None:
+        cp_kwargs.append(f"referent_sensitivity={json.dumps(nondefault_sens)}")
+    return [f"policy=ClaimPolicy({', '.join(cp_kwargs)})"], True
+
+
 def _field_name_for_kind(kind: str, predicate: str, taken: set[str]) -> str:
     prefix = f"{kind}."
     raw = predicate[len(prefix) :] if predicate.startswith(prefix) else predicate.rpartition(".")[2]
@@ -266,6 +523,8 @@ def render_schema_stub(
     subject_kinds: Iterable[OrientSubjectKind] = (),
     coordinate: AcceptedCoordinate | None = None,
     split_typed_dicts: bool = True,
+    module_name: str = "schema",
+    package_relative: bool = False,
 ) -> RenderedSchemaStub:
     """Render accepted ClaimTypes and SubjectKinds as a compact ``schema.py`` module.
 
@@ -324,7 +583,9 @@ def render_schema_stub(
     enum_counts: dict[tuple[str, ...], int] = {}
     enum_hint_name: dict[tuple[str, ...], str] = {}
     for ct in parsed_types:
-        ft = ct.value.item if isinstance(ct.value, ListType) else ct.value
+        ft = ct.value
+        while isinstance(ft, ListType):
+            ft = ft.item
         if isinstance(ft, EnumType):
             enum_counts[ft.members] = enum_counts.get(ft.members, 0) + len(
                 [k for k in ct.allowed_subject_kinds if k != "semantic.subject"]
@@ -390,11 +651,12 @@ def render_schema_stub(
                 continue
             attr = _field_name_for_kind(kind, ct.predicate, taken)
             taken.add(attr)
-            base_expr, field_kwargs = _render_type_expr(
+            base_expr, patch_base_expr, field_kwargs = _render_type_expr(
                 ct.value,
                 class_names=class_names,
                 enum_aliases=enum_aliases,
                 imports=imports,
+                include_list_value=ct.cardinality != "many",
             )
             wire_expr = _render_wire_type_expr(
                 ct.value,
@@ -404,59 +666,28 @@ def render_schema_stub(
             if ct.predicate in key_preds:
                 key_field_names.append(attr)
                 field_kwargs.insert(0, "key=True")
-            if ct.default_role is not None:
-                field_kwargs.append(f"role={json.dumps(ct.default_role)}")
-            implicit_permitted = (ct.default_role or "normative",)
-            if tuple(ct.permitted_roles) != implicit_permitted:
-                roles_tuple = ", ".join(json.dumps(r) for r in ct.permitted_roles)
-                if len(ct.permitted_roles) == 1:
-                    roles_tuple += ","
-                field_kwargs.append(f"permitted_roles=({roles_tuple})")
-            implicit_evidence = "captured" if set(ct.permitted_roles) == {"observation"} else "self"
-            if ct.evidence_requirement != implicit_evidence:
-                field_kwargs.append(f"evidence={json.dumps(ct.evidence_requirement)}")
-            if ct.revision_evidence != "replace":
-                field_kwargs.append(f"revision_evidence={json.dumps(ct.revision_evidence)}")
-            shaped_contracts = sorted(
-                {
-                    public_name(item.target.name)
-                    for rule in ct.evidence_admission_policy.rules
-                    if rule.rule_id == "evidence"
-                    for item in rule.capture_contracts
-                },
-                key=lambda item: item.encode("utf-8"),
-            )
-            if shaped_contracts:
-                contracts_tuple = ", ".join(json.dumps(c) for c in shaped_contracts)
-                if len(shaped_contracts) == 1:
-                    contracts_tuple += ","
-                field_kwargs.append(f"contracts=({contracts_tuple})")
-            default_cf = ("nfc", "trim") if isinstance(ct.value, (StringType, EnumType)) else ()
-            if tuple(ct.canonical_form) != default_cf:
-                cf_tuple = ", ".join(json.dumps(c) for c in ct.canonical_form)
-                if len(ct.canonical_form) == 1:
-                    cf_tuple += ","
-                field_kwargs.append(f"canonical_form=({cf_tuple})")
-            if ct.referent_sensitivity != "identity":
-                field_kwargs.append(f"referent_sensitivity={json.dumps(ct.referent_sensitivity)}")
+            policy_kwargs, uses_claim_policy = _render_policy_kwargs(ct)
+            if uses_claim_policy:
+                imports.add("ClaimPolicy")
+            field_kwargs.extend(policy_kwargs)
             if ct.predicate != f"{kind}.{attr}":
                 field_kwargs.append(f"predicate={json.dumps(ct.predicate)}")
 
             if ct.cardinality == "many":
                 plain_expr = f"list[{base_expr}]"
-                patch_expr = plain_expr
+                patch_expr = f"list[{patch_base_expr}]"
                 row_value_lines.append(f"    {attr}: list[{wire_expr}]")
                 default_suffix = " = []"
                 has_default = True
             elif ct.predicate in key_preds:
                 plain_expr = base_expr
-                patch_expr = base_expr
+                patch_expr = patch_base_expr
                 row_key_lines.append(f"    {attr}: {wire_expr}")
                 default_suffix = ""
                 has_default = False
             else:
                 plain_expr = f"{base_expr} | None"
-                patch_expr = f"{base_expr} | None"
+                patch_expr = f"{patch_base_expr} | None"
                 row_value_lines.append(f"    {attr}: {wire_expr}")
                 default_suffix = " = None"
                 has_default = True
@@ -498,7 +729,10 @@ def render_schema_stub(
         body_blocks.append("\n".join(cls_lines))
         if patch_lines:
             patch_name = f"{cls_name}Patch"
-            patch_block = f"class {patch_name}(TypedDict, total=False):\n" + "\n".join(patch_lines)
+            bound_patch_lines = [f"    __cruxible_subject__: {cls_name}", *patch_lines]
+            patch_block = f"class {patch_name}(TypedDict, total=False):\n" + "\n".join(
+                bound_patch_lines
+            )
             if split_typed_dicts:
                 types_blocks.append(patch_block)
                 exported_typed_dicts.append(patch_name)
@@ -532,11 +766,15 @@ def render_schema_stub(
     typing_names = sorted(name for name in schema_typing_candidates if name in imports)
     if typing_names:
         import_lines.append(f"from typing import {', '.join(typing_names)}")
-    cx_names = sorted({"Subject", *(name for name in ("Field", "Ref") if name in imports)})
+    cx_names = sorted(
+        {"Subject", *(name for name in ("ClaimPolicy", "Field", "Ref") if name in imports)}
+    )
     if dt_names or typing_names:
         import_lines.append("")
     import_lines.append(f"from cruxible_client import {', '.join(cx_names)}")
 
+    companion_module = f"{module_name}_types"
+    import_prefix = "." if package_relative else ""
     types_text: str | None = None
     if split_typed_dicts and types_blocks:
         t_imports: list[str] = ["from __future__ import annotations", ""]
@@ -558,7 +796,9 @@ def render_schema_stub(
         if "Ref" in imports:
             type_checking_lines.append("    from cruxible_client import Ref")
         if schema_symbols:
-            type_checking_lines.append(f"    from schema import {', '.join(schema_symbols)}")
+            type_checking_lines.append(
+                f"    from {import_prefix}{module_name} import {', '.join(schema_symbols)}"
+            )
         if type_checking_lines:
             t_imports.extend(["", "if TYPE_CHECKING:", *type_checking_lines])
         all_list = ", ".join(json.dumps(name) for name in exported_typed_dicts)
@@ -568,8 +808,9 @@ def render_schema_stub(
             + "\n\n\n".join(types_blocks)
             + f"\n\n\n__all__ = [{all_list}]\n"
         )
+        source_label = SCHEMA_PATH if module_name == "schema" else f"{module_name}.py"
         types_text = (
-            f"# {SCHEMA_HEADER_TAG}: companion TypedDicts (*Patch, *Row) for {SCHEMA_PATH}.\n"
+            f"# {SCHEMA_HEADER_TAG}: companion TypedDicts (*Patch, *Row) for {source_label}.\n"
             + types_body
         )
 
@@ -579,7 +820,7 @@ def render_schema_stub(
     if types_text is not None:
         body += (
             "\n\n\ntry:\n"
-            "    from schema_types import *  # noqa: F403\n"
+            f"    from {import_prefix}{companion_module} import *  # noqa: F403\n"
             "except ImportError:\n"
             "    pass"
         )
@@ -593,13 +834,13 @@ def render_schema_stub(
     header = "\n".join(
         (
             f"# {SCHEMA_HEADER_TAG}: generated by `cruxible stub` "
-            f"(floor keeps {SCHEMA_PATH} current).",
+            f"(*Patch/*Row in {companion_module}.py).",
             f"{_DIGEST_PREFIX}{digest}",
-            "# Plain typed Subject classes (*Patch/*Row TypedDicts in schema_types.py).",
             '"""Quickstart: `with Cruxible.connect() as cx:` / `with cx.tx(because="...") as tx:`.',
-            "Verbs: `tx.put(rec, cite=...)`, `tx.update(Model, id, **fields)`, `tx.rebind(...)`,",
+            "Verbs: `tx.put(rec, cite=...)`, `tx.update(Ref(Model, id), **fields)`, "
+            "`tx.rebind(...)`,",
             '`tx.repin(all_stale=True)`, `tx.retire(Model, id, reason="superseded")`.',
-            'Reads: `cx.get(Model, id)`, `cx.list(Model)`; `Ref(kind, id)`, `cite("path:1-5")`.',
+            'Reads: `cx.get(Model, id)`, `cx.list(Model)`; `Ref(Model, id)`, `cite("path:1-5")`.',
             '"""',
         )
     )
@@ -617,10 +858,12 @@ def schema_vocabulary_digest(rendered: str) -> str | None:
 def _fetch_vocabulary(
     client: CruxibleClient,
     instance_id: str,
+    *,
+    at: AcceptedCoordinate | None = None,
 ) -> tuple[list[dict[str, Any]], list[OrientSubjectKind]]:
     from cruxible_client.contracts import ORIENT_MAX_LIMIT
 
-    head = client.head(instance_id).coordinate
+    head = at if at is not None else client.head(instance_id).coordinate
     predicates: list[str] = []
     cursor: str | None = None
     while True:
@@ -664,7 +907,7 @@ def _fetch_vocabulary(
             request=GetRequest(
                 ref=f"ClaimType:{predicate}",
                 detail="proof",
-                at=head.git_oid,
+                at=head,
                 surface="sdk",
             ),
         )
@@ -679,10 +922,11 @@ def render_schema_stub_for(
     instance_id: str,
     *,
     workspace: str | Path | None = None,
+    at: AcceptedCoordinate | None = None,
 ) -> RenderedSchemaStub:
     """Render ``schema.py`` (and companion ``schema_types.py``) over an open client."""
     del workspace
-    envelopes, subject_kinds = _fetch_vocabulary(client, instance_id)
+    envelopes, subject_kinds = _fetch_vocabulary(client, instance_id, at=at)
     return render_schema_stub(envelopes, subject_kinds=subject_kinds)
 
 
@@ -696,6 +940,94 @@ def write_schema_stub(workspace: Path, rendered: str) -> bool:
             write_workspace_file(root, SCHEMA_TYPES_PATH, types_text.encode("utf-8")) or changed
         )
     return changed
+
+
+def _rewrite_stub_module_names(
+    rendered: str,
+    types_text: str,
+    *,
+    module_stem: str,
+    companion_stem: str,
+    target_name: str,
+    package_relative: bool = False,
+) -> tuple[str, str]:
+    """Adapt default ``schema``/``schema_types`` stub imports to a target filename and layout."""
+    prefix = "." if package_relative else ""
+    new_main = (
+        rendered.replace(
+            "    from .schema_types import *  # noqa: F403",
+            f"    from {prefix}{companion_stem} import *  # noqa: F403",
+        )
+        .replace(
+            "    from schema_types import *  # noqa: F403",
+            f"    from {prefix}{companion_stem} import *  # noqa: F403",
+        )
+        .replace(
+            "(*Patch/*Row in schema_types.py).",
+            f"(*Patch/*Row in {companion_stem}.py).",
+        )
+    )
+    new_types = (
+        types_text.replace("    from .schema import ", f"    from {prefix}{module_stem} import ")
+        .replace("    from schema import ", f"    from {prefix}{module_stem} import ")
+        .replace(f"for {SCHEMA_PATH}.", f"for {target_name}.")
+    )
+    marker = "from __future__ import annotations"
+    idx = new_main.find(marker)
+    if idx != -1:
+        header_part = new_main[:idx]
+        body_part = new_main[idx:]
+        hasher = hashlib.sha256(body_part.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(new_types.encode("utf-8"))
+        new_digest = "sha256:" + hasher.hexdigest()
+        rebuilt_lines = [
+            f"{_DIGEST_PREFIX}{new_digest}" if line.startswith(_DIGEST_PREFIX) else line
+            for line in header_part.splitlines()
+        ]
+        new_main = "\n".join(rebuilt_lines) + "\n" + body_part
+    return new_main, new_types
+
+
+def write_schema_stub_to(target: Path, rendered: str) -> tuple[Path, Path | None]:
+    """Write ``rendered`` to ``target`` and its companion ``*_types.py`` beside it.
+
+    Matches :func:`write_schema_stub` so ``cruxible stub --out <path>`` writes
+    both the ``Subject`` classes and companion ``*Patch`` / ``*Row`` TypedDicts
+    with matching static-check-clean imports (package-relative when ``target``
+    lives inside a package containing ``__init__.py``, and sibling absolute
+    imports for standalone directories, never self-importing on ``schema_types.py``).
+    """
+    resolved = Path(target).expanduser()
+    if resolved.parent != Path("."):
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+    types_text = getattr(rendered, "types_text", None)
+    if not isinstance(types_text, str):
+        _write_atomic(resolved, rendered)
+        return resolved, None
+    module_stem = resolved.stem
+    if not module_stem.isidentifier() or keyword.iskeyword(module_stem):
+        raise ValueError(
+            f"cannot write companion TypedDicts module for non-identifier filename "
+            f"{resolved.name!r}; use a valid Python module name such as 'schema.py' or 'models.py'"
+        )
+    companion_stem = f"{module_stem}_types"
+    companion = resolved.parent / f"{companion_stem}.py"
+    is_package = (resolved.parent / "__init__.py").is_file()
+    main_text = str(rendered)
+    comp_text = types_text
+    if module_stem != "schema" or is_package:
+        main_text, comp_text = _rewrite_stub_module_names(
+            main_text,
+            comp_text,
+            module_stem=module_stem,
+            companion_stem=companion_stem,
+            target_name=resolved.name,
+            package_relative=is_package,
+        )
+    _write_atomic(resolved, main_text)
+    _write_atomic(companion, comp_text)
+    return resolved, companion
 
 
 #: The module name the generated schema is imported as (``from schema import ...``).
@@ -845,6 +1177,32 @@ def cached_schema_stub(
     git_oid = head.coordinate.git_oid
     state = _read_cache_state(state_path)
     digest = _stub_digest(stub_path) if state is not None else None
+    types_ok = True
+    if state is not None and digest is not None:
+        recorded_has_types = state.get("has_types")
+        recorded_types_digest = state.get("types_digest")
+        if recorded_has_types is True:
+            if not types_path.is_file() or not isinstance(recorded_types_digest, str):
+                types_ok = False
+            else:
+                try:
+                    actual_types_digest = (
+                        "sha256:" + hashlib.sha256(types_path.read_bytes()).hexdigest()
+                    )
+                except OSError:
+                    types_ok = False
+                else:
+                    types_ok = actual_types_digest == recorded_types_digest
+        elif recorded_has_types is None and stub_path.is_file():
+            # Legacy state.json without has_types/types_digest: if schema.py references
+            # schema_types, require one fresh render so types_digest is recorded and verified.
+            try:
+                stub_text = stub_path.read_text(encoding="utf-8")
+            except OSError:
+                types_ok = False
+            else:
+                if f"{SCHEMA_STUB_MODULE}_types" in stub_text:
+                    types_ok = False
     usable = (
         state is not None
         and state.get("instance") == instance_id
@@ -852,26 +1210,39 @@ def cached_schema_stub(
         and state.get("renderer") == renderer
         and digest is not None
         and state.get("vocabulary_digest") == digest
+        and types_ok
     )
     if usable and state is not None and state.get("git_oid") == git_oid:
         return CachedSchemaStub(instance_id, stub_path, "reused", digest)
     fingerprint = vocabulary_fingerprint(client, instance_id, at=head.coordinate)
     status: StubCacheStatus
+    has_types: bool
+    types_digest: str | None
     if usable and state is not None and state.get("fingerprint") == fingerprint:
         status = "revalidated"
+        has_types = bool(state.get("has_types")) if "has_types" in state else False
+        raw_td = state.get("types_digest")
+        types_digest = raw_td if has_types and isinstance(raw_td, str) else None
     else:
         rendered = (
             render(client, instance_id)
             if render is not None
-            else render_schema_stub_for(client, instance_id, workspace=Path.cwd())
+            else render_schema_stub_for(
+                client, instance_id, workspace=Path.cwd(), at=head.coordinate
+            )
         )
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         _write_atomic(stub_path, rendered)
         types_text = getattr(rendered, "types_text", None)
         if isinstance(types_text, str):
             _write_atomic(types_path, types_text)
-        elif types_path.exists():
-            types_path.unlink()
+            has_types = True
+            types_digest = "sha256:" + hashlib.sha256(types_text.encode("utf-8")).hexdigest()
+        else:
+            if types_path.exists():
+                types_path.unlink()
+            has_types = False
+            types_digest = None
         digest = schema_vocabulary_digest(rendered)
         status = "rendered"
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -886,6 +1257,8 @@ def cached_schema_stub(
                 "git_oid": git_oid,
                 "fingerprint": fingerprint,
                 "vocabulary_digest": digest,
+                "has_types": has_types,
+                "types_digest": types_digest,
             },
             indent=2,
             sort_keys=True,
@@ -911,4 +1284,5 @@ __all__ = [
     "user_cruxible_directory",
     "vocabulary_fingerprint",
     "write_schema_stub",
+    "write_schema_stub_to",
 ]

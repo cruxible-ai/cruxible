@@ -129,23 +129,25 @@ Named queries are what generated tables in documents are rendered from (see
 feeds both a terminal and a page. `cruxible query QueryDefinition` lists them,
 with their parameters.
 
-To save a new one, submit its definition through authoring. A "parts in a
-category" query:
+To save a new one, submit its definition through `cruxible write`. A "parts in a
+category" query (`parts-in-category.yaml`):
 
 ~~~yaml
-kind: query_definition
-query_definition:
-  query: catalog.parts_in_category
-  description: The parts in one category.
-  params: {category: string}
-  from: {part: catalog.part}
-  where: part.category == $category
-  fields: [part.title]
+because: Add parts-in-category query.
+definitions:
+  - kind: query_definition
+    query_definition:
+      query: catalog.parts_in_category
+      description: The parts in one category.
+      params: {category: string}
+      from: {part: catalog.part}
+      where: part.category == $category
+      fields: [part.title]
 ~~~
 
 ~~~text
-$ cruxible authoring submit parts-in-category.yaml --brief
-outcome: accepted
+$ cruxible write parts-in-category.yaml
+status: accepted
 ...
 $ cruxible query --name catalog.parts_in_category --param category=brakes
 subject               title                     flags

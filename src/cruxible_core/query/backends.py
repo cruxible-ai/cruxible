@@ -51,7 +51,7 @@ from cruxible_client.contracts.claim_verdicts import (
 )
 from cruxible_client.contracts.claims import AcceptedClaim, SubjectClaimObject
 from cruxible_client.contracts.identity_normalizers import KeyNormalizer
-from cruxible_client.contracts.providers import ProviderV1
+from cruxible_client.contracts.providers import ProviderAny
 from cruxible_client.contracts.query.definitions import (
     QueryDefinition,
     QueryEvaluationPolicy,
@@ -148,7 +148,8 @@ class ClaimQueryFactsV1(_StrictQueryBackendModel):
     coordinate: AcceptedProjectionCoordinate
     subjects: tuple[AcceptedSubject, ...] = ()
     claims: tuple[ClaimFactRowV1, ...] = ()
-    providers: tuple[ProviderV1, ...] = ()
+    providers: tuple[ProviderAny, ...] = ()
+    many_predicates: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
 
     @field_validator("subjects")
     @classmethod
@@ -168,10 +169,17 @@ class ClaimQueryFactsV1(_StrictQueryBackendModel):
 
     @field_validator("providers")
     @classmethod
-    def _providers(cls, value: tuple[ProviderV1, ...]) -> tuple[ProviderV1, ...]:
+    def _providers(cls, value: tuple[ProviderAny, ...]) -> tuple[ProviderAny, ...]:
         names = tuple(item.identity.qualified for item in value)
         if names != byte_sorted(names):
             raise ValueError("accepted query Provider facts must be sorted and unique by identity")
+        return value
+
+    @field_validator("many_predicates")
+    @classmethod
+    def _many_predicates(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if value != byte_sorted(value):
+            raise ValueError("accepted query many_predicates must be sorted and unique")
         return value
 
 
@@ -212,7 +220,7 @@ def claim_row_outcome(
     row: ClaimFactRowV1,
     *,
     subject: AcceptedSubject | None,
-    providers: Mapping[str, ProviderV1],
+    providers: Mapping[str, ProviderAny],
     policy: QueryEvaluationPolicy,
     evaluation_time: datetime,
 ) -> ClaimRowOutcomeV1:
@@ -263,7 +271,7 @@ def claim_row_visibility(
     row: ClaimFactRowV1,
     *,
     subject: AcceptedSubject | None,
-    providers: Mapping[str, ProviderV1],
+    providers: Mapping[str, ProviderAny],
     policy: QueryEvaluationPolicy,
     evaluation_time: datetime,
 ) -> VisibleClaimRow | None:
@@ -535,7 +543,7 @@ class DirectClaimFactIndex:
         self._facts = facts
         self._definition = definition
         self._evaluation_time = evaluation_time
-        self._providers: dict[str, ProviderV1] = {
+        self._providers: dict[str, ProviderAny] = {
             provider.identity.qualified: provider for provider in facts.providers
         }
         self._subjects: dict[str, AcceptedSubject] = {

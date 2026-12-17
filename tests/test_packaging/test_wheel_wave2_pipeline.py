@@ -9,11 +9,9 @@ wheel:
    paths and duplicate implicit key ClaimType writes in one preview pass.
 2. Declarative single-target ``cx.pipeline(...)`` authoring (F5.1) plus
    procedure emission details in ``cruxible proposal review``.
-3. Plain Python reducer publication (zero ``@derive``, zero runtime imports) via
-   ``cruxible provider publish --pipeline ... --offline`` on unmodified
-   ``cruxible-provider-runtime==0.6.0``, idempotent unchanged republish, and
-   edited-reducer republish producing a distinct version and build with
-   unchanged schema identities.
+3. Plain Python reducer staging (zero ``@derive``, zero runtime imports) via
+   single-proposal ``tx.stage(pipe, code=...)``, followed by edited-reducer
+   succession with unchanged schema identities.
 4. Independently reviewed Line binding and Run 1 settling directly under a
    Mandate.
 5. First-class automation succession (``pipe_v2.succeed(...)``) carrying the
@@ -25,7 +23,6 @@ wheel:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
@@ -77,21 +74,29 @@ _SCRIPT_1_SEED_AND_PREFLIGHT = r"""
 import json
 import sys
 from pathlib import Path
+from typing import Annotated, Literal
 
 import cruxible_client
 import cruxible_core
-from cruxible_client import Cruxible
-from cruxible_client.advanced import (
-    CaptureContractInputRecord,
+from cruxible_client import Cruxible, Field, Subject
+from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
+from cruxible_client.contracts._capture_decodings import (
     CaptureDecoding,
     CaptureDecodingLimits,
+)
+from cruxible_client.contracts.authoring.inputs import (
+    CaptureContractInput,
+    ContractInput,
+    ProcedureInput,
+)
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
+from cruxible_client.contracts.procedures.extract import (
     CaptureLayout,
     ExtractField,
     LayoutRecordSet,
-    ProcedureInput,
-    ProcedureSequence,
 )
 from cruxible_client.authoring.procedures import item
+from cruxible_client.authoring.tx import TxRefusalError
 from cruxible_client.contracts.procedures.authored import ClaimsSubjectSpec, ClaimTemplateSpec
 
 venv_prefix = Path(sys.prefix).resolve()
@@ -100,35 +105,46 @@ core_file = Path(cruxible_core.__file__).resolve()
 assert client_file.is_relative_to(venv_prefix), client_file
 assert core_file.is_relative_to(venv_prefix), core_file
 
+
+class WheelAdvisory(Subject):
+    '''Security advisory subject.'''
+
+    kind = "sec.advisory"
+    slug: Annotated[str, Field(key=True, min_len=1, max_len=64)]
+    status: Annotated[
+        Literal["affected", "not_affected", "under_investigation"],
+        Field(role="observation", contracts=("sec.raw_feed",)),
+    ]
+
+
+class WheelBadAdvisory(Subject):
+    '''Security advisory subject.'''
+
+    kind = "sec.advisory"
+    slug: Annotated[str, Field(key=True, min_len=1, max_len=64)]
+
+
 with Cruxible.connect() as cx:
     # Seed vocabulary and raw feed CaptureContract.
-    seed_draft = cx.change_set(
-        rationale="Seed sec.advisory vocabulary and sec.raw_feed CaptureContract."
-    )
-    seed_draft.capture_contract(
-        CaptureContractInputRecord(
-            name="sec.raw_feed",
-            shape="http_response",
-            grade="observed",
+    with cx.tx(
+        because="Seed sec.advisory vocabulary and sec.raw_feed CaptureContract.",
+        accept="never",
+    ) as seed_tx:
+        seed_tx.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="sec.raw_feed",
+                    shape="http_response",
+                    grade="observed",
+                ),
+            )
         )
-    )
-    seed_draft.field("sec.advisory", "slug", "string{min_len: 1, max_len: 64}", key=True)
-    seed_draft.field(
-        "sec.advisory",
-        "status",
-        "enum[affected, not_affected, under_investigation]",
-        default_role="observation",
-        evidence=("sec.raw_feed",),
-    )
-    seed_draft.subject_kind(
-        name="sec.advisory",
-        description="Security advisory subject.",
-    )
-    seed_intent = seed_draft.submit(accept="never")
-    assert seed_intent.proposal_id is not None, seed_intent.diagnostics
+        seed_tx.schema(WheelAdvisory)
+    assert seed_tx.receipt is not None and seed_tx.receipt.proposal_id is not None, seed_tx.receipt
 
-    # Exercise F5.2 unified single-pass preview: protected workspace path and
-    # duplicate implicit key ClaimType on an unsubmitted draft.
+    # Exercise F5.2 unified single-pass dry-run preflight: protected workspace path and
+    # duplicate implicit key ClaimType in one pass.
     bad_seq = ProcedureSequence(
         "sec.bad_preflight",
         slots={"read_file": {"capability": "workspace.file@1"}},
@@ -150,48 +166,57 @@ with Cruxible.connect() as cx:
             create="if_absent",
         ),
     )
-    bad_draft = cx.change_set(rationale="Preflight check.")
-    bad_draft.contract(
-        "sec.bad_row",
-        version=1,
-        fields={"slug": "string{min_len: 1, max_len: 64}"},
-        description="Row contract for preflight check.",
-    )
-    bad_draft.capture_contract(
-        CaptureContractInputRecord(
-            name="sec.bad_layout",
-            shape="http_response",
-            grade="observed",
-            decoding=CaptureDecoding(
-                format="json",
-                limits=CaptureDecodingLimits(decoded_bytes=65536, depth=16, records=100),
-            ),
-            layout=CaptureLayout(
-                records={
-                    "items": LayoutRecordSet(
-                        at="/items/*",
-                        row="sec.bad_row@1",
-                        fields={"slug": ExtractField(at="/slug")},
-                    )
-                }
-            ),
-        )
-    )
-    bad_draft.field("sec.advisory", "slug", "string{min_len: 1, max_len: 64}", key=True)
-    bad_draft.subject_kind(name="sec.advisory", description="Security advisory subject.")
-    bad_draft.procedure(definition=ProcedureInput(kind="procedure", spec=bad_seq.spec()))
-    bad_preview = bad_draft.preview()
-    assert not bad_preview.ready
-    codes = {d.code for d in (*bad_preview.local_diagnostics, *bad_preview.diagnostics)}
-    assert any("workspace_protected_path" in c for c in codes), sorted(codes)
-    assert any("claims_implicit_key_duplicate" in c for c in codes), sorted(codes)
+    try:
+        with cx.tx(because="Preflight check.", dry_run=True) as bad_tx:
+            bad_tx.add_definitions(
+                ContractInput(
+                    kind="contract",
+                    name="sec.bad_row",
+                    version=1,
+                    fields={"slug": "string{min_len: 1, max_len: 64}"},
+                    description="Row contract for preflight check.",
+                ),
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="sec.bad_layout",
+                        shape="http_response",
+                        grade="observed",
+                        decoding=CaptureDecoding(
+                            format="json",
+                            limits=CaptureDecodingLimits(
+                                decoded_bytes=65536, depth=16, records=100
+                            ),
+                        ),
+                        layout=CaptureLayout(
+                            records={
+                                "items": LayoutRecordSet(
+                                    at="/items/*",
+                                    row="sec.bad_row@1",
+                                    fields={"slug": ExtractField(at="/slug")},
+                                )
+                            }
+                        ),
+                    ),
+                ),
+            )
+            bad_tx.schema(WheelBadAdvisory)
+            # build() validates before the transaction can see the staged key schema.
+            bad_tx.add_definitions(ProcedureInput(kind="procedure", spec=bad_seq.spec()))
+        raise AssertionError("expected TxRefusalError on invalid preflight")
+    except TxRefusalError as exc:
+        assert exc.outcome is not None and exc.outcome.frontier is not None
+        diagnostics = exc.outcome.frontier.diagnostics
+        codes = [d.code for d in diagnostics]
+    assert codes.count("cruxible.authoring.workspace_protected_path") == 1, diagnostics
+    assert codes.count("cruxible.authoring.claims_implicit_key_duplicate") == 1, diagnostics
 
     print(
         json.dumps(
             {
                 "client_file": str(client_file),
                 "core_file": str(core_file),
-                "seed_proposal_id": seed_intent.proposal_id,
+                "seed_proposal_id": seed_tx.receipt.proposal_id,
                 "preflight_codes": sorted(codes),
             }
         )
@@ -200,9 +225,12 @@ with Cruxible.connect() as cx:
 
 _SCRIPT_2_AUTHOR_PIPELINE = r"""
 import json
-from typing import Any
+import sys
+from pathlib import Path
 
 from cruxible_client import Cruxible
+
+reducer_path = Path(sys.argv[1])
 
 with Cruxible.connect() as cx:
     pipe = cx.pipeline(
@@ -221,15 +249,37 @@ with Cruxible.connect() as cx:
         description="Triage advisories into sec.advisory status Claims.",
         rationale="Author declarative sec.triage pipeline from wheel gate.",
     )
-    preview = pipe.preview()
-    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
-    intent = pipe.submit(accept="never")
-    assert intent.proposal_id is not None, intent.diagnostics
+    with cx.tx(because="Preview sec.triage pipeline.", dry_run=True) as prev_tx:
+        prev_tx.stage(
+            pipe,
+            code=reducer_path,
+            fn_name="reduce",
+            mandate="settle",
+            allow_create=True,
+            expires="P30D",
+        )
+    assert prev_tx.receipt is not None and prev_tx.receipt.status in (
+        "would_accept",
+        "would_await_approval",
+    ), prev_tx.receipt
+    with cx.tx(
+        because="Stage declarative sec.triage pipeline, CAS code, and Line from wheel gate.",
+        accept="never",
+    ) as tx:
+        tx.stage(
+            pipe,
+            code=reducer_path,
+            fn_name="reduce",
+            mandate="settle",
+            allow_create=True,
+            expires="P30D",
+        )
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
     plan = pipe.plan()
     print(
         json.dumps(
             {
-                "proposal_id": intent.proposal_id,
+                "proposal_id": tx.receipt.proposal_id,
                 "plan": {
                     "input_contract": plan.input_contract,
                     "output_contract": plan.output_contract,
@@ -243,9 +293,11 @@ with Cruxible.connect() as cx:
 
 _SCRIPT_3_BIND_LINE = r"""
 import json
-from typing import Any
+import sys
 
 from cruxible_client import Cruxible
+
+pub1_build = sys.argv[1]
 
 with Cruxible.connect() as cx:
     pipe = cx.pipeline(
@@ -264,14 +316,16 @@ with Cruxible.connect() as cx:
         description="Triage advisories into sec.advisory status Claims.",
         rationale="Bind sec.triage Line and settle Mandate.",
     )
-    intent = pipe.bind_line(
-        max_authority="settle",
-        mandate="settle",
-        allow_create=True,
-        expires="P30D",
-    ).submit(accept="never")
-    assert intent.proposal_id is not None, intent.diagnostics
-    print(json.dumps({"line_proposal_id": intent.proposal_id}))
+    with cx.tx(because="Bind sec.triage Line and settle Mandate.", accept="never") as tx:
+        tx.stage(
+            pipe,
+            provider=pub1_build,
+            mandate="settle",
+            allow_create=True,
+            expires="P30D",
+        )
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    print(json.dumps({"line_proposal_id": tx.receipt.proposal_id}))
 """
 
 _SCRIPT_4_RUN_AND_CHECK_1 = r"""
@@ -295,12 +349,13 @@ with Cruxible.connect() as cx:
 _SCRIPT_5_VERIFY_SCHEMA_AND_SUCCEED = r"""
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 from cruxible_client import Cruxible
 
 expected_plan = json.loads(sys.argv[1])
-pub2_build = sys.argv[2]
+reducer_path = Path(sys.argv[2])
 
 with Cruxible.connect() as cx:
     pipe_same = cx.pipeline(
@@ -317,7 +372,7 @@ with Cruxible.connect() as cx:
             create="if_absent",
         ),
         description="Triage advisories into sec.advisory status Claims.",
-        rationale="Verify unchanged schema identities after reducer republish.",
+        rationale="Verify unchanged schema identities after reducer edit.",
     )
     plan_after = pipe_same.plan()
     assert plan_after.input_contract == expected_plan["input_contract"]
@@ -342,26 +397,33 @@ with Cruxible.connect() as cx:
         description="Triage advisories v2 feed with updated reducer.",
         rationale="Succeed sec.triage automation onto advisories_v2 feed and v2 reducer.",
     )
-    succ = pipe_v2.succeed(
-        carry_lines=True,
-        bindings={"reduce": f"{pub2_build}#sec.triage.reduce"},
-        rationale="Succeed sec.triage onto v2 feed and v2 reducer build.",
-    )
-    preview = succ.preview()
-    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
-    assert len(preview.affected_lines) == 1
-    assert preview.affected_lines[0].name == "sec.triage"
-    assert preview.affected_lines[0].action == "carried"
-    assert len(preview.affected_mandates) == 1
-    assert preview.affected_mandates[0].name == "sec.triage.mandate"
-    assert preview.affected_mandates[0].old_grants == "settle"
-    assert preview.affected_mandates[0].new_grants == "propose"
-    assert preview.affected_mandates[0].disposition == "demoted_to_propose"
-    assert preview.affected_mandates[0].reason == "procedure_changed"
+    with cx.tx(
+        because="Succeed sec.triage onto v2 feed and v2 reducer code.",
+        dry_run=True,
+    ) as prev_tx:
+        prev_tx.stage(
+            pipe_v2,
+            code=reducer_path,
+            fn_name="reduce",
+            carry_lines=True,
+        )
+    assert prev_tx.receipt is not None and prev_tx.receipt.status in (
+        "would_accept",
+        "would_await_approval",
+    ), prev_tx.receipt
 
-    intent = succ.submit(accept="never")
-    assert intent.proposal_id is not None, intent.diagnostics
-    print(json.dumps({"succeed_proposal_id": intent.proposal_id}))
+    with cx.tx(
+        because="Succeed sec.triage onto v2 feed and v2 reducer code.",
+        accept="never",
+    ) as succ_tx:
+        succ_tx.stage(
+            pipe_v2,
+            code=reducer_path,
+            fn_name="reduce",
+            carry_lines=True,
+        )
+    assert succ_tx.receipt is not None and succ_tx.receipt.proposal_id is not None, succ_tx.receipt
+    print(json.dumps({"succeed_proposal_id": succ_tx.receipt.proposal_id}))
 """
 
 _SCRIPT_6_RENEW_MANDATE = r"""
@@ -370,25 +432,18 @@ import json
 from cruxible_client import Cruxible
 
 with Cruxible.connect() as cx:
-    renewal = cx.line("sec.triage").renew_mandate(
-        "sec.triage.mandate",
-        preserve_scope=True,
-        expires="P60D",
-        rationale="Renew sec.triage settle Mandate after v2 succession.",
-    )
-    preview = renewal.preview()
-    assert preview.ready, preview.diagnostics
-    assert preview.restored_from_demotion is True, preview
-    assert preview.previous_grants == "propose", preview
-    assert preview.proposed_grants == "settle", preview
-    assert preview.duration_changed is True, preview
-    assert preview.scope_predicates == ("sec.advisory.status",), preview
-    assert preview.subject_creation == ("sec.advisory",), preview
-    assert preview.line_digest, preview
-
-    intent = renewal.submit(accept="never")
-    assert intent.proposal_id is not None, intent.diagnostics
-    print(json.dumps({"renew_proposal_id": intent.proposal_id}))
+    with cx.tx(
+        because="Renew sec.triage settle Mandate after v2 succession.",
+        accept="never",
+    ) as ren_tx:
+        ren_tx.renew_mandate(
+            "sec.triage.mandate",
+            line_name="sec.triage",
+            preserve_scope=True,
+            expires="P60D",
+        )
+    assert ren_tx.receipt is not None and ren_tx.receipt.proposal_id is not None, ren_tx.receipt
+    print(json.dumps({"renew_proposal_id": ren_tx.receipt.proposal_id}))
 """
 
 _SCRIPT_7_RUN_AND_CHECK_2 = r"""
@@ -640,10 +695,6 @@ def test_installed_wheel_wave2_pipeline_publish_succeed_renew_gate(
     venv_root = installed_wheel_env.venv.resolve()
     repo_root = REPO_ROOT.resolve()
 
-    dep_flags: list[str] = []
-    for path in (*wheel_offline_wheelhouse.runtime_deps, *wheel_offline_wheelhouse.build_deps):
-        dep_flags.extend(["--dependency", str(path)])
-
     def approve_as_reviewer(reviewer_env: dict[str, str], proposal_id: str) -> None:
         approved = _run(
             [cli_bin, "proposal", "approve", proposal_id, "--yes", "--json"],
@@ -696,10 +747,14 @@ def test_installed_wheel_wave2_pipeline_publish_succeed_renew_gate(
         assert not core_file.is_relative_to(repo_root)
         approve_as_reviewer(reviewer_env, str(out1["seed_proposal_id"]))
 
-        # 3. Author declarative cx.pipeline(...) and inspect procedure review summary.
+        # 3. Stage declarative cx.pipeline(...) + plain Python reducer + Line in ONE proposal
+        #    and inspect procedure review summary.
+        reducer = workspace / "triage.py"
+        reducer.write_text(_REDUCER_V1, encoding="utf-8")
+
         script2 = workspace / "s2_pipeline.py"
         script2.write_text(_SCRIPT_2_AUTHOR_PIPELINE, encoding="utf-8")
-        res2 = _run([cli_bin, "python", str(script2)], cwd=workspace, env=base_env)
+        res2 = _run([cli_bin, "python", str(script2), str(reducer)], cwd=workspace, env=offline_env)
         out2 = _parse_last_json(res2.stdout)
         pipe_proposal_id = str(out2["proposal_id"])
         plan_before = out2["plan"]
@@ -712,7 +767,14 @@ def test_installed_wheel_wave2_pipeline_publish_succeed_renew_gate(
         review_payload = json.loads(review_res.stdout)
         definitions = review_payload.get("definitions", [])
         def_kinds = {item["kind"] for item in definitions}
-        assert {"Contract", "CaptureContract", "Capability", "Procedure"} == def_kinds
+        assert {
+            "Contract",
+            "CaptureContract",
+            "Capability",
+            "Procedure",
+            "Line",
+            "ProcedureMandate",
+        } <= def_kinds
         proc_defs = [
             item
             for item in definitions
@@ -740,65 +802,7 @@ def test_installed_wheel_wave2_pipeline_publish_succeed_renew_gate(
         assert self_approve.returncode != 0, self_approve.stdout + self_approve.stderr
         approve_as_reviewer(reviewer_env, pipe_proposal_id)
 
-        # 4. Publish plain Python reducer via --pipeline (offline, zero @derive).
-        reducer = workspace / "triage.py"
-        reducer.write_text(_REDUCER_V1, encoding="utf-8")
-        v1_digest = "sha256:" + hashlib.sha256(_REDUCER_V1.encode("utf-8")).hexdigest()
-
-        pub1_res = _run(
-            [
-                cli_bin,
-                "provider",
-                "publish",
-                str(reducer),
-                "--pipeline",
-                "sec.triage",
-                "--offline",
-                "--runtime-wheel",
-                str(wheel_offline_wheelhouse.runtime_wheel),
-                *dep_flags,
-                "--json",
-            ],
-            cwd=workspace,
-            env=offline_env,
-        )
-        pub1 = json.loads(pub1_res.stdout)
-        assert pub1["package"]["pipeline"] == "sec.triage", pub1
-        assert pub1["package"]["source_digest"] == v1_digest, pub1
-        assert pub1["package"]["operations"] == ["sec.triage.reduce"], pub1
-        assert pub1["install"]["status"] == "awaiting_approval", pub1
-        approve_as_reviewer(reviewer_env, str(pub1["install"]["proposal_id"]))
-
-        # Repeat publish unchanged -> exact same version & build, status ready.
-        pub1_repeat_res = _run(
-            [
-                cli_bin,
-                "provider",
-                "publish",
-                str(reducer),
-                "--pipeline",
-                "sec.triage",
-                "--offline",
-                "--runtime-wheel",
-                str(wheel_offline_wheelhouse.runtime_wheel),
-                *dep_flags,
-                "--json",
-            ],
-            cwd=workspace,
-            env=offline_env,
-        )
-        pub1_repeat = json.loads(pub1_repeat_res.stdout)
-        assert pub1_repeat["package"]["version"] == pub1["package"]["version"]
-        assert pub1_repeat["install"]["build"] == pub1["install"]["build"]
-        assert pub1_repeat["install"]["status"] == "ready"
-
-        # 5. Bind Line + settle Mandate, independently approve, and Run 1.
-        script3 = workspace / "s3_bind_line.py"
-        script3.write_text(_SCRIPT_3_BIND_LINE, encoding="utf-8")
-        res3 = _run([cli_bin, "python", str(script3)], cwd=workspace, env=base_env)
-        out3 = _parse_last_json(res3.stdout)
-        approve_as_reviewer(reviewer_env, str(out3["line_proposal_id"]))
-
+        # 4. Run 1 settles directly under the approved Mandate.
         script4 = workspace / "s4_run1.py"
         script4.write_text(_SCRIPT_4_RUN_AND_CHECK_1, encoding="utf-8")
         _run([cli_bin, "python", str(script4)], cwd=workspace, env=base_env)
@@ -811,35 +815,9 @@ def test_installed_wheel_wave2_pipeline_publish_succeed_renew_gate(
         )
         assert open_after_run1["entries"] == [], open_after_run1
 
-        # 6. Edit reducer logic -> republish -> distinct version & build.
+        # 5. Edit reducer logic, verify unchanged schema identities, and succeed onto v2.
         reducer.write_text(_REDUCER_V2, encoding="utf-8")
-        v2_digest = "sha256:" + hashlib.sha256(_REDUCER_V2.encode("utf-8")).hexdigest()
 
-        pub2_res = _run(
-            [
-                cli_bin,
-                "provider",
-                "publish",
-                str(reducer),
-                "--pipeline",
-                "sec.triage",
-                "--offline",
-                "--runtime-wheel",
-                str(wheel_offline_wheelhouse.runtime_wheel),
-                *dep_flags,
-                "--json",
-            ],
-            cwd=workspace,
-            env=offline_env,
-        )
-        pub2 = json.loads(pub2_res.stdout)
-        assert pub2["package"]["version"] != pub1["package"]["version"]
-        assert pub2["install"]["build"] != pub1["install"]["build"]
-        assert pub2["package"]["source_digest"] == v2_digest
-        assert pub2["install"]["status"] == "awaiting_approval"
-        approve_as_reviewer(reviewer_env, str(pub2["install"]["proposal_id"]))
-
-        # 7. Verify unchanged schema identities, then succeed onto v2 feed & reducer build.
         script5 = workspace / "s5_succeed.py"
         script5.write_text(_SCRIPT_5_VERIFY_SCHEMA_AND_SUCCEED, encoding="utf-8")
         res5 = _run(
@@ -848,10 +826,10 @@ def test_installed_wheel_wave2_pipeline_publish_succeed_renew_gate(
                 "python",
                 str(script5),
                 json.dumps(plan_before),
-                str(pub2["install"]["build"]),
+                str(reducer),
             ],
             cwd=workspace,
-            env=base_env,
+            env=offline_env,
         )
         out5 = _parse_last_json(res5.stdout)
         approve_as_reviewer(reviewer_env, str(out5["succeed_proposal_id"]))

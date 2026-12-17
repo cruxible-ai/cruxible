@@ -13,6 +13,7 @@ from cruxible_client.contracts.candidates import (
     canonical_candidate_timestamp,
 )
 from cruxible_client.contracts.canonical import Sha256Value, typed_digest
+from cruxible_client.contracts.claim_evidence_attachments import CLAIM_EVIDENCE_PREFIX
 from cruxible_client.contracts.errors import FormatError
 from cruxible_client.contracts.mandate_scope import SettleScopeGap
 from cruxible_client.contracts.procedure_mandates import ProcedureMandateAny
@@ -24,7 +25,6 @@ from cruxible_core.procedures.egress import (
     TerminalEgressChildReceiptV3,
     TerminalEgressChildReceiptV4,
     TerminalEgressError,
-    TerminalEgressReceiptV2,
     TerminalEgressReceiptV4,
     TerminalEgressRequestV2,
     require_procedure_mandate,
@@ -150,7 +150,7 @@ class ProposalTerminalAdapter:
         changed_paths: tuple[str, ...] | None = None,
         delegation: ProcedureDelegation | None = None,
         unchanged: Mapping[str, UnchangedChildReceipt] | None = None,
-    ) -> TerminalEgressReceiptV2:
+    ) -> TerminalEgressReceiptV4:
         result = self.submit(
             request=request,
             admission=admission,
@@ -215,10 +215,14 @@ class ProposalTerminalAdapter:
             )
         # Authority is the last pure check and occurs before ProposalService can
         # create a ref, write admission evidence, or commit proposal bytes.
+        if base_tree is None and any(path.startswith(CLAIM_EVIDENCE_PREFIX) for path in changed):
+            base_tree = self.service.transport.read_tree(request.accepted_coordinate.git_oid)
         require_procedure_mandate(
             request,
             admission=admission,
             accepted_mandates=accepted_mandates,
+            current_tree=base_tree,
+            candidate_tree=candidate_tree,
             delegation=delegation,
         )
         actor_id = request.actor_context.actor_id
@@ -233,7 +237,7 @@ class ProposalTerminalAdapter:
 
         def _authorize_at_head(
             current: AcceptedProjectionCoordinate,
-            _head_tree: Mapping[str, bytes],
+            head_tree: Mapping[str, bytes],
         ) -> Mapping[str, bytes]:
             # The mandate admission bound is re-established against the exact
             # coordinate the door evaluates at, inside the door's own read, so a
@@ -241,7 +245,12 @@ class ProposalTerminalAdapter:
             # no second read can disagree with the first.
             with self._bind_projection(current) as projection:
                 require_procedure_mandate_at_head(
-                    request, admission=admission, projection=projection, delegation=delegation
+                    request,
+                    admission=admission,
+                    projection=projection,
+                    current_tree=head_tree,
+                    candidate_tree=candidate_tree,
+                    delegation=delegation,
                 )
             return claim_outputs
 

@@ -294,7 +294,8 @@ def test_check_reads_the_stub_through_the_per_instance_cache(
     rendered = _render_real_stub()
     renders: list[str] = []
 
-    def render(client: Any, instance_id: str, *, workspace: Any) -> Any:
+    def render(client: Any, instance_id: str, *, workspace: Any, at: Any) -> Any:
+        assert at.git_oid == client.git_oid
         renders.append(instance_id)
         return rendered
 

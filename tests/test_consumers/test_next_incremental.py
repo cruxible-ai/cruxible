@@ -305,6 +305,7 @@ _READS = {
         "error_code",
         "lower_us",
         "upper_us",
+        "cardinality",
     ),
     rows.SOURCE: (
         "path",
@@ -338,17 +339,25 @@ def _columns(row: tuple[Any, ...] | None, family: str) -> tuple[Any, ...] | None
     return None if row is None else tuple(row[_FACT[column]] for column in _READS[family])
 
 
-def _subscribed_keys(state: World, before: _Snapshot) -> set[tuple[str, str]]:
+def _subscribed_keys(
+    state: World,
+    before: _Snapshot,
+    *,
+    old: dict[str, tuple[Any, ...]],
+    new: dict[str, tuple[Any, ...]],
+) -> set[tuple[str, str]]:
     """The keys the records since ``before`` reach besides facts and landings.
 
     Taken from what each family reads (design 3), never from the implementation's
     routing: a live Claim's threshold reads the examined door events and accepted
     attestation members (of every basis) of its current version and the Subject
     (or ClaimType) at each referent its statement names; a door reads every
-    new-capture door event and new-capture accepted member of its Claim. The
-    Claims, their versions and referents come from the accepted Claims at the head.
+    new-capture door event, new-capture accepted member, and ClaimEvidenceAttachment
+    change of its Claim (when the Claim has door observations). The Claims, their
+    versions and referents come from the accepted Claims at the head.
     """
 
+    from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
     from cruxible_client.contracts.claims import SubjectClaimObject
 
     instance = state.instance
@@ -385,6 +394,16 @@ def _subscribed_keys(state: World, before: _Snapshot) -> set[tuple[str, str]]:
                 keys.add((rows.DOOR, member.claim_identity.qualified))
             if of_current_version(member):
                 keys.add((rows.THRESHOLD, member.claim_identity.qualified))
+        elif path.startswith("claim-evidence/") and path.endswith(".json"):
+            content = instance.blob_at(head, path) or instance.blob_at(before.oid, path)
+            if content is not None:
+                att_claim = parse_claim_evidence(content, path=path).claim.qualified
+                was_row = old.get(att_claim)
+                now_row = new.get(att_claim)
+                if (was_row is not None and was_row[_FACT["account_captures"]] is not None) or (
+                    now_row is not None and now_row[_FACT["account_captures"]] is not None
+                ):
+                    keys.add((rows.DOOR, att_claim))
         elif path.startswith(("subjects/", "claim-types/")):
             referents.add(path)
     for identity, claim in live.items():
@@ -530,6 +549,12 @@ def _expected_keys(
 
     old = {str(row[0]): row for row in before.tables["claim_facts"]}
     new = {str(row[0]): row for row in after["claim_facts"]}
+    old_fresh: dict[str, list[tuple[Any, ...]]] = defaultdict(list)
+    for row in before.tables["claim_freshness"]:
+        old_fresh[str(row[0])].append(row)
+    new_fresh: dict[str, list[tuple[Any, ...]]] = defaultdict(list)
+    for row in after["claim_freshness"]:
+        new_fresh[str(row[0])].append(row)
     keys: set[tuple[str, str]] = set()
     res_slots: set[str] = set()
     for claim_id in claims:
@@ -537,22 +562,32 @@ def _expected_keys(
         for family in (rows.THRESHOLD, rows.DOOR):
             if _columns(was, family) != _columns(now, family):
                 keys.add((family, claim_id))
-        if _columns(was, rows.SLOT) != _columns(now, rows.SLOT):
+        if _columns(was, rows.SLOT) != _columns(now, rows.SLOT) or old_fresh.get(
+            claim_id
+        ) != new_fresh.get(claim_id):
             for side in (was, now):
                 if side is not None and side[_FACT["lifecycle"]] == "live":
-                    res_slots.add(str(side[_FACT["res_slot"]]))
-                    keys.add((rows.SLOT, str(side[_FACT["conflict_slot"]])))
+                    if side[_FACT["cardinality"]] == "many":
+                        keys.add((rows.SLOT_CLAIM, claim_id))
+                    else:
+                        res_slots.add(str(side[_FACT["res_slot"]]))
+                        keys.add((rows.SLOT, str(side[_FACT["conflict_slot"]])))
     for claim_id in (set(old) & set(new)) - claims:
         # A status moved by a slot's resolution, without the Claim itself replaced.
         if old[claim_id][_FACT["status"]] != new[claim_id][_FACT["status"]]:
             if new[claim_id][_FACT["lifecycle"]] == "live":
-                res_slots.add(str(new[claim_id][_FACT["res_slot"]]))
+                if new[claim_id][_FACT["cardinality"]] == "many":
+                    keys.add((rows.SLOT_CLAIM, claim_id))
+                else:
+                    res_slots.add(str(new[claim_id][_FACT["res_slot"]]))
     keys |= {
         (rows.SLOT, str(row[_FACT["conflict_slot"]]))
         for row in after["claim_facts"]
-        if row[_FACT["lifecycle"]] == "live" and row[_FACT["res_slot"]] in res_slots
+        if row[_FACT["lifecycle"]] == "live"
+        and row[_FACT["cardinality"]] != "many"
+        and row[_FACT["res_slot"]] in res_slots
     }
-    keys |= _subscribed_keys(state, before)
+    keys |= _subscribed_keys(state, before, old=old, new=new)
     # Landed, erased or rewritten objects, with the Captures that consulted them.
     landings = {row.digest for row in state.instance.body_store().landings.after(before.landing)}
     consulting = {

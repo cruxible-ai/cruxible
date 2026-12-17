@@ -21,12 +21,12 @@ from typing import Annotated, Any, ClassVar, Literal
 import pytest
 
 from cruxible_client import (
+    CaptureView,
     Cruxible,
     Field,
     Subject,
     cite,
 )
-from cruxible_client.advanced import CaptureView
 from cruxible_client.contracts.get_reads import GetSubjectEvidence
 from cruxible_client.contracts.get_text import claim_proof_based_on
 from cruxible_client.contracts.operational_reads import GetLineCard, GetMandateCard
@@ -211,24 +211,19 @@ def _run_diy_journey(
         json=lambda: json.loads(feed_text),
     )
     test_doc, test_outcome = pipe_v1.test(feed=test_feed)
-    assert test_doc is not None and test_outcome.status == "settled"
+    assert test_doc is not None and test_outcome.status == "would_write"
+    assert test_outcome.settled is False
     assert len(seen_test_state) == 3
     item1_test_row = next(r for r in seen_test_state if r["subject_id"] == "item-1")
     assert item1_test_row["summary"] == "Audit target"
     assert item1_test_row["tags"] == ["audit"]
 
-    with cx.tx(because="Stage initial diy.reconcile procedure and state query") as tx:
-        tx.stage(pipe_v1)
-
-    # publish_provider() defaults fn="reconcile_v1" AND refreshes pipe_v1._coordinate
-    pub1 = pipe_v1.publish_provider(reducer_v1, runtime_wheel=runtime_wheel)
-    assert pub1.install.status == "ready"
-
-    # Stage Line + settle Mandate diy_m1 with ISO expires_at and opt-in enable=True
-    with cx.tx(because="Bind diy.reconcile line + diy_m1 settle mandate + enable") as tx:
+    # Stage initial diy.reconcile Procedure + CAS reducer code + Line + settle Mandate diy_m1
+    with cx.tx(because="Stage diy.reconcile pipeline, line, diy_m1 settle mandate + enable") as tx:
         tx.stage(
             pipe_v1,
-            provider=pub1.install.build,
+            code=reducer_v1,
+            fn_name="reconcile_v1",
             mandate="settle",
             mandate_name="diy_m1",
             expires_at="2028-06-01T00:00:00Z",
@@ -305,13 +300,11 @@ def _run_diy_journey(
         outputs=DiyItemV2.emit(cx, role="normative"),
         fn=reconcile_v2,
     )
-    pub2 = pipe_v2.publish_provider(reducer_v2, runtime_wheel=runtime_wheel)
-    assert pub2.install.status == "ready"
-
     with cx.tx(because="Succeed pipeline + replace diy_m1 with diy_m2 + enable") as tx:
         tx.stage(
             pipe_v2,
-            provider=pub2.install.build,
+            code=reducer_v2,
+            fn_name="reconcile_v2",
             mandate="settle",
             replace_mandate="diy_m1",
             mandate_name="diy_m2",

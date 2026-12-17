@@ -8,8 +8,9 @@ body (``CitedText``), never at build time.
 
 from __future__ import annotations
 
+import codecs
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, cast
 
 from pydantic import BaseModel, TypeAdapter
@@ -52,7 +53,7 @@ from cruxible_client.contracts.providers import (
     NamedProviderBuild,
     NamedProviderIdentity,
     ProviderAny,
-    ProviderV2,
+    is_runtime_provider,
 )
 from cruxible_client.contracts.public_names import public_name
 from cruxible_client.contracts.read_values import summary_value, whole_value_read
@@ -346,27 +347,177 @@ def claim_type_cardinality(read: Callable[[str], bytes | None]) -> Callable[[str
     return lookup
 
 
+_EXCERPT_DECODE_CHUNK_BYTES = 4096
+
+
+def _decode_stripped_span_bounded(
+    view: memoryview,
+    *,
+    limit: int,
+) -> tuple[str, bool]:
+    """Incrementally decode and strip one byte span, stopping once ``limit`` chars are proven."""
+    n = len(view)
+    if n == 0:
+        return "", False
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    if limit <= 0:
+        for pos in range(0, n, _EXCERPT_DECODE_CHUNK_BYTES):
+            chunk = decoder.decode(
+                view[pos : pos + _EXCERPT_DECODE_CHUNK_BYTES],
+                final=(pos + _EXCERPT_DECODE_CHUNK_BYTES >= n),
+            )
+            if chunk.strip():
+                return "", True
+        return "", False
+
+    kept: list[str] = []
+    kept_len = 0
+    pending_ws: list[str] = []
+    pending_ws_len = 0
+    pending_ws_overflow = False
+    started = False
+    need = limit + 1
+
+    for pos in range(0, n, _EXCERPT_DECODE_CHUNK_BYTES):
+        is_final = pos + _EXCERPT_DECODE_CHUNK_BYTES >= n
+        chunk = decoder.decode(view[pos : pos + _EXCERPT_DECODE_CHUNK_BYTES], final=is_final)
+        if not chunk:
+            continue
+        if not started:
+            chunk = chunk.lstrip()
+            if not chunk:
+                continue
+            started = True
+        rstripped = chunk.rstrip()
+        if not rstripped:
+            room = max(0, need - kept_len - pending_ws_len)
+            if room > 0:
+                take = chunk[:room]
+                pending_ws.append(take)
+                pending_ws_len += len(take)
+            if len(chunk) > room:
+                pending_ws_overflow = True
+            continue
+        if pending_ws:
+            room = need - kept_len
+            ws_str = "".join(pending_ws)
+            pending_ws.clear()
+            if len(ws_str) >= room:
+                kept.append(ws_str[:room])
+                return "".join(kept)[:limit], True
+            kept.append(ws_str)
+            kept_len += len(ws_str)
+            pending_ws_len = 0
+        if pending_ws_overflow:
+            return "".join(kept)[:limit], True
+        room = need - kept_len
+        if len(rstripped) >= room:
+            kept.append(rstripped[:room])
+            return "".join(kept)[:limit], True
+        kept.append(rstripped)
+        kept_len += len(rstripped)
+        trail = chunk[len(rstripped) :]
+        if trail:
+            ws_room = max(0, need - kept_len)
+            if ws_room > 0:
+                take = trail[:ws_room]
+                pending_ws.append(take)
+                pending_ws_len = len(take)
+            if len(trail) > ws_room:
+                pending_ws_overflow = True
+
+    text = "".join(kept)
+    return text[:limit], len(text) > limit
+
+
+def _bounded_excerpt(
+    body: bytes,
+    ranges: Sequence[tuple[int, int]],
+    *,
+    max_chars: int = REVIEW_CITED_TEXT_MAX_CHARS,
+) -> tuple[str, bool]:
+    """Render mapped spans incrementally into a bounded excerpt without full-span decoding."""
+    view = memoryview(body)
+    parts: list[str] = []
+    total_len = 0
+    cut = False
+    sep = " ... "
+    for idx, (start, end) in enumerate(ranges):
+        if idx > 0:
+            if total_len + len(sep) > max_chars:
+                rem = max(0, max_chars - total_len)
+                if rem > 0:
+                    parts.append(sep[:rem])
+                    total_len += rem
+                cut = True
+                break
+            parts.append(sep)
+            total_len += len(sep)
+        s_idx, e_idx, _ = slice(start, end).indices(len(body))
+        span_text, span_exceeded = _decode_stripped_span_bounded(
+            view[s_idx:e_idx],
+            limit=max_chars - total_len,
+        )
+        if span_text:
+            parts.append(span_text)
+            total_len += len(span_text)
+        if span_exceeded:
+            cut = True
+            break
+    rendered = "".join(parts)
+    if cut:
+        return rendered[:max_chars].rstrip(), True
+    return rendered, False
+
+
 class CitedText:
     """Reads the text shown changes cite: one verified body read per Capture body, per page."""
 
-    def __init__(self, instance: Any, access: BodyAccessContext, *, withheld: bool) -> None:
+    def __init__(
+        self,
+        instance: Any,
+        access: BodyAccessContext,
+        *,
+        withheld: bool,
+        evidence_only: bool = False,
+        budget_guard: Any = None,
+    ) -> None:
+        from cruxible_core.runtime.direct_ledger import active_direct_ledger_guard
+
         self._instance = instance
         self._bodies = instance.body_store()
         self._access = access
         self._withheld = withheld
+        self._evidence_only = evidence_only
+        self._budget_guard = (
+            budget_guard if budget_guard is not None else active_direct_ledger_guard()
+        )
         self._read: dict[str, bytes | None] = {}
 
-    def _body(self, digest: str) -> bytes | None:
+    def _body(self, digest: str, *, declared_byte_length: int | None = None) -> bytes | None:
         if digest not in self._read:
+            from cruxible_client.contracts.errors import ReadRefusalError
             from cruxible_core.storage.read_positions import read_body
 
+            if self._budget_guard is not None:
+                self._budget_guard.before_mapped_body(
+                    digest,
+                    self._bodies,
+                    declared_byte_length=declared_byte_length,
+                )
             try:
-                self._read[digest] = read_body(self._bodies, digest, access=_SERVICE_ACCESS)
+                raw = read_body(self._bodies, digest, access=_SERVICE_ACCESS)
+            except ReadRefusalError:
+                raise
             except Exception:  # noqa: BLE001 - a missing or damaged body is unavailable here
-                self._read[digest] = None
+                raw = None
+            if raw is not None and self._budget_guard is not None:
+                self._budget_guard.record_mapped_body(digest, len(raw))
+            self._read[digest] = raw
         return self._read[digest]
 
     def citation(self, raw: Mapping[str, Any], spans: list[list[Any]]) -> ReviewCitation:
+        from cruxible_client.contracts.errors import ReadRefusalError
         from cruxible_core.storage.capture_metadata import capture_envelope
 
         digest = str(raw["capture"])
@@ -376,6 +527,8 @@ class CitedText:
             return ReviewCitation(capture=handle, origin=origin, text_withheld=True)
         try:
             envelope = capture_envelope(self._bodies, digest, access=_SERVICE_ACCESS)
+        except ReadRefusalError:
+            raise
         except Exception:  # noqa: BLE001 - an unavailable Capture shows only its handle
             return ReviewCitation(capture=handle, origin=origin, unavailable=True)
         source_ref = envelope.source
@@ -391,7 +544,9 @@ class CitedText:
                 section = tuple(str(part) for part in label["path"])
             if isinstance(window.get("anchor"), str):
                 anchor = window["anchor"]
-        commitment = getattr(getattr(envelope, "commitment", None), "digest", None)
+        commitment_obj = getattr(envelope, "commitment", None)
+        commitment = getattr(commitment_obj, "digest", None)
+        declared_length = getattr(commitment_obj, "byte_length", None)
         ranges = [(int(span[1]), int(span[2])) for span in spans if span[0] == commitment]
         common: dict[str, Any] = {
             "capture": handle,
@@ -417,20 +572,24 @@ class CitedText:
         # answers, without reading the body.
         if commitment is not None and body_present(self._bodies, str(commitment)) is False:
             return ReviewCitation(**common, unavailable=True)
+        if self._evidence_only and origin == "self_source":
+            return ReviewCitation(**common)
         if not ranges or commitment is None:
             return ReviewCitation(**common)
         if not self._access.can_read_body:
             return ReviewCitation(**common, text_withheld=True)
-        body = self._body(str(commitment))
+        body = self._body(
+            str(commitment),
+            declared_byte_length=(
+                int(declared_length) if isinstance(declared_length, int) else None
+            ),
+        )
         if body is None:
             return ReviewCitation(**common, unavailable=True)
-        text = " ... ".join(
-            body[start:end].decode("utf-8", "replace").strip() for start, end in ranges
-        )
-        cut = len(text) > REVIEW_CITED_TEXT_MAX_CHARS
+        text, cut = _bounded_excerpt(body, ranges, max_chars=REVIEW_CITED_TEXT_MAX_CHARS)
         return ReviewCitation(
             **common,
-            text=text[:REVIEW_CITED_TEXT_MAX_CHARS].rstrip() if cut else text,
+            text=text,
             text_truncated=cut,
         )
 
@@ -629,9 +788,10 @@ def _provider_detail(provider: ProviderAny) -> ReviewProviderDefinition:
     else:
         captures = [pin.target.qualified for pin in provider.pins if pin.role == "capture-contract"]
     package = version = None
-    materialization: Literal["registry", "local"] | None = None
+    materialization: Literal["registry", "local", "cas_python", "cas_wheel"] | None = None
+    source_digest = getattr(provider, "source_digest", None)
     operations: list[ReviewProviderOperation] = []
-    if isinstance(provider, ProviderV2):
+    if is_runtime_provider(provider):
         runtime = provider.runtime_artifact
         package, version = runtime.distribution.name, runtime.distribution.version
         materialization = runtime.distribution.materialization_source
@@ -663,6 +823,7 @@ def _provider_detail(provider: ProviderAny) -> ReviewProviderDefinition:
         package=package,
         version=version,
         materialization=materialization,
+        source_digest=source_digest,
         capture_contracts=tuple(
             public_name(name).removeprefix("CaptureContract:") for name in captures
         ),
@@ -701,7 +862,7 @@ def _procedure_detail(
     from cruxible_client.contracts.procedures.artifacts import ProcedureArtifact
     from cruxible_client.contracts.procedures.claims import ClaimsNode
     from cruxible_client.contracts.procedures.layout_extract import LayoutExtractNode
-    from cruxible_client.contracts.procedures.nodes import CallNode
+    from cruxible_client.contracts.procedures.nodes import CallNode, ReadNode
 
     proc = ProcedureArtifact.model_validate(artifact)
     defn = proc.definition
@@ -762,10 +923,18 @@ def _procedure_detail(
                 field_name = _capture_field(extract_node.capture)
                 if isinstance(call_node, CallNode) and field_name is not None:
                     pin = call_node.captures.get(field_name)
-                    if pin is not None:
-                        cc_name = public_name(pin.target.qualified).removeprefix("CaptureContract:")
-                        if cc_name not in captures:
-                            captures.append(cc_name)
+                elif (
+                    isinstance(call_node, ReadNode)
+                    and call_node.reads_source
+                    and field_name == "capture"
+                ):
+                    pin = call_node.capture_contract
+                else:
+                    pin = None
+                if pin is not None:
+                    cc_name = public_name(pin.target.qualified).removeprefix("CaptureContract:")
+                    if cc_name not in captures:
+                        captures.append(cc_name)
             grades = sorted(
                 {g for cc_name in captures if (g := _capture_grade(cc_name)) is not None}
             )

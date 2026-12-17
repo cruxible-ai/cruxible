@@ -136,9 +136,8 @@ def test_real_security_101_to_102_is_one_kit_add() -> None:
         payload.write_text(
             json.dumps(
                 {
-                    "kind": "change_set",
-                    "rationale": "Exercise the 1.0.1 operator state during upgrade.",
-                    "members": [
+                    "because": "Exercise the 1.0.1 operator state during upgrade.",
+                    "definitions": [
                         {
                             "kind": "subject",
                             "subject_kind": subject["subject_kind"],
@@ -165,7 +164,7 @@ def test_real_security_101_to_102_is_one_kit_add() -> None:
                 }
             )
         )
-        cx("authoring", "submit", str(payload))
+        cx("write", str(payload))
         preview = json.loads(
             cx(
                 "kit",

@@ -232,12 +232,15 @@
     },
     "NextRefusalCode": {
       "values": [
-        "cruxible.next.cursor_mismatch"
+        "cruxible.next.cursor_mismatch",
+        "cruxible.next.lease_conflict",
+        "cruxible.next.lease_ttl_invalid"
       ]
     },
     "NextRepairGate": {
       "values": [
         "tier",
+        "allowlist",
         "profile",
         "authoring",
         "author"
@@ -253,9 +256,6 @@
     },
     "NextRepairOperation": {
       "values": [
-        "cruxible.authoring.example",
-        "cruxible.authoring.submit",
-        "cruxible.authoring.bind",
         "cruxible.claim.retire",
         "cruxible.rebind",
         "cruxible.get",
@@ -1888,6 +1888,22 @@
                 "title": "Attestation Coverage",
                 "type": "object"
               },
+              "authoring_origins": {
+                "additionalProperties": {
+                  "additionalProperties": {
+                    "enum": [
+                      "explicit",
+                      "defaulted",
+                      "inferred",
+                      "inherited"
+                    ],
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "title": "Authoring Origins",
+                "type": "object"
+              },
               "base_oid": {
                 "title": "Base Oid",
                 "type": "string"
@@ -1911,6 +1927,14 @@
               "candidate_digest": {
                 "title": "Candidate Digest",
                 "type": "string"
+              },
+              "code_diffs": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/ReviewedProviderCodeDiff"
+                },
+                "title": "Code Diffs",
+                "type": "array"
               },
               "compiler_upgrade": {
                 "anyOf": [
@@ -2070,6 +2094,11 @@
                 },
                 "title": "Rejection Reason Counts",
                 "type": "object"
+              },
+              "requires_admin": {
+                "default": false,
+                "title": "Requires Admin",
+                "type": "boolean"
               },
               "settlement_base": {
                 "$ref": "#/$defs/AcceptedCoordinate"
@@ -2265,6 +2294,130 @@
               "dependency_proof_refs"
             ],
             "title": "ReviewedMember",
+            "type": "object"
+          },
+          "ReviewedProviderCodeDiff": {
+            "additionalProperties": false,
+            "description": "Staged executable code summary and source/unified diff for one Provider member.",
+            "properties": {
+              "action": {
+                "enum": [
+                  "created",
+                  "revised",
+                  "retired"
+                ],
+                "title": "Action",
+                "type": "string"
+              },
+              "artifact_kind": {
+                "enum": [
+                  "cas_python",
+                  "cas_wheel",
+                  "package"
+                ],
+                "title": "Artifact Kind",
+                "type": "string"
+              },
+              "build": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Build"
+              },
+              "diff": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Diff"
+              },
+              "diff_truncated": {
+                "default": false,
+                "title": "Diff Truncated",
+                "type": "boolean"
+              },
+              "filename": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Filename"
+              },
+              "predecessor_source_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Predecessor Source Digest"
+              },
+              "predecessor_wheel_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Predecessor Wheel Digest"
+              },
+              "provider": {
+                "title": "Provider",
+                "type": "string"
+              },
+              "source_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Digest"
+              },
+              "wheel_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Wheel Digest"
+              }
+            },
+            "required": [
+              "provider",
+              "action",
+              "artifact_kind"
+            ],
+            "title": "ReviewedProviderCodeDiff",
             "type": "object"
           },
           "SemanticFieldDelta": {
@@ -5210,6 +5363,7 @@
                 "procedure": "#/$defs/ProcedureInput",
                 "procedure_mandate": "#/$defs/ProcedureMandateInput",
                 "procedure_runtime_policy": "#/$defs/ProcedureRuntimePolicyInput",
+                "provider_code": "#/$defs/ProviderCodeInput",
                 "query_definition": "#/$defs/QueryDefinitionInput",
                 "runbook": "#/$defs/RunbookInput",
                 "source": "#/$defs/SourceInput",
@@ -5268,6 +5422,9 @@
               },
               {
                 "$ref": "#/$defs/CapabilityInput"
+              },
+              {
+                "$ref": "#/$defs/ProviderCodeInput"
               },
               {
                 "$ref": "#/$defs/ChangeSetInput"
@@ -6340,7 +6497,7 @@
                   }
                 ],
                 "default": null,
-                "description": "The documents' declared shape, which an extract names: {header?: {<name>: <field rule>}, records: {<set>: {at, key?: {<part>: <field rule>}, row: 'name@N', fields: {<row field>: <field rule>}, count_at?}}}. A field rule is {at, type?, parse?, project?, canonicalize?, presence?}. Needs a json or csv decoding; a successor may only add header fields, record sets and optional row fields."
+                "description": "The documents' declared shape, which an extract names: {header?: {<name>: <field rule>}, records: {<set>: {at, key?: {<part>: <field rule>}, row: 'name@N', fields: {<row field>: <field rule>}, count_at?}}}. A field rule is {at, type?, parse?, project?, canonicalize?, presence?}. Needs a json decoding; a successor may only add header fields, record sets and optional row fields."
               },
               "lifecycle": {
                 "anyOf": [
@@ -6614,7 +6771,7 @@
           },
           "CaptureLayout": {
             "additionalProperties": false,
-            "description": "A CaptureKind's declared document shape: header fields and named record sets.",
+            "description": "A CaptureKind's declared JSON document shape: header fields and named record sets.",
             "properties": {
               "header": {
                 "additionalProperties": {
@@ -6784,6 +6941,7 @@
                       "procedure": "#/$defs/ProcedureInput",
                       "procedure_mandate": "#/$defs/ProcedureMandateInput",
                       "procedure_runtime_policy": "#/$defs/ProcedureRuntimePolicyInput",
+                      "provider_code": "#/$defs/ProviderCodeInput",
                       "query_definition": "#/$defs/QueryDefinitionInput",
                       "runbook": "#/$defs/RunbookInput",
                       "source": "#/$defs/SourceInput",
@@ -6848,6 +7006,9 @@
                     },
                     {
                       "$ref": "#/$defs/CapabilityInput"
+                    },
+                    {
+                      "$ref": "#/$defs/ProviderCodeInput"
                     },
                     {
                       "$ref": "#/$defs/ProcedureInput"
@@ -6936,10 +7097,17 @@
             "additionalProperties": false,
             "properties": {
               "consequence": {
-                "const": "next_claim_attestation_threshold",
-                "default": "next_claim_attestation_threshold",
-                "title": "Consequence",
-                "type": "string"
+                "anyOf": [
+                  {
+                    "const": "next_claim_attestation_threshold",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Consequence"
               },
               "minimum_independent_control_components": {
                 "minimum": 0,
@@ -6947,10 +7115,17 @@
                 "type": "integer"
               },
               "require_current": {
-                "const": true,
-                "default": true,
-                "title": "Require Current",
-                "type": "boolean"
+                "anyOf": [
+                  {
+                    "const": true,
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Require Current"
               },
               "rule_id": {
                 "title": "Rule Id",
@@ -7314,7 +7489,6 @@
                 "enum": [
                   "normative",
                   "observation",
-                  "environment_binding",
                   "derivation"
                 ],
                 "title": "Role",
@@ -7498,7 +7672,6 @@
               "revisable_by_procedures": {
                 "default": [
                   "normative",
-                  "environment_binding",
                   "observation",
                   "derivation"
                 ],
@@ -7517,7 +7690,6 @@
               "roles": {
                 "default": [
                   "normative",
-                  "environment_binding",
                   "observation",
                   "derivation"
                 ],
@@ -7810,7 +7982,6 @@
                       "enum": [
                         "normative",
                         "observation",
-                        "environment_binding",
                         "derivation"
                       ],
                       "type": "string"
@@ -7830,7 +8001,6 @@
                     "enum": [
                       "normative",
                       "observation",
-                      "environment_binding",
                       "derivation"
                     ],
                     "type": "string"
@@ -8097,13 +8267,11 @@
                 "default": {
                   "revisable_by_procedures": [
                     "normative",
-                    "environment_binding",
                     "observation",
                     "derivation"
                   ],
                   "roles": [
                     "normative",
-                    "environment_binding",
                     "observation",
                     "derivation"
                   ]
@@ -9560,7 +9728,7 @@
           },
           "ExtractField": {
             "additionalProperties": false,
-            "description": "Where one field is read, and how its lexeme becomes a typed value.\n\n``at`` is a JSON Pointer relative to the record (or to the document, for a\nheader field), or a CSV column name. ``parse`` converts a text lexeme\n(``date``, ``datetime``, ``int``, ``decimal``, ``bool``); ``type`` states\nthe field's type where no row Contract does (keys and header fields);\n``canonicalize: claim_type`` matches an enum member case-insensitively.\n``presence`` overrides the row Contract's optionality. ``project`` reshapes\nthe parsed value: ``utc_date`` (``parse: datetime``) keeps its UTC calendar\nday; ``utc_start_of_day`` (``parse: date``) is that day at 00:00 UTC.",
+            "description": "Where one JSON field is read, and how its lexeme becomes a typed value.\n\n``at`` is a JSON Pointer relative to the record (or to the document, for a\nheader field). ``parse`` converts a text lexeme (``date``, ``datetime``,\n``int``, ``decimal``, ``bool``); ``type`` states the field's type where no\nrow Contract does (keys and header fields); ``canonicalize: claim_type``\nmatches an enum member case-insensitively. ``presence`` overrides the row\nContract's optionality. ``project`` reshapes the parsed value: ``utc_date``\n(``parse: datetime``) keeps its UTC calendar day; ``utc_start_of_day``\n(``parse: date``) is that day at 00:00 UTC.",
             "properties": {
               "at": {
                 "maxLength": 512,
@@ -10523,7 +10691,7 @@
           },
           "LayoutRecordSet": {
             "additionalProperties": false,
-            "description": "One named record set: where its records are, their key, row Contract and field rules.\n\n``count_at`` names a document field that states how many records the set\nholds; a read is complete only when it equals the records read.",
+            "description": "One named JSON record set: path, optional key, row Contract, field rules, count_at.",
             "properties": {
               "at": {
                 "maxLength": 512,
@@ -11801,6 +11969,325 @@
             "title": "Pep503Normalizer",
             "type": "object"
           },
+          "PipelineCasBindingMeta": {
+            "additionalProperties": false,
+            "description": "Deterministic pipeline-to-reducer binding metadata pinned by a CAS Python Provider.",
+            "properties": {
+              "absorbable_refusals": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Absorbable Refusals",
+                "type": "array"
+              },
+              "capture_inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Capture Inputs",
+                "type": "array"
+              },
+              "description": {
+                "default": "",
+                "title": "Description",
+                "type": "string"
+              },
+              "file_input_schemas": {
+                "additionalProperties": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "title": "File Input Schemas",
+                "type": "object"
+              },
+              "function_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Function Name",
+                "type": "string"
+              },
+              "input_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Input Contract",
+                "type": "string"
+              },
+              "item_holds": {
+                "default": false,
+                "title": "Item Holds",
+                "type": "boolean"
+              },
+              "observed_at_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At Field"
+              },
+              "operation_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Operation Name",
+                "type": "string"
+              },
+              "optional_files": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Optional Files",
+                "type": "array"
+              },
+              "out_capture_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": "reduced",
+                "title": "Out Capture Field"
+              },
+              "output_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Output Contract",
+                "type": "string"
+              },
+              "record_sets": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Record Sets",
+                "type": "array"
+              },
+              "refusals": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Refusals",
+                "type": "object"
+              },
+              "serves": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "title": "Serves",
+                "type": "array"
+              },
+              "step_bindings": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/PipelineCasStepBindingMeta"
+                },
+                "title": "Step Bindings",
+                "type": "array"
+              },
+              "steps": {
+                "default": [],
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "type": "array"
+                },
+                "title": "Steps",
+                "type": "array"
+              }
+            },
+            "required": [
+              "function_name",
+              "operation_name",
+              "serves",
+              "input_contract",
+              "output_contract"
+            ],
+            "title": "PipelineCasBindingMeta",
+            "type": "object"
+          },
+          "PipelineCasStepBindingMeta": {
+            "additionalProperties": false,
+            "description": "Per-step operation binding for a composable multi-step CAS Python pipeline.",
+            "properties": {
+              "absorbable_refusals": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Absorbable Refusals",
+                "type": "array"
+              },
+              "capture_inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Capture Inputs",
+                "type": "array"
+              },
+              "description": {
+                "default": "",
+                "title": "Description",
+                "type": "string"
+              },
+              "file_input_schemas": {
+                "additionalProperties": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "title": "File Input Schemas",
+                "type": "object"
+              },
+              "function_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Function Name",
+                "type": "string"
+              },
+              "input_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Input Contract",
+                "type": "string"
+              },
+              "is_intermediate": {
+                "default": false,
+                "title": "Is Intermediate",
+                "type": "boolean"
+              },
+              "item_holds": {
+                "default": false,
+                "title": "Item Holds",
+                "type": "boolean"
+              },
+              "observed_at_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At Field"
+              },
+              "operation_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Operation Name",
+                "type": "string"
+              },
+              "optional_files": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Optional Files",
+                "type": "array"
+              },
+              "out_capture_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": "reduced",
+                "title": "Out Capture Field"
+              },
+              "output_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Output Contract",
+                "type": "string"
+              },
+              "record_sets": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Record Sets",
+                "type": "array"
+              },
+              "refusals": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Refusals",
+                "type": "object"
+              },
+              "serves": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "title": "Serves",
+                "type": "array"
+              },
+              "step_capture_inputs": {
+                "default": [],
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  ],
+                  "type": "array"
+                },
+                "title": "Step Capture Inputs",
+                "type": "array"
+              },
+              "step_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Step Name",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step_name",
+              "function_name",
+              "operation_name",
+              "serves",
+              "input_contract",
+              "output_contract"
+            ],
+            "title": "PipelineCasStepBindingMeta",
+            "type": "object"
+          },
           "Presence": {
             "additionalProperties": false,
             "description": "Whether the referenced value is ``present`` (or ``absent``).",
@@ -12756,6 +13243,180 @@
               "project"
             ],
             "title": "ProjectStep",
+            "type": "object"
+          },
+          "ProviderCasWheelDependencyPin": {
+            "additionalProperties": false,
+            "description": "One dependency wheel stored in instance CAS alongside a staged provider wheel.",
+            "properties": {
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256"
+            ],
+            "title": "ProviderCasWheelDependencyPin",
+            "type": "object"
+          },
+          "ProviderCodeInput": {
+            "additionalProperties": false,
+            "description": "Stage pipeline-private executable Provider code (CAS ``.py`` or ``.whl``) atomically.",
+            "properties": {
+              "artifact_kind": {
+                "enum": [
+                  "cas_python",
+                  "cas_wheel"
+                ],
+                "title": "Artifact Kind",
+                "type": "string"
+              },
+              "control_domain": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Control Domain"
+              },
+              "dependency_wheels": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/ProviderCasWheelDependencyPin"
+                },
+                "title": "Dependency Wheels",
+                "type": "array"
+              },
+              "extras": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Extras",
+                "type": "array"
+              },
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "inline_content_base64": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Inline Content Base64"
+              },
+              "inline_dependency_base64": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Inline Dependency Base64",
+                "type": "object"
+              },
+              "inline_lock_base64": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Inline Lock Base64"
+              },
+              "kind": {
+                "const": "provider_code",
+                "default": "provider_code",
+                "title": "Kind",
+                "type": "string"
+              },
+              "lock_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Lock Digest"
+              },
+              "offline": {
+                "default": false,
+                "title": "Offline",
+                "type": "boolean"
+              },
+              "pipeline_binding": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PipelineCasBindingMeta"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "provider_name": {
+                "title": "Provider Name",
+                "type": "string"
+              },
+              "source_digest": {
+                "title": "Source Digest",
+                "type": "string"
+              },
+              "source_sha256": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Sha256"
+              },
+              "version": {
+                "default": "0.1.0",
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider_name",
+              "artifact_kind",
+              "source_digest",
+              "filename"
+            ],
+            "title": "ProviderCodeInput",
             "type": "object"
           },
           "PurlTypeNormalizer": {
@@ -14849,8 +15510,19 @@
           },
           "ReadStep": {
             "additionalProperties": false,
-            "description": "A read of accepted state: a named ``query`` with ``params``, or one ClaimType.\n\nA Claim read names ``claim_type`` and its ``subject`` (and optionally its\n``subject_kind``); ``all: N`` reads at most N Claims instead of one.",
+            "description": "A read of accepted state (``query`` or ``claim_type``) or a governed Source (``source_id``).\n\nA Query read names ``query`` and optional ``params``.\nA Claim read names ``claim_type`` and its ``subject`` (and optionally its\n``subject_kind``); ``all: N`` reads at most N Claims instead of one.\nA Source read names ``source_id`` and ``capture_contract`` (and optionally\n``source_class``, ``logical_source``, and ``acquisition``).",
             "properties": {
+              "acquisition": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/LineAcquisitionRule"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
               "all": {
                 "anyOf": [
                   {
@@ -14863,6 +15535,18 @@
                 ],
                 "default": null,
                 "title": "All"
+              },
+              "capture_contract": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Capture Contract"
               },
               "claim_type": {
                 "anyOf": [
@@ -14888,6 +15572,18 @@
                 ],
                 "default": null,
                 "title": "Id"
+              },
+              "logical_source": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Logical Source"
               },
               "next": {
                 "anyOf": [
@@ -14925,6 +15621,35 @@
                 "pattern": "^[a-z][a-z0-9_]{0,127}$",
                 "title": "Read",
                 "type": "string"
+              },
+              "source_class": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "workspace",
+                      "snapshot",
+                      "remote"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Class"
+              },
+              "source_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Id"
               },
               "subject": {
                 "$ref": "#/$defs/Template",
@@ -16652,6 +17377,7 @@
                 "procedure": "#/$defs/ProcedureInput",
                 "procedure_mandate": "#/$defs/ProcedureMandateInput",
                 "procedure_runtime_policy": "#/$defs/ProcedureRuntimePolicyInput",
+                "provider_code": "#/$defs/ProviderCodeInput",
                 "query_definition": "#/$defs/QueryDefinitionInput",
                 "runbook": "#/$defs/RunbookInput",
                 "source": "#/$defs/SourceInput",
@@ -16710,6 +17436,9 @@
               },
               {
                 "$ref": "#/$defs/CapabilityInput"
+              },
+              {
+                "$ref": "#/$defs/ProviderCodeInput"
               },
               {
                 "$ref": "#/$defs/ChangeSetInput"
@@ -23845,7 +24574,7 @@
               }
             ],
             "default": null,
-            "description": "The documents' declared shape, which an extract names: {header?: {<name>: <field rule>}, records: {<set>: {at, key?: {<part>: <field rule>}, row: 'name@N', fields: {<row field>: <field rule>}, count_at?}}}. A field rule is {at, type?, parse?, project?, canonicalize?, presence?}. Needs a json or csv decoding; a successor may only add header fields, record sets and optional row fields."
+            "description": "The documents' declared shape, which an extract names: {header?: {<name>: <field rule>}, records: {<set>: {at, key?: {<part>: <field rule>}, row: 'name@N', fields: {<row field>: <field rule>}, count_at?}}}. A field rule is {at, type?, parse?, project?, canonicalize?, presence?}. Needs a json decoding; a successor may only add header fields, record sets and optional row fields."
           }
         },
         "lifecycle": {
@@ -24105,7 +24834,7 @@
           },
           "CaptureLayout": {
             "additionalProperties": false,
-            "description": "A CaptureKind's declared document shape: header fields and named record sets.",
+            "description": "A CaptureKind's declared JSON document shape: header fields and named record sets.",
             "properties": {
               "header": {
                 "additionalProperties": {
@@ -24167,7 +24896,7 @@
           },
           "ExtractField": {
             "additionalProperties": false,
-            "description": "Where one field is read, and how its lexeme becomes a typed value.\n\n``at`` is a JSON Pointer relative to the record (or to the document, for a\nheader field), or a CSV column name. ``parse`` converts a text lexeme\n(``date``, ``datetime``, ``int``, ``decimal``, ``bool``); ``type`` states\nthe field's type where no row Contract does (keys and header fields);\n``canonicalize: claim_type`` matches an enum member case-insensitively.\n``presence`` overrides the row Contract's optionality. ``project`` reshapes\nthe parsed value: ``utc_date`` (``parse: datetime``) keeps its UTC calendar\nday; ``utc_start_of_day`` (``parse: date``) is that day at 00:00 UTC.",
+            "description": "Where one JSON field is read, and how its lexeme becomes a typed value.\n\n``at`` is a JSON Pointer relative to the record (or to the document, for a\nheader field). ``parse`` converts a text lexeme (``date``, ``datetime``,\n``int``, ``decimal``, ``bool``); ``type`` states the field's type where no\nrow Contract does (keys and header fields); ``canonicalize: claim_type``\nmatches an enum member case-insensitively. ``presence`` overrides the row\nContract's optionality. ``project`` reshapes the parsed value: ``utc_date``\n(``parse: datetime``) keeps its UTC calendar day; ``utc_start_of_day``\n(``parse: date``) is that day at 00:00 UTC.",
             "properties": {
               "at": {
                 "maxLength": 512,
@@ -24260,7 +24989,7 @@
           },
           "LayoutRecordSet": {
             "additionalProperties": false,
-            "description": "One named record set: where its records are, their key, row Contract and field rules.\n\n``count_at`` names a document field that states how many records the set\nholds; a read is complete only when it equals the records read.",
+            "description": "One named JSON record set: path, optional key, row Contract, field rules, count_at.",
             "properties": {
               "at": {
                 "maxLength": 512,
@@ -24383,7 +25112,7 @@
               }
             ],
             "default": null,
-            "description": "The documents' declared shape, which an extract names: {header?: {<name>: <field rule>}, records: {<set>: {at, key?: {<part>: <field rule>}, row: 'name@N', fields: {<row field>: <field rule>}, count_at?}}}. A field rule is {at, type?, parse?, project?, canonicalize?, presence?}. Needs a json or csv decoding; a successor may only add header fields, record sets and optional row fields."
+            "description": "The documents' declared shape, which an extract names: {header?: {<name>: <field rule>}, records: {<set>: {at, key?: {<part>: <field rule>}, row: 'name@N', fields: {<row field>: <field rule>}, count_at?}}}. A field rule is {at, type?, parse?, project?, canonicalize?, presence?}. Needs a json decoding; a successor may only add header fields, record sets and optional row fields."
           },
           "lifecycle": {
             "anyOf": [
@@ -44358,9 +45087,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -44426,6 +45152,7 @@
                 "items": {
                   "enum": [
                     "tier",
+                    "allowlist",
                     "profile",
                     "authoring",
                     "author"
@@ -44437,9 +45164,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -44855,9 +45579,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -44923,6 +45644,7 @@
                 "items": {
                   "enum": [
                     "tier",
+                    "allowlist",
                     "profile",
                     "authoring",
                     "author"
@@ -44934,9 +45656,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -45116,6 +45835,25 @@
           "schema": {
             "title": "Item Id",
             "type": "string"
+          }
+        },
+        "lease": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "lease",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkLease"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "reason": {
@@ -45508,9 +46246,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -45576,6 +46311,7 @@
                 "items": {
                   "enum": [
                     "tier",
+                    "allowlist",
                     "profile",
                     "authoring",
                     "author"
@@ -45587,9 +46323,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -45681,6 +46414,31 @@
             ],
             "title": "RepairOperation",
             "type": "object"
+          },
+          "WorkLease": {
+            "additionalProperties": false,
+            "description": "Active work reservation as shown by next. The holder's token stays private.",
+            "properties": {
+              "acquired_at": {
+                "title": "Acquired At",
+                "type": "string"
+              },
+              "expires_at": {
+                "title": "Expires At",
+                "type": "string"
+              },
+              "principal_id": {
+                "title": "Principal Id",
+                "type": "string"
+              }
+            },
+            "required": [
+              "principal_id",
+              "acquired_at",
+              "expires_at"
+            ],
+            "title": "WorkLease",
+            "type": "object"
           }
         },
         "additionalProperties": false,
@@ -45698,6 +46456,17 @@
           "item_id": {
             "title": "Item Id",
             "type": "string"
+          },
+          "lease": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkLease"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "reason": {
             "enum": [
@@ -46094,9 +46863,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -46182,6 +46948,7 @@
             "items": {
               "enum": [
                 "tier",
+                "allowlist",
                 "profile",
                 "authoring",
                 "author"
@@ -46199,9 +46966,6 @@
           "required": true,
           "schema": {
             "enum": [
-              "cruxible.authoring.example",
-              "cruxible.authoring.submit",
-              "cruxible.authoring.bind",
               "cruxible.claim.retire",
               "cruxible.rebind",
               "cruxible.get",
@@ -46409,6 +47173,7 @@
             "items": {
               "enum": [
                 "tier",
+                "allowlist",
                 "profile",
                 "authoring",
                 "author"
@@ -46420,9 +47185,6 @@
           },
           "operation": {
             "enum": [
-              "cruxible.authoring.example",
-              "cruxible.authoring.submit",
-              "cruxible.authoring.bind",
               "cruxible.claim.retire",
               "cruxible.rebind",
               "cruxible.get",
@@ -46564,6 +47326,20 @@
             },
             "title": "Items",
             "type": "array"
+          }
+        },
+        "leased_count": {
+          "default": 0,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "leased_count",
+          "required": false,
+          "schema": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Leased Count",
+            "type": "integer"
           }
         },
         "next_cursor": {
@@ -46973,6 +47749,17 @@
                 "title": "Item Id",
                 "type": "string"
               },
+              "lease": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkLease"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
               "reason": {
                 "enum": [
                   "claim_conflicted",
@@ -47132,9 +47919,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -47200,6 +47984,7 @@
                 "items": {
                   "enum": [
                     "tier",
+                    "allowlist",
                     "profile",
                     "authoring",
                     "author"
@@ -47211,9 +47996,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -47434,6 +48216,31 @@
             ],
             "title": "RepairOperation",
             "type": "object"
+          },
+          "WorkLease": {
+            "additionalProperties": false,
+            "description": "Active work reservation as shown by next. The holder's token stays private.",
+            "properties": {
+              "acquired_at": {
+                "title": "Acquired At",
+                "type": "string"
+              },
+              "expires_at": {
+                "title": "Expires At",
+                "type": "string"
+              },
+              "principal_id": {
+                "title": "Principal Id",
+                "type": "string"
+              }
+            },
+            "required": [
+              "principal_id",
+              "acquired_at",
+              "expires_at"
+            ],
+            "title": "WorkLease",
+            "type": "object"
           }
         },
         "additionalProperties": false,
@@ -47467,6 +48274,12 @@
             },
             "title": "Items",
             "type": "array"
+          },
+          "leased_count": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Leased Count",
+            "type": "integer"
           },
           "next_cursor": {
             "anyOf": [
@@ -47917,9 +48730,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -47985,6 +48795,7 @@
                 "items": {
                   "enum": [
                     "tier",
+                    "allowlist",
                     "profile",
                     "authoring",
                     "author"
@@ -47996,9 +48807,6 @@
               },
               "operation": {
                 "enum": [
-                  "cruxible.authoring.example",
-                  "cruxible.authoring.submit",
-                  "cruxible.authoring.bind",
                   "cruxible.claim.retire",
                   "cruxible.rebind",
                   "cruxible.get",
@@ -51789,7 +52597,6 @@
                     "enum": [
                       "normative",
                       "observation",
-                      "environment_binding",
                       "derivation"
                     ],
                     "type": "string"
@@ -62032,6 +62839,86 @@
             "title": "LayoutExtractNode",
             "type": "object"
           },
+          "LineAcquisitionRule": {
+            "additionalProperties": false,
+            "description": "One capture output's rule as a Line declares it.",
+            "properties": {
+              "max_age": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CanonicalDuration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "on_oversized": {
+                "default": "refuse",
+                "enum": [
+                  "refuse",
+                  "omit"
+                ],
+                "title": "On Oversized",
+                "type": "string"
+              },
+              "on_stale": {
+                "default": "refuse",
+                "enum": [
+                  "refuse",
+                  "omit"
+                ],
+                "title": "On Stale",
+                "type": "string"
+              },
+              "on_unavailable": {
+                "default": "refuse",
+                "enum": [
+                  "refuse",
+                  "omit"
+                ],
+                "title": "On Unavailable",
+                "type": "string"
+              },
+              "origins": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Origins"
+              },
+              "permitted_replayability": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "enum": [
+                        "exact",
+                        "attested_only"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Permitted Replayability"
+              }
+            },
+            "title": "LineAcquisitionRule",
+            "type": "object"
+          },
           "ListType": {
             "additionalProperties": false,
             "properties": {
@@ -63023,11 +63910,33 @@
           },
           "ReadNode": {
             "additionalProperties": false,
-            "description": "A read of accepted state: one named Query, or one ClaimType's Claims about a Subject.\n\nExactly one of ``query`` and ``claim_type`` is set. A read runs to the end:\nit evaluates under the run's Procedure read ceiling, never the Query's\ninteractive budgets, and refuses ``read_ceiling_exceeded`` rather than\nreturning a clipped result.",
+            "description": "A read of accepted state (Query or ClaimType) or a governed SourceRegistration.\n\nExactly one of ``query``, ``claim_type``, and ``source_id`` is set.\nAn accepted-state read runs to the end under the run's Procedure read ceiling\nand refuses ``read_ceiling_exceeded`` rather than returning a clipped result.\nA Source read binds a governed ``SourceRegistration`` at admission into the\nlanded-capture plane under its pinned ``capture_contract`` (exposing field\n``capture``), replacing legacy fake workspace-file sentinel bindings.",
             "properties": {
+              "acquisition": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/LineAcquisitionRule"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
               "as": {
                 "title": "As",
                 "type": "string"
+              },
+              "capture_contract": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ArtifactNameRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
               },
               "cardinality": {
                 "default": "one",
@@ -63069,6 +63978,18 @@
                 "default": null,
                 "title": "Limit"
               },
+              "logical_source": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Logical Source"
+              },
               "next": {
                 "anyOf": [
                   {
@@ -63098,6 +64019,35 @@
                   }
                 ],
                 "default": null
+              },
+              "source_class": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "workspace",
+                      "snapshot",
+                      "remote"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Class"
+              },
+              "source_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Id"
               },
               "subject_id": {
                 "default": null,
@@ -69777,6 +70727,1324 @@
       },
       "required_fields": []
     },
+    "ProcedureRunReplayFileCapture": {
+      "fields": {
+        "byte_length": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "byte_length",
+          "required": true,
+          "schema": {
+            "title": "Byte Length",
+            "type": "integer"
+          }
+        },
+        "bytes_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "bytes_digest",
+          "required": true,
+          "schema": {
+            "title": "Bytes Digest",
+            "type": "string"
+          }
+        },
+        "capture_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "capture_digest",
+          "required": true,
+          "schema": {
+            "title": "Capture Digest",
+            "type": "string"
+          }
+        },
+        "content_base64": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "content_base64",
+          "required": true,
+          "schema": {
+            "title": "Content Base64",
+            "type": "string"
+          }
+        },
+        "coordinate": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "coordinate",
+          "required": false,
+          "schema": {
+            "additionalProperties": true,
+            "title": "Coordinate",
+            "type": "object"
+          }
+        },
+        "observed_at": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "observed_at",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Observed At"
+          }
+        },
+        "source_identity": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "source_identity",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Identity"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "description": "One pinned historical file/source Capture reconstructed strictly from CAS.",
+        "properties": {
+          "byte_length": {
+            "title": "Byte Length",
+            "type": "integer"
+          },
+          "bytes_digest": {
+            "title": "Bytes Digest",
+            "type": "string"
+          },
+          "capture_digest": {
+            "title": "Capture Digest",
+            "type": "string"
+          },
+          "content_base64": {
+            "title": "Content Base64",
+            "type": "string"
+          },
+          "coordinate": {
+            "additionalProperties": true,
+            "title": "Coordinate",
+            "type": "object"
+          },
+          "observed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Observed At"
+          },
+          "source_identity": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Identity"
+          }
+        },
+        "required": [
+          "capture_digest",
+          "content_base64",
+          "byte_length",
+          "bytes_digest"
+        ],
+        "title": "ProcedureRunReplayFileCapture",
+        "type": "object"
+      },
+      "required_fields": [
+        "byte_length",
+        "bytes_digest",
+        "capture_digest",
+        "content_base64"
+      ]
+    },
+    "ProcedureRunReplayInputValue": {
+      "fields": {
+        "absent": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "absent",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Absent",
+            "type": "boolean"
+          }
+        },
+        "file": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "file",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProcedureRunReplayFileCapture"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "files": {
+          "default": [],
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "files",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/ProcedureRunReplayFileCapture"
+            },
+            "title": "Files",
+            "type": "array"
+          }
+        },
+        "kind": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "kind",
+          "required": true,
+          "schema": {
+            "enum": [
+              "file",
+              "files",
+              "state",
+              "value"
+            ],
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "value": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "value",
+          "required": false,
+          "schema": {
+            "default": null,
+            "title": "Value"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "ProcedureRunReplayFileCapture": {
+            "additionalProperties": false,
+            "description": "One pinned historical file/source Capture reconstructed strictly from CAS.",
+            "properties": {
+              "byte_length": {
+                "title": "Byte Length",
+                "type": "integer"
+              },
+              "bytes_digest": {
+                "title": "Bytes Digest",
+                "type": "string"
+              },
+              "capture_digest": {
+                "title": "Capture Digest",
+                "type": "string"
+              },
+              "content_base64": {
+                "title": "Content Base64",
+                "type": "string"
+              },
+              "coordinate": {
+                "additionalProperties": true,
+                "title": "Coordinate",
+                "type": "object"
+              },
+              "observed_at": {
+                "anyOf": [
+                  {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At"
+              },
+              "source_identity": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Identity"
+              }
+            },
+            "required": [
+              "capture_digest",
+              "content_base64",
+              "byte_length",
+              "bytes_digest"
+            ],
+            "title": "ProcedureRunReplayFileCapture",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "One historical pipeline input value extracted from a recorded run for candidate testing.",
+        "properties": {
+          "absent": {
+            "default": false,
+            "title": "Absent",
+            "type": "boolean"
+          },
+          "file": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProcedureRunReplayFileCapture"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "files": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/ProcedureRunReplayFileCapture"
+            },
+            "title": "Files",
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "file",
+              "files",
+              "state",
+              "value"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "value": {
+            "default": null,
+            "title": "Value"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "ProcedureRunReplayInputValue",
+        "type": "object"
+      },
+      "required_fields": [
+        "kind"
+      ]
+    },
+    "ProcedureRunReplayInputs": {
+      "fields": {
+        "bound_coordinate": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "bound_coordinate",
+          "required": true,
+          "schema": {
+            "$ref": "#/$defs/AcceptedCoordinate"
+          }
+        },
+        "evaluation_time": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "evaluation_time",
+          "required": true,
+          "schema": {
+            "format": "date-time",
+            "title": "Evaluation Time",
+            "type": "string"
+          }
+        },
+        "inputs": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "inputs",
+          "required": false,
+          "schema": {
+            "additionalProperties": {
+              "$ref": "#/$defs/ProcedureRunReplayInputValue"
+            },
+            "title": "Inputs",
+            "type": "object"
+          }
+        },
+        "procedure_name": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "procedure_name",
+          "required": true,
+          "schema": {
+            "title": "Procedure Name",
+            "type": "string"
+          }
+        },
+        "recorded": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "recorded",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Recorded"
+          }
+        },
+        "recorded_holds": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "recorded_holds",
+          "required": false,
+          "schema": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Recorded Holds",
+            "type": "array"
+          }
+        },
+        "recorded_refusal": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "recorded_refusal",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProcedureRunReplayRefusal"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "run_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "run_id",
+          "required": true,
+          "schema": {
+            "title": "Run Id",
+            "type": "string"
+          }
+        },
+        "step_outputs": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "step_outputs",
+          "required": false,
+          "schema": {
+            "additionalProperties": true,
+            "title": "Step Outputs",
+            "type": "object"
+          }
+        },
+        "tag": {
+          "default": "cruxible-procedure-run-replay-inputs-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "cruxible-procedure-run-replay-inputs-v1",
+            "default": "cruxible-procedure-run-replay-inputs-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "AcceptedCoordinate": {
+            "additionalProperties": false,
+            "description": "Path-free public handle for one fully verified accepted generation.",
+            "properties": {
+              "compiler_digest": {
+                "title": "Compiler Digest",
+                "type": "string"
+              },
+              "generation_root": {
+                "title": "Generation Root",
+                "type": "string"
+              },
+              "git_oid": {
+                "title": "Git Oid",
+                "type": "string"
+              },
+              "semantic_root": {
+                "title": "Semantic Root",
+                "type": "string"
+              },
+              "tag": {
+                "const": "playbill-accepted-coordinate-v1",
+                "default": "playbill-accepted-coordinate-v1",
+                "title": "Tag",
+                "type": "string"
+              }
+            },
+            "required": [
+              "git_oid",
+              "semantic_root",
+              "generation_root",
+              "compiler_digest"
+            ],
+            "title": "AcceptedCoordinate",
+            "type": "object"
+          },
+          "ProcedureRunReplayFileCapture": {
+            "additionalProperties": false,
+            "description": "One pinned historical file/source Capture reconstructed strictly from CAS.",
+            "properties": {
+              "byte_length": {
+                "title": "Byte Length",
+                "type": "integer"
+              },
+              "bytes_digest": {
+                "title": "Bytes Digest",
+                "type": "string"
+              },
+              "capture_digest": {
+                "title": "Capture Digest",
+                "type": "string"
+              },
+              "content_base64": {
+                "title": "Content Base64",
+                "type": "string"
+              },
+              "coordinate": {
+                "additionalProperties": true,
+                "title": "Coordinate",
+                "type": "object"
+              },
+              "observed_at": {
+                "anyOf": [
+                  {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At"
+              },
+              "source_identity": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Identity"
+              }
+            },
+            "required": [
+              "capture_digest",
+              "content_base64",
+              "byte_length",
+              "bytes_digest"
+            ],
+            "title": "ProcedureRunReplayFileCapture",
+            "type": "object"
+          },
+          "ProcedureRunReplayInputValue": {
+            "additionalProperties": false,
+            "description": "One historical pipeline input value extracted from a recorded run for candidate testing.",
+            "properties": {
+              "absent": {
+                "default": false,
+                "title": "Absent",
+                "type": "boolean"
+              },
+              "file": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ProcedureRunReplayFileCapture"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "files": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/ProcedureRunReplayFileCapture"
+                },
+                "title": "Files",
+                "type": "array"
+              },
+              "kind": {
+                "enum": [
+                  "file",
+                  "files",
+                  "state",
+                  "value"
+                ],
+                "title": "Kind",
+                "type": "string"
+              },
+              "value": {
+                "default": null,
+                "title": "Value"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "title": "ProcedureRunReplayInputValue",
+            "type": "object"
+          },
+          "ProcedureRunReplayRefusal": {
+            "additionalProperties": false,
+            "description": "Typed refusal observed either in the recorded run or during pinned replay.\n\nNext: Inspect ``code``, ``detail_code``, ``details``, ``budget``, ``message``, and\n``node_id``; compare recorded vs replayed refusals or run\n``pipe.test(cx, from_run=run_id)`` against a candidate reducer.",
+            "properties": {
+              "budget": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Budget"
+              },
+              "code": {
+                "title": "Code",
+                "type": "string"
+              },
+              "detail_code": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Detail Code"
+              },
+              "details": {
+                "title": "Details"
+              },
+              "message": {
+                "title": "Message",
+                "type": "string"
+              },
+              "node_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Node Id"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "title": "ProcedureRunReplayRefusal",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "Read-only historical run inputs and recorded output for ``pipe.test(cx, from_run=...)``.",
+        "properties": {
+          "bound_coordinate": {
+            "$ref": "#/$defs/AcceptedCoordinate"
+          },
+          "evaluation_time": {
+            "format": "date-time",
+            "title": "Evaluation Time",
+            "type": "string"
+          },
+          "inputs": {
+            "additionalProperties": {
+              "$ref": "#/$defs/ProcedureRunReplayInputValue"
+            },
+            "title": "Inputs",
+            "type": "object"
+          },
+          "procedure_name": {
+            "title": "Procedure Name",
+            "type": "string"
+          },
+          "recorded": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Recorded"
+          },
+          "recorded_holds": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Recorded Holds",
+            "type": "array"
+          },
+          "recorded_refusal": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProcedureRunReplayRefusal"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "step_outputs": {
+            "additionalProperties": true,
+            "title": "Step Outputs",
+            "type": "object"
+          },
+          "tag": {
+            "const": "cruxible-procedure-run-replay-inputs-v1",
+            "default": "cruxible-procedure-run-replay-inputs-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "procedure_name",
+          "bound_coordinate",
+          "evaluation_time"
+        ],
+        "title": "ProcedureRunReplayInputs",
+        "type": "object"
+      },
+      "required_fields": [
+        "bound_coordinate",
+        "evaluation_time",
+        "procedure_name",
+        "run_id"
+      ]
+    },
+    "ProcedureRunReplayRefusal": {
+      "fields": {
+        "budget": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "budget",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Budget"
+          }
+        },
+        "code": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "code",
+          "required": true,
+          "schema": {
+            "title": "Code",
+            "type": "string"
+          }
+        },
+        "detail_code": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "detail_code",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Detail Code"
+          }
+        },
+        "details": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "details",
+          "required": false,
+          "schema": {
+            "title": "Details"
+          }
+        },
+        "message": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "message",
+          "required": true,
+          "schema": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "node_id": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "node_id",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Node Id"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "description": "Typed refusal observed either in the recorded run or during pinned replay.\n\nNext: Inspect ``code``, ``detail_code``, ``details``, ``budget``, ``message``, and\n``node_id``; compare recorded vs replayed refusals or run\n``pipe.test(cx, from_run=run_id)`` against a candidate reducer.",
+        "properties": {
+          "budget": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Budget"
+          },
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "detail_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Detail Code"
+          },
+          "details": {
+            "title": "Details"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "node_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Node Id"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "ProcedureRunReplayRefusal",
+        "type": "object"
+      },
+      "required_fields": [
+        "code",
+        "message"
+      ]
+    },
+    "ProcedureRunReplayRequest": {
+      "fields": {
+        "tag": {
+          "default": "cruxible-procedure-run-replay-request-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "cruxible-procedure-run-replay-request-v1",
+            "default": "cruxible-procedure-run-replay-request-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "description": "Read-only request to re-execute a recorded run's pinned original Provider code.",
+        "properties": {
+          "tag": {
+            "const": "cruxible-procedure-run-replay-request-v1",
+            "default": "cruxible-procedure-run-replay-request-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "title": "ProcedureRunReplayRequest",
+        "type": "object"
+      },
+      "required_fields": []
+    },
+    "ProcedureRunReplayResult": {
+      "fields": {
+        "bound_coordinate": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "bound_coordinate",
+          "required": true,
+          "schema": {
+            "$ref": "#/$defs/AcceptedCoordinate"
+          }
+        },
+        "evaluation_time": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "evaluation_time",
+          "required": true,
+          "schema": {
+            "format": "date-time",
+            "title": "Evaluation Time",
+            "type": "string"
+          }
+        },
+        "matched": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "matched",
+          "required": true,
+          "schema": {
+            "title": "Matched",
+            "type": "boolean"
+          }
+        },
+        "procedure_name": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "procedure_name",
+          "required": true,
+          "schema": {
+            "title": "Procedure Name",
+            "type": "string"
+          }
+        },
+        "provider_digests": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "provider_digests",
+          "required": false,
+          "schema": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Provider Digests",
+            "type": "object"
+          }
+        },
+        "recorded": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "recorded",
+          "required": false,
+          "schema": {
+            "default": null,
+            "title": "Recorded"
+          }
+        },
+        "recorded_refusal": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "recorded_refusal",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProcedureRunReplayRefusal"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "replayed": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "replayed",
+          "required": false,
+          "schema": {
+            "default": null,
+            "title": "Replayed"
+          }
+        },
+        "replayed_refusal": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "replayed_refusal",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProcedureRunReplayRefusal"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "run_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "run_id",
+          "required": true,
+          "schema": {
+            "title": "Run Id",
+            "type": "string"
+          }
+        },
+        "step_outputs": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "step_outputs",
+          "required": false,
+          "schema": {
+            "additionalProperties": true,
+            "title": "Step Outputs",
+            "type": "object"
+          }
+        },
+        "tag": {
+          "default": "cruxible-procedure-run-replay-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "cruxible-procedure-run-replay-v1",
+            "default": "cruxible-procedure-run-replay-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "AcceptedCoordinate": {
+            "additionalProperties": false,
+            "description": "Path-free public handle for one fully verified accepted generation.",
+            "properties": {
+              "compiler_digest": {
+                "title": "Compiler Digest",
+                "type": "string"
+              },
+              "generation_root": {
+                "title": "Generation Root",
+                "type": "string"
+              },
+              "git_oid": {
+                "title": "Git Oid",
+                "type": "string"
+              },
+              "semantic_root": {
+                "title": "Semantic Root",
+                "type": "string"
+              },
+              "tag": {
+                "const": "playbill-accepted-coordinate-v1",
+                "default": "playbill-accepted-coordinate-v1",
+                "title": "Tag",
+                "type": "string"
+              }
+            },
+            "required": [
+              "git_oid",
+              "semantic_root",
+              "generation_root",
+              "compiler_digest"
+            ],
+            "title": "AcceptedCoordinate",
+            "type": "object"
+          },
+          "ProcedureRunReplayRefusal": {
+            "additionalProperties": false,
+            "description": "Typed refusal observed either in the recorded run or during pinned replay.\n\nNext: Inspect ``code``, ``detail_code``, ``details``, ``budget``, ``message``, and\n``node_id``; compare recorded vs replayed refusals or run\n``pipe.test(cx, from_run=run_id)`` against a candidate reducer.",
+            "properties": {
+              "budget": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Budget"
+              },
+              "code": {
+                "title": "Code",
+                "type": "string"
+              },
+              "detail_code": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Detail Code"
+              },
+              "details": {
+                "title": "Details"
+              },
+              "message": {
+                "title": "Message",
+                "type": "string"
+              },
+              "node_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Node Id"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "title": "ProcedureRunReplayRefusal",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "Result of daemon-side pinned original replay (read-only; never mutates accepted state).\n\nNext: Check ``matched`` (True when replayed output reproduces ``recorded``), inspect\n``recorded`` vs ``replayed`` and ``step_outputs``, or test candidate code with\n``pipe.test(cx, from_run=result.run_id)``.",
+        "properties": {
+          "bound_coordinate": {
+            "$ref": "#/$defs/AcceptedCoordinate"
+          },
+          "evaluation_time": {
+            "format": "date-time",
+            "title": "Evaluation Time",
+            "type": "string"
+          },
+          "matched": {
+            "title": "Matched",
+            "type": "boolean"
+          },
+          "procedure_name": {
+            "title": "Procedure Name",
+            "type": "string"
+          },
+          "provider_digests": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Provider Digests",
+            "type": "object"
+          },
+          "recorded": {
+            "default": null,
+            "title": "Recorded"
+          },
+          "recorded_refusal": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProcedureRunReplayRefusal"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "replayed": {
+            "default": null,
+            "title": "Replayed"
+          },
+          "replayed_refusal": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProcedureRunReplayRefusal"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "step_outputs": {
+            "additionalProperties": true,
+            "title": "Step Outputs",
+            "type": "object"
+          },
+          "tag": {
+            "const": "cruxible-procedure-run-replay-v1",
+            "default": "cruxible-procedure-run-replay-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "procedure_name",
+          "bound_coordinate",
+          "evaluation_time",
+          "matched"
+        ],
+        "title": "ProcedureRunReplayResult",
+        "type": "object"
+      },
+      "required_fields": [
+        "bound_coordinate",
+        "evaluation_time",
+        "matched",
+        "procedure_name",
+        "run_id"
+      ]
+    },
     "ProcedureRunState": {
       "fields": {
         "attribution": {
@@ -69968,6 +72236,26 @@
             ],
             "title": "Lane",
             "type": "string"
+          }
+        },
+        "mandate_name": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "mandate_name",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Mandate Name"
           }
         },
         "next_operation": {
@@ -75543,6 +77831,18 @@
             "title": "Lane",
             "type": "string"
           },
+          "mandate_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Mandate Name"
+          },
           "next_operation": {
             "additionalProperties": true,
             "title": "Next Operation",
@@ -80384,6 +82684,34 @@
                 ],
                 "title": "Admitted At"
               },
+              "affected_subject_count": {
+                "anyOf": [
+                  {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Affected Subject Count"
+              },
+              "affected_subject_kinds": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Affected Subject Kinds"
+              },
               "candidate_digest": {
                 "anyOf": [
                   {
@@ -80668,6 +82996,50 @@
               }
             ],
             "title": "Admitted At"
+          }
+        },
+        "affected_subject_count": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "affected_subject_count",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Affected Subject Count"
+          }
+        },
+        "affected_subject_kinds": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "affected_subject_kinds",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Affected Subject Kinds"
           }
         },
         "candidate_digest": {
@@ -80962,6 +83334,34 @@
               }
             ],
             "title": "Admitted At"
+          },
+          "affected_subject_count": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Affected Subject Count"
+          },
+          "affected_subject_kinds": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Affected Subject Kinds"
           },
           "candidate_digest": {
             "anyOf": [
@@ -82485,6 +84885,28 @@
             "type": "object"
           }
         },
+        "authoring_origins": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "authoring_origins",
+          "required": false,
+          "schema": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "enum": [
+                  "explicit",
+                  "defaulted",
+                  "inferred",
+                  "inherited"
+                ],
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "title": "Authoring Origins",
+            "type": "object"
+          }
+        },
         "base_oid": {
           "has_default": false,
           "has_default_factory": false,
@@ -82533,6 +84955,22 @@
           "schema": {
             "title": "Candidate Digest",
             "type": "string"
+          }
+        },
+        "code_diffs": {
+          "default": [],
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "code_diffs",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/ReviewedProviderCodeDiff"
+            },
+            "title": "Code Diffs",
+            "type": "array"
           }
         },
         "compiler_upgrade": {
@@ -82830,6 +85268,19 @@
             },
             "title": "Rejection Reason Counts",
             "type": "object"
+          }
+        },
+        "requires_admin": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "requires_admin",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Requires Admin",
+            "type": "boolean"
           }
         },
         "settlement_base": {
@@ -83753,6 +86204,130 @@
             "title": "ReviewedMember",
             "type": "object"
           },
+          "ReviewedProviderCodeDiff": {
+            "additionalProperties": false,
+            "description": "Staged executable code summary and source/unified diff for one Provider member.",
+            "properties": {
+              "action": {
+                "enum": [
+                  "created",
+                  "revised",
+                  "retired"
+                ],
+                "title": "Action",
+                "type": "string"
+              },
+              "artifact_kind": {
+                "enum": [
+                  "cas_python",
+                  "cas_wheel",
+                  "package"
+                ],
+                "title": "Artifact Kind",
+                "type": "string"
+              },
+              "build": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Build"
+              },
+              "diff": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Diff"
+              },
+              "diff_truncated": {
+                "default": false,
+                "title": "Diff Truncated",
+                "type": "boolean"
+              },
+              "filename": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Filename"
+              },
+              "predecessor_source_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Predecessor Source Digest"
+              },
+              "predecessor_wheel_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Predecessor Wheel Digest"
+              },
+              "provider": {
+                "title": "Provider",
+                "type": "string"
+              },
+              "source_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Digest"
+              },
+              "wheel_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Wheel Digest"
+              }
+            },
+            "required": [
+              "provider",
+              "action",
+              "artifact_kind"
+            ],
+            "title": "ReviewedProviderCodeDiff",
+            "type": "object"
+          },
           "SemanticFieldDelta": {
             "additionalProperties": false,
             "properties": {
@@ -83811,6 +86386,22 @@
             "title": "Attestation Coverage",
             "type": "object"
           },
+          "authoring_origins": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "enum": [
+                  "explicit",
+                  "defaulted",
+                  "inferred",
+                  "inherited"
+                ],
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "title": "Authoring Origins",
+            "type": "object"
+          },
           "base_oid": {
             "title": "Base Oid",
             "type": "string"
@@ -83834,6 +86425,14 @@
           "candidate_digest": {
             "title": "Candidate Digest",
             "type": "string"
+          },
+          "code_diffs": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/ReviewedProviderCodeDiff"
+            },
+            "title": "Code Diffs",
+            "type": "array"
           },
           "compiler_upgrade": {
             "anyOf": [
@@ -83993,6 +86592,11 @@
             },
             "title": "Rejection Reason Counts",
             "type": "object"
+          },
+          "requires_admin": {
+            "default": false,
+            "title": "Requires Admin",
+            "type": "boolean"
           },
           "settlement_base": {
             "$ref": "#/$defs/AcceptedCoordinate"
@@ -84212,6 +86816,22 @@
             },
             "title": "Cited Texts",
             "type": "object"
+          }
+        },
+        "code_diffs": {
+          "default": [],
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "code_diffs",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/ReviewedProviderCodeDiff"
+            },
+            "title": "Code Diffs",
+            "type": "array"
           }
         },
         "counts": {
@@ -84541,6 +87161,19 @@
             ],
             "title": "Required Tier",
             "type": "string"
+          }
+        },
+        "requires_admin": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "requires_admin",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Requires Admin",
+            "type": "boolean"
           }
         },
         "settlement_base": {
@@ -85174,8 +87807,7 @@
                   {
                     "enum": [
                       "normative",
-                      "observation",
-                      "environment_binding"
+                      "observation"
                     ],
                     "type": "string"
                   },
@@ -86403,6 +89035,18 @@
                 "title": "Capture Contracts",
                 "type": "array"
               },
+              "code_diff": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Code Diff"
+              },
               "control_domain": {
                 "title": "Control Domain",
                 "type": "string"
@@ -86418,7 +89062,9 @@
                   {
                     "enum": [
                       "registry",
-                      "local"
+                      "local",
+                      "cas_python",
+                      "cas_wheel"
                     ],
                     "type": "string"
                   },
@@ -86452,6 +89098,18 @@
               "provider": {
                 "title": "Provider",
                 "type": "string"
+              },
+              "source_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Digest"
               },
               "version": {
                 "anyOf": [
@@ -86909,6 +89567,130 @@
             "title": "ReviewTriggerDefinition",
             "type": "object"
           },
+          "ReviewedProviderCodeDiff": {
+            "additionalProperties": false,
+            "description": "Staged executable code summary and source/unified diff for one Provider member.",
+            "properties": {
+              "action": {
+                "enum": [
+                  "created",
+                  "revised",
+                  "retired"
+                ],
+                "title": "Action",
+                "type": "string"
+              },
+              "artifact_kind": {
+                "enum": [
+                  "cas_python",
+                  "cas_wheel",
+                  "package"
+                ],
+                "title": "Artifact Kind",
+                "type": "string"
+              },
+              "build": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Build"
+              },
+              "diff": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Diff"
+              },
+              "diff_truncated": {
+                "default": false,
+                "title": "Diff Truncated",
+                "type": "boolean"
+              },
+              "filename": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Filename"
+              },
+              "predecessor_source_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Predecessor Source Digest"
+              },
+              "predecessor_wheel_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Predecessor Wheel Digest"
+              },
+              "provider": {
+                "title": "Provider",
+                "type": "string"
+              },
+              "source_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Digest"
+              },
+              "wheel_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Wheel Digest"
+              }
+            },
+            "required": [
+              "provider",
+              "action",
+              "artifact_kind"
+            ],
+            "title": "ReviewedProviderCodeDiff",
+            "type": "object"
+          },
           "ShownObject": {
             "additionalProperties": false,
             "description": "An object value, shown whole: ``object`` is the value itself, never cut.\n\nThe wrapper is what keeps an object value from reading as a marker: an\nobject Claim holding ``{\"preview\": \"cover\", \"length\": 600}`` is shown as\n``{\"object\": {\"preview\": \"cover\", \"length\": 600}}`` and reads back as that\nobject. Nothing inside ``object`` is interpreted.",
@@ -87109,6 +89891,14 @@
             "title": "Cited Texts",
             "type": "object"
           },
+          "code_diffs": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/ReviewedProviderCodeDiff"
+            },
+            "title": "Code Diffs",
+            "type": "array"
+          },
           "counts": {
             "$ref": "#/$defs/ReviewSummaryCounts"
           },
@@ -87277,6 +90067,11 @@
             ],
             "title": "Required Tier",
             "type": "string"
+          },
+          "requires_admin": {
+            "default": false,
+            "title": "Requires Admin",
+            "type": "boolean"
           },
           "settlement_base": {
             "$ref": "#/$defs/AcceptedCoordinate"
@@ -91448,7 +94243,6 @@
             "enum": [
               "normative",
               "observation",
-              "environment_binding",
               "derivation"
             ],
             "title": "Role",
@@ -91644,7 +94438,6 @@
             "enum": [
               "normative",
               "observation",
-              "environment_binding",
               "derivation"
             ],
             "title": "Role",
@@ -93250,10 +96043,17 @@
             "additionalProperties": false,
             "properties": {
               "consequence": {
-                "const": "next_claim_attestation_threshold",
-                "default": "next_claim_attestation_threshold",
-                "title": "Consequence",
-                "type": "string"
+                "anyOf": [
+                  {
+                    "const": "next_claim_attestation_threshold",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Consequence"
               },
               "minimum_independent_control_components": {
                 "minimum": 0,
@@ -93261,10 +96061,17 @@
                 "type": "integer"
               },
               "require_current": {
-                "const": true,
-                "default": true,
-                "title": "Require Current",
-                "type": "boolean"
+                "anyOf": [
+                  {
+                    "const": true,
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Require Current"
               },
               "rule_id": {
                 "title": "Rule Id",
@@ -93617,7 +96424,6 @@
               "revisable_by_procedures": {
                 "default": [
                   "normative",
-                  "environment_binding",
                   "observation",
                   "derivation"
                 ],
@@ -93636,7 +96442,6 @@
               "roles": {
                 "default": [
                   "normative",
-                  "environment_binding",
                   "observation",
                   "derivation"
                 ],
@@ -94247,13 +97052,11 @@
                 "default": {
                   "revisable_by_procedures": [
                     "normative",
-                    "environment_binding",
                     "observation",
                     "derivation"
                   ],
                   "roles": [
                     "normative",
-                    "environment_binding",
                     "observation",
                     "derivation"
                   ]
@@ -95705,6 +98508,86 @@
               "as"
             ],
             "title": "LayoutExtractNode",
+            "type": "object"
+          },
+          "LineAcquisitionRule": {
+            "additionalProperties": false,
+            "description": "One capture output's rule as a Line declares it.",
+            "properties": {
+              "max_age": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CanonicalDuration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "on_oversized": {
+                "default": "refuse",
+                "enum": [
+                  "refuse",
+                  "omit"
+                ],
+                "title": "On Oversized",
+                "type": "string"
+              },
+              "on_stale": {
+                "default": "refuse",
+                "enum": [
+                  "refuse",
+                  "omit"
+                ],
+                "title": "On Stale",
+                "type": "string"
+              },
+              "on_unavailable": {
+                "default": "refuse",
+                "enum": [
+                  "refuse",
+                  "omit"
+                ],
+                "title": "On Unavailable",
+                "type": "string"
+              },
+              "origins": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Origins"
+              },
+              "permitted_replayability": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "enum": [
+                        "exact",
+                        "attested_only"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Permitted Replayability"
+              }
+            },
+            "title": "LineAcquisitionRule",
             "type": "object"
           },
           "ListType": {
@@ -97511,11 +100394,33 @@
           },
           "ReadNode": {
             "additionalProperties": false,
-            "description": "A read of accepted state: one named Query, or one ClaimType's Claims about a Subject.\n\nExactly one of ``query`` and ``claim_type`` is set. A read runs to the end:\nit evaluates under the run's Procedure read ceiling, never the Query's\ninteractive budgets, and refuses ``read_ceiling_exceeded`` rather than\nreturning a clipped result.",
+            "description": "A read of accepted state (Query or ClaimType) or a governed SourceRegistration.\n\nExactly one of ``query``, ``claim_type``, and ``source_id`` is set.\nAn accepted-state read runs to the end under the run's Procedure read ceiling\nand refuses ``read_ceiling_exceeded`` rather than returning a clipped result.\nA Source read binds a governed ``SourceRegistration`` at admission into the\nlanded-capture plane under its pinned ``capture_contract`` (exposing field\n``capture``), replacing legacy fake workspace-file sentinel bindings.",
             "properties": {
+              "acquisition": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/LineAcquisitionRule"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
               "as": {
                 "title": "As",
                 "type": "string"
+              },
+              "capture_contract": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ArtifactNameRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
               },
               "cardinality": {
                 "default": "one",
@@ -97557,6 +100462,18 @@
                 "default": null,
                 "title": "Limit"
               },
+              "logical_source": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Logical Source"
+              },
               "next": {
                 "anyOf": [
                   {
@@ -97586,6 +100503,35 @@
                   }
                 ],
                 "default": null
+              },
+              "source_class": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "workspace",
+                      "snapshot",
+                      "remote"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Class"
+              },
+              "source_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Id"
               },
               "subject_id": {
                 "default": null,
@@ -102122,10 +105068,17 @@
             "additionalProperties": false,
             "properties": {
               "consequence": {
-                "const": "next_claim_attestation_threshold",
-                "default": "next_claim_attestation_threshold",
-                "title": "Consequence",
-                "type": "string"
+                "anyOf": [
+                  {
+                    "const": "next_claim_attestation_threshold",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Consequence"
               },
               "minimum_independent_control_components": {
                 "minimum": 0,
@@ -102133,10 +105086,17 @@
                 "type": "integer"
               },
               "require_current": {
-                "const": true,
-                "default": true,
-                "title": "Require Current",
-                "type": "boolean"
+                "anyOf": [
+                  {
+                    "const": true,
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Require Current"
               },
               "rule_id": {
                 "title": "Rule Id",
@@ -102489,7 +105449,6 @@
               "revisable_by_procedures": {
                 "default": [
                   "normative",
-                  "environment_binding",
                   "observation",
                   "derivation"
                 ],
@@ -102508,7 +105467,6 @@
               "roles": {
                 "default": [
                   "normative",
-                  "environment_binding",
                   "observation",
                   "derivation"
                 ],
@@ -103119,13 +106077,11 @@
                 "default": {
                   "revisable_by_procedures": [
                     "normative",
-                    "environment_binding",
                     "observation",
                     "derivation"
                   ],
                   "roles": [
                     "normative",
-                    "environment_binding",
                     "observation",
                     "derivation"
                   ]
@@ -104579,6 +107535,86 @@
             "title": "LayoutExtractNode",
             "type": "object"
           },
+          "LineAcquisitionRule": {
+            "additionalProperties": false,
+            "description": "One capture output's rule as a Line declares it.",
+            "properties": {
+              "max_age": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CanonicalDuration"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "on_oversized": {
+                "default": "refuse",
+                "enum": [
+                  "refuse",
+                  "omit"
+                ],
+                "title": "On Oversized",
+                "type": "string"
+              },
+              "on_stale": {
+                "default": "refuse",
+                "enum": [
+                  "refuse",
+                  "omit"
+                ],
+                "title": "On Stale",
+                "type": "string"
+              },
+              "on_unavailable": {
+                "default": "refuse",
+                "enum": [
+                  "refuse",
+                  "omit"
+                ],
+                "title": "On Unavailable",
+                "type": "string"
+              },
+              "origins": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Origins"
+              },
+              "permitted_replayability": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "enum": [
+                        "exact",
+                        "attested_only"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Permitted Replayability"
+              }
+            },
+            "title": "LineAcquisitionRule",
+            "type": "object"
+          },
           "ListType": {
             "additionalProperties": false,
             "properties": {
@@ -105703,7 +108739,6 @@
                 "enum": [
                   "normative",
                   "observation",
-                  "environment_binding",
                   "derivation"
                 ],
                 "title": "Role",
@@ -106656,11 +109691,33 @@
           },
           "ReadNode": {
             "additionalProperties": false,
-            "description": "A read of accepted state: one named Query, or one ClaimType's Claims about a Subject.\n\nExactly one of ``query`` and ``claim_type`` is set. A read runs to the end:\nit evaluates under the run's Procedure read ceiling, never the Query's\ninteractive budgets, and refuses ``read_ceiling_exceeded`` rather than\nreturning a clipped result.",
+            "description": "A read of accepted state (Query or ClaimType) or a governed SourceRegistration.\n\nExactly one of ``query``, ``claim_type``, and ``source_id`` is set.\nAn accepted-state read runs to the end under the run's Procedure read ceiling\nand refuses ``read_ceiling_exceeded`` rather than returning a clipped result.\nA Source read binds a governed ``SourceRegistration`` at admission into the\nlanded-capture plane under its pinned ``capture_contract`` (exposing field\n``capture``), replacing legacy fake workspace-file sentinel bindings.",
             "properties": {
+              "acquisition": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/LineAcquisitionRule"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
               "as": {
                 "title": "As",
                 "type": "string"
+              },
+              "capture_contract": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ArtifactNameRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
               },
               "cardinality": {
                 "default": "one",
@@ -106702,6 +109759,18 @@
                 "default": null,
                 "title": "Limit"
               },
+              "logical_source": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Logical Source"
+              },
               "next": {
                 "anyOf": [
                   {
@@ -106731,6 +109800,35 @@
                   }
                 ],
                 "default": null
+              },
+              "source_class": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "workspace",
+                      "snapshot",
+                      "remote"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Class"
+              },
+              "source_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Id"
               },
               "subject_id": {
                 "default": null,
@@ -112976,6 +116074,332 @@
         "semantic_delta"
       ]
     },
+    "ReviewedProviderCodeDiff": {
+      "fields": {
+        "action": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "action",
+          "required": true,
+          "schema": {
+            "enum": [
+              "created",
+              "revised",
+              "retired"
+            ],
+            "title": "Action",
+            "type": "string"
+          }
+        },
+        "artifact_kind": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "artifact_kind",
+          "required": true,
+          "schema": {
+            "enum": [
+              "cas_python",
+              "cas_wheel",
+              "package"
+            ],
+            "title": "Artifact Kind",
+            "type": "string"
+          }
+        },
+        "build": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "build",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Build"
+          }
+        },
+        "diff": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "diff",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Diff"
+          }
+        },
+        "diff_truncated": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "diff_truncated",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Diff Truncated",
+            "type": "boolean"
+          }
+        },
+        "filename": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "filename",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Filename"
+          }
+        },
+        "predecessor_source_digest": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "predecessor_source_digest",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Predecessor Source Digest"
+          }
+        },
+        "predecessor_wheel_digest": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "predecessor_wheel_digest",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Predecessor Wheel Digest"
+          }
+        },
+        "provider": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "provider",
+          "required": true,
+          "schema": {
+            "title": "Provider",
+            "type": "string"
+          }
+        },
+        "source_digest": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "source_digest",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Digest"
+          }
+        },
+        "wheel_digest": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "wheel_digest",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Wheel Digest"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "description": "Staged executable code summary and source/unified diff for one Provider member.",
+        "properties": {
+          "action": {
+            "enum": [
+              "created",
+              "revised",
+              "retired"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "artifact_kind": {
+            "enum": [
+              "cas_python",
+              "cas_wheel",
+              "package"
+            ],
+            "title": "Artifact Kind",
+            "type": "string"
+          },
+          "build": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Build"
+          },
+          "diff": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Diff"
+          },
+          "diff_truncated": {
+            "default": false,
+            "title": "Diff Truncated",
+            "type": "boolean"
+          },
+          "filename": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Filename"
+          },
+          "predecessor_source_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Predecessor Source Digest"
+          },
+          "predecessor_wheel_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Predecessor Wheel Digest"
+          },
+          "provider": {
+            "title": "Provider",
+            "type": "string"
+          },
+          "source_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Digest"
+          },
+          "wheel_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Wheel Digest"
+          }
+        },
+        "required": [
+          "provider",
+          "action",
+          "artifact_kind"
+        ],
+        "title": "ReviewedProviderCodeDiff",
+        "type": "object"
+      },
+      "required_fields": [
+        "action",
+        "artifact_kind",
+        "provider"
+      ]
+    },
     "RunCompleteness": {
       "fields": {
         "complete": {
@@ -117203,6 +120627,261 @@
         "predecessor_artifact_digest"
       ]
     },
+    "SourceCaptureLandings": {
+      "fields": {
+        "landings": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "landings",
+          "required": true,
+          "schema": {
+            "items": {
+              "$ref": "#/$defs/SourceCaptureLanding"
+            },
+            "title": "Landings",
+            "type": "array"
+          }
+        },
+        "next_cursor": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "next_cursor",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Next Cursor"
+          }
+        },
+        "source_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "source_id",
+          "required": true,
+          "schema": {
+            "title": "Source Id",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "GetCaptureErasure": {
+            "additionalProperties": false,
+            "description": "Who erased a Capture's retained body, when and why.",
+            "properties": {
+              "at": {
+                "format": "date-time",
+                "title": "At",
+                "type": "string"
+              },
+              "because": {
+                "title": "Because",
+                "type": "string"
+              },
+              "by": {
+                "title": "By",
+                "type": "string"
+              }
+            },
+            "required": [
+              "by",
+              "at",
+              "because"
+            ],
+            "title": "GetCaptureErasure",
+            "type": "object"
+          },
+          "SourceCaptureLanding": {
+            "additionalProperties": false,
+            "description": "A produced_capture event, including repeated landings of the same bytes.",
+            "properties": {
+              "capture": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Capture"
+              },
+              "contract_digest": {
+                "title": "Contract Digest",
+                "type": "string"
+              },
+              "erased": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/GetCaptureErasure"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "landed_at": {
+                "format": "date-time",
+                "title": "Landed At",
+                "type": "string"
+              },
+              "line": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Line"
+              },
+              "logical_source": {
+                "title": "Logical Source",
+                "type": "string"
+              },
+              "observed_at": {
+                "anyOf": [
+                  {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At"
+              },
+              "record_id": {
+                "title": "Record Id",
+                "type": "integer"
+              },
+              "ref": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Ref"
+              },
+              "run": {
+                "title": "Run",
+                "type": "string"
+              },
+              "size": {
+                "anyOf": [
+                  {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Size"
+              },
+              "status": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "available",
+                      "unavailable"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Status"
+              },
+              "status_detail": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Status Detail"
+              },
+              "unavailable": {
+                "default": false,
+                "title": "Unavailable",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "landed_at",
+              "run",
+              "record_id",
+              "logical_source",
+              "contract_digest"
+            ],
+            "title": "SourceCaptureLanding",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "landings": {
+            "items": {
+              "$ref": "#/$defs/SourceCaptureLanding"
+            },
+            "title": "Landings",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Next Cursor"
+          },
+          "source_id": {
+            "title": "Source Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_id",
+          "landings"
+        ],
+        "title": "SourceCaptureLandings",
+        "type": "object"
+      },
+      "required_fields": [
+        "landings",
+        "source_id"
+      ]
+    },
     "SourceReadReceipt": {
       "fields": {
         "admission_binding_digest": {
@@ -117525,6 +121204,444 @@
         "resolved_max_bytes",
         "run_id",
         "workspace_binding_digest"
+      ]
+    },
+    "SqlReadRequest": {
+      "fields": {
+        "at": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "at",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/AcceptedCoordinate"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "At"
+          }
+        },
+        "limit": {
+          "default": 200,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "limit",
+          "required": false,
+          "schema": {
+            "default": 200,
+            "maximum": 2000,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "params": {
+          "default": [],
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "params",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "maxItems": 256,
+            "title": "Params",
+            "type": "array"
+          }
+        },
+        "sql": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "sql",
+          "required": true,
+          "schema": {
+            "maxLength": 16384,
+            "minLength": 1,
+            "title": "Sql",
+            "type": "string"
+          }
+        },
+        "timeout_ms": {
+          "default": 2000,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "timeout_ms",
+          "required": false,
+          "schema": {
+            "default": 2000,
+            "maximum": 5000,
+            "minimum": 50,
+            "title": "Timeout Ms",
+            "type": "integer"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "AcceptedCoordinate": {
+            "additionalProperties": false,
+            "description": "Path-free public handle for one fully verified accepted generation.",
+            "properties": {
+              "compiler_digest": {
+                "title": "Compiler Digest",
+                "type": "string"
+              },
+              "generation_root": {
+                "title": "Generation Root",
+                "type": "string"
+              },
+              "git_oid": {
+                "title": "Git Oid",
+                "type": "string"
+              },
+              "semantic_root": {
+                "title": "Semantic Root",
+                "type": "string"
+              },
+              "tag": {
+                "const": "playbill-accepted-coordinate-v1",
+                "default": "playbill-accepted-coordinate-v1",
+                "title": "Tag",
+                "type": "string"
+              }
+            },
+            "required": [
+              "git_oid",
+              "semantic_root",
+              "generation_root",
+              "compiler_digest"
+            ],
+            "title": "AcceptedCoordinate",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "One bounded read-only ``SELECT`` query against an accepted coordinate's logical views.",
+        "properties": {
+          "at": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/AcceptedCoordinate"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "At"
+          },
+          "limit": {
+            "default": 200,
+            "maximum": 2000,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "params": {
+            "default": [],
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "maxItems": 256,
+            "title": "Params",
+            "type": "array"
+          },
+          "sql": {
+            "maxLength": 16384,
+            "minLength": 1,
+            "title": "Sql",
+            "type": "string"
+          },
+          "timeout_ms": {
+            "default": 2000,
+            "maximum": 5000,
+            "minimum": 50,
+            "title": "Timeout Ms",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sql"
+        ],
+        "title": "SqlReadRequest",
+        "type": "object"
+      },
+      "required_fields": [
+        "sql"
+      ]
+    },
+    "SqlReadResponse": {
+      "fields": {
+        "columns": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "columns",
+          "required": true,
+          "schema": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Columns",
+            "type": "array"
+          }
+        },
+        "coordinate": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "coordinate",
+          "required": true,
+          "schema": {
+            "$ref": "#/$defs/AcceptedCoordinate"
+          }
+        },
+        "notices": {
+          "default": [],
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "notices",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Notices",
+            "type": "array"
+          }
+        },
+        "redacted_restricted_citations": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "redacted_restricted_citations",
+          "required": true,
+          "schema": {
+            "title": "Redacted Restricted Citations",
+            "type": "boolean"
+          }
+        },
+        "row_count": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "row_count",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "title": "Row Count",
+            "type": "integer"
+          }
+        },
+        "rows": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "rows",
+          "required": true,
+          "schema": {
+            "items": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            "title": "Rows",
+            "type": "array"
+          }
+        },
+        "truncated": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "truncated",
+          "required": true,
+          "schema": {
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "AcceptedCoordinate": {
+            "additionalProperties": false,
+            "description": "Path-free public handle for one fully verified accepted generation.",
+            "properties": {
+              "compiler_digest": {
+                "title": "Compiler Digest",
+                "type": "string"
+              },
+              "generation_root": {
+                "title": "Generation Root",
+                "type": "string"
+              },
+              "git_oid": {
+                "title": "Git Oid",
+                "type": "string"
+              },
+              "semantic_root": {
+                "title": "Semantic Root",
+                "type": "string"
+              },
+              "tag": {
+                "const": "playbill-accepted-coordinate-v1",
+                "default": "playbill-accepted-coordinate-v1",
+                "title": "Tag",
+                "type": "string"
+              }
+            },
+            "required": [
+              "git_oid",
+              "semantic_root",
+              "generation_root",
+              "compiler_digest"
+            ],
+            "title": "AcceptedCoordinate",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "Bounded result rows from a read-only ``POST /api/v1/{instance_id}/sql`` query.",
+        "properties": {
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Columns",
+            "type": "array"
+          },
+          "coordinate": {
+            "$ref": "#/$defs/AcceptedCoordinate"
+          },
+          "notices": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Notices",
+            "type": "array"
+          },
+          "redacted_restricted_citations": {
+            "title": "Redacted Restricted Citations",
+            "type": "boolean"
+          },
+          "row_count": {
+            "minimum": 0,
+            "title": "Row Count",
+            "type": "integer"
+          },
+          "rows": {
+            "items": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            "title": "Rows",
+            "type": "array"
+          },
+          "truncated": {
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "coordinate",
+          "columns",
+          "rows",
+          "row_count",
+          "truncated",
+          "redacted_restricted_citations"
+        ],
+        "title": "SqlReadResponse",
+        "type": "object"
+      },
+      "required_fields": [
+        "columns",
+        "coordinate",
+        "redacted_restricted_citations",
+        "row_count",
+        "rows",
+        "truncated"
       ]
     },
     "StateCoordinate": {
@@ -119281,6 +123398,244 @@
       },
       "required_fields": [
         "window"
+      ]
+    },
+    "WorkLease": {
+      "fields": {
+        "acquired_at": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "acquired_at",
+          "required": true,
+          "schema": {
+            "title": "Acquired At",
+            "type": "string"
+          }
+        },
+        "expires_at": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "expires_at",
+          "required": true,
+          "schema": {
+            "title": "Expires At",
+            "type": "string"
+          }
+        },
+        "principal_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "principal_id",
+          "required": true,
+          "schema": {
+            "title": "Principal Id",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "description": "Active work reservation as shown by next. The holder's token stays private.",
+        "properties": {
+          "acquired_at": {
+            "title": "Acquired At",
+            "type": "string"
+          },
+          "expires_at": {
+            "title": "Expires At",
+            "type": "string"
+          },
+          "principal_id": {
+            "title": "Principal Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal_id",
+          "acquired_at",
+          "expires_at"
+        ],
+        "title": "WorkLease",
+        "type": "object"
+      },
+      "required_fields": [
+        "acquired_at",
+        "expires_at",
+        "principal_id"
+      ]
+    },
+    "WorkLeasePolicy": {
+      "fields": {
+        "default_ttl_seconds": {
+          "default": 300,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "default_ttl_seconds",
+          "required": false,
+          "schema": {
+            "default": 300,
+            "exclusiveMinimum": 0,
+            "title": "Default Ttl Seconds",
+            "type": "integer"
+          }
+        },
+        "max_ttl_seconds": {
+          "default": 3600,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "max_ttl_seconds",
+          "required": false,
+          "schema": {
+            "default": 3600,
+            "exclusiveMinimum": 0,
+            "title": "Max Ttl Seconds",
+            "type": "integer"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "description": "Server-time lease durations. A missing policy uses these same defaults.",
+        "properties": {
+          "default_ttl_seconds": {
+            "default": 300,
+            "exclusiveMinimum": 0,
+            "title": "Default Ttl Seconds",
+            "type": "integer"
+          },
+          "max_ttl_seconds": {
+            "default": 3600,
+            "exclusiveMinimum": 0,
+            "title": "Max Ttl Seconds",
+            "type": "integer"
+          }
+        },
+        "title": "WorkLeasePolicy",
+        "type": "object"
+      },
+      "required_fields": []
+    },
+    "WorkLeaseResult": {
+      "fields": {
+        "item_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "item_id",
+          "required": true,
+          "schema": {
+            "title": "Item Id",
+            "type": "string"
+          }
+        },
+        "lease": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "lease",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkLease"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "lease_token": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "lease_token",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Lease Token"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "WorkLease": {
+            "additionalProperties": false,
+            "description": "Active work reservation as shown by next. The holder's token stays private.",
+            "properties": {
+              "acquired_at": {
+                "title": "Acquired At",
+                "type": "string"
+              },
+              "expires_at": {
+                "title": "Expires At",
+                "type": "string"
+              },
+              "principal_id": {
+                "title": "Principal Id",
+                "type": "string"
+              }
+            },
+            "required": [
+              "principal_id",
+              "acquired_at",
+              "expires_at"
+            ],
+            "title": "WorkLease",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "A claim or renewal returns the acquisition token. Release returns just the item.",
+        "properties": {
+          "item_id": {
+            "title": "Item Id",
+            "type": "string"
+          },
+          "lease": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkLease"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "lease_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Lease Token"
+          }
+        },
+        "required": [
+          "item_id"
+        ],
+        "title": "WorkLeaseResult",
+        "type": "object"
+      },
+      "required_fields": [
+        "item_id"
       ]
     },
     "WorkspaceAdvertisement": {

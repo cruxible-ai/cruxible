@@ -1,864 +1,129 @@
-"""Accepted provider identities and their externally held signing keys."""
+"""Accepted provider identities and their externally held signing keys.
+
+Active provider artifacts are ``NamedProviderBuild`` (``cruxible-provider-v6`` /
+``cruxible-provider-v7``) and ``NamedProviderIdentity``
+(``cruxible-provider-identity-v3``). Frozen v1–v4 provider verifiers live in
+``cruxible_client.contracts._legacy.providers`` and are wired into
+``ProviderAny`` / ``parse_provider`` strictly for historical ledger replay.
+"""
 
 from __future__ import annotations
 
-import hashlib
 import json
-import re
 from collections.abc import Mapping
-from datetime import datetime
-from typing import Annotated, ClassVar, Literal, TypeAlias
-from urllib.parse import urlsplit
+from typing import Annotated, ClassVar, Literal, TypeAlias, TypeGuard
 
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    SerializeAsAny,
-    TypeAdapter,
-    field_validator,
-    model_validator,
+from pydantic import Field, SerializeAsAny, TypeAdapter, field_validator, model_validator
+
+from cruxible_client.contracts._legacy.providers import (
+    Provider as _LegacyProviderV3,
 )
-
+from cruxible_client.contracts._legacy.providers import (
+    ProviderBuild as _LegacyProviderBuildV4,
+)
+from cruxible_client.contracts._legacy.providers import (
+    ProviderV1 as _LegacyProviderV1,
+)
+from cruxible_client.contracts._legacy.providers import (
+    ProviderV2 as _LegacyProviderV2,
+)
+from cruxible_client.contracts._provider_shared import (
+    _BUILD_KEY_RE,
+    _PROVIDER_NAME_RE,
+    CAS_PYTHON_ENVIRONMENT_PIN_KEY,
+    CAS_WHEEL_ENVIRONMENT_PIN_KEY,
+    PROVIDER_IMPLEMENTATION_DOMAIN,
+    PipelineCasBindingMeta,
+    ProviderCasSourcePin,
+    ProviderCasWheelDependencyPin,
+    ProviderCasWheelPin,
+    ProviderContainerBackendPin,
+    ProviderContainerMaterializationReference,
+    ProviderDistributionPin,
+    ProviderDistributionRef,
+    ProviderFormatError,
+    ProviderImageProvenance,
+    ProviderImplementationManifest,
+    ProviderImplementationRecord,
+    ProviderLocalDistributionPin,
+    ProviderLocalEnvBackendPin,
+    ProviderLocalMaterializationReference,
+    ProviderMaterializationReference,
+    ProviderRuntimeArtifactPayload,
+    ProviderRuntimeManifest,
+    ProviderSigningKey,
+    _ProviderBase,
+    _RuntimeProviderBase,
+    _sha256,
+    _StrictProviderModel,
+    _validate_provider_identity,
+    cas_wheel_effective_extras,
+    cas_wheel_environment_pin_key,
+    cas_wheel_materialization_pin_digest,
+    normalized_distribution_name,
+    provider_build_key,
+    provider_build_key_of,
+    provider_expected_implementation_records,
+    provider_implementation_digest,
+    provider_manifest_digest,
+    provider_runtime_artifact_digest,
+)
 from cruxible_client.contracts.artifacts import (
     ArtifactIdentity,
-    ArtifactLifecycle,
     ArtifactNameRef,
     ArtifactPin,
 )
 from cruxible_client.contracts.canonical import (
     ArtifactDigest,
-    canonical_bytes,
     pretty_canonical_bytes,
     typed_digest,
 )
 from cruxible_client.contracts.content_memo import ParseMemo, ValueMemo, sealed_memo
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
-from cruxible_client.contracts.errors import (
-    FormatError,
-    path_addressable_refusal,
-    path_addressable_value_error,
-)
+from cruxible_client.contracts.errors import path_addressable_refusal
 from cruxible_client.contracts.governance import PermissionTier
-from cruxible_client.contracts.provider_execution import ProviderExternalOccurrencePlan
-from cruxible_client.contracts.provider_operations import validate_operations
 from cruxible_client.contracts.provider_registration import (
     PROVIDER_CAPABILITY_RESERVED,
-    DeclaredOperation,
-    ProviderDeclares,
     evaluate_declared_operations,
 )
 from cruxible_client.contracts.semantic import SemanticAddress
 
-# The occurrence plan names the operation model, which it cannot import itself
-# (``provider_registration`` reaches ``captures``, which imports it).
-ProviderExternalOccurrencePlan.model_rebuild(
-    _types_namespace={"DeclaredOperation": DeclaredOperation}
-)
 
-_PROVIDER_NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,255}$")
-_BUILD_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
-_DISTRIBUTION_SEPARATORS_RE = re.compile(r"[-_.]+")
-#: The format of one provider build: its own artifact at
-#: ``providers/<name>/<build>.json``, identity ``Provider:<name>/<build>``.
-PROVIDER_BUILD_FORMAT = "cruxible-provider-v4"
-_KEY_ID_RE = re.compile(r"^[a-z][a-z0-9_.:-]{0,127}$")
-_PUBLIC_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
-_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-_DYNAMIC_ENDPOINT_FORMS = frozenset(
-    {"dynamic:target-from-configuration", "dynamic:target-from-run-input"}
-)
-#: The provider runtime's implementation identity: ``sha256(domain || NUL ||
-#: canonical JSON)`` over exactly ``{entrypoint, distribution_sha256}``.
-PROVIDER_IMPLEMENTATION_DOMAIN = "cruxible.provider.implementation.v2"
-
-
-class ProviderFormatError(FormatError):
-    """A Provider artifact or canonical path is invalid."""
-
-
-class _StrictProviderModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-
-class ProviderSigningKey(_StrictProviderModel):
-    """One public key interval; private custody is never a Provider field."""
-
-    tag: Literal["playbill-provider-signing-key-v1"] = "playbill-provider-signing-key-v1"
-    key_id: str
-    algorithm: Literal["ed25519"] = "ed25519"
-    public_key: str
-    valid_from: datetime
-    valid_until: datetime | None = None
-    status: Literal["active", "revoked"] = "active"
-
-    @field_validator("key_id")
-    @classmethod
-    def _key_id(cls, value: str) -> str:
-        if not _KEY_ID_RE.fullmatch(value):
-            raise ValueError("Provider key_id must be a canonical identifier")
-        return value
-
-    @field_validator("public_key")
-    @classmethod
-    def _public_key(cls, value: str) -> str:
-        if not _PUBLIC_KEY_RE.fullmatch(value):
-            raise ValueError("Provider public_key must contain 32 bytes of lowercase hex")
-        return value
-
-    @model_validator(mode="after")
-    def _interval(self) -> "ProviderSigningKey":
-        if self.valid_from.tzinfo is None or self.valid_from.utcoffset() is None:
-            raise ValueError("Provider key validity must be timezone-aware")
-        if self.valid_until is not None:
-            if self.valid_until.tzinfo is None or self.valid_until.utcoffset() is None:
-                raise ValueError("Provider key validity must be timezone-aware")
-            if self.valid_until <= self.valid_from:
-                raise ValueError("Provider key validity interval must be increasing")
-        return self
-
-    def active_at(self, moment: datetime) -> bool:
-        return (
-            self.status == "active"
-            and moment >= self.valid_from
-            and (self.valid_until is None or moment < self.valid_until)
-        )
-
-
-def _pin_key(pin: ArtifactPin) -> tuple[bytes, bytes]:
-    return pin.role.encode("utf-8"), pin.target.qualified.encode("utf-8")
-
-
-class ProviderV1(_StrictProviderModel):
-    """Governed provider identity, control domain, and verification material."""
-
-    artifact_format: Literal["playbill-provider-v1"] = "playbill-provider-v1"
-    identity: ArtifactIdentity
-    control_domain: str
-    upstream_provenance: tuple[ArtifactIdentity, ...] = ()
-    signing_keys: tuple[ProviderSigningKey, ...]
-    capture_contract_digests: tuple[str, ...]
-    pins: tuple[ArtifactPin, ...] = ()
-    lifecycle: ArtifactLifecycle = ArtifactLifecycle()
-
-    @field_validator("control_domain")
-    @classmethod
-    def _control_domain(cls, value: str) -> str:
-        if not _PROVIDER_NAME_RE.fullmatch(value):
-            raise ValueError("Provider control_domain must be a canonical identifier")
-        return value
-
-    @field_validator("upstream_provenance")
-    @classmethod
-    def _upstream(cls, value: tuple[ArtifactIdentity, ...]) -> tuple[ArtifactIdentity, ...]:
-        keys = tuple(item.qualified for item in value)
-        if keys != tuple(sorted(set(keys), key=lambda item: item.encode("utf-8"))):
-            raise ValueError("Provider upstream provenance must be sorted and unique")
-        return value
-
-    @field_validator("signing_keys")
-    @classmethod
-    def _keys(cls, value: tuple[ProviderSigningKey, ...]) -> tuple[ProviderSigningKey, ...]:
-        ids = tuple(item.key_id for item in value)
-        if ids != tuple(sorted(set(ids), key=lambda item: item.encode("utf-8"))):
-            raise ValueError("Provider signing keys must be sorted and unique")
-        public_keys = tuple(item.public_key for item in value)
-        if len(public_keys) != len(set(public_keys)):
-            raise ValueError("Provider public keys must be unique")
-        return value
-
-    @field_validator("capture_contract_digests", check_fields=False)
-    @classmethod
-    def _contracts(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        if value != tuple(sorted(set(value), key=lambda item: item.encode("ascii"))):
-            raise ValueError("Provider CaptureContract digests must be sorted and unique")
-        for digest in value:
-            ArtifactDigest.from_tagged(digest)
-        return value
-
-    @field_validator("pins", check_fields=False)
-    @classmethod
-    def _pins(cls, value: tuple[ArtifactPin, ...]) -> tuple[ArtifactPin, ...]:
-        if value != tuple(sorted(value, key=_pin_key)):
-            raise ValueError("Provider pins must be canonically sorted")
-        keys = tuple((item.role, item.target.qualified) for item in value)
-        if len(keys) != len(set(keys)):
-            raise ValueError("Provider pins must be unique by role and target")
-        return value
-
-    @model_validator(mode="after")
-    def _identity(self) -> "ProviderV1":
-        # A build names its provider and build (``name/<64 hex>``); every earlier
-        # format is the single artifact of its name. ``/`` is outside the name
-        # grammar, so the two spellings never collide.
-        name, slash, build = self.identity.name.partition("/")
-        built = self.artifact_format in {
-            PROVIDER_BUILD_FORMAT,
-            "cruxible-provider-v6",
-            "cruxible-provider-v7",
-        }
-        if (
-            self.identity.kind != "Provider"
-            or not _PROVIDER_NAME_RE.fullmatch(name)
-            or bool(slash) != built
-            or (built and not _BUILD_KEY_RE.fullmatch(build))
-        ):
-            raise path_addressable_value_error(
-                code="cruxible.provider.identity_invalid",
-                kind="Provider",
-                value=self.identity.qualified,
-                pattern=(
-                    f"{_PROVIDER_NAME_RE.pattern} (build key {_BUILD_KEY_RE.pattern})"
-                    if built
-                    else _PROVIDER_NAME_RE.pattern
-                ),
-                detail="kind must be Provider" if self.identity.kind != "Provider" else None,
-            )
-        if self.artifact_format == "playbill-provider-v1" and not self.signing_keys:
-            raise ValueError("Provider v1 signing keys must be nonempty")
-        return self
-
-    @property
-    def provider_name(self) -> str:
-        """The provider this artifact is a build of: its identity without a build key."""
-
-        return self.identity.name.partition("/")[0]
-
-    @property
-    def build_key(self) -> str | None:
-        """The 64-hex build key a build is named by; None for a single-path Provider."""
-
-        return self.identity.name.partition("/")[2] or None
-
-    def require_key(self, key_id: str, *, at: datetime) -> ProviderSigningKey:
-        for key in self.signing_keys:
-            if key.key_id == key_id and key.active_at(at):
-                return key
-        raise ProviderFormatError("Provider signing key is absent, expired, or revoked")
-
-
-def _sha256(value: str, *, label: str = "digest") -> str:
-    if not _SHA256_RE.fullmatch(value):
-        raise ValueError(f"Provider {label} must be canonical sha256:<lowercase-hex>")
-    return value
-
-
-def _external_domain_digest(domain: str, payload: Mapping[str, object]) -> str:
-    """Reproduce the provider-runtime domain || NUL || canonical-JSON rule."""
-
-    hasher = hashlib.sha256()
-    hasher.update(domain.encode("utf-8"))
-    hasher.update(b"\x00")
-    hasher.update(canonical_bytes(dict(payload)))
-    return f"sha256:{hasher.hexdigest()}"
-
-
-class ProviderDistributionRef(_StrictProviderModel):
-    name: str
-    version: str
-
-
-class ProviderImplementationManifest(_StrictProviderModel):
-    """One entrypoint of a provider package's manifest (schema 2): how and where it runs.
-
-    What it serves is the package's operations' business (each names its
-    entrypoint; one entrypoint may serve several); whether it mutates the world
-    is each operation's ``effect``.
-    """
-
-    entrypoint: str
-    backends: tuple[Literal["local_env", "container"], ...]
-    declared_endpoints: tuple[str, ...] = ()
-    requires_extras: tuple[str, ...] = ()
-    deterministic: bool
-
-    @field_validator("entrypoint")
-    @classmethod
-    def _entrypoint(cls, value: str) -> str:
-        module, separator, object_name = value.partition(":")
-        if not separator or not module or not object_name:
-            raise ValueError("Provider entrypoint must be module:object")
-        return value
-
-    @field_validator("backends")
-    @classmethod
-    def _backends(
-        cls,
-        value: tuple[Literal["local_env", "container"], ...],
-    ) -> tuple[Literal["local_env", "container"], ...]:
-        if not value or len(set(value)) != len(value):
-            raise ValueError("Provider implementation backends must be nonempty and unique")
-        return value
-
-    @field_validator("requires_extras")
-    @classmethod
-    def _extras(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        if len(set(value)) != len(value) or any(not item or item.strip() != item for item in value):
-            raise ValueError("Provider implementation extras must be nonempty and unique")
-        return value
-
-    @field_validator("declared_endpoints")
-    @classmethod
-    def _endpoints(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        for entry in value:
-            if entry in _DYNAMIC_ENDPOINT_FORMS:
-                continue
-            if entry.startswith("dynamic:"):
-                raise ValueError("Provider manifest declares an unknown dynamic endpoint form")
-            candidate = entry.strip()
-            if "//" not in candidate:
-                candidate = f"https://{candidate}"
-            parts = urlsplit(candidate)
-            if not parts.hostname:
-                raise ValueError("Provider manifest endpoint has no host")
-            # Accessing the parsed port reproduces the runtime's rejection of
-            # malformed and out-of-range port spellings.
-            _ = parts.port
-        return value
-
-
-class ProviderRuntimeManifest(_StrictProviderModel):
-    """A provider package's ``manifest.yaml``, schema 2: one row per entrypoint."""
-
-    schema_version: Literal[2] = 2
-    provider_id: str
-    distribution: ProviderDistributionRef
-    entrypoint_group: Literal["cruxible.providers"] = "cruxible.providers"
-    supported_protocol_majors: tuple[int, ...]
-    implementations: tuple[ProviderImplementationManifest, ...]
-
-    @field_validator("supported_protocol_majors")
-    @classmethod
-    def _protocols(cls, value: tuple[int, ...]) -> tuple[int, ...]:
-        if not value:
-            raise ValueError("Provider manifest must declare a protocol major")
-        return value
-
-    @field_validator("implementations")
-    @classmethod
-    def _implementations(
-        cls,
-        value: tuple[ProviderImplementationManifest, ...],
-    ) -> tuple[ProviderImplementationManifest, ...]:
-        entrypoints = tuple(item.entrypoint for item in value)
-        if not value or len(entrypoints) != len(set(entrypoints)):
-            raise ValueError(
-                "Provider manifest implementations must be nonempty, one per entrypoint"
-            )
-        return value
-
-
-def provider_manifest_digest(manifest: ProviderRuntimeManifest) -> str:
-    return _external_domain_digest(
-        "cruxible.provider.manifest.v1",
-        manifest.model_dump(mode="json"),
-    )
-
-
-class ProviderDistributionPin(_StrictProviderModel):
-    materialization_source: Literal["registry"] = Field(
-        default="registry",
-        exclude_if=lambda value: value == "registry",
-    )
-    name: str
-    version: str
-    filename: str
-    sha256: str
-    index_url: str
-    url: str
-
-    _distribution_digest = field_validator("sha256")(_sha256)
-
-    @field_validator("filename")
-    @classmethod
-    def _filename(cls, value: str) -> str:
-        if (
-            not value
-            or value in {".", ".."}
-            or value.startswith(".")
-            or any(character in value for character in ("/", "\\", ":", "\x00"))
-        ):
-            raise ValueError("Provider distribution filename must be a plain filename")
-        return value
-
-
-class ProviderLocalDistributionPin(_StrictProviderModel):
-    """Exact wheel identity whose materialization comes from operator custody."""
-
-    materialization_source: Literal["local"] = "local"
-    name: str
-    version: str
-    filename: str
-    sha256: str
-
-    _distribution_digest = field_validator("sha256")(_sha256)
-
-    @field_validator("filename")
-    @classmethod
-    def _filename(cls, value: str) -> str:
-        return ProviderDistributionPin._filename(value)
-
-
-class ProviderImageProvenance(_StrictProviderModel):
-    provider_artifact_digest: str
-    materialization_digest: str
-    base_image_digest: str
-    builder_identity: str
-
-    _digests = field_validator(
-        "provider_artifact_digest",
-        "materialization_digest",
-        "base_image_digest",
-    )(_sha256)
-
-
-class ProviderContainerBackendPin(_StrictProviderModel):
-    image_reference: str
-    image_digest: str
-    provenance: ProviderImageProvenance
-
-    _image_digest = field_validator("image_digest")(_sha256)
-
-
-class ProviderLocalEnvBackendPin(_StrictProviderModel):
-    lock_sha256: str
-    materialization_digests: dict[str, str]
-
-    _lock_digest = field_validator("lock_sha256")(_sha256)
-
-    @field_validator("materialization_digests")
-    @classmethod
-    def _materializations(cls, value: dict[str, str]) -> dict[str, str]:
-        if not value:
-            raise ValueError("Provider local environment pin must cover an environment")
-        for pin_key, digest in value.items():
-            parts = pin_key.split("+")
-            extras = tuple(parts[1:])
-            if not all(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", part) for part in parts):
-                raise ValueError("Provider environment pin key has invalid grammar")
-            if extras != tuple(sorted(set(extras), key=lambda item: item.encode("utf-8"))):
-                raise ValueError("Provider environment pin key extras must be sorted and unique")
-            _sha256(digest, label=f"materialization digest for {pin_key!r}")
-        return value
-
-
-class ProviderRuntimeArtifactPayloadV1(_StrictProviderModel):
-    schema_version: Literal[1] = 1
-    provider_id: str
-    status: Literal["proposed", "accepted"] = "proposed"
-    manifest: ProviderRuntimeManifest
-    manifest_digest: str
-    distribution: ProviderDistributionPin | ProviderLocalDistributionPin
-    local_env: ProviderLocalEnvBackendPin | None = None
-    container: ProviderContainerBackendPin | None = None
-
-    _manifest_digest = field_validator("manifest_digest")(_sha256)
-
-    @field_validator("distribution", mode="before")
-    @classmethod
-    def _explicit_local_distribution(cls, value: object) -> object:
-        if isinstance(value, Mapping) and "materialization_source" not in value:
-            # Missing discriminators are legacy registry payloads. Local source
-            # custody is never selected merely because a registry URL is absent.
-            return {**value, "materialization_source": "registry"}
-        return value
-
-
-class ProviderRuntimeArtifactPayload(ProviderRuntimeArtifactPayloadV1):
-    """Advertised manifest with pins only for prepared execution backends."""
-
-    schema_version: Literal[2] = 2  # type: ignore[assignment]
-
-
-def provider_runtime_artifact_digest(payload: ProviderRuntimeArtifactPayloadV1) -> str:
-    document = payload.model_dump(mode="json")
-    document.pop("status", None)
-    container = document.get("container")
-    if isinstance(container, dict):
-        provenance = container.get("provenance")
-        if isinstance(provenance, dict):
-            provenance.pop("provider_artifact_digest", None)
-    return _external_domain_digest(
-        "cruxible.provider.artifact.v2"
-        if isinstance(payload, ProviderRuntimeArtifactPayload)
-        else "cruxible.provider.artifact.v1",
-        document,
-    )
-
-
-def provider_implementation_digest(*, entrypoint: str, distribution_sha256: str) -> str:
-    """One entrypoint of one exact distribution: the runtime's implementation identity.
-
-    One entrypoint may serve several operations; they share this identity.
-    """
-
-    _sha256(distribution_sha256, label="distribution digest")
-    return _external_domain_digest(
-        PROVIDER_IMPLEMENTATION_DOMAIN,
-        {"entrypoint": entrypoint, "distribution_sha256": distribution_sha256},
-    )
-
-
-class ProviderLocalMaterializationReference(_StrictProviderModel):
-    tag: Literal["playbill-provider-local-materialization-reference-v1"] = (
-        "playbill-provider-local-materialization-reference-v1"
-    )
-    kind: Literal["local_env"] = "local_env"
-    environment_pin_key: str
-    materialization_digest: str
-
-    _materialization_digest = field_validator("materialization_digest")(_sha256)
-
-
-class ProviderContainerMaterializationReference(_StrictProviderModel):
-    tag: Literal["playbill-provider-container-materialization-reference-v1"] = (
-        "playbill-provider-container-materialization-reference-v1"
-    )
-    kind: Literal["container"] = "container"
-    image_reference: str
-    image_digest: str
-    materialization_digest: str
-
-    _digests = field_validator("image_digest", "materialization_digest")(_sha256)
-
-    @model_validator(mode="after")
-    def _container_identity(self) -> "ProviderContainerMaterializationReference":
-        if self.materialization_digest != self.image_digest:
-            raise ValueError("Provider container materialization is its exact image digest")
-        return self
-
-
-ProviderMaterializationReference: TypeAlias = Annotated[
-    ProviderLocalMaterializationReference | ProviderContainerMaterializationReference,
-    Field(discriminator="kind"),
-]
-
-
-def _backend_key(value: str) -> int:
-    return {"local_env": 0, "container": 1}[value]
-
-
-def _materialization_key(
-    reference: ProviderMaterializationReference,
-) -> tuple[int, bytes, bytes]:
-    name = (
-        reference.environment_pin_key
-        if isinstance(reference, ProviderLocalMaterializationReference)
-        else reference.image_reference
-    )
-    return (
-        _backend_key(reference.kind),
-        name.encode("utf-8"),
-        reference.materialization_digest.encode("ascii"),
-    )
-
-
-class ProviderImplementationRecord(_StrictProviderModel):
-    """One accepted entrypoint: its implementation identity and prepared materializations."""
-
-    tag: Literal["cruxible-provider-implementation-v2"] = "cruxible-provider-implementation-v2"
-    entrypoint: str
-    implementation_digest: str
-    backend_kinds: tuple[Literal["local_env", "container"], ...]
-    materialization_references: tuple[ProviderMaterializationReference, ...]
-
-    _digests = field_validator("implementation_digest")(_sha256)
-
-    @field_validator("backend_kinds")
-    @classmethod
-    def _backend_kinds(
-        cls,
-        value: tuple[Literal["local_env", "container"], ...],
-    ) -> tuple[Literal["local_env", "container"], ...]:
-        if value != tuple(sorted(set(value), key=_backend_key)) or not value:
-            raise ValueError("Provider backend kinds must be canonically sorted and unique")
-        return value
-
-    @field_validator("materialization_references")
-    @classmethod
-    def _references(
-        cls,
-        value: tuple[ProviderMaterializationReference, ...],
-    ) -> tuple[ProviderMaterializationReference, ...]:
-        if value != tuple(sorted(value, key=_materialization_key)):
-            raise ValueError("Provider materialization references must be canonically sorted")
-        keys = tuple((item.kind, _materialization_key(item)[1]) for item in value)
-        if len(keys) != len(set(keys)):
-            raise ValueError("Provider materialization references must be unique")
-        return value
-
-
-def _eligible_local_pin_keys(
-    local_env: ProviderLocalEnvBackendPin,
-    *,
-    extras: tuple[str, ...],
-    allow_superset: bool = False,
-) -> tuple[str, ...]:
-    expected = tuple(sorted(extras, key=lambda item: item.encode("utf-8")))
-    return tuple(
-        sorted(
-            (
-                pin_key
-                for pin_key in local_env.materialization_digests
-                if (
-                    set(expected) <= set(pin_key.split("+")[1:])
-                    if allow_superset
-                    else tuple(
-                        sorted(pin_key.split("+")[1:], key=lambda item: item.encode("utf-8"))
-                    )
-                    == expected
-                )
-            ),
-            key=lambda item: item.encode("utf-8"),
-        )
-    )
-
-
-def provider_expected_implementation_records(
-    payload: ProviderRuntimeArtifactPayloadV1,
-) -> tuple[ProviderImplementationRecord, ...]:
-    records: list[ProviderImplementationRecord] = []
-    for manifest in payload.manifest.implementations:
-        implementation_digest = provider_implementation_digest(
-            entrypoint=manifest.entrypoint,
-            distribution_sha256=payload.distribution.sha256,
-        )
-        references: list[ProviderMaterializationReference] = []
-        available_only = isinstance(payload, ProviderRuntimeArtifactPayload)
-        if "local_env" in manifest.backends and (
-            payload.local_env is not None or not available_only
-        ):
-            if payload.local_env is None:
-                raise ValueError("backend_pin_missing: local_env")
-            pin_keys = _eligible_local_pin_keys(
-                payload.local_env, extras=manifest.requires_extras, allow_superset=available_only
-            )
-            if not pin_keys and not available_only:
-                raise ValueError("materialization_reference_missing: local_env")
-            references.extend(
-                ProviderLocalMaterializationReference(
-                    environment_pin_key=pin_key,
-                    materialization_digest=payload.local_env.materialization_digests[pin_key],
-                )
-                for pin_key in pin_keys
-            )
-        if "container" in manifest.backends and (
-            payload.container is not None or not available_only
-        ):
-            if payload.container is None:
-                raise ValueError("backend_pin_missing: container")
-            references.append(
-                ProviderContainerMaterializationReference(
-                    image_reference=payload.container.image_reference,
-                    image_digest=payload.container.image_digest,
-                    materialization_digest=payload.container.image_digest,
-                )
-            )
-        if available_only and not references:
-            continue
-        records.append(
-            ProviderImplementationRecord(
-                entrypoint=manifest.entrypoint,
-                implementation_digest=implementation_digest,
-                backend_kinds=tuple(
-                    sorted(
-                        {ref.kind for ref in references} if available_only else manifest.backends,
-                        key=_backend_key,
-                    )
-                ),
-                materialization_references=tuple(sorted(references, key=_materialization_key)),
-            )
-        )
-    return tuple(
-        sorted(
-            records,
-            key=lambda item: (
-                item.entrypoint.encode("utf-8"),
-                item.implementation_digest.encode("ascii"),
-            ),
-        )
-    )
-
-
-class ProviderV2(ProviderV1):
-    """Governed Provider successor carrying the exact runtime mirror and rows."""
-
-    artifact_format: Literal["playbill-provider-v2"] = "playbill-provider-v2"  # type: ignore[assignment]
-    runtime_artifact: ProviderRuntimeArtifactPayloadV1
-    implementations: tuple[ProviderImplementationRecord, ...]
-    #: What this build serves: typed operations (registration schema 3), sorted
-    #: by name. Each names a manifest entrypoint and the capability names it
-    #: serves; a Line binds a Procedure slot to one of them. Every Contract an
-    #: operation names is pinned to the digest of the copy in ``declares``.
-    operations: tuple[DeclaredOperation, ...] = Field(
-        default=(), exclude_if=lambda value: not value
-    )
-    #: The shapes the operations accept and return, carried by the build: never
-    #: installed as instance Contracts or CaptureKinds. Present exactly when the
-    #: build declares operations.
-    declares: ProviderDeclares | None = Field(default=None, exclude_if=lambda value: value is None)
-
-    _operations = field_validator("operations")(validate_operations)
-
-    @field_validator("implementations")
-    @classmethod
-    def _implementation_order(
-        cls,
-        value: tuple[ProviderImplementationRecord, ...],
-    ) -> tuple[ProviderImplementationRecord, ...]:
-        expected = tuple(
-            sorted(
-                value,
-                key=lambda item: (
-                    item.entrypoint.encode("utf-8"),
-                    item.implementation_digest.encode("ascii"),
-                ),
-            )
-        )
-        if value != expected or len({item.implementation_digest for item in value}) != len(value):
-            raise ValueError("Provider implementations must be canonically sorted and unique")
-        return value
-
-    @model_validator(mode="after")
-    def _runtime_correspondence(self) -> "ProviderV2":
-        payload = self.runtime_artifact
-        if not self.signing_keys and not isinstance(
-            payload.distribution, ProviderLocalDistributionPin
-        ):
-            raise ValueError("keyless Provider v2 is restricted to local materialization")
-        if (
-            payload.provider_id != self.provider_name
-            or payload.manifest.provider_id != self.provider_name
-        ):
-            raise ValueError(
-                "manifest_divergence: Provider identity does not match runtime payload"
-            )
-        if payload.manifest_digest != provider_manifest_digest(payload.manifest):
-            raise ValueError("manifest_divergence: manifest digest does not reproduce")
-        if (
-            payload.distribution.name != payload.manifest.distribution.name
-            or payload.distribution.version != payload.manifest.distribution.version
-        ):
-            raise ValueError("manifest_divergence: distribution identity does not reproduce")
-        expected = provider_expected_implementation_records(payload)
-        if self.implementations != expected:
-            raise ValueError("implementation_digest_mismatch: implementation table diverges")
-        if bool(self.operations) != (self.declares is not None):
-            raise ValueError(
-                "declares_mismatch: a Provider carries declares exactly when it declares operations"
-            )
-        entrypoints = {item.entrypoint for item in payload.manifest.implementations}
-        for operation in self.operations:
-            if operation.entrypoint not in entrypoints:
-                raise ValueError(
-                    f"operation_entrypoint_unknown: {operation.name} names "
-                    f"{operation.entrypoint!r}, which the manifest does not export"
-                )
-        if payload.container is not None:
-            external_digest = provider_runtime_artifact_digest(payload)
-            provenance = payload.container.provenance
-            if provenance.provider_artifact_digest != external_digest:
-                raise ValueError("manifest_divergence: external Provider artifact digest diverges")
-            if provenance.materialization_digest != payload.container.image_digest:
-                raise ValueError("materialization_reference_missing: container provenance")
-        return self
-
-
-class Provider(ProviderV2):
-    """Package registration separates advertised capabilities from prepared ones."""
-
-    artifact_format: Literal["playbill-provider-v3"] = "playbill-provider-v3"  # type: ignore[assignment]
-    runtime_artifact: ProviderRuntimeArtifactPayload
-
-
-def normalized_distribution_name(name: str) -> str:
-    """A distribution name as PEP 503 compares it: one name however it is spelled."""
-
-    return _DISTRIBUTION_SEPARATORS_RE.sub("-", name).lower()
-
-
-def provider_build_key_of(
-    *,
-    provider_id: str,
-    distribution_name: str,
-    distribution_version: str,
-    distribution_sha256: str,
-    lock_sha256: str | None,
-    image_digest: str | None = None,
-) -> ArtifactDigest:
-    """The key one build of ``provider_id`` is named by.
-
-    It covers what the build runs -- the exact wheel and the lock (or image) it
-    was built with -- and nothing a host decides: the environment a host
-    materializes the lock into is left out, so one wheel and lock name the same
-    build on every host, as a kit names it from its manifest.
-    """
-
-    return typed_digest(
-        ArtifactDigest,
-        "cruxible-provider-build-key-v1",
-        {
-            "provider_id": provider_id,
-            "distribution": {
-                "name": normalized_distribution_name(distribution_name),
-                "version": distribution_version,
-                "sha256": distribution_sha256,
-            },
-            "lock_sha256": lock_sha256,
-            "image_digest": image_digest,
-        },
-    )
-
-
-def provider_build_key(runtime: ProviderRuntimeArtifactPayloadV1) -> ArtifactDigest:
-    """The build key of one runtime artifact (``provider_build_key_of``)."""
-
-    return provider_build_key_of(
-        provider_id=runtime.provider_id,
-        distribution_name=runtime.distribution.name,
-        distribution_version=runtime.distribution.version,
-        distribution_sha256=runtime.distribution.sha256,
-        lock_sha256=None if runtime.local_env is None else runtime.local_env.lock_sha256,
-        image_digest=None if runtime.container is None else runtime.container.image_digest,
-    )
-
-
-class ProviderBuild(Provider):
-    """One build of a provider: several live side by side under one name.
-
-    Each build is its own artifact, named ``Provider:<name>/<build key>`` and
-    held at ``providers/<name>/<build key>.json``, so installing a new build adds
-    an artifact rather than replacing one, and every Procedure keeps the exact
-    build it pins. A build's runtime never changes: a successor only retires it
-    or changes its signing keys and capture declarations.
-    """
-
-    artifact_format: Literal["cruxible-provider-v4"] = "cruxible-provider-v4"  # type: ignore[assignment]
-
-    @model_validator(mode="after")
-    def _build_key_reproduces(self) -> "ProviderBuild":
-        if self.build_key != provider_build_key(self.runtime_artifact).value:
-            raise ValueError(
-                "build_key_mismatch: the identity's build key is not the key of the "
-                "runtime artifact it carries"
-            )
-        return self
-
-
-class NamedProviderBuild(ProviderBuild):
+class NamedProviderBuild(_RuntimeProviderBase):
     """A provider build as this release accepts it: named references and typed operations."""
 
-    artifact_format: Literal["cruxible-provider-v6", "cruxible-provider-v7"] = (
-        "cruxible-provider-v6"  # type: ignore[assignment]
-    )
+    artifact_format: Literal[
+        "cruxible-provider-v6", "cruxible-provider-v7", "cruxible-provider-v8"
+    ] = "cruxible-provider-v6"
+    runtime_artifact: ProviderRuntimeArtifactPayload
+    #: CAS SHA-256 digest of the authored source (or staged wheel) pinned by a v8 build.
+    source_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
     capture_contracts: tuple[ArtifactNameRef, ...] = ()
-    capture_contract_digests: ClassVar[tuple[str, ...]] = ()  # type: ignore[misc]
-    pins: ClassVar[tuple[ArtifactPin, ...]] = ()  # type: ignore[misc]
+    capture_contract_digests: ClassVar[tuple[str, ...]] = ()
+    pins: ClassVar[tuple[ArtifactPin, ...]] = ()
+
+    @field_validator("source_digest")
+    @classmethod
+    def _validate_source_digest(cls, value: str | None) -> str | None:
+        return None if value is None else _sha256(value, label="source_digest")
 
     @model_validator(mode="before")
     @classmethod
     def _default_secret_format(cls, data: object) -> object:
         if isinstance(data, Mapping) and "artifact_format" not in data:
+            runtime = data.get("runtime_artifact")
+            dist = (
+                runtime.get("distribution")
+                if isinstance(runtime, Mapping)
+                else getattr(runtime, "distribution", None)
+            )
+            mat_src = (
+                dist.get("materialization_source")
+                if isinstance(dist, Mapping)
+                else getattr(dist, "materialization_source", None)
+            )
+            if data.get("source_digest") is not None or mat_src in ("cas_python", "cas_wheel"):
+                return {**data, "artifact_format": "cruxible-provider-v8"}
             ops = data.get("operations")
             if isinstance(ops, (list, tuple)) and any(
                 (isinstance(op, Mapping) and bool(op.get("secrets")))
@@ -879,7 +144,41 @@ class NamedProviderBuild(ProviderBuild):
         return value
 
     @model_validator(mode="after")
-    def _secret_format(self) -> NamedProviderBuild:
+    def _validate_build(self) -> NamedProviderBuild:
+        _validate_provider_identity(self.identity, built=True)
+        self._validate_runtime_correspondence(self.runtime_artifact)
+        if self.build_key != provider_build_key(self.runtime_artifact).value:
+            raise ValueError(
+                "build_key_mismatch: the identity's build key is not the key of the "
+                "runtime artifact it carries"
+            )
+        dist = self.runtime_artifact.distribution
+        is_cas = isinstance(dist, ProviderCasSourcePin | ProviderCasWheelPin)
+        if is_cas or self.source_digest is not None:
+            if self.artifact_format != "cruxible-provider-v8":
+                raise ValueError(
+                    "a Provider build pinning CAS code or source_digest must use "
+                    "cruxible-provider-v8"
+                )
+            if isinstance(dist, ProviderCasSourcePin):
+                if self.source_digest != dist.sha256:
+                    raise ValueError(
+                        "source_digest_mismatch: cas_python Provider source_digest must equal "
+                        "distribution.sha256"
+                    )
+            elif isinstance(dist, ProviderCasWheelPin):
+                expected_src = dist.source_sha256 or dist.sha256
+                if self.source_digest != expected_src:
+                    raise ValueError(
+                        "source_digest_mismatch: cas_wheel Provider source_digest must equal "
+                        "distribution.source_sha256 or distribution.sha256"
+                    )
+            return self
+        if self.artifact_format == "cruxible-provider-v8":
+            raise ValueError(
+                "cruxible-provider-v8 is reserved for CAS-staged Providers or builds pinning "
+                "source_digest; ordinary builds stay cruxible-provider-v6 or cruxible-provider-v7"
+            )
         has_secrets = any(op.secrets for op in self.operations)
         if (self.artifact_format == "cruxible-provider-v7") != has_secrets:
             raise ValueError(
@@ -889,16 +188,17 @@ class NamedProviderBuild(ProviderBuild):
         return self
 
 
-class NamedProviderIdentity(ProviderV1):
+class NamedProviderIdentity(_ProviderBase):
     """A signing Provider identity without a package runtime."""
 
-    artifact_format: Literal["cruxible-provider-identity-v3"] = "cruxible-provider-identity-v3"  # type: ignore[assignment]
+    artifact_format: Literal["cruxible-provider-identity-v3"] = "cruxible-provider-identity-v3"
     capture_contracts: tuple[ArtifactNameRef, ...] = ()
-    capture_contract_digests: ClassVar[tuple[str, ...]] = ()  # type: ignore[misc]
-    pins: ClassVar[tuple[ArtifactPin, ...]] = ()  # type: ignore[misc]
+    capture_contract_digests: ClassVar[tuple[str, ...]] = ()
+    pins: ClassVar[tuple[ArtifactPin, ...]] = ()
 
     @model_validator(mode="after")
     def _declarations(self) -> NamedProviderIdentity:
+        _validate_provider_identity(self.identity, built=False)
         if not self.signing_keys:
             raise ValueError("a signing Provider requires signing keys")
         names = tuple(ref.target.qualified for ref in self.capture_contracts)
@@ -909,7 +209,46 @@ class NamedProviderIdentity(ProviderV1):
         return self
 
 
-def provider_declares_capture_contract(provider: ProviderV1, identity: ArtifactIdentity) -> bool:
+#: Every Provider format carrying a runtime artifact and operation table (v2–v4, v6–v7).
+RuntimeProvider: TypeAlias = (
+    NamedProviderBuild | _LegacyProviderBuildV4 | _LegacyProviderV3 | _LegacyProviderV2
+)
+#: Every Provider carrying a schema-2 prepared package runtime (v3–v4, v6–v7).
+PackageRuntimeProvider: TypeAlias = NamedProviderBuild | _LegacyProviderBuildV4 | _LegacyProviderV3
+#: Every build-keyed Provider artifact (``Provider:<name>/<build>``, v4/v6/v7).
+BuiltProvider: TypeAlias = NamedProviderBuild | _LegacyProviderBuildV4
+
+ProviderAny: TypeAlias = Annotated[
+    _LegacyProviderV1
+    | _LegacyProviderV2
+    | _LegacyProviderV3
+    | _LegacyProviderBuildV4
+    | NamedProviderBuild
+    | NamedProviderIdentity,
+    Field(discriminator="artifact_format"),
+]
+_PROVIDER_ADAPTER: TypeAdapter[ProviderAny] = TypeAdapter(ProviderAny)
+
+
+def is_runtime_provider(provider: object) -> TypeGuard[RuntimeProvider]:
+    """True when ``provider`` carries a package runtime artifact and operations."""
+
+    return isinstance(provider, _RuntimeProviderBase)
+
+
+def is_package_runtime_provider(provider: object) -> TypeGuard[PackageRuntimeProvider]:
+    """True when ``provider`` carries a schema-2 prepared package runtime artifact."""
+
+    return isinstance(provider, (NamedProviderBuild, _LegacyProviderBuildV4, _LegacyProviderV3))
+
+
+def is_provider_build(provider: object) -> TypeGuard[BuiltProvider]:
+    """True when ``provider`` is a build-keyed artifact (``Provider:<name>/<build>``)."""
+
+    return isinstance(provider, (NamedProviderBuild, _LegacyProviderBuildV4))
+
+
+def provider_declares_capture_contract(provider: ProviderAny, identity: ArtifactIdentity) -> bool:
     if isinstance(provider, NamedProviderBuild | NamedProviderIdentity):
         return any(ref.target == identity for ref in provider.capture_contracts)
     return any(
@@ -918,13 +257,6 @@ def provider_declares_capture_contract(provider: ProviderV1, identity: ArtifactI
         and pin.artifact_digest in provider.capture_contract_digests
         for pin in provider.pins
     )
-
-
-ProviderAny: TypeAlias = Annotated[
-    ProviderV1 | ProviderV2 | Provider | ProviderBuild | NamedProviderBuild | NamedProviderIdentity,
-    Field(discriminator="artifact_format"),
-]
-_PROVIDER_ADAPTER: TypeAdapter[ProviderAny] = TypeAdapter(ProviderAny)
 
 
 class ProviderBuildName(_StrictProviderModel):
@@ -1031,7 +363,7 @@ def _parse_provider(
 
 @sealed_memo
 def provider_digest(provider: ProviderAny) -> ArtifactDigest:
-    if isinstance(provider, ProviderV2):
+    if is_runtime_provider(provider):
         return typed_digest(
             ArtifactDigest,
             provider.artifact_format,
@@ -1050,7 +382,7 @@ class AcceptedProvider(_StrictProviderModel):
     artifact_digest: str
 
     @model_validator(mode="after")
-    def _correspondence(self) -> "AcceptedProvider":
+    def _correspondence(self) -> AcceptedProvider:
         if self.path != provider_path(self.provider.identity.name):
             raise ValueError("accepted Provider path does not reproduce")
         if self.artifact_digest != provider_digest(self.provider).tagged:
@@ -1080,7 +412,7 @@ def _law_refusal(code: str, message: str, *, path: str) -> ProviderLawResult:
     )
 
 
-def _build_runtime(provider: ProviderBuild, *, by_name: bool = False) -> dict[str, object]:
+def _build_runtime(provider: BuiltProvider, *, by_name: bool = False) -> dict[str, object]:
     """What a build runs: fixed for its whole lineage."""
 
     result: dict[str, object] = {
@@ -1154,17 +486,14 @@ def evaluate_provider_law(
                 "Provider successor does not pin the exact predecessor.",
                 path=path,
             )
-        if isinstance(predecessor.provider, ProviderV2) and not isinstance(
-            provider,
-            ProviderV2,
-        ):
+        if is_runtime_provider(predecessor.provider) and not is_runtime_provider(provider):
             return _law_refusal(
                 "cruxible.provider.wire_downgrade",
                 "A Provider v2 lineage cannot be succeeded by the historical v1 wire.",
                 path=path,
             )
-        if isinstance(provider, ProviderBuild) and (
-            not isinstance(predecessor.provider, ProviderBuild)
+        if is_provider_build(provider) and (
+            not is_provider_build(predecessor.provider)
             or _build_runtime(provider, by_name=by_name)
             != _build_runtime(predecessor.provider, by_name=by_name)
         ):
@@ -1184,7 +513,7 @@ def evaluate_provider_law(
             "Provider CaptureContract declarations require exact governed pins.",
             path=path,
         )
-    if isinstance(provider, ProviderV2):
+    if is_runtime_provider(provider):
         problem = operation_law_problem(
             provider,
             reserved_refusal_codes=reserved_refusal_codes,
@@ -1192,16 +521,22 @@ def evaluate_provider_law(
         )
         if problem is not None:
             return _law_refusal(problem[0], problem[1], path=path)
+    required_tier: PermissionTier = (
+        "admin"
+        if isinstance(provider, NamedProviderBuild)
+        and provider.artifact_format == "cruxible-provider-v8"
+        else "governed_write"
+    )
     return ProviderLawResult(
         verdict="accepted",
         artifact_digest=provider_digest(provider).tagged,
-        required_tier="governed_write",
+        required_tier=required_tier,
         approval_scope=(),
     )
 
 
 def operation_law_problem(
-    provider: ProviderV2,
+    provider: RuntimeProvider,
     *,
     reserved_refusal_codes: frozenset[str] = frozenset(),
     serves_reserved: bool = False,
@@ -1255,40 +590,52 @@ def operation_law_problem(
 
 __all__ = [
     "AcceptedProvider",
-    "PROVIDER_BUILD_FORMAT",
+    "BuiltProvider",
+    "CAS_PYTHON_ENVIRONMENT_PIN_KEY",
+    "CAS_WHEEL_ENVIRONMENT_PIN_KEY",
+    "NamedProviderBuild",
+    "NamedProviderIdentity",
     "PROVIDER_IMPLEMENTATION_DOMAIN",
+    "PackageRuntimeProvider",
+    "PipelineCasBindingMeta",
     "ProviderAny",
-    "ProviderBuild",
     "ProviderBuildName",
+    "ProviderCasSourcePin",
+    "ProviderCasWheelDependencyPin",
+    "ProviderCasWheelPin",
+    "cas_wheel_effective_extras",
+    "cas_wheel_environment_pin_key",
+    "cas_wheel_materialization_pin_digest",
     "ProviderContainerBackendPin",
     "ProviderContainerMaterializationReference",
     "ProviderDistributionPin",
     "ProviderDistributionRef",
     "ProviderFormatError",
     "ProviderImageProvenance",
+    "ProviderImplementationManifest",
     "ProviderImplementationRecord",
+    "ProviderLawResult",
     "ProviderLocalDistributionPin",
     "ProviderLocalEnvBackendPin",
     "ProviderLocalMaterializationReference",
     "ProviderMaterializationReference",
-    "ProviderRuntimeArtifactPayloadV1",
-    "ProviderSigningKey",
-    "ProviderV1",
-    "ProviderV2",
-    "Provider",
     "ProviderRuntimeArtifactPayload",
     "ProviderRuntimeManifest",
-    "ProviderImplementationManifest",
-    "ProviderLawResult",
+    "ProviderSigningKey",
+    "RuntimeProvider",
     "evaluate_provider_law",
+    "is_package_runtime_provider",
+    "is_provider_build",
+    "is_runtime_provider",
     "normalized_distribution_name",
+    "operation_law_problem",
     "parse_provider",
     "parse_provider_build_name",
     "provider_build_key",
     "provider_build_key_of",
     "provider_builds_prefix",
+    "provider_declares_capture_contract",
     "provider_digest",
-    "operation_law_problem",
     "provider_expected_implementation_records",
     "provider_implementation_digest",
     "provider_manifest_digest",

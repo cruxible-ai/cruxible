@@ -140,7 +140,12 @@ def _history(instance: Any, procedure: Any, line: str, events: int) -> None:
             store.append(
                 conn,
                 "evaluated",
-                {"line_id": "noise", "epoch": 1, "since": "a", "until": "b"},
+                {
+                    "line_id": "noise",
+                    "epoch": 1,
+                    "since": at.isoformat().replace("+00:00", "Z"),
+                    "until": (at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+                },
                 actor=_actor(instance),
                 now=at,
             )

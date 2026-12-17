@@ -11,7 +11,12 @@ from pathlib import Path
 import pytest
 
 from cruxible_client.contracts.artifacts import ArtifactLifecycle
-from cruxible_client.contracts.authoring.inputs import ProcedureMandateInput
+from cruxible_client.contracts.authoring.inputs import (
+    LineInput,
+    ProcedureInput,
+    ProcedureMandateInput,
+    TriggerInput,
+)
 from cruxible_client.contracts.procedure_mandates import parse_procedure_mandate
 from cruxible_client.contracts.procedures.artifacts import (
     parse_procedure,
@@ -47,7 +52,6 @@ KIT_MANDATE = "kit-mandate"
 def _author_user_procedure(world) -> None:
     """The operator's own open-slot Procedure, the same shape the kit ships."""
 
-    from cruxible_client.contracts.authoring.inputs import ProcedureInput
     from tests.support.provider_installation import LOCAL_CALL_SLOT
 
     spec = procedure_spec(
@@ -61,13 +65,10 @@ def _author_user_procedure(world) -> None:
         returns="result",
         hard_caps=procedure_limits(wall_clock="PT30S", provider_calls=1),
     )
-    intent = (
-        world.pb.changes(rationale="The operator's own increment.")
-        .procedure(definition=ProcedureInput(kind="procedure", spec=spec))
-        .prepare()
-    )
-    assert not intent.refused, intent.diagnostics
-    world.approve(intent.submit(accept="never")._candidate_status.proposal_id)
+    with world.pb.tx(because="The operator's own increment.", accept="never") as tx:
+        tx.add_definitions(ProcedureInput(kind="procedure", spec=spec))
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+    world.approve(tx.receipt.proposal_id)
     world.pb.refresh()
 
 
@@ -132,29 +133,36 @@ def test_kit_101_to_102_is_one_add_and_keep_build_is_per_line(
         _author_user_procedure(consumer)
         kit_path = f"procedures/{PROCEDURE}.json"
         caps = parse_procedure(_tree(consumer)[kit_path], path=kit_path).definition.hard_caps
-        intent = (
-            consumer.pb.changes(rationale="Schedule the operator's and the kit's Procedures.")
-            .line(
-                name=USER_LINE,
-                procedure=USER_PROCEDURE,
-                bindings={"increment": old},
-                parameters={"n": 2},
+        with consumer.pb.tx(
+            because="Schedule the operator's and the kit's Procedures.",
+            accept="never",
+        ) as tx:
+            tx.add_definitions(
+                LineInput(
+                    kind="line",
+                    name=USER_LINE,
+                    procedure_name=USER_PROCEDURE,
+                    bindings={"increment": old},
+                    parameters={"n": 2},
+                ),
+                LineInput(
+                    kind="line",
+                    name=KIT_LINE,
+                    procedure_name=PROCEDURE,
+                    bindings={"increment": old},
+                    parameters={"n": 2},
+                ),
+                TriggerInput(
+                    kind="trigger",
+                    name="user.clock",
+                    line_name=USER_LINE,
+                    schedule=CadenceSchedule(interval_seconds=3600),
+                ),
+                _mandate(USER_MANDATE, USER_LINE, caps),
+                _mandate(KIT_MANDATE, KIT_LINE, caps),
             )
-            .line(
-                name=KIT_LINE,
-                procedure=PROCEDURE,
-                bindings={"increment": old},
-                parameters={"n": 2},
-            )
-            .trigger(
-                name="user.clock", line=USER_LINE, schedule=CadenceSchedule(interval_seconds=3600)
-            )
-            .procedure_mandate(_mandate(USER_MANDATE, USER_LINE, caps))
-            .procedure_mandate(_mandate(KIT_MANDATE, KIT_LINE, caps))
-            .prepare()
-        )
-        assert not intent.refused, intent.diagnostics
-        consumer.approve(intent.submit(accept="never")._candidate_status.proposal_id)
+        assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+        consumer.approve(tx.receipt.proposal_id)
         consumer.pb.refresh()
         assert _bound_build(consumer, USER_LINE) == _bound_build(consumer, KIT_LINE) == old
         old_provider = _tree(consumer)[f"providers/{old}.json"]

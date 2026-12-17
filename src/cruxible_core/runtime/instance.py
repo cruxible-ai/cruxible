@@ -71,6 +71,7 @@ from cruxible_client.contracts.types import (
     RecoveryPosture,
     StorageLayout,
     TrustRoot,
+    WorkLeasePolicy,
     initial_authority_matrix,
 )
 from cruxible_client.contracts.workspace_advertisement import (
@@ -81,6 +82,7 @@ from cruxible_core.authoring.assignment_records import SubjectAssignmentRecords
 from cruxible_core.compiler.assembler import ProjectionAssembler
 from cruxible_core.compiler.compiler import (
     current_compiler_coordinate,
+    merkle_domains_for_compiler,
     require_installed_compiler,
 )
 from cruxible_core.compiler.projection_artifacts import (
@@ -1464,9 +1466,8 @@ class PlaybillInstance:
     def _persisted_descriptor(self) -> Descriptor:
         """Read the descriptor from disk rather than from this handle.
 
-        Two handles can be open over one directory, and the two operational
-        fields a descriptor carries -- the terminal decommission record and the
-        mirror URL -- are written by different verbs. Merging an update into
+        Two handles can be open over one directory, and the operational
+        fields a descriptor carries are written by different verbs. Merging an update into
         THIS handle's in-memory copy would silently drop whatever the other
         handle wrote, so every write starts from the bytes on disk.
         """
@@ -1538,6 +1539,21 @@ class PlaybillInstance:
                 confirm_head(self._ledger.read_main())
             self._rewrite_descriptor(decommissioned=record)
         return record
+
+    def work_lease_policy(self) -> WorkLeasePolicy:
+        return self._persisted_descriptor().work_lease_policy or WorkLeasePolicy()
+
+    def set_work_lease_policy(self, policy: WorkLeasePolicy) -> WorkLeasePolicy:
+        self.require_writable()
+        with self._ledger.activation_lock():
+            self._rewrite_descriptor(work_lease_policy=policy)
+        return policy
+
+    def work_lease_path(self) -> Path:
+        return (
+            self._validated_paths(self.root, self.descriptor.storage)["exhaust"]
+            / "work-leases.sqlite"
+        )
 
     def ledger_mirror_url(self) -> str | None:
         """Return where this ledger publishes itself, or None if it publishes nowhere."""
@@ -1994,6 +2010,23 @@ class PlaybillInstance:
             path=path, contract=contract, artifact_digest=contract_digest
         )
 
+    def accepted_claim_evidence_paths(
+        self,
+        coordinate: AcceptedCoordinate,
+        claim_identity: str,
+    ) -> tuple[str, ...]:
+        """Paths of live ClaimEvidenceAttachments for one Claim at ``coordinate``."""
+
+        internal = self.coordinate_for_oid(coordinate.git_oid)
+        with self.bind_accepted_projection(internal) as projection:
+            rows = projection.typed.connection.execute(
+                "SELECT path FROM claim_evidence "
+                "WHERE claim_identity = ? AND lifecycle = 'live' "
+                "ORDER BY path",
+                (claim_identity,),
+            ).fetchall()
+        return tuple(str(row[0]) for row in rows)
+
     def accepted_capture_contract_versions(
         self, coordinate: AcceptedCoordinate
     ) -> "CaptureContractVersions":
@@ -2067,6 +2100,7 @@ class PlaybillInstance:
             attestation_principal_provider=self.accepted_principal,
             accepted_referents_provider=self.accepted_referent_coordinates,
             historical_artifact_provider=self.accepted_artifact_version,
+            claim_evidence_paths_provider=self.accepted_claim_evidence_paths,
             subject_assignment_authority=self.subject_assignment_authority(),
             prepared_evaluations=self.prepared_evaluations,
             principal_registry_provider=self.accepted_principal_registry,
@@ -2083,7 +2117,9 @@ class PlaybillInstance:
             receive_limits=self._receive_limits,
             require_writable=self.require_writable,
             ledger_publisher=self.request_ledger_mirror,
-            tree_state_provider=derive_indexed_state,
+            tree_state_provider=lambda tree: derive_indexed_state(
+                tree, domains=merkle_domains_for_compiler(self.accepted_coordinate().compiler)
+            ),
         )
 
     def bind_receive_limits(self, limits: ProposalReceiveLimits) -> None:
@@ -2818,6 +2854,8 @@ class PlaybillInstance:
         if self._accepted_history_index.path.parent != paths["projections"]:
             raise ProjectionIntegrityError("history index storage binding changed")
 
+        blobs_by_seq: dict[int, Mapping[str, bytes]] = {}
+
         def envelopes(
             sequence: int, indexed_revision: Callable[[str, str], int]
         ) -> tuple[ArtifactEnvelopeRow, ...]:
@@ -2857,6 +2895,7 @@ class PlaybillInstance:
                         limits=TreeReadLimits(),
                     )
                 }
+                blobs_by_seq[sequence] = sources
                 return parse_static_owners(sources, accepted=coordinate).envelopes
             # A successor needs envelopes only for its changed members, published
             # or not. Read their bytes at this generation. The index supplies
@@ -2869,15 +2908,159 @@ class PlaybillInstance:
                 for path in changed
                 if is_candidate_card_path(path) or registered_path_kind(path) != "changeset"
             )
+            member_blobs = self._ledger.blobs_at(generation.oid, member_paths)
+            blobs_by_seq[sequence] = member_blobs
             parsed = parse_static_owners(
-                self._ledger.blobs_at(generation.oid, member_paths),
+                member_blobs,
                 accepted=coordinate,
                 indexed_revision=indexed_revision,
             )
             selected = frozenset(changed)
             return tuple(row for row in parsed.envelopes if row.path in selected)
 
-        with self._accepted_history_index.read(recovered, envelopes, at=at) as reader:
+        def links(sequence: int) -> tuple[tuple[str, str, str], ...]:
+            import hashlib
+
+            from cruxible_client.contracts.accepted_attestations import parse_accepted_attestation
+            from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
+            from cruxible_client.contracts.claims import (
+                LiteralClaimObject,
+                SubjectClaimObject,
+                parse_claim,
+            )
+            from cruxible_client.contracts.discovery import normalize_discovery_term
+            from cruxible_client.contracts.documents import parse_document
+            from cruxible_client.contracts.notes import parse_note
+            from cruxible_client.contracts.semantic import SemanticAddress
+            from cruxible_core.indexes.evidence.backlinks import section_target
+
+            link_prefixes = ("claims/", "attestations/", "claim-evidence/", "notes/", "documents/")
+
+            def _extract_blob_links(path: str, raw: bytes) -> set[tuple[str, str, str]]:
+                extracted: set[tuple[str, str, str]] = set()
+                if path.startswith("claims/"):
+                    claim = parse_claim(raw, path=path)
+                    subj_path = claim.statement.subject.artifact_path
+                    extracted.add((subj_path, path, "claim_subject"))
+                    subj_kind = (
+                        subj_path[len("subjects/") :].split("/", 1)[0]
+                        if subj_path.startswith("subjects/")
+                        else ""
+                    )
+                    if subj_kind:
+                        extracted.add((subj_kind, path, "claim_subject_kind"))
+                    obj = claim.statement.object
+                    if isinstance(obj, SubjectClaimObject):
+                        extracted.add((obj.address.artifact_path, path, "claim_object"))
+                    else:
+                        obj_of = getattr(obj, "of", None)
+                        if isinstance(obj_of, SubjectClaimObject):
+                            extracted.add((obj_of.address.artifact_path, path, "claim_object"))
+                    if (
+                        subj_kind
+                        and isinstance(obj, LiteralClaimObject)
+                        and isinstance(obj.value, str)
+                        and claim.statement.subject == SemanticAddress.whole_artifact(subj_path)
+                    ):
+                        if claim.statement.predicate == "semantic.alias":
+                            extracted.add(
+                                (
+                                    f"{subj_kind}\x00{normalize_discovery_term(obj.value)}",
+                                    path,
+                                    "subject_alias",
+                                )
+                            )
+                        if claim.statement.qualifier is None:
+                            val_hash = hashlib.sha256(obj.value.encode("utf-8")).hexdigest()[:32]
+                            extracted.add(
+                                (
+                                    f"{subj_kind}\x00{claim.statement.predicate}\x00{val_hash}",
+                                    path,
+                                    "claim_key_literal",
+                                )
+                            )
+                    for pin in claim.pins:
+                        if pin.target.kind == "Claim":
+                            extracted.add((pin.target.qualified, path, "claim_pin"))
+                    if claim.backing is not None:
+                        for digest in getattr(claim.backing, "input_claim_digests", ()) or ():
+                            extracted.add((str(digest), path, "claim_input_digest"))
+                        for cap_digest in getattr(claim.backing, "capture_digests", ()) or ():
+                            extracted.add((str(cap_digest), path, "claim_capture"))
+                elif path.startswith("attestations/"):
+                    att = parse_accepted_attestation(raw, path=path)
+                    extracted.add(
+                        (att.statement.claim_identity.qualified, path, "attestation_claim")
+                    )
+                elif path.startswith("claim-evidence/"):
+                    ce = parse_claim_evidence(raw, path=path)
+                    extracted.add((ce.claim.qualified, path, "claim_evidence_claim"))
+                    for cap_digest in getattr(ce.backing, "capture_digests", ()) or ():
+                        extracted.add((str(cap_digest), path, "claim_evidence_capture"))
+                elif path.startswith("notes/"):
+                    note = parse_note(raw, path=path)
+                    extracted.add(
+                        (section_target(note.source_id, note.section), path, "note_section")
+                    )
+                    for target in note.about:
+                        if target.kind == "Subject":
+                            extracted.add((f"subjects/{target.name}.json", path, "note_about"))
+                elif path.startswith("documents/"):
+                    doc = parse_document(raw, path=path)
+                    for link in doc.links:
+                        if (
+                            link.indexed
+                            and link.relation == "about"
+                            and link.target_identity.startswith("Subject:")
+                        ):
+                            subj_ref = link.target_identity.removeprefix("Subject:")
+                            extracted.add((f"subjects/{subj_ref}.json", path, "doc_about"))
+                return extracted
+
+            sources = blobs_by_seq.pop(sequence, None)
+            if sources is None:
+                generation = recovered.history[sequence]
+                if sequence == 0:
+                    entries = self._ledger.list_tree_with_sizes(
+                        generation.oid,
+                        paths=("claims", "attestations", "claim-evidence", "notes", "documents"),
+                    )
+                    if not entries:
+                        return ()
+                    sources = self._ledger.blobs_at(
+                        generation.oid, tuple(entry.path for entry in entries)
+                    )
+                else:
+                    changed_paths = tuple(
+                        p
+                        for p in self._ledger.changed_tree_paths(
+                            recovered.history[sequence - 1].oid, generation.oid
+                        )
+                        if p.startswith(link_prefixes)
+                    )
+                    if not changed_paths:
+                        return ()
+                    sources = self._ledger.blobs_at(generation.oid, changed_paths)
+            indexed_paths = tuple(p for p in sources if p.startswith(link_prefixes))
+            if not indexed_paths:
+                return ()
+            prev_blobs: Mapping[str, bytes] = (
+                self._ledger.blobs_at(recovered.history[sequence - 1].oid, indexed_paths)
+                if sequence > 0
+                else {}
+            )
+            rows: list[tuple[str, str, str]] = []
+            for path in indexed_paths:
+                curr_links = _extract_blob_links(path, sources[path])
+                prev_raw = prev_blobs.get(path)
+                if prev_raw is not None:
+                    curr_links.difference_update(_extract_blob_links(path, prev_raw))
+                rows.extend(curr_links)
+            return tuple(rows)
+
+        with self._accepted_history_index.read(
+            recovered, envelopes, at=at, load_links=links
+        ) as reader:
             yield reader
 
     def _generation_for_oid(self, oid: str) -> RecoveredGeneration | None:
@@ -3249,6 +3432,11 @@ class PlaybillInstance:
         last holder closed cleanly is handed out again instead of rebinding.
         """
 
+        from cruxible_core.runtime.direct_ledger import active_direct_ledger_handle
+
+        direct = active_direct_ledger_handle(self, coordinate)
+        if direct is not None:
+            return direct
         pool = _PROJECTION_POOL.get()
         if pool is None:
             return self._bind_accepted_projection(coordinate)
@@ -3353,6 +3541,15 @@ class PlaybillInstance:
 
         directory = self._validated_paths(self.root, self.descriptor.storage)["projections"]
         return self.historical_projections.clear(publication_directory=directory)
+
+    def has_retained_projection(self, coordinate: AcceptedProjectionCoordinate) -> bool:
+        """Whether ``coordinate`` is currently served or retained without rebuilding."""
+
+        if coordinate == self.accepted_coordinate():
+            return True
+        directory = self._validated_paths(self.root, self.descriptor.storage)["projections"]
+        manifest_path = directory / self._manifest_name_for_coordinate(coordinate, directory)
+        return manifest_path.exists()
 
     def bind_retained_accepted_projection(
         self,
@@ -3834,12 +4031,15 @@ class PlaybillInstance:
                     self, coordinate, predicates=predicates, subject_kinds=subject_kinds
                 )
             ),
-            tree_state_provider=derive_indexed_state,
+            tree_state_provider=lambda tree: derive_indexed_state(
+                tree, domains=merkle_domains_for_compiler(base.compiler)
+            ),
             accepted_tree_provider=self.immutable_tree_at,
             claim_law_provider=self.accepted_claim_law_evidence,
             attestation_principal_provider=self.accepted_principal,
             accepted_referents_provider=self.accepted_referent_coordinates,
             historical_artifact_provider=self.accepted_artifact_version,
+            claim_evidence_paths_provider=self.accepted_claim_evidence_paths,
             principal_registry_provider=self.accepted_principal_registry,
             subject_assignment_authority=self.subject_assignment_authority(),
             admitted=admitted,

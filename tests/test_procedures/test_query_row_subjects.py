@@ -325,45 +325,6 @@ def test_a_line_posts_one_inbox_item_per_row_naming_the_rows_subject(tmp_path: P
     ]
 
 
-def _narrowing(kind: str, alias: str, source: str, spec: dict[str, Any]) -> Any:
-    from cruxible_client.contracts.procedures.authored import TransformStep
-
-    return TransformStep.model_validate(
-        {"transform": alias, "kind": kind, "spec": {"input": ref(source), **spec}}
-    )
-
-
-READY = {
-    "where": {
-        "op": "eq",
-        "left": {"$ref": "item", "path": ["fields", "status"]},
-        "right": {"literal": "ready"},
-    }
-}
-
-
-def test_filter_and_dedupe_over_the_rows_keep_each_rows_subject_and_bindings(
-    tmp_path: Path,
-) -> None:
-    instance = _row_world(
-        tmp_path,
-        {
-            "item": ref("$item.subject"),
-            "bound": ref("$item.bindings.item"),
-            "status": ref("$item.status"),
-        },
-        narrowing=(
-            _narrowing("filter", "ready", "$steps.work.rows", READY),
-            _narrowing("dedupe", "unique", "$steps.ready.rows", {"keys": ["item_id"]}),
-        ),
-        for_each="$steps.unique.rows",
-    )
-
-    assert _posted(instance) == [
-        {"item": f"{SUBJECT_KIND}/wi-42", "bound": f"{SUBJECT_KIND}/wi-42", "status": "ready"}
-    ]
-
-
 def _nested_row() -> Any:
     row = validate_contract(
         {"name": ROW, "version": 1, "fields": {"item_id": "string", "status": "string"}}
@@ -372,67 +333,20 @@ def _nested_row() -> Any:
     return {"type": {"kind": "contract", "contract": pin}}
 
 
-def test_a_whole_row_posted_through_a_filter_is_exactly_its_columns(tmp_path: Path) -> None:
-    """A Contract typed by the Query's closed row Contract still takes the whole row."""
+def test_a_whole_row_posted_directly_is_exactly_its_columns(tmp_path: Path) -> None:
+    """A Contract typed by the Query's closed row Contract takes the whole row directly."""
 
     instance = _row_world(
         tmp_path,
         {"payload": ref("$item")},
-        narrowing=(_narrowing("filter", "ready", "$steps.work.rows", READY),),
-        for_each="$steps.ready.rows",
+        for_each="$steps.work.rows",
         item_fields={"payload": _nested_row()},
     )
 
-    assert _posted(instance) == [{"payload": {"item_id": "wi-42", "status": "ready"}}]
-
-
-def test_a_step_that_rebuilds_the_rows_refuses_naming_it() -> None:
-    spec = procedure_spec(
-        "test.row-inbox",
-        input={},
-        output={},
-        steps=[
-            ReadStep(read="work", query=QUERY),
-            _narrowing(
-                "shape",
-                "shaped",
-                "$steps.work.rows",
-                {"fields": {"status": {"from": ref("$item.fields.status")}}},
-            ),
-            InboxStep(
-                inbox=f"{ITEM}@1",
-                for_each=ref("$steps.shaped.rows"),
-                fields={"item": ref("$item.subject"), "status": ref("$item.status")},
-                id="post",
-            ),
-        ],
-    )
-    definition = procedure_definition(**lower_procedure_spec(spec).definition)
-
-    with pytest.raises(ItemReferenceUnresolved) as refused:
-        validate_row_references(definition, _lookup)
-
-    message = str(refused.value)
-    assert "'shaped'" in message and "only filter and dedupe keep them" in message
-    assert refused.value.element == "fields.item"
-    # A column the rebuilt rows still carry is left to the run.
-    validate_row_references(
-        procedure_definition(
-            **lower_procedure_spec(
-                spec.model_copy(
-                    update={
-                        "steps": (
-                            *spec.steps[:2],
-                            spec.steps[2].model_copy(
-                                update={"fields": {"status": ref("$item.status")}}
-                            ),
-                        )
-                    }
-                )
-            ).definition
-        ),
-        _lookup,
-    )
+    assert _posted(instance) == [
+        {"payload": {"item_id": "wi-42", "status": "ready"}},
+        {"payload": {"item_id": "wi-43", "status": "blocked"}},
+    ]
 
 
 def test_authoring_refuses_a_row_reference_the_row_does_not_offer(tmp_path: Path) -> None:
@@ -666,6 +580,7 @@ def test_the_row_reference_check_never_runs_under_a_recorded_law(
             (law.coordinate.identifier, law.coordinate.digest) if historical else None
         ),
         rechecking=False,
+        replaying_accepted=False,
     )
 
     verdict = proposals._procedure_member(context)
@@ -745,79 +660,6 @@ def test_a_path_beneath_a_column_its_type_lacks_refuses(reference: str, said: st
 
     assert reference in str(refused.value) and said in str(refused.value)
     assert refused.value.element == "fields.item"
-
-
-# -- a kept row's Subject is its own, whatever its projected columns spell ---------------
-
-
-def _record_shaped(locator: str, key: str, status: str) -> dict[str, Any]:
-    """A Query row whose declared columns ``record`` and ``fields`` look like a transform record."""
-
-    return {
-        "record": locator,
-        "fields": {"k": {"tag": "present", "value": key, "at": "/k"}},
-        "status": status,
-    }
-
-
-@pytest.mark.parametrize(
-    ("kind", "spec", "expected"),
-    [
-        # Both kept in order: a misleading locator must not swap their Subjects.
-        ("dedupe", {"keys": ["k"]}, ["wi-42", "wi-43"]),
-        # The first dropped: the kept row is the second served row, not "/0".
-        (
-            "filter",
-            {
-                "where": {
-                    "op": "eq",
-                    "left": {"$ref": "item", "path": ["fields", "k"]},
-                    "right": {"literal": "b"},
-                }
-            },
-            ["wi-43"],
-        ),
-        # A duplicate key dropped after the first: the kept row is the first.
-        ("dedupe", {"keys": ["status"]}, ["wi-42"]),
-    ],
-)
-def test_a_kept_rows_subject_is_its_own_through_filter_and_dedupe(
-    kind: str, spec: dict[str, Any], expected: list[str]
-) -> None:
-    from cruxible_client.contracts.procedures.nodes import (
-        TransformDedupeSpec,
-        TransformFilterSpec,
-    )
-    from cruxible_core.procedures.execution import _resolve_reference
-    from cruxible_core.procedures.transforms import apply_closed_transform
-
-    rows = [_record_shaped("/1", "a", "same"), _record_shaped("x/0", "b", "same")]
-    if kind == "filter":
-        rows[1]["record"] = "/0"
-    view = _read_view(
-        rows,
-        [
-            _served(f"{SUBJECT_KIND}/wi-42", item=f"{SUBJECT_KIND}/wi-42"),
-            _served(f"{SUBJECT_KIND}/wi-43", item=f"{SUBJECT_KIND}/wi-43"),
-        ],
-    )
-    model = TransformFilterSpec if kind == "filter" else TransformDedupeSpec
-    parsed = model.model_validate({"input": "$steps.work.rows", **spec})
-    kept: list[int] = []
-    value, _complete = apply_closed_transform(
-        kind, parsed, lambda _reference: view["rows"], kept=kept
-    )
-    outputs = {"work": view, "narrowed": value}
-    row_inputs = {"narrowed": ("$steps.work.rows", tuple(kept))}
-
-    items = query_row_items("$steps.narrowed.rows", outputs, value["rows"], row_inputs) or []
-
-    assert [
-        _resolve_reference("$item.subject", input_payload={}, parameters={}, outputs={}, item=item)
-        for item in items
-    ] == [f"{SUBJECT_KIND}/{name}" for name in expected]
-    # The rows themselves are exactly what the transform kept.
-    assert [dict(item) for item in items] == value["rows"]
 
 
 # -- a field-result column is its wire record, as the run reads it ----------------------

@@ -126,6 +126,8 @@ def _reference_templates(
             )
             yield "where", node.where
     if isinstance(node, ReadNode):
+        if node.reads_source:
+            return
         if node.reads_claims:
             yield "subject_id", node.subject_id
         else:
@@ -392,10 +394,13 @@ def analyze_procedure(definition: ProcedureDefinition) -> ProcedureGraph:
         if not isinstance(node, LayoutExtractNode):
             continue
         reader = alias_nodes.get(node.capture_alias)
-        if not isinstance(reader, CallNode) or node.capture_field not in reader.captures:
+        valid_source = (isinstance(reader, CallNode) and node.capture_field in reader.captures) or (
+            isinstance(reader, ReadNode) and reader.reads_source and node.capture_field == "capture"
+        )
+        if not valid_source:
             raise ProcedureGraphFormatError(
                 f"extract {node.node_id!r} reads {node.capture!r}, which names no capture "
-                "field of an acquiring call"
+                "field of an acquiring call or Source read"
             )
 
     for node in definition.nodes:
@@ -450,7 +455,7 @@ def late_state_taps(definition: ProcedureDefinition) -> frozenset[str]:
     for node in definition.nodes:
         if isinstance(node, ProjectNode) and node.literal is not None:
             admission.add(node.as_)
-        if not isinstance(node, ReadNode):
+        if not isinstance(node, ReadNode) or node.reads_source:
             continue
         if _read_aliases(node) <= admission:
             admission.add(node.as_)

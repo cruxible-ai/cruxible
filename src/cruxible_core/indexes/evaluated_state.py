@@ -444,16 +444,6 @@ class EvaluationRows:
             SelectedRows(claims, lambda: self.keys("claims", "subject_path")),
         )
 
-    def claim_type_items(self, identity: str) -> tuple[tuple[str, bytes], ...]:
-        paths = self.connection.execute(
-            f"SELECT DISTINCT c.path FROM {self.table('pins')} p "
-            f"JOIN {self.table('claims')} c ON c.identity=p.source_identity "
-            "WHERE p.edge_kind='required_pin' AND p.target_identity=? "
-            "AND c.claim_type_identity=? ORDER BY c.path",
-            (identity, identity),
-        )
-        return tuple((row[0], self.source_bytes(row[0])) for row in paths)
-
     def claim_items(self, statement: ClaimPredicateKey) -> tuple[tuple[str, bytes], ...]:
         subject = statement.subject
         paths = sorted(
@@ -854,17 +844,24 @@ class SelectionSpec:
         return SelectionSpec(self.reader_factory, merged)
 
 
-def derive_indexed_state(tree: Any) -> Any:
-    from cruxible_client.contracts.merkle import build_merkle_manifest, update_merkle_manifest
+def derive_indexed_state(tree: Any, *, domains: Any = None) -> Any:
+    from cruxible_client.contracts.merkle import (
+        MANIFEST_MERKLE_DOMAINS,
+        build_merkle_manifest,
+        update_merkle_manifest,
+    )
     from cruxible_core.proposals.proposals import build_tree_state
 
+    target_domains = MANIFEST_MERKLE_DOMAINS if domains is None else domains
     if getattr(tree, "_accepted_reader", None) is None:
-        return build_tree_state(tree)
+        return build_tree_state(tree, domains=target_domains)
     selection = SelectionSpec(tree._accepted_reader)
     if tree._parent is not None:
         selection = selection.overlay(tree._edits)
     with selection.scope(), tree._lock:
         proofs = tree._proofs
+        if proofs is not None and proofs.members.domains != target_domains:
+            proofs = None
         if proofs is None:
             seed = tree._proof_seed
             if seed is None and tree._parent is not None:
@@ -873,7 +870,9 @@ def derive_indexed_state(tree: Any) -> Any:
                         seed = (tree._parent._proofs, tree._accepted_reader, tree._edits)
             if seed is None:
                 dependencies = selection.call(lambda rows: rows.dependencies())
-                merkle = selection.call(lambda rows: build_merkle_manifest(rows.members))
+                merkle = selection.call(
+                    lambda rows: build_merkle_manifest(rows.members, domains=target_domains)
+                )
             else:
                 previous_proofs, previous_reader, seeded_edits = seed
                 # An accepted advance carries blob references; read just the
@@ -891,23 +890,28 @@ def derive_indexed_state(tree: Any) -> Any:
                         previous.dependencies(previous_proofs.edges), edits
                     )
                 )
-                merkle = update_merkle_manifest(
-                    previous_proofs.members,
-                    updated={
-                        path: file_digest(body).value
-                        for path, body in edits.items()
-                        if body is not None
-                        and not path.startswith("changesets/")
-                        and not is_candidate_card_path(path)
-                    },
-                    removed=[
-                        path
-                        for path, body in edits.items()
-                        if body is None
-                        and not path.startswith("changesets/")
-                        and not is_candidate_card_path(path)
-                    ],
-                )
+                if previous_proofs.members.domains != target_domains:
+                    merkle = selection.call(
+                        lambda rows: build_merkle_manifest(rows.members, domains=target_domains)
+                    )
+                else:
+                    merkle = update_merkle_manifest(
+                        previous_proofs.members,
+                        updated={
+                            path: file_digest(body).value
+                            for path, body in edits.items()
+                            if body is not None
+                            and not path.startswith("changesets/")
+                            and not is_candidate_card_path(path)
+                        },
+                        removed=[
+                            path
+                            for path, body in edits.items()
+                            if body is None
+                            and not path.startswith("changesets/")
+                            and not is_candidate_card_path(path)
+                        ],
+                    )
             proofs = EvaluationProofs(merkle, dependencies.edge_tree)
             tree._proofs = proofs
             tree._proof_seed = None

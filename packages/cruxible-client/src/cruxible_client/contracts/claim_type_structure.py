@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterable
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
@@ -14,10 +15,26 @@ from cruxible_client.contracts.shapes import FieldType, coerce_field_type
 
 CLAIM_TYPE_STRUCTURAL_SIGNATURE_DOMAIN = "playbill-claim-type-structural-signature-v1"
 
-ClaimRole = Literal["normative", "observation", "environment_binding", "derivation"]
+ClaimRole = Literal["normative", "observation", "derivation"]
+HistoricalClaimRole = Literal["normative", "observation", "environment_binding", "derivation"]
 ClaimObjectKind = Literal["literal", "subject"]
 ClaimCardinality = Literal["one", "many"]
 ReferentSensitivity = Literal["identity", "shell"]
+
+
+def active_claim_role(role: HistoricalClaimRole | None) -> ClaimRole | None:
+    """Drop the retired ``environment_binding`` role when projecting active surfaces."""
+
+    if role is None or role == "environment_binding":
+        return None
+    return role
+
+
+def active_claim_roles(roles: Iterable[HistoricalClaimRole]) -> tuple[ClaimRole, ...]:
+    """Return active roles from a historical role sequence, preserving order."""
+
+    return tuple(role for role in roles if role != "environment_binding")
+
 
 _SEMANTIC_KIND_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63})*$")
 
@@ -45,7 +62,7 @@ class ClaimTypeStructure(_StrictClaimTypeStructureModel):
         return coerce_field_type(value)
 
     cardinality: ClaimCardinality
-    permitted_roles: tuple[ClaimRole, ...]
+    permitted_roles: tuple[HistoricalClaimRole, ...]
     referent_sensitivity: ReferentSensitivity = "identity"
 
     @field_validator("predicate")
@@ -64,7 +81,7 @@ class ClaimTypeStructure(_StrictClaimTypeStructureModel):
 
     @field_validator("permitted_roles")
     @classmethod
-    def _roles(cls, value: tuple[ClaimRole, ...]) -> tuple[ClaimRole, ...]:
+    def _roles(cls, value: tuple[HistoricalClaimRole, ...]) -> tuple[HistoricalClaimRole, ...]:
         if not value or tuple(sorted(set(value), key=lambda item: item.encode("utf-8"))) != value:
             raise ValueError("ClaimType roles must be nonempty, sorted, and unique")
         return value
@@ -156,9 +173,12 @@ __all__ = [
     "ClaimCardinality",
     "ClaimObjectKind",
     "ClaimRole",
+    "HistoricalClaimRole",
     "ClaimTypeStructuralCheck",
     "ClaimTypeStructure",
     "ReferentSensitivity",
+    "active_claim_role",
+    "active_claim_roles",
     "check_claim_type_structure",
     "claim_type_structural_signature",
     "is_observation_only_claim_type",

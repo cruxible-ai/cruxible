@@ -81,8 +81,6 @@ def plugin_files(root: Path = ROOT) -> dict[Path, bytes]:
         "args": ["--from", f"cruxible=={release['version']}", "cruxible", "mcp"],
         "env": {
             "CRUXIBLE_MODE": "admin",
-            "CRUXIBLE_MCP_PROFILE": "full",
-            "CRUXIBLE_MCP_TOOLS": ",".join(release["tools"]),
         },
     }
     icon_ref = f"./{PLUGIN_ICON_TARGET.as_posix()}"

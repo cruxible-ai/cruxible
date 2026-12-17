@@ -25,8 +25,8 @@ blocking  claim_conflicted  subjects/catalog.part/bp-2210.json  next=cruxible.cl
 repair  claim_uncovered  Claim:CLM-af67bbf9…  (catalog.part/bp-1142 catalog.part.supplier)  next=cruxible.get
   repair: cruxible get ClaimType:catalog.part.supplier
   or: cruxible retire CLM-af67bbf9…
-repair  claim_contradicting_evidence_available  Claim:CLM-ef7f11e2…  next=cruxible.authoring.example
-  repair: cruxible authoring example claim-revision
+repair  claim_contradicting_evidence_available  Claim:CLM-ef7f11e2…  next=cruxible.write
+  repair: cruxible write --example
   or: cruxible retire CLM-ef7f11e2…
 repair  proposal_stale  sha256:928b83fd…  next=cruxible.proposal.readmit
   repair: cruxible proposal readmit sha256:928b83fd…

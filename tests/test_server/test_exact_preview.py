@@ -1264,29 +1264,28 @@ def test_bootstrap_and_recovery_credentials_revoke_and_rotate_before_init(
     assert stored is not None and stored.revoked_at is not None
 
 
-def test_a_claim_type_proposal_previews_and_writes_nothing(
+def test_a_claim_type_write_definition_previews_and_writes_nothing(
     playbill_http: tuple[TestClient, str, Path], tmp_path: Path
 ) -> None:
-    from cruxible_core.claims.claim_type_inputs import claim_type_input_template
+    from cruxible_client.authoring.examples import subject_kind_example
 
     client, instance_id, _reviewer_key = playbill_http
     body = {
-        "tag": "playbill-claim-type-input-propose-request-v1",
-        "input": claim_type_input_template().model_dump(mode="json"),
-        "proposal_name": "status-type",
+        "because": "Preview vocabulary definitions via /write.",
+        "definitions": [m.model_dump(mode="json") for m in subject_kind_example().members],
         "dry_run": True,
     }
 
     preview = _ok(
         assert_writes_nothing(
             [tmp_path],
-            lambda: client.post(_api(instance_id, "/claim-types/proposals"), json=body),
+            lambda: client.post(_api(instance_id, "/write"), json=body),
             warm=_warm(client, instance_id),
         )
     )
 
-    assert preview["proposal"]["status"] in {"would_propose", "would_block"}
-    assert "admission" not in preview["proposal"]["proposal"]
+    assert preview["status"] in {"would_accept", "would_await_approval"}
+    assert preview.get("proposal") is None
     # Only creation's base kit add is a proposal; the preview added none.
     assert [
         entry["target_ref"].rpartition("/")[2].startswith("kit-base-")

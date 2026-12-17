@@ -299,13 +299,17 @@ def _define(
         {"kind": "subject_kind", "name": kind, "keys": keys, "uniqueness": "unique"}
         for kind, keys in kinds.items()
     ]
+    from cruxible_client.contracts.write import WriteRequest
+
     transport = CruxibleClient(base_url="http://testserver")
     transport._client._client = client  # type: ignore[attr-defined]  # noqa: SLF001
-    landed = transport.submit_authoring_input(
+    landed = transport.write(
         instance_id,
-        input={"kind": "change_set", "rationale": "The page's vocabulary.", "members": members},
+        request=WriteRequest.model_validate(
+            {"because": "The page's vocabulary.", "definitions": members}
+        ),
     )
-    assert landed.outcome.status == "landed", landed.model_dump(mode="json")
+    assert landed.status == "accepted", landed.model_dump(mode="json")
 
 
 def _page(path: Path, text: str, workspace: Path, *, name: str) -> None:
@@ -322,22 +326,13 @@ def _car_world(
     _page(Path("docs/fitment.md"), "# Fitment notes\n", workspace, name="fitment")
     _page(Path("docs/decisions.md"), "# Decisions\n", workspace, name="decisions")
     cx = _connect(client, instance_id, workspace)
-    seeded = (
-        cx.changes(because="The catalog as the examples start.")
-        .set("catalog.vehicle/honda-civic-2019", "make", "Honda")
-        .set("catalog.vehicle/honda-civic-2019", "model", "Civic")
-        .set("catalog.vehicle/honda-civic-2019", "year", 2019)
-        .set("catalog.part/bp-1142", "title", "Front brake pads")
-        .set("catalog.part/bp-1142", "category", "brakes")
-        .set("catalog.part/bp-2210", "title", "Ceramic front brake pads")
-        .set("catalog.part/bp-2210", "category", "brakes")
-        .set("catalog.part/af-208", "title", "Air filter")
-        .set("catalog.part/af-208", "category", "filters")
-        .set("catalog.part/wb-330", "title", "Wiper blade")
-        .set("catalog.part/wb-330", "category", "wipers")
-        .write()
-    )
-    assert seeded.status == "accepted", seeded
+    with cx.tx(because="The catalog as the examples start.") as tx:
+        tx.put_raw("catalog.vehicle", "honda-civic-2019", make="Honda", model="Civic", year=2019)
+        tx.put_raw("catalog.part", "bp-1142", title="Front brake pads", category="brakes")
+        tx.put_raw("catalog.part", "bp-2210", title="Ceramic front brake pads", category="brakes")
+        tx.put_raw("catalog.part", "af-208", title="Air filter", category="filters")
+        tx.put_raw("catalog.part", "wb-330", title="Wiper blade", category="wipers")
+    assert tx.receipt is not None and tx.receipt.status == "accepted", tx.receipt
     return cx
 
 
@@ -355,13 +350,14 @@ def split_category(client: TestClient, instance_id: str, workspace: Path) -> Cru
         "We stock ceramic front pads (bp-2210) as the default for the 2019 Civic instead of "
         "the semi-metallic bp-1142. Customers complained about brake dust and noise."
     )
-    seeded = (
-        cx.changes(because="The ruling as first recorded.", subject=DEFAULT_PADS)
-        .set("status", "accepted")
-        .set("ruling", ruling)
-        .write()
-    )
-    assert seeded.status == "accepted", seeded
+    with cx.tx(because="The ruling as first recorded.") as tx:
+        tx.put_raw(
+            "catalog.decision",
+            "ceramic-pads-default",
+            status="accepted",
+            ruling=ruling,
+        )
+    assert tx.receipt is not None and tx.receipt.status == "accepted", tx.receipt
     return cx
 
 
@@ -402,24 +398,20 @@ def security_judgment(client: TestClient, instance_id: str, workspace: Path) -> 
         encoding="utf-8",
     )
     cx = _connect(client, instance_id, workspace)
-    seeded_base = (
-        cx.changes(because="Seed inventory, component, and vulnerability.")
-        .set("security.inventory/sbom.cdx.json", "slug", "sbom.cdx.json")
-        .set("security.component/pkg-pypi-django-4.2", "slug", "pkg-pypi-django-4.2")
-        .set("security.vulnerability/cve-2023-36053", "cve_id", "CVE-2023-36053")
-        .write()
-    )
-    assert seeded_base.status == "accepted", seeded_base
-    occ_batch = cx.changes(because="The SBOM import, as the page's run left it.")
-    occ_batch.create(
-        "security.occurrence",
-        key={
-            "inventory": "security.inventory/sbom.cdx.json",
-            "component": "security.component/pkg-pypi-django-4.2",
-        },
-    )
-    seeded_occ = occ_batch.write()
-    assert seeded_occ.status == "accepted", seeded_occ
+    with cx.tx(because="Seed inventory, component, and vulnerability.") as base_tx:
+        base_tx.put_raw("security.inventory", "sbom.cdx.json", slug="sbom.cdx.json")
+        base_tx.put_raw("security.component", "pkg-pypi-django-4.2", slug="pkg-pypi-django-4.2")
+        base_tx.put_raw("security.vulnerability", "cve-2023-36053", cve_id="CVE-2023-36053")
+    assert base_tx.receipt is not None and base_tx.receipt.status == "accepted", base_tx.receipt
+    with cx.tx(because="The SBOM import, as the page's run left it.") as occ_tx:
+        occ_tx.put_raw(
+            "security.occurrence",
+            create_key={
+                "inventory": "security.inventory/sbom.cdx.json",
+                "component": "security.component/pkg-pypi-django-4.2",
+            },
+        )
+    assert occ_tx.receipt is not None and occ_tx.receipt.status == "accepted", occ_tx.receipt
     return cx
 
 
@@ -444,23 +436,19 @@ NOT_RUN: dict[tuple[str, int], str] = {
         "plain pipeline reducer: it imports `decline` from `cruxible-provider-runtime`, "
         "which runs inside the provider harness"
     ),
-    ("lines-and-automation.md", 123): (
-        "declarative cx.pipeline(...) example: imports the generated `schema` stub and "
-        "`supplier_reducer` module from the preceding step"
+    ("lines-and-automation.md", 125): (
+        "declarative cx.pipeline(...) + tx.stage(...) example: imports the generated "
+        "`schema` stub and `supplier_reducer` module from the preceding step"
     ),
-    ("lines-and-automation.md", 178): (
-        "declarative pipe.bind_line(...) example: requires the accepted pipeline, generated "
-        "`schema` stub, and published provider build from the preceding steps"
-    ),
-    ("lines-and-automation.md", 370): (
+    ("lines-and-automation.md", 364): (
         "the Procedure's shape: its slot, CaptureContract and row Contract are not accepted "
         "in the page world"
     ),
-    ("lines-and-automation.md", 1064): (
+    ("lines-and-automation.md", 1057): (
         "a single-file provider: it imports `cruxible-provider-runtime`, which the "
         "test environment does not pin, and runs only inside the provider harness"
     ),
-    ("cli-reference.md", 5121): (
+    ("cli-reference.md", 5111): (
         "a script `cruxible python --check` type-checks: it imports the generated "
         "`schema` stub, which exists only on the checker's path"
     ),

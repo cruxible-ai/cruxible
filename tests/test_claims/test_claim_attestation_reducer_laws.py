@@ -164,8 +164,8 @@ def test_mechanical_rederivation_inherits_authority_until_authored_successor(
         lambda claim, **_kwargs: claim is mechanical,
     )
 
-    def accounts(_instance, *, claim, tree, law):  # type: ignore[no-untyped-def]
-        del tree, law
+    def accounts(_instance, *, claim, tree, law, coordinate=None):  # type: ignore[no-untyped-def]
+        del tree, law, coordinate
         return (
             _account(
                 capture,
@@ -409,6 +409,24 @@ class _LineageInstance:
     def blobs_at(self, oid: str, paths: Sequence[str]) -> dict[str, bytes]:
         tree = self._trees[oid]
         return {path: tree[path] for path in paths if path in tree}
+
+    @contextmanager
+    def bind_accepted_projection(
+        self, _coordinate: AcceptedProjectionCoordinate
+    ) -> Iterator[object]:
+        import sqlite3
+        from types import SimpleNamespace
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute(
+            "CREATE TABLE claim_evidence ("
+            "claim_identity TEXT, path TEXT, artifact_digest TEXT, lifecycle TEXT"
+            ")"
+        )
+        try:
+            yield SimpleNamespace(typed=SimpleNamespace(connection=conn))
+        finally:
+            conn.close()
 
 
 def test_lineage_walk_hits_node_cap_and_reports_incomplete(tmp_path: Path) -> None:

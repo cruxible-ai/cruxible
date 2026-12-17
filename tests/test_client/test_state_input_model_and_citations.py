@@ -14,7 +14,6 @@ from fastapi.testclient import TestClient
 from cruxible_client import (
     Cruxible,
     Field,
-    GateOutcome,
     Ref,
     RunSourceCapture,
     Subject,
@@ -22,11 +21,9 @@ from cruxible_client import (
     cite,
     ref,
 )
-from cruxible_client.advanced import (
-    CaptureContractInput,
-    CaptureContractInputRecord,
-)
 from cruxible_client.contracts.artifacts import ArtifactPin
+from cruxible_client.contracts.authoring.inputs import CaptureContractInput
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.get_reads import GetEvidence, GetRequest, GetRunEvidence
 from cruxible_client.contracts.procedures.models import ReadNode
 from cruxible_client.contracts.query.definitions import QueryDefinition
@@ -290,7 +287,7 @@ def test_law_model_pipeline_state_symmetry(
 
     # Run pipe.test() auto-hydrating from live accepted state.
     doc, outcome = pipe.test()
-    assert outcome == GateOutcome(status="settled", cause="settled")
+    assert outcome.status == "would_write" and outcome.settled is False
     assert doc is not None
 
     # Run exact Procedure runtime state-tap reader for all 5 synthesized queries and assert
@@ -330,16 +327,16 @@ def test_law_model_pipeline_state_symmetry(
     assert row_b == {
         "subject_id": "item-b",
         "status": "closed",
+        "tags": [],
         "aliases": [],
     }
     assert "note" not in row_b
-    assert "tags" not in row_b
     assert "due_on" not in row_b
     assert "owner" not in row_b
     assert len(runtime_one) == 1 and runtime_one[0] == row_a
     assert runtime_subset == [
         {"subject_id": "item-a", "status": "open", "tags": ["alpha", "zeta"]},
-        {"subject_id": "item-b", "status": "closed"},
+        {"subject_id": "item-b", "status": "closed", "tags": []},
     ]
 
     # Also verify passing Subject instances explicitly to pipe.test() normalizes identically!
@@ -410,7 +407,7 @@ def test_law_model_pipeline_state_symmetry(
 
     # pipe.test() and Procedure runtime state-tap agree after retirement (multi-Subject & filtered).
     doc_after_retire, outcome_after_retire = pipe.test()
-    assert outcome_after_retire == GateOutcome(status="settled", cause="settled")
+    assert outcome_after_retire.status == "would_write" and outcome_after_retire.settled is False
     assert doc_after_retire is not None
 
     runtime_all_after = _read_query_rows_as_procedure_runtime(
@@ -560,7 +557,7 @@ def test_filtered_state_input_resolves_retired_id_to_surviving_key_holder(
         tx.stage(pipe)
 
     doc, outcome = pipe.test()
-    assert outcome == GateOutcome(status="settled", cause="settled")
+    assert outcome.status == "would_write" and outcome.settled is False
     assert doc is not None
     runtime_rows = _read_query_rows_as_procedure_runtime(
         instance_id,
@@ -1525,8 +1522,8 @@ def test_procedure_run_evidence_and_c14_withholding_direct(
     from cruxible_client.contracts.capture_contract_inputs import (
         CaptureContractInputRecord as _CCRec,
     )
-    from cruxible_client.contracts.capture_layouts import CaptureLayout
     from cruxible_client.contracts.procedures.authored import CallStep, ReturnFields
+    from cruxible_client.contracts.procedures.extract import CaptureLayout
     from tests.core_support._light_capture_support import JSON_DECODING
     from tests.support.layouts import record_set, thin_step
     from tests.support.procedures import procedure_spec
@@ -1616,12 +1613,9 @@ def test_procedure_run_evidence_and_c14_withholding_direct(
         ],
         returns=ReturnFields(fields={"pub_count": "$ext_pub.count", "sec_count": "$ext_sec.count"}),
     )
-    intent = (
-        cx.change_set(rationale="Author direct capture consumer")
-        .procedure(definition=ProcedureInput(kind="procedure", spec=proc_spec))
-        .submit()
-    )
-    assert intent.outcome is not None and intent.outcome.status == "landed"
+    with cx.tx(because="Author direct capture consumer") as tx_proc:
+        tx_proc.add_definitions(ProcedureInput(kind="procedure", spec=proc_spec))
+    assert tx_proc.receipt is not None and tx_proc.receipt.status == "accepted"
 
     proc_handle = cx.accepted_procedure("sym.inspect_caps")
     run_state = proc_handle.run(input=proc_handle.input())
@@ -1814,22 +1808,21 @@ def test_live_line_run_state_input_model_accumulate_and_run_source_captures(
     )
 
     test_doc, test_outcome = pipe.test(feed=_FakeFeed())
-    assert test_outcome == GateOutcome(status="settled", cause="settled")
+    assert test_outcome.status == "would_write" and test_outcome.settled is False
     assert test_doc is not None
     test_echo = test_doc["summary"][0]["digest_json"]
 
-    # Register, publish, bind Line + settle Mandate, and run live!
-    intent = pipe.submit()
-    assert intent.outcome is not None and intent.outcome.status == "landed"
-    pub = pipe.publish_provider(reducer_file, fn="reduce", runtime_wheel=runtime)
-    assert pub.install.registered, pub.install
-    bind_intent = pipe.bind_line(
-        max_authority="settle",
-        mandate="settle",
-        allow_create=True,
-        expires="P30D",
-    ).submit()
-    assert bind_intent.outcome is not None and bind_intent.outcome.status == "landed"
+    # Stage Procedure, reducer code, Line, and settle Mandate atomically in one proposal!
+    with cx.tx(because="Stage sym.live_pipe pipeline, Line, and settle Mandate") as tx_bind:
+        tx_bind.stage(
+            pipe,
+            code=reducer_file,
+            fn_name="reduce",
+            mandate="settle",
+            allow_create=True,
+            expires="P30D",
+        )
+    assert tx_bind.receipt is not None and tx_bind.receipt.status == "accepted"
 
     run = cx.line("sym.live_pipe").run()
     assert run.succeeded, (run.status, run.outcome.terminal)
@@ -1873,7 +1866,7 @@ def test_live_line_run_state_input_model_accumulate_and_run_source_captures(
         text = feed_path.read_text(encoding="utf-8")
 
     test_doc_after, test_outcome_after = pipe.test(feed=_FakeFeedAfter())
-    assert test_outcome_after == GateOutcome(status="settled", cause="settled")
+    assert test_outcome_after.status == "would_write" and test_outcome_after.settled is False
     assert test_doc_after is not None
     test_echo_after = test_doc_after["summary"][0]["digest_json"]
 

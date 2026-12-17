@@ -24,24 +24,15 @@ from cruxible_core.coverage.manifest import (
     COVERAGE_MANIFEST_FILE_V2,
     CoverageManifestError,
     CoverageWorkingSetScopeV1,
-    advance_coverage_manifest,
-    coverage_manifest_body,
     coverage_manifest_body_v2,
     coverage_manifest_digest_v2,
-    coverage_manifest_path,
     coverage_manifest_path_v2,
     discard_coverage_manifest,
-    load_coverage_manifest_file,
     load_coverage_manifest_file_v2,
-    render_coverage_manifest,
-    write_coverage_manifest,
+    render_coverage_manifest_v2,
     write_coverage_manifest_v2,
 )
 from cruxible_core.coverage.resolver import resolve_coverage_v3
-from tests.core_support._citation_index_oracle import (
-    CaptureCitationInputV2,
-    build_evidence_citation_index_v2,
-)
 from tests.core_support._coverage_support import (
     CITED,
     EPILOGUE,
@@ -50,9 +41,7 @@ from tests.core_support._coverage_support import (
     PREAMBLE,
     SCRATCH,
     capture,
-    index,
     index_v2,
-    manifest,
     manifest_v2,
     overlay,
     profile,
@@ -65,7 +54,7 @@ HANDBOOK_BODY = PREAMBLE + CITED + EPILOGUE
 
 
 def _built() -> tuple[object, object]:
-    citations = index(capture(HANDBOOK, CITED, with_handle=True))
+    citations = index_v2(capture(HANDBOOK, CITED, with_handle=True))
     snapshot = overlay(working(HANDBOOK, HANDBOOK_BODY), citations=citations)
     return citations, snapshot
 
@@ -112,25 +101,13 @@ def test_manifest_deletion_and_rebuild_reproduce_the_same_projection(tmp_path: P
     )
 
 
-def test_v2_manifest_discards_the_local_v1_cache_instead_of_migrating_it(
+def test_v2_manifest_discards_any_stale_v1_cache_file_instead_of_migrating_it(
     tmp_path: Path,
 ) -> None:
-    legacy_capture = capture(HANDBOOK, CITED, with_handle=True)
-    legacy_index = index(legacy_capture)
-    snapshot = overlay(working(HANDBOOK, HANDBOOK_BODY), citations=legacy_index)
-    write_coverage_manifest(tmp_path, manifest(legacy_index, snapshot))
-
-    v2_capture = CaptureCitationInputV2.model_validate(
-        {
-            **legacy_capture.model_dump(mode="json"),
-            "tag": "playbill-coverage-capture-citation-input-v2",
-            "observation_trust": "proposer_observed",
-        }
-    )
-    v2_index = build_evidence_citation_index_v2(
-        at=legacy_index.at,
-        captures=(v2_capture,),
-    )
+    stale_v1 = tmp_path / "coverage-manifest-v1.json"
+    stale_v1.write_bytes(b'{"tag":"playbill-coverage-manifest-file-v1"}\n')
+    v2_index = index_v2(capture(HANDBOOK, CITED, with_handle=True))
+    snapshot = overlay(working(HANDBOOK, HANDBOOK_BODY), citations=v2_index)
     v2_body = coverage_manifest_body_v2(
         instance_id=INSTANCE_ID,
         index=v2_index,
@@ -142,8 +119,7 @@ def test_v2_manifest_discards_the_local_v1_cache_instead_of_migrating_it(
 
     assert written.name == COVERAGE_MANIFEST_FILE_V2
     assert written == coverage_manifest_path_v2(tmp_path)
-    assert not coverage_manifest_path(tmp_path).exists()
-    assert load_coverage_manifest_file(tmp_path) is None
+    assert not stale_v1.exists()
     assert reloaded is not None
     assert reloaded.body.tag == "playbill-coverage-manifest-v2"
     assert reloaded.body.format_version == 2
@@ -151,10 +127,10 @@ def test_v2_manifest_discards_the_local_v1_cache_instead_of_migrating_it(
 
 def test_publication_time_stays_outside_the_digest_preimage() -> None:
     citations, snapshot = _built()
-    body = manifest(citations, snapshot)
+    body = manifest_v2(citations, snapshot)  # type: ignore[arg-type]
 
-    early = render_coverage_manifest(body, written_at="2026-08-19T09:00:00Z")
-    late = render_coverage_manifest(body, written_at="2027-01-01T00:00:00Z")
+    early = render_coverage_manifest_v2(body, written_at="2026-08-19T09:00:00Z")
+    late = render_coverage_manifest_v2(body, written_at="2027-01-01T00:00:00Z")
 
     assert early != late
     assert json.loads(early)["manifest_digest"] == json.loads(late)["manifest_digest"]
@@ -169,21 +145,27 @@ def test_publication_time_stays_outside_the_digest_preimage() -> None:
 
 def test_the_epoch_advances_and_never_moves_backwards(tmp_path: Path) -> None:
     citations, snapshot = _built()
-    body = manifest(citations, snapshot)
-    write_coverage_manifest(tmp_path, body)
+    body = manifest_v2(citations, snapshot)  # type: ignore[arg-type]
+    write_coverage_manifest_v2(tmp_path, body)
 
-    edited = overlay(working(HANDBOOK, PREAMBLE + EPILOGUE), citations=citations)
-    advanced = advance_coverage_manifest(body, index=citations, overlay=edited)
-    write_coverage_manifest(tmp_path, advanced)
+    edited = overlay(working(HANDBOOK, PREAMBLE + EPILOGUE), citations=citations)  # type: ignore[arg-type]
+    advanced = coverage_manifest_body_v2(
+        instance_id=body.instance_id,
+        index=citations,  # type: ignore[arg-type]
+        overlay=edited,
+        access_profile=body.access_profile,
+        epoch=body.epoch + 1,
+    )
+    write_coverage_manifest_v2(tmp_path, advanced)
 
     assert advanced.epoch == body.epoch + 1
-    published = load_coverage_manifest_file(tmp_path)
+    published = load_coverage_manifest_file_v2(tmp_path)
     assert published is not None and published.body.epoch == 1
 
     with pytest.raises(CoverageManifestError, match="monotonic"):
-        write_coverage_manifest(tmp_path, body)
+        write_coverage_manifest_v2(tmp_path, body)
     with pytest.raises(CoverageManifestError, match="monotonic"):
-        write_coverage_manifest(tmp_path, advanced)
+        write_coverage_manifest_v2(tmp_path, advanced)
 
 
 def test_republishing_after_an_edit_restores_a_complete_boundary(tmp_path: Path) -> None:
@@ -221,35 +203,35 @@ def test_a_manifest_that_does_not_reproduce_is_deleted_rather_than_trusted(
     tmp_path: Path,
 ) -> None:
     citations, snapshot = _built()
-    write_coverage_manifest(tmp_path, manifest(citations, snapshot))
-    target = coverage_manifest_path(tmp_path)
+    write_coverage_manifest_v2(tmp_path, manifest_v2(citations, snapshot))  # type: ignore[arg-type]
+    target = coverage_manifest_path_v2(tmp_path)
 
     record = json.loads(target.read_bytes())
     record["body"]["epoch"] = 99
     target.write_bytes(json.dumps(record).encode("utf-8"))
 
-    assert load_coverage_manifest_file(tmp_path) is None
+    assert load_coverage_manifest_file_v2(tmp_path) is None
     assert not target.exists()
 
 
 def test_a_malformed_manifest_is_deleted_rather_than_raised(tmp_path: Path) -> None:
     tmp_path.mkdir(parents=True, exist_ok=True)
-    coverage_manifest_path(tmp_path).write_bytes(b"{not json")
+    coverage_manifest_path_v2(tmp_path).write_bytes(b"{not json")
 
-    assert load_coverage_manifest_file(tmp_path) is None
-    assert not coverage_manifest_path(tmp_path).exists()
+    assert load_coverage_manifest_file_v2(tmp_path) is None
+    assert not coverage_manifest_path_v2(tmp_path).exists()
 
 
 def test_a_truncated_scan_makes_the_manifest_partial(tmp_path: Path) -> None:
     citations, _ = _built()
     starved = build_working_occurrence_overlay(
         (working(HANDBOOK, HANDBOOK_BODY),),
-        wanted=unmaterialized_wanted(citations),
+        wanted=unmaterialized_wanted(citations),  # type: ignore[arg-type]
         budget=CoverageScanBudget(max_scanned_bytes=0),
     )
-    body = coverage_manifest_body(
+    body = coverage_manifest_body_v2(
         instance_id=INSTANCE_ID,
-        index=citations,
+        index=citations,  # type: ignore[arg-type]
         overlay=starved,
         access_profile=profile(),
     )
@@ -261,7 +243,7 @@ def test_a_truncated_scan_makes_the_manifest_partial(tmp_path: Path) -> None:
 
 def test_a_manifest_cannot_commit_to_a_source_outside_its_declared_scope() -> None:
     citations, snapshot = _built()
-    body = manifest(citations, snapshot)
+    body = manifest_v2(citations, snapshot)  # type: ignore[arg-type]
 
     with pytest.raises(ValueError, match="outside its declared scope"):
         body.model_validate(
@@ -276,11 +258,11 @@ def test_watcher_health_is_a_closed_enum_the_manifest_must_state() -> None:
     citations, snapshot = _built()
 
     for health in ("absent", "healthy", "degraded", "overflowed"):
-        body = manifest(citations, snapshot, watcher_health=health)
+        body = manifest_v2(citations, snapshot, watcher_health=health)  # type: ignore[arg-type]
         assert body.watcher_health == health
 
     with pytest.raises(ValueError):
-        manifest(citations, snapshot, watcher_health="probably_fine")
+        manifest_v2(citations, snapshot, watcher_health="probably_fine")  # type: ignore[arg-type]
 
     assert set(CoverageWatcherHealthV1.__args__) == {
         "absent",

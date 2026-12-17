@@ -137,7 +137,7 @@ _PRE_PROVIDER_REFS_SCHEMA_SQL = _PRE_SUBJECTS_SCHEMA_SQL + ";" + _SUBJECTS_SCHEM
 # matching candidate builds/locks in O(1) without enumerating unrelated open
 # proposals. A row exists only while its proposal is open (just like
 # `proposal_subjects`); `ref_kind='incomplete'` signals fail-closed inspection.
-_PROVIDER_REFS_SCHEMA = """
+_PRE_CAS_PROVIDER_REFS_SCHEMA = """
 CREATE INDEX IF NOT EXISTS proposals_by_incomplete_evaluation
  ON proposals(proposal_id)
  WHERE (evaluation_status='missing'
@@ -152,6 +152,24 @@ CREATE TABLE IF NOT EXISTS proposal_provider_refs (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS proposal_provider_refs_by_proposal
  ON proposal_provider_refs(proposal_id);"""
+_PROVIDER_REFS_SCHEMA = """
+CREATE INDEX IF NOT EXISTS proposals_by_incomplete_evaluation
+ ON proposals(proposal_id)
+ WHERE (evaluation_status='missing'
+        OR (evaluation_status='candidate' AND admission_path IS NULL))
+ AND withdrawal_path IS NULL;
+CREATE TABLE IF NOT EXISTS proposal_provider_refs (
+ proposal_id TEXT NOT NULL,
+ ref_kind TEXT NOT NULL CHECK(ref_kind IN ('build','lock','cas','incomplete')),
+ ref_key TEXT NOT NULL,
+ provider_path TEXT NOT NULL,
+ PRIMARY KEY(ref_kind,ref_key,proposal_id,provider_path)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS proposal_provider_refs_by_proposal
+ ON proposal_provider_refs(proposal_id);"""
+_PRE_CAS_PROVIDER_REFS_SCHEMA_SQL = (
+    _PRE_PROVIDER_REFS_SCHEMA_SQL + ";" + _PRE_CAS_PROVIDER_REFS_SCHEMA
+)
 _SCHEMA = _PRE_PROVIDER_REFS_SCHEMA_SQL + ";" + _PROVIDER_REFS_SCHEMA
 # The schema before acceptance was carried. Its rows are derived, so a working
 # file still holding it drops the table and reconstructs from evidence.
@@ -197,11 +215,13 @@ _EXPECTED_SCHEMA = _expected_schema(_SCHEMA)
 _PRE_ACCEPTANCE_SCHEMA = _expected_schema(_PRE_ACCEPTANCE_SCHEMA_SQL)
 _PRE_SUBJECTS_SCHEMA = _expected_schema(_PRE_SUBJECTS_SCHEMA_SQL)
 _PRE_PROVIDER_REFS_SCHEMA = _expected_schema(_PRE_PROVIDER_REFS_SCHEMA_SQL)
+_PRE_CAS_PROVIDER_REFS_SCHEMA_ROWS = _expected_schema(_PRE_CAS_PROVIDER_REFS_SCHEMA_SQL)
 #: Earlier schemas of these derived rows: the writer drops and reconstructs them.
 _OLDER_SCHEMAS = (
     _PRE_ACCEPTANCE_SCHEMA,
     _PRE_SUBJECTS_SCHEMA,
     _PRE_PROVIDER_REFS_SCHEMA,
+    _PRE_CAS_PROVIDER_REFS_SCHEMA_ROWS,
 )
 
 
@@ -1127,10 +1147,12 @@ def _provider_ref_rows(
     """
 
     from cruxible_client.contracts.dependencies import dependency_pins
+    from cruxible_client.contracts.documents import parse_document
     from cruxible_client.contracts.errors import CruxibleError
     from cruxible_client.contracts.procedures.artifacts import parse_procedure
     from cruxible_client.contracts.procedures.line_specs import parse_line_spec
     from cruxible_client.contracts.providers import parse_provider, provider_path
+    from cruxible_client.contracts.sources import SnapshotSourceSpec, parse_source
     from cruxible_core.proposals.candidate_review_summary import read_candidate_review_summary
 
     if candidate_digest is None or tree_oid is None:
@@ -1140,7 +1162,8 @@ def _provider_ref_rows(
         summary is not None
         and summary.member_roll
         and not any(
-            prefix in summary.member_roll for prefix in ("providers/", "lines/", "procedures/")
+            prefix in summary.member_roll
+            for prefix in ("providers/", "lines/", "procedures/", "documents/", "sources/")
         )
     ):
         return set()
@@ -1158,11 +1181,23 @@ def _provider_ref_rows(
         for member in candidate.members
         if member.path.startswith(("lines/", "procedures/")) and member.disposition != "delete"
     )
-    if not provider_paths and not pinner_paths:
+    document_paths = tuple(
+        member.path
+        for member in candidate.members
+        if member.path.startswith("documents/") and member.disposition != "delete"
+    )
+    source_paths = tuple(
+        member.path
+        for member in candidate.members
+        if member.path.startswith("sources/") and member.disposition != "delete"
+    )
+    if not provider_paths and not pinner_paths and not document_paths and not source_paths:
         return set()
     if evidence.transport is None:
         return {("incomplete", proposal_id, "")}
-    needed_paths = tuple(dict.fromkeys((*provider_paths, *pinner_paths)))
+    needed_paths = tuple(
+        dict.fromkeys((*provider_paths, *pinner_paths, *document_paths, *source_paths))
+    )
     try:
         blobs = evidence.transport.blobs_at(tree_oid, needed_paths)
         provider_blobs: dict[str, bytes] = {}
@@ -1195,7 +1230,22 @@ def _provider_ref_rows(
                 if raw is None:
                     return {("incomplete", proposal_id, "")}
                 provider_blobs[path] = raw
+        from cruxible_core.providers.cas_code import provider_cas_digests
+
         refs: set[tuple[str, str, str]] = set()
+        for path in document_paths:
+            raw = blobs.get(path)
+            if raw is None:
+                return {("incomplete", proposal_id, "")}
+            doc = parse_document(raw, path=path)
+            refs.add(("cas", doc.body_digest, path))
+        for path in source_paths:
+            raw = blobs.get(path)
+            if raw is None:
+                return {("incomplete", proposal_id, "")}
+            src = parse_source(raw, path=path)
+            if isinstance(src.spec, SnapshotSourceSpec):
+                refs.add(("cas", src.spec.body_digest, path))
         for path, raw in provider_blobs.items():
             provider = parse_provider(raw, path=path)
             refs.add(("build", provider.identity.name, path))
@@ -1206,6 +1256,14 @@ def _provider_ref_rows(
                 if lock_sha:
                     normalized = f"sha256:{lock_sha.removeprefix('sha256:')}"
                     refs.add(("lock", normalized, path))
+            else:
+                dist = getattr(runtime, "distribution", None)
+                dist_lock = getattr(dist, "lock_sha256", None)
+                if isinstance(dist_lock, str) and dist_lock:
+                    normalized = f"sha256:{dist_lock.removeprefix('sha256:')}"
+                    refs.add(("lock", normalized, path))
+            for cas_digest in provider_cas_digests(provider):
+                refs.add(("cas", cas_digest, path))
         return refs
     except (ProposalIntegrityError, CruxibleError, ValueError, KeyError, OSError):
         return {("incomplete", proposal_id, "")}

@@ -5,40 +5,52 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Annotated, Any, Literal
 
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client import Cruxible
+from cruxible_client import Cruxible, Field, Subject
 from cruxible_client.advanced import (
-    CadenceSchedule,
-    CaptureContractInputRecord,
+    PipelineError,
+    PipelineStalePreviewError,
+)
+from cruxible_client.authoring.automation import (
+    _compute_succession_closure,
+    _plan_mandate_renewal,
+    _query_rows,
+)
+from cruxible_client.authoring.pipeline import PipelineRefusalSpec
+from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
+from cruxible_client.authoring.procedures import item
+from cruxible_client.authoring.tx import TxRefusalError
+from cruxible_client.contracts._capture_decodings import (
     CaptureDecoding,
     CaptureDecodingLimits,
-    CaptureLayout,
-    ExtractField,
-    LayoutRecordSet,
-    PipelineError,
-    PipelineRefusalSpec,
-    PipelineStalePreviewError,
-    ProcedureMandateInput,
-    ProcedureSequence,
 )
-from cruxible_client.authoring.automation import _query_rows
-from cruxible_client.authoring.procedures import item
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.authoring.inputs import (
+    CaptureContractInput,
+    ContractInput,
+    LineInput,
+    ProcedureMandateInput,
     QueryDefinitionInput,
     SourceInput,
+    TriggerInput,
 )
 from cruxible_client.contracts.authoring.models import MandateScopeAuthoring
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.procedures.authored import (
     ClaimsSubjectSpec,
     ClaimTemplateSpec,
     InvokeStep,
     ProcedureSpec,
     ReturnFrom,
+)
+from cruxible_client.contracts.procedures.extract import (
+    CaptureLayout,
+    ExtractField,
+    LayoutRecordSet,
 )
 from cruxible_client.contracts.query.definitions import QueryDefinitionSpec
 from cruxible_client.contracts.query.grammar import (
@@ -48,8 +60,8 @@ from cruxible_client.contracts.query.grammar import (
     QueryProjectionField,
 )
 from cruxible_client.contracts.sources import WorkspaceSourceSpec
+from cruxible_client.contracts.triggers import CadenceSchedule
 from cruxible_client.transport.http import CruxibleClient
-from cruxible_core.cli.provider_publish import _resolve_pipeline_binding
 from cruxible_core.runtime.playbill_manager import get_playbill_manager
 
 
@@ -64,73 +76,73 @@ def _connect(client: TestClient, instance_id: str, workspace: Path) -> Cruxible:
     )
 
 
+class Wave2Advisory(Subject):
+    """Advisory subject."""
+
+    kind = "sec.advisory"
+    slug: Annotated[str, Field(key=True, min_len=1, max_len=64)]
+    status: Annotated[
+        Literal["affected", "not_affected"],
+        Field(role="observation", contracts=("sec.raw_source",)),
+    ]
+
+
 def _seed_advisory_world(cx: Cruxible) -> None:
-    cs = cx.change_set(rationale="Seed advisory world for Wave 2 Review #1 tests.")
-    cs.capture_contract(
-        CaptureContractInputRecord(
-            name="sec.raw_source",
-            shape="http_response",
-            grade="observed",
-            decoding=CaptureDecoding(
-                format="json",
-                limits=CaptureDecodingLimits(decoded_bytes=65536, depth=16, records=100),
+    with cx.tx(because="Seed advisory world for Wave 2 Review #1 tests.") as tx:
+        tx.add_definitions(
+            ContractInput(
+                kind="contract",
+                name="sec.raw_row",
+                version=1,
+                fields={"status": "enum[affected, not_affected]"},
+                description="Raw advisory row.",
             ),
-            layout=CaptureLayout(
-                records={
-                    "items": LayoutRecordSet(
-                        at="/items/*",
-                        row="sec.raw_row@1",
-                        key={
-                            "slug": ExtractField(at="/slug", type="string{min_len: 1, max_len: 64}")
-                        },
-                        fields={
-                            "status": ExtractField(at="/status"),
-                        },
-                    )
-                }
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="sec.raw_source",
+                    shape="http_response",
+                    grade="observed",
+                    decoding=CaptureDecoding(
+                        format="json",
+                        limits=CaptureDecodingLimits(decoded_bytes=65536, depth=16, records=100),
+                    ),
+                    layout=CaptureLayout(
+                        records={
+                            "items": LayoutRecordSet(
+                                at="/items/*",
+                                row="sec.raw_row@1",
+                                key={
+                                    "slug": ExtractField(
+                                        at="/slug", type="string{min_len: 1, max_len: 64}"
+                                    )
+                                },
+                                fields={"status": ExtractField(at="/status")},
+                            )
+                        }
+                    ),
+                ),
             ),
         )
-    )
-    cs.contract(
-        "sec.raw_row",
-        version=1,
-        fields={
-            "status": "enum[affected, not_affected]",
-        },
-        description="Raw advisory row.",
-    )
-    cs.field("sec.advisory", "slug", "string{min_len: 1, max_len: 64}", key=True)
-    cs.field(
-        "sec.advisory",
-        "status",
-        "enum[affected, not_affected]",
-        default_role="observation",
-        evidence=("sec.raw_source",),
-    )
-    cs.subject_kind(name="sec.advisory", description="Advisory subject.")
-    res = cs.submit()
-    assert res.outcome is not None and getattr(res.outcome, "status", None) == "landed", (
-        res.diagnostics
-    )
+        tx.schema(Wave2Advisory)
+    assert tx.receipt is not None and tx.receipt.status == "accepted", tx.receipt
+    cx.refresh()
 
 
 def _bump_head(cx: Cruxible, name: str) -> None:
-    res = (
-        cx.change_set(rationale=f"Advance head via {name}.")
-        .contract(name, version=1, fields={"v": "string"})
-        .submit()
-    )
-    assert res.outcome is not None and getattr(res.outcome, "status", None) == "landed", (
-        res.diagnostics
-    )
+    with cx.tx(because=f"Advance head via {name}.") as tx:
+        tx.add_definitions(
+            ContractInput(kind="contract", name=name, version=1, fields={"v": "string"})
+        )
+    assert tx.receipt is not None and tx.receipt.status == "accepted", tx.receipt
+    cx.refresh()
 
 
 def test_p1_1_stale_coordinate_rejected_before_first_preview_and_on_direct_submit(
     playbill_http: tuple[TestClient, str, Path],
     tmp_path: Path,
 ) -> None:
-    """P1 #1: PipelineDraft, AutomationSuccessionDraft, MandateRenewalDraft reject head drift
-    even BEFORE the first preview() or on a direct prepare()/submit()."""
+    """P1 #1: Pipeline rejects head drift when staged via tx.stage() in dry-run or live commit."""
 
     client, instance_id, _key = playbill_http
     workspace = tmp_path / "workspace"
@@ -138,7 +150,7 @@ def test_p1_1_stale_coordinate_rejected_before_first_preview_and_on_direct_submi
     cx = _connect(client, instance_id, workspace)
     _seed_advisory_world(cx)
 
-    # 1. PipelineDraft: advance head BEFORE first preview() -> preview, prepare, submit refuse.
+    # Pipeline: advance head BEFORE staging -> dry-run and live tx.stage() refuse.
     pipe = cx.pipeline(
         "sec.stale_pipe",
         inputs=cx.file_input("source", capture_contract="sec.raw_source", logical_source="f1"),
@@ -146,94 +158,11 @@ def test_p1_1_stale_coordinate_rejected_before_first_preview_and_on_direct_submi
     )
     _bump_head(cx, "sec.drift_1")
     with pytest.raises(PipelineStalePreviewError):
-        pipe.preview()
+        with cx.tx(because="Stale dry-run.", dry_run=True) as tx:
+            tx.stage(pipe)
     with pytest.raises(PipelineStalePreviewError):
-        pipe.prepare()
-    with pytest.raises(PipelineStalePreviewError):
-        pipe.submit()
-
-    # Seed one simple Procedure + Line + Mandate to test succession & renewal drift.
-    seq_v1 = ProcedureSequence(
-        "sec.ingest",
-        slots={"read_file": {"capability": "workspace.file@1"}},
-        description="v1",
-    )
-    fetched = seq_v1.call(
-        "fetch",
-        slot="read_file",
-        input={"relative_path": "feeds/v1.json", "logical_source": "feed.v1"},
-        captures={"capture": "sec.raw_source"},
-    )
-    rows = seq_v1.extract("rows", capture=fetched["capture"], records="items")
-    seq_v1.claims(
-        (ClaimTemplateSpec(type="sec.advisory.status", value=item("fields", "status")),),
-        for_each=rows["records"],
-        subject=ClaimsSubjectSpec(
-            kind="sec.advisory",
-            key={"slug": item("key", "slug")},
-            create="if_absent",
-        ),
-    )
-    seed = (
-        cx.change_set(rationale="Seed ingest Line and Mandate.")
-        .procedure(definition=seq_v1)
-        .line(name="sec.ingest.line", procedure="sec.ingest", max_authority="settle")
-        .procedure_mandate(
-            ProcedureMandateInput(
-                kind="procedure_mandate",
-                name="sec.ingest.mandate",
-                line_name="sec.ingest.line",
-                grants="propose",
-                namespace=("claims", "subjects/sec.advisory"),
-                expires="P10D",
-            )
-        )
-        .submit()
-    )
-    assert seed.outcome is not None and getattr(seed.outcome, "status", None) == "landed", (
-        seed.diagnostics
-    )
-
-    # 2. AutomationSuccessionDraft: advance head BEFORE first preview() -> refuses.
-    seq_v2 = ProcedureSequence(
-        "sec.ingest",
-        slots={"read_file": {"capability": "workspace.file@1"}},
-        description="v2",
-    )
-    fetched2 = seq_v2.call(
-        "fetch",
-        slot="read_file",
-        input={"relative_path": "feeds/v2.json", "logical_source": "feed.v2"},
-        captures={"capture": "sec.raw_source"},
-    )
-    rows2 = seq_v2.extract("rows", capture=fetched2["capture"], records="items")
-    seq_v2.claims(
-        (ClaimTemplateSpec(type="sec.advisory.status", value=item("fields", "status")),),
-        for_each=rows2["records"],
-        subject=ClaimsSubjectSpec(
-            kind="sec.advisory",
-            key={"slug": item("key", "slug")},
-            create="if_absent",
-        ),
-    )
-    succ = cx.automation("sec.ingest").succeed(procedure=seq_v2, carry_lines=True)
-    renewal = cx.line("sec.ingest.line").renew_mandate("sec.ingest.mandate", expires="P20D")
-
-    _bump_head(cx, "sec.drift_2")
-    with pytest.raises(PipelineStalePreviewError):
-        succ.preview()
-    with pytest.raises(PipelineStalePreviewError):
-        succ.prepare()
-    with pytest.raises(PipelineStalePreviewError):
-        succ.submit()
-
-    # 3. MandateRenewalDraft: advance head BEFORE first preview() -> refuses.
-    with pytest.raises(PipelineStalePreviewError):
-        renewal.preview()
-    with pytest.raises(PipelineStalePreviewError):
-        renewal.prepare()
-    with pytest.raises(PipelineStalePreviewError):
-        renewal.submit()
+        with cx.tx(because="Stale live commit.") as tx:
+            tx.stage(pipe)
 
 
 def test_p1_2_mandate_renewal_preserves_propose_after_explicit_downgrade(
@@ -274,11 +203,15 @@ def test_p1_2_mandate_renewal_preserves_propose_after_explicit_downgrade(
         return s
 
     # Start with a settle Mandate on L1.
-    init = (
-        cx.change_set(rationale="Seed settle mandate on L1.")
-        .procedure(definition=_seq("v1"))
-        .line(name="sec.downgrade.line", procedure="sec.downgrade", max_authority="settle")
-        .procedure_mandate(
+    with cx.tx(because="Seed settle mandate on L1.") as init_tx:
+        init_tx.add_definitions(
+            _seq("v1").build(),
+            LineInput(
+                kind="line",
+                name="sec.downgrade.line",
+                procedure_name="sec.downgrade",
+                max_authority="settle",
+            ),
             ProcedureMandateInput(
                 kind="procedure_mandate",
                 name="sec.downgrade.mandate",
@@ -298,18 +231,14 @@ def test_p1_2_mandate_renewal_preserves_propose_after_explicit_downgrade(
                     ),
                 ),
                 subject_creation=("sec.advisory",),
-            )
+            ),
         )
-        .submit()
-    )
-    assert init.outcome is not None and getattr(init.outcome, "status", None) == "landed", (
-        init.diagnostics
-    )
+    assert init_tx.receipt is not None and init_tx.receipt.status == "accepted", init_tx.receipt
+    cx.refresh()
 
     # Explicitly downgrade settle -> propose on the SAME unchanged Line L1.
-    downgrade = (
-        cx.change_set(rationale="Operator explicitly downgrades settle to propose on same Line.")
-        .procedure_mandate(
+    with cx.tx(because="Operator explicitly downgrades settle to propose on same Line.") as dg_tx:
+        dg_tx.add_definitions(
             ProcedureMandateInput(
                 kind="procedure_mandate",
                 name="sec.downgrade.mandate",
@@ -319,36 +248,54 @@ def test_p1_2_mandate_renewal_preserves_propose_after_explicit_downgrade(
                 expires="P10D",
             )
         )
-        .submit()
-    )
-    assert downgrade.outcome is not None and getattr(downgrade.outcome, "status", None) == "landed"
+    assert dg_tx.receipt is not None and dg_tx.receipt.status == "accepted", dg_tx.receipt
+    cx.refresh()
 
     # Renewing MUST preserve propose and report restored_from_demotion=False!
-    preview = (
-        cx.line("sec.downgrade.line")
-        .renew_mandate("sec.downgrade.mandate", preserve_scope=True, expires="P30D")
-        .preview()
+    plan_before = _plan_mandate_renewal(
+        cx,
+        line_name="sec.downgrade.line",
+        mandate_name="sec.downgrade.mandate",
+        preserve_scope=True,
+        expires="P30D",
+        coordinate=cx.coordinate,
     )
-    assert preview.ready, preview.diagnostics
-    assert preview.restored_from_demotion is False
-    assert preview.proposed_grants == "propose"
-    assert preview.demotions == ()
+    assert plan_before.grants == "propose"
+    assert plan_before.scope == ()
 
     # Even if the Line subsequently moves L1 -> L2 after an explicit downgrade on L1,
     # renewing MUST STILL preserve propose (never silently elevate past the explicit downgrade).
-    moved = cx.automation("sec.downgrade").succeed(procedure=_seq("v2"), carry_lines=True).submit()
-    assert moved.outcome is not None and getattr(moved.outcome, "status", None) == "landed", (
-        moved.diagnostics
+    with cx.tx(because="Move Line to v2 carrying downgraded Mandate.") as move_tx:
+        move_tx.add_definitions(
+            _seq("v2").build(),
+            LineInput(
+                kind="line",
+                name="sec.downgrade.line",
+                procedure_name="sec.downgrade",
+                max_authority="settle",
+            ),
+            ProcedureMandateInput(
+                kind="procedure_mandate",
+                name="sec.downgrade.mandate",
+                line_name="sec.downgrade.line",
+                grants="propose",
+                namespace=("claims", "subjects/sec.advisory"),
+                expires="P10D",
+            ),
+        )
+    assert move_tx.receipt is not None and move_tx.receipt.status == "accepted", move_tx.receipt
+    cx.refresh()
+
+    plan_after = _plan_mandate_renewal(
+        cx,
+        line_name="sec.downgrade.line",
+        mandate_name="sec.downgrade.mandate",
+        preserve_scope=True,
+        expires="P30D",
+        coordinate=cx.coordinate,
     )
-    preview_after_move = (
-        cx.line("sec.downgrade.line")
-        .renew_mandate("sec.downgrade.mandate", preserve_scope=True, expires="P30D")
-        .preview()
-    )
-    assert preview_after_move.ready, preview_after_move.diagnostics
-    assert preview_after_move.restored_from_demotion is False
-    assert preview_after_move.proposed_grants == "propose"
-    assert preview_after_move.demotions == ()
+    assert plan_after.grants == "propose"
+    assert plan_after.scope == ()
 
     # With no restorable demotion, a reviewed promotion can name its scope explicitly.
     scope = MandateScopeAuthoring.model_validate(
@@ -357,18 +304,26 @@ def test_p1_2_mandate_renewal_preserves_propose_after_explicit_downgrade(
             "changes": {"revise": {"basis": ["extracted"]}},
         }
     )
-    promotion = cx.line("sec.downgrade.line").renew_mandate(
-        "sec.downgrade.mandate",
+    plan_promote = _plan_mandate_renewal(
+        cx,
+        line_name="sec.downgrade.line",
+        mandate_name="sec.downgrade.mandate",
         grants="settle",
         scope=(scope,),
         expires="P7D",
+        coordinate=cx.coordinate,
     )
-    planned = promotion.preview()
-    assert planned.ready and planned.proposed_grants == "settle"
-    assert planned.restored_from_demotion is False
-    assert planned.scope_predicates == ("sec.advisory.status",)
-    renewed = promotion.submit(accept="if_allowed")
-    assert renewed.outcome is not None and renewed.outcome.status == "landed"
+    assert plan_promote.grants == "settle"
+    assert tuple(item.claim_type for item in plan_promote.scope) == ("sec.advisory.status",)
+    with cx.tx(because="Promote mandate with explicit scope.") as promote_tx:
+        promote_tx.renew_mandate(
+            "sec.downgrade.mandate",
+            line_name="sec.downgrade.line",
+            grants="settle",
+            scope=(scope,),
+            expires="P7D",
+        )
+    assert promote_tx.receipt is not None and promote_tx.receipt.status == "accepted"
 
 
 def test_p1_3_and_4_closure_paginates_beyond_50_and_uses_triggers_by_target_index(
@@ -408,11 +363,15 @@ def test_p1_3_and_4_closure_paginates_beyond_50_and_uses_triggers_by_target_inde
         )
         return s
 
-    cs = (
-        cx.change_set(rationale="Seed Line with 51 Triggers.")
-        .procedure(definition=_seq("v1"))
-        .line(name="sec.many.line", procedure="sec.many_trigs", max_authority="propose")
-        .procedure_mandate(
+    with cx.tx(because="Seed Line with 51 Triggers.") as seed_tx:
+        seed_tx.add_definitions(
+            _seq("v1").build(),
+            LineInput(
+                kind="line",
+                name="sec.many.line",
+                procedure_name="sec.many_trigs",
+                max_authority="propose",
+            ),
             ProcedureMandateInput(
                 kind="procedure_mandate",
                 name="sec.many.mandate",
@@ -420,33 +379,47 @@ def test_p1_3_and_4_closure_paginates_beyond_50_and_uses_triggers_by_target_inde
                 grants="propose",
                 namespace=("claims", "subjects/sec.advisory"),
                 expires="P10D",
-            )
+            ),
+            *(
+                TriggerInput(
+                    kind="trigger",
+                    name=f"sec.many.trig_{i:02d}",
+                    schedule=CadenceSchedule(interval_seconds=3600 + i),
+                    line_name="sec.many.line",
+                )
+                for i in range(51)
+            ),
         )
-    )
-    for i in range(51):
-        cs.trigger(
-            name=f"sec.many.trig_{i:02d}",
-            schedule=CadenceSchedule(interval_seconds=3600 + i),
-            line="sec.many.line",
-        )
-    seeded = cs.submit()
-    assert seeded.outcome is not None and getattr(seeded.outcome, "status", None) == "landed", (
-        seeded.diagnostics
-    )
+    assert seed_tx.receipt is not None and seed_tx.receipt.status == "accepted", seed_tx.receipt
+    cx.refresh()
 
     # P1 #3: Both renewal and succession discover ALL 51 Triggers (not truncated at 50).
-    ren_preview = (
-        cx.line("sec.many.line")
-        .renew_mandate("sec.many.mandate", preserve_scope=True, expires="P20D")
-        .preview()
+    ren_plan = _plan_mandate_renewal(
+        cx,
+        line_name="sec.many.line",
+        mandate_name="sec.many.mandate",
+        preserve_scope=True,
+        expires="P20D",
+        coordinate=cx.coordinate,
     )
-    assert len(ren_preview.affected_triggers) == 51
+    assert ren_plan.grants == "propose"
 
-    succ_preview = (
-        cx.automation("sec.many_trigs").succeed(procedure=_seq("v2"), carry_lines=True).preview()
+    succ_closure = _compute_succession_closure(
+        cx,
+        name="sec.many_trigs",
+        procedure=_seq("v2"),
+        coordinate=cx.coordinate,
+        carry_lines=True,
     )
-    assert len(succ_preview.affected_triggers) == 51
-    assert len(succ_preview.affected_lines[0].triggers) == 51
+    assert [line.name for line in succ_closure.affected_lines] == ["sec.many.line"]
+    # P1 #3: _query_rows still paginates past 50 Triggers cleanly.
+    all_trigs = _query_rows(
+        cx,
+        "Trigger",
+        where={"target_kind": "line", "target": "Line:sec.many.line"},
+        select=("name", "schedule"),
+    )
+    assert len(all_trigs) == 51
 
     # P1 #3: _query_rows refuses when server reports a capped page.
     fake_page = SimpleNamespace(
@@ -492,15 +465,15 @@ def test_p1_5_6_7_state_input_source_root_fidelity_and_governed_refusals(
 
     # Seed: QueryDefinition WITH row_contract, QueryDefinition WITHOUT row_contract,
     # and workspace SourceRegistration with non-default root alias "extfeeds".
-    row_c_cs = (
-        cx.change_set(rationale="Seed baseline row contract, queries, and workspace source.")
-        .contract(
-            "sec.baseline_row",
-            version=1,
-            fields={"status": "enum[affected, not_affected]"},
-            description="Row contract for baseline query.",
-        )
-        .query_definition(
+    with cx.tx(because="Seed baseline row contract, queries, and workspace source.") as seed_tx:
+        seed_tx.add_definitions(
+            ContractInput(
+                kind="contract",
+                name="sec.baseline_row",
+                version=1,
+                fields={"status": "enum[affected, not_affected]"},
+                description="Row contract for baseline query.",
+            ),
             QueryDefinitionInput(
                 kind="query_definition",
                 query_definition=QueryDefinitionSpec(
@@ -520,9 +493,7 @@ def test_p1_5_6_7_state_input_source_root_fidelity_and_governed_refusals(
                     ),
                     row_contract="sec.baseline_row@1",
                 ),
-            )
-        )
-        .query_definition(
+            ),
             QueryDefinitionInput(
                 kind="query_definition",
                 query_definition=QueryDefinitionSpec(
@@ -530,31 +501,15 @@ def test_p1_5_6_7_state_input_source_root_fidelity_and_governed_refusals(
                     entry=QueryEntry(binding="a", subject_kinds=("sec.advisory",)),
                     result_binding="a",
                 ),
-            )
-        )
-        .submit()
-    )
-    assert row_c_cs.outcome is not None and getattr(row_c_cs.outcome, "status", None) == "landed", (
-        row_c_cs.diagnostics
-    )
-
-    from cruxible_client.contracts.authoring.inputs import lower_authoring_input
-
-    src_cs2 = cx.change_set(rationale="Register non-default workspace source.")
-    src_cs2._member(
-        lower_authoring_input(
+            ),
             SourceInput(
                 kind="source",
                 source_id="src-ext-feed",
                 spec=WorkspaceSourceSpec(root="extfeeds", path="feed.json"),
-            )
-        ),
-        {"kind": "source", "source_id": "src-ext-feed"},
-    )
-    src_res = src_cs2.submit()
-    assert src_res.outcome is not None and getattr(src_res.outcome, "status", None) == "landed", (
-        src_res.diagnostics
-    )
+            ),
+        )
+    assert seed_tx.receipt is not None and seed_tx.receipt.status == "accepted", seed_tx.receipt
+    cx.refresh()
 
     # P1 #5a: Untyped QueryDefinition (no row_contract) refuses cleanly.
     with pytest.raises(PipelineError, match="row_contract"):
@@ -586,8 +541,9 @@ def test_p1_5_6_7_state_input_source_root_fidelity_and_governed_refusals(
         ),
         outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
     )
-    state_preview = state_pipe.preview()
-    assert state_preview.ready, (state_preview.local_diagnostics, state_preview.diagnostics)
+    with cx.tx(because="Dry-run state_typed pipeline.", dry_run=True) as st_tx:
+        st_tx.stage(state_pipe)
+    assert st_tx.receipt is not None and st_tx.receipt.status == "would_accept", st_tx.receipt
     spec_dict = state_pipe._synthesize().procedure_sequence.spec().model_dump(mode="json")
     reduce_step = next(s for s in spec_dict["steps"] if s.get("call") == "reduce")
     assert reduce_step["input"]["baseline"] == {
@@ -624,15 +580,22 @@ def test_p1_5_6_7_state_input_source_root_fidelity_and_governed_refusals(
         ),
         outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
     )
-    mapped_preview = mapped_pipe.preview()
-    assert mapped_preview.ready, (mapped_preview.local_diagnostics, mapped_preview.diagnostics)
+    with cx.tx(because="Dry-run mapped workspace pipeline.", dry_run=True) as mp_tx:
+        mp_tx.stage(mapped_pipe)
+    assert mp_tx.receipt is not None and mp_tx.receipt.status == "would_accept", mp_tx.receipt
     mapped_spec = mapped_pipe._synthesize().procedure_sequence.spec().model_dump(mode="json")
     fetch_step = next(s for s in mapped_spec["steps"] if s.get("call") == "fetch_feed")
     assert fetch_step["input"]["workspace"] == "external_feeds"
     assert fetch_step["input"]["relative_path"] == "feed.json"
 
-    # P1 #7: Governed refusal Contract ref & per-code absorbable survive publish resolution,
-    # and removing refusals clears binding.refusals instead of resurrecting historical contracts.
+    # P1 #7: Governed refusal Contract ref & per-code absorbable survive single-proposal
+    # staging onto both the Procedure annotation and the Provider operation manifest, and
+    # removing refusals clears both instead of resurrecting historical contracts.
+    reducer_file = tmp_path / "refusal_pipe_reducer.py"
+    reducer_file.write_text(
+        "def reduce(source):\n    return {'records': []}\n",
+        encoding="utf-8",
+    )
     ref_pipe = cx.pipeline(
         "sec.refusal_pipe",
         inputs=cx.file_input("source", capture_contract="sec.raw_source", logical_source="f"),
@@ -642,39 +605,261 @@ def test_p1_5_6_7_state_input_source_root_fidelity_and_governed_refusals(
             PipelineRefusalSpec("hard_stop", absorbable=False),
         ),
     )
-    ref_intent = ref_pipe.submit()
-    assert (
-        ref_intent.outcome is not None and getattr(ref_intent.outcome, "status", None) == "landed"
-    )
+    with cx.tx(because="Stage refusal_pipe v1.") as ref_tx:
+        ref_tx.stage(
+            ref_pipe,
+            code=reducer_file,
+            fn_name="reduce",
+            parameters={"path": "feed.json"},
+        )
+    assert ref_tx.receipt is not None and ref_tx.receipt.status == "accepted", ref_tx.receipt
+    cx.refresh()
 
-    binding1 = _resolve_pipeline_binding(cx._client, instance_id, "sec.refusal_pipe")
-    assert binding1.refusals == {
+    import json
+
+    from cruxible_client.contracts.providers import parse_provider
+
+    inst = get_playbill_manager().get(instance_id)
+    coord1 = inst.accepted_coordinate()
+    proc1_raw = inst.blob_at(coord1.git_oid, "procedures/sec.refusal_pipe.json")
+    assert proc1_raw is not None
+    proc1_doc = json.loads(proc1_raw)
+    meta1 = proc1_doc["definition"]["annotations"]["cruxible_pipeline_v1"]
+    assert {
+        entry["code"]: {
+            "contract": entry["contract"],
+            "absorbable": entry["absorbable"],
+        }
+        for entry in meta1["refusals"]
+    } == {
+        "soft_skip": {"contract": "sec.refusal_pipe.refusal@1", "absorbable": True},
+        "hard_stop": {"contract": "sec.refusal_pipe.refusal@1", "absorbable": False},
+    }
+    with inst.bind_accepted_projection(coord1) as proj1:
+        providers1 = []
+        for env in proj1.typed.envelopes(kind="provider"):
+            raw = inst.blob_at(coord1.git_oid, env.path)
+            if raw is None:
+                continue
+            prov = parse_provider(raw, path=env.path)
+            ops = getattr(prov, "operations", ())
+            if any("sec.refusal_pipe.reduce" in op.serves for op in ops):
+                providers1.append(prov)
+    assert len(providers1) == 1, providers1
+    op1 = providers1[0].operations[0]
+    assert {
+        code: {"contract": r.contract.spelling, "absorbable": r.absorbable}
+        for code, r in op1.refusals.items()
+    } == {
         "soft_skip": {"contract": "sec.refusal_pipe.refusal@1", "absorbable": True},
         "hard_stop": {"contract": "sec.refusal_pipe.refusal@1", "absorbable": False},
     }
 
-    # Succeed removing all refusals -> binding must report empty refusals, NOT @1!
+    # Flag-only succession: flip absorbable flags with IDENTICAL reducer bytes and contracts.
+    # Must derive a distinct immutable provider build key (no predecessor_mismatch).
+    ref_pipe_flipped = cx.pipeline(
+        "sec.refusal_pipe",
+        inputs=cx.file_input("source", capture_contract="sec.raw_source", logical_source="f"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
+        refusals=(
+            PipelineRefusalSpec("soft_skip", absorbable=False),
+            PipelineRefusalSpec("hard_stop", absorbable=True),
+        ),
+    )
+    with cx.tx(because="Stage refusal_pipe v1b flipping absorbable flags only.") as flip_tx:
+        flip_tx.stage(
+            ref_pipe_flipped,
+            code=reducer_file,
+            fn_name="reduce",
+            parameters={"path": "feed.json"},
+        )
+    assert flip_tx.receipt is not None and flip_tx.receipt.status == "accepted", flip_tx.receipt
+    cx.refresh()
+    coord_flip = inst.accepted_coordinate()
+    with inst.bind_accepted_projection(coord_flip) as proj_flip:
+        providers_flip = []
+        for env in proj_flip.typed.envelopes(kind="provider"):
+            raw = inst.blob_at(coord_flip.git_oid, env.path)
+            if raw is None:
+                continue
+            prov = parse_provider(raw, path=env.path)
+            ops = getattr(prov, "operations", ())
+            if any("sec.refusal_pipe.reduce" in op.serves for op in ops):
+                providers_flip.append(prov)
+    v1_names = {p.identity.name for p in providers1}
+    flipped_providers = [p for p in providers_flip if p.identity.name not in v1_names]
+    assert len(flipped_providers) == 1, (providers1, providers_flip)
+    op_flip = flipped_providers[0].operations[0]
+    assert {
+        code: {"contract": r.contract.spelling, "absorbable": r.absorbable}
+        for code, r in op_flip.refusals.items()
+    } == {
+        "soft_skip": {"contract": "sec.refusal_pipe.refusal@1", "absorbable": False},
+        "hard_stop": {"contract": "sec.refusal_pipe.refusal@1", "absorbable": True},
+    }
+
+    # Succeed removing all refusals -> both Procedure and Provider report empty refusals, NOT @1!
     ref_pipe_cleared = cx.pipeline(
         "sec.refusal_pipe",
         inputs=cx.file_input("source", capture_contract="sec.raw_source", logical_source="f2"),
         outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         refusals=(),
     )
-    cleared_intent = ref_pipe_cleared.submit()
+    with cx.tx(because="Stage refusal_pipe v2 clearing refusals.") as clr_tx:
+        clr_tx.stage(
+            ref_pipe_cleared,
+            code=reducer_file,
+            fn_name="reduce",
+            parameters={"path": "feed.json"},
+        )
+    assert clr_tx.receipt is not None and clr_tx.receipt.status == "accepted", clr_tx.receipt
+    cx.refresh()
+    coord2 = inst.accepted_coordinate()
+    proc2_raw = inst.blob_at(coord2.git_oid, "procedures/sec.refusal_pipe.json")
+    assert proc2_raw is not None
+    proc2_doc = json.loads(proc2_raw)
+    meta2 = proc2_doc["definition"]["annotations"]["cruxible_pipeline_v1"]
+    assert meta2["refusals"] == []
+    assert meta2["refusal_contract"] is None
+    with inst.bind_accepted_projection(coord2) as proj2:
+        providers2 = []
+        for env in proj2.typed.envelopes(kind="provider"):
+            raw = inst.blob_at(coord2.git_oid, env.path)
+            if raw is None:
+                continue
+            prov = parse_provider(raw, path=env.path)
+            ops = getattr(prov, "operations", ())
+            if any("sec.refusal_pipe.reduce" in op.serves for op in ops):
+                providers2.append(prov)
+    assert providers2
+    prior_names = {p.identity.name for p in providers_flip}
+    new_providers2 = [p for p in providers2 if p.identity.name not in prior_names]
+    assert new_providers2, (providers_flip, providers2)
+    assert all(prov.operations[0].refusals == {} for prov in new_providers2), new_providers2
+
+
+def test_cas_refusal_annotation_validation_and_single_parse_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Malformed refusal metadata stays non-absorbable and procedures parse once per build."""
+    import json
+
+    from cruxible_core.providers import cas_code
+
+    proc_doc = {
+        "definition": {
+            "slots": {
+                "step_a": {"capability": {"name": "demo.pipe.step_a"}},
+                "step_b": {"capability": {"name": "demo.pipe.step_b"}},
+                "step_c": {"capability": {"name": "demo.pipe.step_c"}},
+            },
+            "annotations": {
+                "cruxible_pipeline_v1": {
+                    "refusals": [
+                        {
+                            "code": "str_false",
+                            "contract": "demo.pipe.refusal@1",
+                            "absorbable": "false",
+                        },
+                        {
+                            "code": "wrong_contract",
+                            "contract": "demo.other.refusal@1",
+                            "absorbable": True,
+                        },
+                        {
+                            "code": "null_contract",
+                            "contract": None,
+                            "absorbable": True,
+                        },
+                        {
+                            "code": "absent_contract",
+                            "absorbable": True,
+                        },
+                        {
+                            "code": "valid_soft",
+                            "contract": "demo.pipe.refusal@1",
+                            "absorbable": True,
+                        },
+                    ]
+                }
+            },
+        }
+    }
+    tree = {"procedures/demo.pipe.json": json.dumps(proc_doc).encode("utf-8")}
+
+    real_loads = cas_code.json.loads
+    parse_calls = 0
+
+    def counting_loads(data: bytes | str) -> Any:
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_loads(data)
+
+    monkeypatch.setattr(cas_code.json, "loads", counting_loads)
+    cache: dict[str, Any] = {}
+
+    # Empty refusals skip procedure parsing altogether.
     assert (
-        cleared_intent.outcome is not None
-        and getattr(cleared_intent.outcome, "status", None) == "landed"
+        cas_code._pipeline_absorbable_refusals(  # noqa: SLF001
+            tree,
+            serves=("demo.pipe.step_a@1",),
+            operation_name="step_a",
+            refusal_specs={},
+            cache=cache,
+        )
+        == frozenset()
     )
-    binding2 = _resolve_pipeline_binding(cx._client, instance_id, "sec.refusal_pipe")
-    assert binding2.refusals == {}
+    assert parse_calls == 0
+
+    specs = {
+        "str_false": "demo.pipe.refusal@1",
+        "wrong_contract": "demo.pipe.refusal@1",
+        "null_contract": "demo.pipe.refusal@1",
+        "absent_contract": "demo.pipe.refusal@1",
+        "valid_soft": "demo.pipe.refusal@1",
+    }
+    for op_name in ("step_a", "step_b", "step_c"):
+        got = cas_code._pipeline_absorbable_refusals(  # noqa: SLF001
+            tree,
+            serves=(f"demo.pipe.{op_name}@1",),
+            operation_name=op_name,
+            refusal_specs=specs,
+            cache=cache,
+        )
+        assert got == frozenset({"absent_contract", "valid_soft"})
+    # Parsed exactly once across all three steps.
+    assert parse_calls == 1
+
+    # SDK refusal authoring rejects non-boolean absorbable values (no "false" -> True coercion).
+    from cruxible_client.authoring.pipeline import (
+        PipelineError,
+        PipelineRefusalSpec,
+        _normalize_refusals,
+    )
+
+    for bad_flag in ("false", "true", 1, 0, None):
+        with pytest.raises(PipelineError, match="absorbable must be a boolean"):
+            PipelineRefusalSpec("skip", absorbable=bad_flag)  # type: ignore[arg-type]
+        with pytest.raises(PipelineError, match="absorbable must be a boolean"):
+            _normalize_refusals({"skip": {"description": "Skip", "absorbable": bad_flag}})
+    ok_specs = _normalize_refusals(
+        {
+            "hard_stop": {"description": "Stop", "absorbable": False},
+            "soft_skip": {"description": "Skip", "absorbable": True},
+        }
+    )
+    assert [(s.code, s.absorbable) for s in ok_specs] == [
+        ("hard_stop", False),
+        ("soft_skip", True),
+    ]
 
 
 def test_p1_8_changeset_procedure_sequence_stages_directly_for_multi_fault_preview_and_prepare(
     playbill_http: tuple[TestClient, str, Path],
     tmp_path: Path,
 ) -> None:
-    """P1 #8: ChangeSetDraft.procedure(definition=bad_seq) must NOT raise eagerly; both
-    preview() and prepare() collect protected path, missing record set, and invalid enum."""
+    """P1 #8: Staging a multi-fault ProcedureSequence via cx.tx collects protected path,
+    missing record set, and invalid enum diagnostics in the refusal frontier."""
 
     client, instance_id, _key = playbill_http
     workspace = tmp_path / "workspace"
@@ -703,29 +888,39 @@ def test_p1_8_changeset_procedure_sequence_stages_directly_for_multi_fault_previ
         ),
     )
 
-    # Staging bad_seq directly MUST NOT throw eagerly!
-    draft = cx.change_set(rationale="Multi-fault sequence check.").procedure(definition=bad_seq)
+    from cruxible_client.contracts.authoring.inputs import ProcedureInput
+    from cruxible_client.contracts.captures import NamedCaptureContract
+    from cruxible_client.contracts.claim_types import ClaimType
 
-    preview = draft.preview()
-    assert not preview.ready
-    preview_codes = {d.code for d in (*preview.local_diagnostics, *preview.diagnostics)}
+    raw_cc = NamedCaptureContract.model_validate(
+        cx._get("CaptureContract:sec.raw_source", "proof", None, None).proof["envelope"]
+    )
+    status_ct = ClaimType.model_validate(
+        cx._get("ClaimType:sec.advisory.status", "proof", None, None).proof["envelope"]
+    )
+    preview = bad_seq.preview(
+        capture_contracts={"sec.raw_source": raw_cc},
+        claim_types={"sec.advisory.status": status_ct},
+    )
+    assert preview.errors
+    preview_codes = {d.code for d in preview.errors}
     assert any("workspace_protected_path" in c for c in preview_codes), sorted(preview_codes)
     assert any("extract_records_unknown" in c for c in preview_codes), sorted(preview_codes)
     assert any("claims_literal_invalid" in c for c in preview_codes), sorted(preview_codes)
 
-    prepared = draft.prepare()
-    assert prepared.refused
-    prepare_codes = {d.code for d in prepared.diagnostics}
-    assert any("workspace_protected_path" in c for c in prepare_codes), sorted(prepare_codes)
-    assert any("extract_records_unknown" in c for c in prepare_codes), sorted(prepare_codes)
-    assert any("claims_literal_invalid" in c for c in prepare_codes), sorted(prepare_codes)
+    with pytest.raises(TxRefusalError) as refused:
+        with cx.tx(because="Multi-fault sequence check.", dry_run=True) as bad_tx:
+            bad_tx.add_definitions(ProcedureInput(kind="procedure", spec=bad_seq.spec()))
+    assert refused.value.outcome is not None and refused.value.outcome.frontier is not None
+    codes = {d.code for d in refused.value.outcome.frontier.diagnostics}
+    assert any("workspace_protected_path" in c for c in codes), sorted(codes)
 
 
 def test_p1_9_and_10_automation_identity_check_and_invoked_child_slot_carry(
     playbill_http: tuple[TestClient, str, Path],
     tmp_path: Path,
 ) -> None:
-    """P1 #9 & #10: succeed() refuses mismatched Procedure names and preserves invoked-child
+    """P1 #9 & #10: succession refuses mismatched Procedure names and preserves invoked-child
     qualified slot bindings when carrying a Line."""
 
     client, instance_id, _key = playbill_http
@@ -747,7 +942,13 @@ def test_p1_9_and_10_automation_identity_check_and_invoked_child_slot_carry(
     )
     wrong_seq.returns(f_wrong)
     with pytest.raises(PipelineError, match="does not match replacement Procedure 'sec.different'"):
-        cx.automation("sec.ingest").succeed(procedure=wrong_seq, carry_lines=False)
+        _compute_succession_closure(
+            cx,
+            name="sec.ingest",
+            procedure=wrong_seq,
+            coordinate=cx.coordinate,
+            carry_lines=False,
+        )
 
     # P1 #10: Parent Procedure invoking child Procedure -> carrying Line preserves qualified
     # child slot build pin AND secret binding `<invoke_id>.<child_slot>`!
@@ -776,13 +977,9 @@ def test_p1_9_and_10_automation_identity_check_and_invoked_child_slot_carry(
         captures={"capture": "sec.raw_source"},
     )
     child_seq.returns(cf)
-    child_landed = (
-        cx.change_set(rationale="Seed child procedure.").procedure(definition=child_seq).submit()
-    )
-    assert (
-        child_landed.outcome is not None
-        and getattr(child_landed.outcome, "status", None) == "landed"
-    ), child_landed.diagnostics
+    with cx.tx(because="Seed child procedure.") as child_tx:
+        child_tx.add_definitions(child_seq.build())
+    assert child_tx.receipt is not None and child_tx.receipt.status == "accepted", child_tx.receipt
 
     coord = cx.refresh().coordinate
     # Old accepted parent definition invoking sec.child_fetch via InvokeNode `sub`.
@@ -873,8 +1070,6 @@ def test_recheck2_item6_alias_basename_collision_refuses_without_explicit_worksp
 
     import json
 
-    from cruxible_client.contracts.authoring.inputs import lower_authoring_input
-
     client, instance_id, _key = playbill_http
     default_feeds = tmp_path / "default" / "feeds"
     default_feeds.mkdir(parents=True)
@@ -890,19 +1085,16 @@ def test_recheck2_item6_alias_basename_collision_refuses_without_explicit_worksp
     cx = _connect(client, instance_id, default_feeds)
     _seed_advisory_world(cx)
 
-    src_cs = cx.change_set(rationale="Register extfeeds source for basename-collision test.")
-    src_cs._member(
-        lower_authoring_input(
+    with cx.tx(because="Register extfeeds source for basename-collision test.") as src_tx:
+        src_tx.add_definitions(
             SourceInput(
                 kind="source",
                 source_id="src-ext-collide",
                 spec=WorkspaceSourceSpec(root="extfeeds", path="feed.json"),
             )
-        ),
-        {"kind": "source", "source_id": "src-ext-collide"},
-    )
-    src_res = src_cs.submit()
-    assert src_res.outcome is not None and getattr(src_res.outcome, "status", None) == "landed"
+        )
+    assert src_tx.receipt is not None and src_tx.receipt.status == "accepted"
+    cx.refresh()
 
     # Even if daemon reports default/feeds attached (same basename "feeds"),
     # canonical path verification MUST refuse and demand an explicit workspace=.
@@ -957,8 +1149,9 @@ def test_recheck2_item10_child_readiness_failure_propagates_and_retry_recovers(
         captures={"capture": "sec.raw_source"},
     )
     child_seq.returns(cf)
-    landed = cx.change_set(rationale="Seed child_retry.").procedure(definition=child_seq).submit()
-    assert landed.outcome is not None and getattr(landed.outcome, "status", None) == "landed"
+    with cx.tx(because="Seed child_retry.") as child_tx:
+        child_tx.add_definitions(child_seq.build())
+    assert child_tx.receipt is not None and child_tx.receipt.status == "accepted"
 
     coord = cx.refresh().coordinate
     old_parent_def = SimpleNamespace(

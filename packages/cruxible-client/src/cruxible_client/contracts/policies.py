@@ -12,12 +12,15 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from cruxible_client.contracts.artifacts import ArtifactRef
 from cruxible_client.contracts.canonical import (
     ArtifactDigest,
-    Sha256Value,
     canonical_bytes,
     normalize_canonical,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.captures import FOREIGN_SOURCE_CONTRACT_PREFIX, CaptureShape
-from cruxible_client.contracts.claim_type_structure import ClaimCardinality, ClaimRole
+from cruxible_client.contracts.claim_type_structure import (
+    ClaimCardinality,
+    HistoricalClaimRole,
+)
 from cruxible_client.contracts.content_memo import sealed_memo
 from cruxible_client.contracts.governance import governance_identifier
 
@@ -187,7 +190,7 @@ class ClaimResolutionPolicy(_StrictPolicyModel):
 
 class _EvidenceRuleBase(_StrictPolicyModel):
     rule_id: str
-    claim_roles: tuple[ClaimRole, ...]
+    claim_roles: tuple[HistoricalClaimRole, ...]
     admission: Literal["origin_only", "direct", "derivational"]
     subject_binding: Literal["exact_claim_subject", "contract_source_mapping"]
     attestation_requirement: AttestationRequirement = "none"
@@ -394,11 +397,9 @@ class ClaimCorroborationResult(_StrictPolicyModel):
     def _requirement_id(cls, value: str) -> str:
         return governance_identifier(value, label="claim corroboration requirement_id")
 
-    @field_validator("query_definition_digest", "parameter_digest", "result_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("query_definition_digest", "parameter_digest", "result_digest")(
+        validate_sha256_tagged
+    )
 
     @model_validator(mode="after")
     def _verdict_shape(self) -> "ClaimCorroborationResult":
@@ -420,11 +421,7 @@ class ClaimAdmissionEvaluationAccount(_StrictPolicyModel):
     corroboration_results: tuple[ClaimCorroborationResult, ...] = ()
     satisfied: bool
 
-    @field_validator("claim_type_digest", "policy_digest")
-    @classmethod
-    def _digests(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digests = field_validator("claim_type_digest", "policy_digest")(validate_sha256_tagged)
 
     @field_validator("corroboration_results")
     @classmethod
@@ -538,7 +535,7 @@ def evaluate_claim_admission_candidate(
 
 
 class EvidenceAdmissionInput(_StrictPolicyModel):
-    claim_role: ClaimRole
+    claim_role: HistoricalClaimRole
     capture_contract_digest: str
     #: The accepted identity of the exact contract version the Capture names.
     #: Identity rules match it; exact-digest rules ignore it.

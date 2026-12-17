@@ -188,8 +188,10 @@ def _authoring_input(
         admission.target_ref, actor_id=admission.actor_id
     )
     assert intent_id is not None
+    intent_store = AuthoringIntentCoordinator.for_instance(instance).store
     try:
-        intent = AuthoringIntentCoordinator.for_instance(instance).store.get(
+        intent = intent_store.get(intent_id, actor_id=admission.actor_id)
+        persisted_coexisting_many = intent_store.coexisting_many_members(
             intent_id, actor_id=admission.actor_id
         )
     except AuthoringIntentStoreError as exc:
@@ -199,15 +201,17 @@ def _authoring_input(
     # Keep every resolved name, minted id, timestamp and expectation. Pins have
     # their own anchor coordinates: changing the base cannot neutralize them.
     origin_base_oid = origin.evaluation.evaluated_base_oid
+    coexisting_many_ids: tuple[str, ...] = persisted_coexisting_many
     if origin_base_oid != head.git_oid and isinstance(intent.payload, ChangeSetAuthoringPayload):
         from cruxible_core.service.authoring.write_verbs import (
             automation_definition_moved,
             automation_definition_paths,
+            targeted_slot_recompile_guard,
         )
 
+        base_coord = instance.coordinate_for_oid(origin_base_oid)
         auto_paths = automation_definition_paths(intent.payload.members)
         if auto_paths:
-            base_coord = instance.coordinate_for_oid(origin_base_oid)
             moved = automation_definition_moved(
                 instance, read_at=base_coord, head=head, paths=auto_paths
             )
@@ -221,10 +225,32 @@ def _authoring_input(
                         f"revised in generation {seq} by {actor}"
                     ),
                 )
+        head_internal = instance.coordinate_for_oid(head.git_oid)
+        stale_slot_detail, coexisting_many_ids = targeted_slot_recompile_guard(
+            instance,
+            intent=intent,
+            base=base_coord,
+            head=head_internal,
+            coexisting_many_members=frozenset(persisted_coexisting_many),
+        )
+        if stale_slot_detail is not None:
+            raise ProposalStale(
+                admission.proposal_id,
+                reason="changed_since_base",
+                detail=stale_slot_detail,
+            )
     intent = intent.model_copy(update={"base_coordinate": head})
-    computed = compute_preflight(
-        instance, intent=intent, actor=AuthenticatedActor(actor_id=admission.actor_id)
-    )
+    if coexisting_many_ids:
+        from cruxible_core.authoring.lowering import coexisting_many_claims_ctx
+
+        with coexisting_many_claims_ctx(intent.intent_id, coexisting_many_ids):
+            computed = compute_preflight(
+                instance, intent=intent, actor=AuthenticatedActor(actor_id=admission.actor_id)
+            )
+    else:
+        computed = compute_preflight(
+            instance, intent=intent, actor=AuthenticatedActor(actor_id=admission.actor_id)
+        )
     if computed.result.verdict != "passed" or computed.lowered is None:
         diagnostics = computed.result.frontier.diagnostics
         raise ProposalStale(

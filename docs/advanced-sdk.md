@@ -14,7 +14,7 @@ API reference. A Procedure is authored in one typed form, the `ProcedureSpec`;
 contract-derived records, typed query and run results, and child calls. Names and typed handles are authoring inputs; exact versions and
 hashes resolve in the daemon.
 
-Coverage: the public `Cruxible`, `Tx`, `Subject`, and `ChangeSetDraft` operations,
+Coverage: the public `Cruxible`, `Tx`, `Subject`, and `Pipeline` operations,
 returned authoring and run handles, typed values, source selectors, Procedure
 composition, projection and signing helpers, shared authoring inputs, and an
 overview of `CruxibleClient`. Use `help()` on any public symbol or
@@ -28,9 +28,9 @@ overview of `CruxibleClient`. Use `help()` on any public symbol or
 - [Reads and discovery](#reads-and-discovery)
 - [Evidence, predictions, and operational work](#evidence-predictions-and-operational-work)
 - [Procedure entry points](#procedure-entry-points)
-- [Write batches](#api-writebatch)
-- [Changesets](#api-changesetdraft)
-- [Drafts, intents, proposals, and approvals](#drafts-intents-proposals-and-approvals)
+- [Transactions and staging](#tx)
+- [Pipelines](#api-cruxible-pipeline)
+- [Proposals and approvals](#api-proposal)
 - [Source selection](#source-selection)
 - [Procedure composition and execution](#procedure-composition-and-execution)
 - [Projections and workspace](#projections-and-workspace)
@@ -345,73 +345,34 @@ proposal approval. Historical ClaimType formats retain their original validation
 The compact derivation profile is `replay-verifiable-derivation-v2`; it requires
 capture-contract and evidence-kind parameters, with no reducer digest parameter.
 
-<a id="api-cruxible-changes"></a>
-
-### `Cruxible.changes`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-changes(*, rationale: str | None=None) -> ChangeSetDraft
-changes(*, because: str, subject: str | SubjectRef | CreatedSubject | SubjectCreationDraft | None=None) -> WriteBatch
-```
-
-With `rationale` (or nothing), returns a changeset builder retaining the last
-observed coordinate for references and vocabulary. With `because`, returns a
-`WriteBatch` of typed write changes: `.create(kind, key=...)`,
-`.set(subject, field, value, ...)`, `.add(subject, field, value, ...)` and
-`.retire(target, ...)` (with `subject=` naming the Subject of every change
-that names none, `.set(field, value)` is enough; a `cx.new_subject(...)` draft
-as `subject=` is created by the same write), sent as one change set by `.write(dry_run=False, accept="if_allowed", at=...)`, which returns the
-`WriteOutcome` or raises `WriteRefusalError`.
-
-**Conditions and effects:** No prepare/submit/accept at construction. The set admits or refuses as one governed decision.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `rationale` | `None` | Author-supplied explanation retained with this Claim/change decision. |
-| `because` | `None` | Why: opens a `WriteBatch`, whose change set carries it as its rationale. |
-| `subject` | `None` | With `because`: the Subject of every change that names none. |
-
-<a id="api-cruxible-change-set"></a>
-
-### `Cruxible.change_set`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-change_set(*, rationale: str | None = None) -> ChangeSetDraft
-```
-
-Opens a governed authoring `ChangeSetDraft` (equivalent to `cx.changes(rationale=...)` without the `because=` write-batch overload). Chain `.field(...)`, `.subject_kind(...)`, `.contract(...)`, `.capability(...)`, `.capture_contract(...)`, `.procedure(...)`, `.line(...)`, `.procedure_mandate(...)`, and `.trigger(...)` into one atomic proposal. Package and publish providers with `cruxible provider publish`.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `rationale` | `None` | Author-supplied explanation retained with this changeset proposal. |
-
 ### Defining a vocabulary
 
 A vocabulary is SubjectKinds (how Subjects of a kind are named) and ClaimTypes
-(their fields), defined together in one change set. This one defines a kind
+(their fields), defined together in one transaction. This one defines a kind
 `shop.part` keyed by its `sku`, an enum field and a relation to other parts.
-[`ChangeSetDraft.field`](#api-changesetdraft-field) gives each field the short
+`Subject` schema classes (via `tx.schema(...)`) give each field the short
 form's defaults, so it admits its writer's own words (`because`) as evidence:
 
 ```python
-changes = cx.changes(rationale="The parts vocabulary.")
-changes.field("shop.part", "sku", "string{min_len: 1, max_len: 32}",
-              description="The stock code; the key.", key=True)
-changes.field("shop.part", "status", "enum[in_stock, discontinued]",
-              description="Whether it can be ordered.",
-              members={"in_stock": "Can be ordered.", "discontinued": "No longer sold."})
-changes.field("shop.part", "replaces", "subject<shop.part>", many=True,
-              description="Parts it supersedes.")
-changes.subject_kind(name="shop.part", description="A stocked part.")
-intent = changes.submit()          # intent.outcome.status: 'landed'
+from typing import Annotated, Literal
+from cruxible_client import Field, Ref, Subject
+
+class Part(Subject):
+    """A stocked part."""
+
+    kind = "shop.part"
+    sku: Annotated[
+        str, Field(key=True, description="The stock code; the key.", min_len=1, max_len=32)
+    ]
+    status: Literal["in_stock", "discontinued"]
+    replaces: list[Ref["Part"]] = []
+
+with cx.tx(because="The parts vocabulary.") as tx:
+    tx.schema(Part)
 outcome = cx.set("shop.part/bp-2210", "status", "in_stock", because="On the stock list.")
 ```
 
-`changes.prepare()` checks and lints the set without submitting. The
+Pass `dry_run=True` to `cx.tx(...)` to check and lint the transaction without submitting. The
 `create-state` agent skill (`skills/create-state`) says what makes a good kind,
 field and enum before you define them. With floor delivery on, the daemon keeps `.cruxible/schema.py`
 current: import the generated `Subject` classes (`from schema import ...`
@@ -420,125 +381,6 @@ refuses a misspelled kind, field or enum member in a script. From any repository
 runs a script with the CLI's own interpreter and connection, and `cruxible python
 --check script.py` type-checks it against the instance's cached stub with no
 checker configuration.
-
-<a id="api-cruxible-subject"></a>
-
-### `Cruxible.subject`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-subject(
-    *,
-    subject: str | SubjectRef,
-    pins: Sequence[ArtifactPin],
-    lifecycle: ArtifactLifecycle,
-) -> SubjectDraft
-```
-
-Builds a SubjectDraft from explicit identity, pins, and lifecycle.
-
-**Conditions and effects:** No proposal until prepare/propose. Wrong ref kind or mismatched coordinate refuses.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `subject` | Required | SubjectRef or accepted canonical Subject address; a Claim is about this Subject. |
-| `pins` | Required | Declared ArtifactPin dependencies. Exact pins belong to their artifact contract. |
-| `lifecycle` | Required | Explicit artifact lifecycle record, including identity/version continuity. |
-
-<a id="api-cruxible-claim-type"></a>
-
-### `Cruxible.claim_type`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-claim_type(
-    *,
-    predicate: str | ClaimTypeRef,
-    subject_kinds: Sequence[str],
-    value_type: FieldType | str,
-    cardinality: Cardinality | str,
-    permitted_roles: Sequence[ClaimRole | str],
-    referent_sensitivity: ReferentSensitivity | str,
-    admission_policy: ClaimAdmissionPolicy,
-    resolution_policy: ClaimResolutionPolicy,
-    pins: Sequence[ArtifactPin],
-    evidence_freshness: Duration | None,
-    attestation_consequence_policy: ClaimAttestationConsequencePolicy | None = None,
-    canonical_form: Sequence[str] | None = None,
-    evidence: Sequence[str] = (),
-    sources: Sequence[str | SourceRef] = (),
-) -> ClaimTypeDraft
-```
-
-Builds a ClaimTypeDraft with explicit object, cardinality, role, evidence, admission, and resolution constraints.
-
-**Conditions and effects:** Validates enum/contract values. Required parameters have no inferred default even when their type permits None.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `predicate` | Required | ClaimType reference or canonical predicate address. |
-| `subject_kinds` | Required | Allowed Subject kinds. |
-| `value_type` | Required | A native Contract type, such as `enum[open, closed]` or `subject<sec.package>`. Strings declare `max_len <= 256` and are one line. |
-| `cardinality` | Required | one or many. It constrains the field; it does not hide live competing Claims on reads. |
-| `permitted_roles` | Required | Claim roles admitted by this ClaimType. |
-| `referent_sensitivity` | Required | Whether dependency sensitivity follows endpoint identity or its shell. |
-| `admission_policy` | Required | Typed policy governing Claim admission. |
-| `resolution_policy` | Required | Typed policy governing Claim resolution; separate from acceptance. |
-| `pins` | Required | Declared ArtifactPin dependencies. Exact pins belong to their artifact contract. |
-| `evidence_freshness` | Required | Optional freshness duration; only a field that sets one ages. None leaves it unspecified. See [freshness in 0.5.0](evidence-and-admission.md#what-freshness-does-and-does-not-do-in-060). |
-| `attestation_consequence_policy` | `None` | Optional policy for consequences of accepted signed attestations. |
-| `canonical_form` | `None` | Ordered transforms literal values are stored in; left out, a successor keeps its predecessor's. |
-| `evidence` | `()` | Shaped CaptureContract names that back the field (the short form's `evidence`). Own words and workspace file and section citations need no entry. |
-| `sources` | `()` | Retired: refuses with a repair naming `evidence`. |
-
-<a id="api-cruxible-claim"></a>
-
-### `Cruxible.claim`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-claim(
-    *,
-    subject: str | SubjectRef | SubjectKeyReference,
-    predicate: str | ClaimTypeRef,
-    value: CanonicalValue | SubjectRef | SubjectKeyReference | LiteralValue | ExactContent,
-    role: ClaimRole | str,
-    rationale: str,
-    supported_by: EvidenceSelection | CaptureRef | None = None,
-    copied_from: EvidenceSelection | CaptureRef | None = None,
-    self_source: str | None = None,
-    qualifier: str | None = None,
-    effective_period: EffectivePeriod | None = None,
-    revises: str | ClaimRef | None = None,
-    dispositions: Mapping[str | ClaimRef, Disposition | str] | None = None,
-    subject_definition: SubjectDraft | None = None,
-    claim_type_definition: ClaimTypeDraft | None = None,
-) -> ClaimDraft
-```
-
-Builds a ClaimDraft; may read accepted metadata to interpret objects and evidence, but does not submit.
-
-**Conditions and effects:** Exactly one of supported_by, copied_from, self_source is required. Enforces typed reference/value compatibility, citation roles, independent-source restrictions, and unique normalized dispositions.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `subject` | Required | SubjectRef or accepted canonical Subject address; a Claim is about this Subject. |
-| `predicate` | Required | ClaimType reference or canonical predicate address. |
-| `value` | Required | Object value under the selected ClaimType; use SubjectRef or LiteralValue for the declared type. |
-| `role` | Required | Normative, observation, environment_binding, or derivation role admitted by the ClaimType. |
-| `rationale` | Required | Author-supplied explanation retained with this Claim/change decision. |
-| `supported_by` | `None` | Independent selected evidence or an evidence-role CaptureRef. Exactly one evidence-source argument is required. |
-| `copied_from` | `None` | Selected copied content or a reusable CaptureRef; does not upgrade it to independent evidence. |
-| `self_source` | `None` | Explicit self-asserted source text. Exactly one of supported_by, copied_from, self_source. |
-| `qualifier` | `None` | Optional qualifier of this Claim statement. |
-| `effective_period` | `None` | Optional effective start/end instants, distinct from capture and acceptance times. |
-| `revises` | `None` | Existing Claim identity to revise rather than minting a parallel lineage. |
-| `dispositions` | `None` | Existing contender Claim IDs mapped to explicit dispositions. Duplicate normalized IDs refuse. |
-| `subject_definition` | `None` | Subject draft carried with the Claim, if defining its Subject in the same operation. |
-| `claim_type_definition` | `None` | ClaimType draft carried with the Claim, if defining its predicate in the same operation. |
 
 <a id="api-cruxible-set"></a>
 
@@ -721,48 +563,6 @@ successor are blocked and left untouched.
 **Conditions and effects:** Subject to normal governance and approval policy; a
 refusal raises `WriteRefusalError` with the `RepinOutcome` attached.
 
-<a id="api-cruxible-new-subject"></a>
-
-### `Cruxible.new_subject`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-new_subject(
-    kind: str,
-    *,
-    key: Mapping[str, str | int | bool | SubjectRef | SubjectKeyReference | SubjectCreationDraft] | str | int | bool | None = None,
-    rationale: str | None = None,
-    create_new: bool = False,
-) -> SubjectCreationDraft
-```
-
-Drafts creating one Subject of `kind` by its key; core assigns the id (the
-readable rendering of the canonical key, or a minted id). `key` maps each key
-ClaimType to its value, or is the value when the kind has one key; omit it for
-a minted kind. A key a live Subject already holds resolves to it;
-`create_new=True` creates another holder of a `hint` kind's key. Pass the draft
-to `ChangeSetDraft.subject` to say more about it in the same set, or use it in
-a `WriteBatch` (`cx.changes(because=...)`) as `subject=` or as a Subject value:
-the write creates it once, with the draft's `rationale` as the key Claims' own
-words.
-
-**Conditions and effects:** Writes nothing until `draft.submit()` or the containing change set is submitted.
-
-<a id="api-cruxible-builtin-claim-type"></a>
-
-### `Cruxible.builtin_claim_type`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-builtin_claim_type(name: str) -> ClaimTypeDraft
-```
-
-A ClaimType core ships (`semantic.alias`), as a draft to adopt. New instances
-start with every builtin; an instance created before one shipped adopts it with
-`draft.propose(proposal_name=...)`.
-
 <a id="api-cruxible-section"></a>
 
 ### `Cruxible.section`
@@ -868,67 +668,6 @@ which link is which.
 `files.yaml` is written only once the guidance proposal stands. Next:
 `cx.backlinks(...)`.
 
-<a id="api-cruxible-query-definition"></a>
-
-### `Cruxible.query_definition`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-query_definition(
-    *,
-    definition: QueryDefinitionInput,
-    vocabulary: Sequence[ClaimTypeRef] = (),
-) -> QueryDraft
-```
-
-Builds a QueryDraft with optional coordinate assertions from referenced vocabulary. The authored form uses
-`QuerySpecInput` from `cruxible_client.contracts.query.authored`:
-
-```python
-from cruxible_client.contracts.authoring.inputs import QueryDefinitionInput
-from cruxible_client.contracts.query.authored import QuerySpecInput
-
-spec = QuerySpecInput.model_validate({
-    "query": "project.ready",
-    "from": {"item": "project.work_item"},
-    "where": 'item.status == "ready"',
-    "fields": ["item", "item.status"],
-})
-draft = cx.query_definition(definition=QueryDefinitionInput(
-    kind="query_definition", query_definition=spec,
-))
-```
-
-Authored queries resolve names against the candidate vocabulary; omit the
-optional `vocabulary` assertions for that form. See [saved questions](asking-questions.md#saved-questions-named-queries)
-for filters, hops, includes and budgets.
-
-**Conditions and effects:** A vocabulary ref not used by the query refuses. Ordinary Claim and artifact-definition queries share this API.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `definition` | Required | Typed definition being authored; use the exact input type shown in this operation’s signature. |
-| `vocabulary` | `()` | World ClaimType references used by the query, retaining stale-reference assertions. |
-
-<a id="api-cruxible-resume-intent"></a>
-
-### `Cruxible.resume_intent`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-resume_intent(intent_id: str) -> Intent
-```
-
-Reads the latest durable intent, preflight, and observed proposal into a handle.
-
-**Conditions and effects:** Does not prepare, submit, sign, accept, or restore process-local source locations/review tokens.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `intent_id` | Required | Durable authoring intent identity from this instance. |
-
 <a id="api-cruxible-proposal"></a>
 
 ### `Cruxible.proposal`
@@ -1027,11 +766,28 @@ files.add(name: str | Path | None = None, path: str | Path | None = None, *, doc
           media_type=None, governance_scope=(), required_tier=None, public_uri=None,
           replace=False) -> FileCatalogEdit
 files.remove(name: str) -> FileCatalogEdit
+files.compile(*, portable_catalog=None, local_catalog=None, root_aliases=None, repository_root=None, documents=None, output=None) -> FileCompilationBundle
+files.check(*, bundle=None, portable_catalog=None, local_catalog=None, root_aliases=None, repository_root=None) -> FileBundleCheckReport
+files.propose(file: str | Path, *, proposal_name: str, bundle=None, accept="if_allowed", dry_run=None, at=None, portable_catalog=None, local_catalog=None, root_aliases=None, repository_root=None) -> FileBundleProposalResult
 ```
 
-Catalogues a workspace file under a source name in `.cruxible/files.yaml`, or removes its entry: the same edits as `cruxible files add` and `cruxible files remove`, through the same code. The name is a stable handle the catalog maps to the file's current path; `files.add(path)` alone derives it from the path, as a write citing the file would. A write that cites an uncatalogued workspace file by path catalogues it on its own (`WriteOutcome.catalogued`), so `files.add` is for choosing the name or declaring a Document.
+Catalogues a workspace file under a source name in `.cruxible/files.yaml`, removes its entry, or compiles, checks, and proposes catalogued Document bundles: the same workflows as `cruxible files add|remove|compile|check|propose`, through the same resolution code. The name is a stable handle the catalog maps to the file's current path; `files.add(path)` alone derives it from the path, as a write citing the file would. A write that cites an uncatalogued workspace file by path catalogues it on its own (`WriteOutcome.catalogued`), so `files.add` is for choosing the name or declaring a Document.
 
-**Conditions and effects:** Writes only the catalog file. A relative path is read from the workspace root. An existing name refuses (`entry_exists`) unless `replace=True`. The Document fields are all or none: give `document_id`, `document_kind`, `title`, `media_type` and `governance_scope` together to declare a Document, or none of them for an evidence-only entry; some but not all raises `FileCatalogEditError` (`cruxible.files.catalog_edit_refused`, `entry_invalid`). A duplicate Document target refuses.
+**Conditions and effects:** `add`/`remove` write only the catalog file; `compile` writes a frozen bundle JSON only when `output=` is passed; `check` reads alignment without writing state; `propose` proposes a live or frozen bundle target (by source name or workspace path). A relative path is read from the workspace root. An existing name refuses (`entry_exists`) unless `replace=True`. The Document fields are all or none: give `document_id`, `document_kind`, `title`, `media_type` and `governance_scope` together to declare a Document, or none of them for an evidence-only entry; some but not all raises `FileCatalogEditError` (`cruxible.files.catalog_edit_refused`, `entry_invalid`). A duplicate Document target refuses.
+
+<a id="api-cruxible-coverage"></a>
+
+### `Cruxible.coverage`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/coverage_sdk.py)
+
+```text
+coverage(*targets: str | Path | EvidenceSelection | FileSelector | Sequence[...], *, bindings=None, all_files=False, at=None) -> CoverageReport
+```
+
+Resolves which accepted Claims govern one or more workspace files, line/byte selections (`cx.file("docs/security.md").lines(20, 23)`), or batches, returning a typed `CoverageReport` with `affected_claims`, `cited_passages`, `completeness`, and `health`.
+
+**Conditions and effects:** Read-only against accepted state. Uses declared workspace source bindings (never inferring from filenames); stale file selections whose bytes changed on disk since selection time refuse with `StaleFileSelectionError`. Repeated or oversized ranges remain inspectable via `cx.coverage(passage)`, while citation-only checks run when used as `cite=passage`.
 
 <a id="api-cruxible-sources"></a>
 
@@ -1049,6 +805,7 @@ sources.remove(source_id: str, *, because=None, dry_run=False, accept="if_allowe
 sources.list(*, source_class=None, include_retired=False, root=None, path=None,
              limit=200, cursor=None, at=None) -> SourceListResponse
 sources.get(source_id: str, *, detail="summary") -> Any
+sources.landings(source_id: str, *, limit=50, cursor=None) -> SourceCaptureLandings
 sources.export(path=None, *, force=False) -> SourceExportResult
 sources.plan(path=None) -> SourcePlan
 sources.apply(path=None, *, because=None, dry_run=False, accept="if_allowed") -> SourceApplyResult
@@ -1106,6 +863,28 @@ Reads retained capture metadata and available bytes at cx.coordinate. Does not r
 |---|---|---|
 | `capture` | Required | Capture digest or typed CaptureRef to retained evidence; does not initiate acquisition. |
 | `max_bytes` | `4 * 1024 * 1024` | Byte bound for this operation, in bytes. It is not permission to exceed effective daemon policy. |
+
+<a id="api-cruxible-verify-evidence"></a>
+
+### `Cruxible.verify_evidence`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+verify_evidence(
+    ref: str | CaptureRef | ClaimRef | SubjectRef,
+    *,
+    path: str | Path | None = None,
+    lines: int | tuple[int, int] | None = None,
+    byte_range: tuple[int, int] | None = None,
+    content: bytes | None = None,
+    at: ReadAt | None = None,
+) -> EvidenceVerificationResult
+```
+
+Compares a retained Capture (or the single independent citation of a Claim or Subject) against one explicitly supplied whole source (`path=` or `content=`), verifying the recorded selector or an explicit `lines=` / `byte_range=` slice without mutating state.
+
+**Conditions and effects:** Read-only. Respects C14 withholding (`status == "restricted"`). Check `result.status` and `result.source_matches` separately.
 
 <a id="api-cruxible-get"></a>
 
@@ -1270,6 +1049,35 @@ adds `receipt.replay`: `definition_path`, `result` (`ClaimQueryResult`) and
 | `budgets` | `None` | Named query only: `QueryBudgets`, up to the definition's maximum; its own default otherwise. |
 | `receipt` | `"compact"` | `"full"` adds a named query's replay receipt as `receipt.replay`. |
 
+<a id="api-cruxible-sql"></a>
+
+### `Cruxible.sql`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+sql(
+    query: str,
+    params: Sequence[api.SqlParam] = (),
+    *,
+    limit: int = api.SQL_DEFAULT_LIMIT,
+    at: AcceptedCoordinate | GetCoordinate | str | None = None,
+    timeout_ms: int = api.SQL_DEFAULT_TIMEOUT_MS,
+) -> api.SqlReadResponse
+```
+
+Runs one bounded, CTE-safe read-only SQL `SELECT` (or `WITH ... SELECT`) over the logical accepted-state projection views (`claims`, `subjects`, `claim_types`, `subject_kinds`, `pins`, `sources`, `capture_contracts`, `citations`, and per-kind views).
+
+**Conditions and effects:** Read-only and bounded by row `limit`, `timeout_ms`, and the server's response-size cap. Restricted citation locators are redacted unless the caller holds `cruxible_body_read_restricted`. A live connection reads the current head; a pinned one reads its coordinate.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `query` | Required | Single read-only SQL `SELECT` (or `WITH ... SELECT`) statement. |
+| `params` | `()` | Positional SQLite bind parameters (`str`, `int`, `float`, `bool`, or `None`). |
+| `limit` | `api.SQL_DEFAULT_LIMIT` | Maximum returned rows before setting `truncated=True`. |
+| `at` | `None` | Optional historical coordinate or git OID to read at. |
+| `timeout_ms` | `api.SQL_DEFAULT_TIMEOUT_MS` | Execution timeout in milliseconds before interrupting the query. |
+
 <a id="api-cruxible-since"></a>
 
 ### `Cruxible.since`
@@ -1421,25 +1229,27 @@ An observation counts at the time its Claim version was accepted, or at that ver
 
 ```text
 attest(
-    claim: ClaimRef | str,
+    claim: ClaimRef | SlotRef | Ref[Any] | str,
     *,
+    field: str | None = None,
     stance: ClaimStance,
-    signer: ClaimAttestationSigner,
+    signer: ClaimAttestationSigner | None = None,
     because: str | None = None,
     evidence: Evidence | None = None,
     valid_until: datetime | None = None,
 ) -> ClaimAttestationAppendResult
 ```
 
-Signs that the caller examined the exact Claim and appends it once. With neither `because` nor `evidence` it cites the Claim's own evidence; otherwise the daemon first makes or resolves the cited Captures from write's evidence options, at its head, and the statement signs them.
+Signs that the caller examined the exact Claim and appends it once. Accepts a `ClaimRef`, `"CLM-..."` ID, `SlotRef`, or `(Ref(Model, id), field=...)` when the slot is uncontended (contended slots refuse with `cruxible.get.ref_ambiguous` naming the `CLM-...` candidates). When `signer` is omitted, defaults to `cx.attestation_signer()` (strictly distinct from `cx.signer()`). With neither `because` nor `evidence` it cites the Claim's own evidence; otherwise the daemon first makes or resolves the cited Captures from write's evidence options, at its head, and the statement signs them.
 
 **Conditions and effects:** A signed append, never a proposal or generation; does not change the Claim's statement or sign a proposal approval. File and section evidence are read from this context's workspace; unobserved workspace evidence, or a workspace source with no accepted CaptureContract, refuses before signing.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `claim` | Required | Claim ID or typed ClaimRef; typed refs also assert their observed coordinate. |
+| `claim` | Required | Claim ID, `ClaimRef`, `SlotRef`, or `Ref(Model, id)` (paired with `field=`). |
+| `field` | `None` | Field name when `claim` is `Ref(Model, id)` or a `"kind/id"` Subject reference. |
 | `stance` | Required | Signed attestation stance admitted by ClaimStance. |
-| `signer` | Required | Caller-provisioned signing capability of the protocol required by this method. |
+| `signer` | `None` | `ClaimAttestationSigner` (defaults to `cx.attestation_signer()`; refuses `ApprovalSigner`). |
 | `because` | `None` | Your own words, cited as a self-source Capture bound to the Claim. |
 | `evidence` | `None` | One write evidence option: `SelfEvidence`, `SectionEvidence` (with `own_words`), `FileEvidence`, `CaptureEvidence` or `ContractEvidence`. |
 | `valid_until` | `None` | Optional attestation expiry instant. |
@@ -1451,16 +1261,54 @@ Signs that the caller examined the exact Claim and appends it once. With neither
 [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
-next(*, expiring_within: Duration | None = None) -> NextPage
+next(
+    *,
+    expiring_within: Duration | None = None,
+    since_result_digest: str | None = None,
+    include_claimed: bool = False,
+    limit: int | None = None,
+    cursor: str | None = None,
+    on_unavailable_delta: Literal["full", "raise"] = "full",
+    skip_workspace_scan: bool = False,
+) -> NextPage
 ```
 
 Scans the attached workspace and reads actionable work with explicit access profile, evaluation time, and expiry horizon (`expiring_within` defaults to seven days, as `cruxible next`).
 
-**Conditions and effects:** Inspect observed_domains/unobserved_domains; an empty page does not imply every possible domain was observed. `print(page)` shows what `cruxible next` prints (status, rows, repairs in SDK syntax, and `page.unobserved`, the reasons read from the workspace when `next()` observed it); `repr()` is its first line, and `str()` makes no request. Each row's `repair.command` is the SDK call that performs it (for example `cx.line('hourly').enable()`), leaving out an operand only the caller holds, such as the signer or the observation; it is `None` when the SDK has no method for that repair.
+**Conditions and effects:** Inspect observed_domains/unobserved_domains; an empty page does not imply every possible domain was observed. By default, rows held by active work leases are omitted and counted in `page.leased_count`; pass `include_claimed=True` to include leased items with their `item.lease` metadata. Pass `skip_workspace_scan=True` on fast follow-up polls to skip local floor/source scans (a skipped scan does not establish that the workspace is clean). `print(page)` shows what `cruxible next` prints (status, rows, repairs in SDK syntax, and `page.unobserved`, the reasons read from the workspace when `next()` observed it); `repr()` is its first line, and `str()` makes no request. Each row's `repair.command` is the SDK call that performs it (for example `cx.line('hourly').enable()`), leaving out an operand only the caller holds, such as the signer or the observation; it is `None` when the SDK has no method for that repair.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `expiring_within` | `None` (seven days) | A `cruxible_client.Duration`: how far ahead expiring evidence counts. Only fields that set `stale_after` expire; see [freshness in 0.5.0](evidence-and-admission.md#what-freshness-does-and-does-not-do-in-060). |
+| `expiring_within` | `None` (seven days) | A `cruxible_client.advanced.Duration`: how far ahead expiring evidence counts. Only fields that set `stale_after` expire; see [freshness in 0.5.0](evidence-and-admission.md#what-freshness-does-and-does-not-do-in-060). |
+| `include_claimed` | `False` | When `True`, include items currently held by active work leases alongside their `lease` metadata. |
+| `skip_workspace_scan` | `False` | When `True`, skip local floor and source observations for fast follow-up polls. |
+
+<a id="api-cruxible-next-claim"></a>
+
+### `Cruxible.next_claim`, `Cruxible.next_renew`, `Cruxible.next_release`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+next_claim(item_id: str, *, ttl_seconds: int | None = None) -> api.WorkLeaseResult
+next_renew(item_id: str, *, ttl_seconds: int | None = None, lease_token: str | None = None) -> api.WorkLeaseResult
+next_release(item_id: str, *, lease_token: str | None = None, force: bool = False) -> api.WorkLeaseResult
+```
+
+Reserve, extend, or release an operational work-queue lease on one `NextItem.item_id` using server-time TTLs. Claiming and renewing require `GOVERNED_WRITE` and return the active `WorkLease` plus the holder's opaque `lease_token`; `force=True` on release requires `ADMIN` to clear another principal's lease.
+
+<a id="api-cruxible-work-lease-policy"></a>
+
+### `Cruxible.get_work_lease_policy`, `Cruxible.set_work_lease_policy`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+get_work_lease_policy() -> api.WorkLeasePolicy
+set_work_lease_policy(policy: api.WorkLeasePolicy) -> api.WorkLeasePolicy
+```
+
+Read or persist this instance's operational server-time work-lease TTL policy (`default_ttl_seconds`, `max_ttl_seconds`; defaults 300s / 3600s). Requires `ADMIN`.
 
 <a id="api-cruxible-duplicates"></a>
 
@@ -1511,32 +1359,6 @@ Reads a bounded ranking of visible Claim-verification work.
 
 ## Procedure entry points
 
-<a id="api-cruxible-procedure"></a>
-
-### `Cruxible.procedure`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-procedure(
-    *,
-    definition: ProcedureInput | ProcedureSequence,
-) -> ProcedureDraft
-```
-
-Builds a ProcedureDraft from a `ProcedureInput` (`{kind: procedure, spec}`, the
-one typed `ProcedureSpec`) or a `Sequence` (which builds that same spec). Each
-slot names a capability (`{"capability": "workspace.file@1"}`); a Line binds it.
-
-**Conditions and effects:** Current definitions use graph format 8. A
-Procedure names no provider: each slot names a capability, and each extract a
-record set of its CaptureKind's layout. How an accepted Procedure runs (directly, only as a Line, or not at all)
-is the `runnable` field of `cx.get(f"Procedure:{name}")`.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `definition` | Required | Typed definition being authored; use the exact input type shown in this operation’s signature. |
-
 <a id="api-cruxible-accepted-procedure"></a>
 
 ### `Cruxible.accepted_procedure`
@@ -1579,6 +1401,20 @@ Returns a handle on one accepted Line by name. Each handle call reaches the daem
 | `.ref` | `"Line:<name>"`, for `cx.get(line.ref)`. |
 | `.name` | The Line's name. |
 
+<a id="api-cruxible-replay"></a>
+
+### `Cruxible.replay`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+replay(run_id: str) -> ProcedureRunReplayResult
+```
+
+Re-executes the pinned original Provider code for a recorded procedure run on the daemon against its original historical inputs, evidence, bound accepted coordinate, and evaluation instant. Returns `recorded`, `replayed`, `matched`, and `step_outputs`.
+
+**Conditions and effects:** Strictly read-only (needs read permission; never proposes, settles, or mutates accepted state). Honors evidence access restrictions and refuses unavailable, erased, or restricted required historical material without substituting current workspace files or current state.
+
 <a id="api-cruxible-runbook"></a>
 
 ### `Cruxible.runbook`
@@ -1620,12 +1456,12 @@ pipeline(
     update_claim_type_evidence: bool = True,
     hard_caps: ProcedureLimits | None = None,
     decoding_limits: Mapping[str, int] | None = None,
-) -> PipelineDraft
+) -> Pipeline
 ```
 
-Builds a declarative single-target or multi-target pipeline anchored on typed targets (`Model.emit(cx, ...)`, `w.<kind>.emit(...)`, or inferred without `eval()` from `fn=` `*Row` `TypedDict` return annotations) and typed inputs (`cx.file_input(...)`, `cx.source_input(...)`, `cx.state_input(...)`). Synthesizes row Contracts, a derived CaptureContract, wrapper Contracts, a pure Capability, an optional refusal Contract, additive ClaimType evidence admission rules, and a Procedure graph pinned at one accepted coordinate. Call `.test(**inputs)`, `.preview()`, `.submit()`, `.publish_provider(file)`, and `.bind_line(...)` on the returned `PipelineDraft`, or stage registration/succession atomically inside `cx.tx(...)` via `tx.stage(pipe, ...)`.
+Builds a declarative single-target or multi-target pipeline anchored on explicit targets (`output=Emit(...)` or `outputs={group: Emit(...)}`, plus `Model.emit(cx, ...)` / `w.<kind>.emit(...)`), typed inputs (`Read(...)`, `Read.query(...)`, `Read.file(...)`, `cx.file_input(...)`, `cx.source_input(...)`, `cx.state_input(...)`), and either a single reducer `fn=` or composable `steps={name: Derive(fn, inputs=...)}`. Synthesizes row Contracts, derived CaptureContracts, wrapper Contracts, pure Capabilities, optional refusal Contracts, additive ClaimType evidence admission rules, and a Procedure graph pinned at one accepted coordinate. Call `pipe.plan(...)`, `pipe.test(...)` (default, `isolated=True`, or `from_run=run_id`), and optional `pipe.write_types(cx)` on the `Pipeline`, and stage registration, reducer code (`code=` inferred or explicit `.py`/`.whl`), succession, and Line/Trigger/Mandate binding atomically in one proposal inside `cx.tx(...)` via `tx.stage(pipe, ...)` or `cruxible pipeline stage TARGET`.
 
-For an in-place reducer upgrade, `pipe.publish_provider(file, wheelhouse=directory)` stages any additive Contracts, CaptureContracts and Capability before packaging. If independent approval is required for those definitions, the call returns their `Intent`. After acceptance, construct the draft again at the new head and repeat the publish. A completed build returns a package and an install result. After registration, construct a fresh draft for `tx.stage(pipe, provider=result.install.build, carry_lines=True)`. The CLI equivalent for a previously accepted Capability is `provider publish FILE --pipeline NAME --capability NAME.reduce@N --wheelhouse DIR`.
+For an in-place pipeline or reducer upgrade, stage the updated `Pipeline` and its reducer code atomically in one proposal with `tx.stage(pipe, carry_lines=True)` (or `cruxible pipeline stage TARGET --expect-existing`). Historical runs can be re-verified with pinned original code via `cx.replay(run_id)` / `cruxible pipeline replay RUN_ID` or tested against candidate code via `pipe.test(cx, from_run=run_id)` / `cruxible pipeline test TARGET --from-run RUN_ID`.
 
 <a id="api-cruxible-file-input"></a>
 
@@ -1741,18 +1577,6 @@ admit_source_capture(
 
 Admits one verified external observation under a live governed `SourceRegistration`, checking materialization, observed-only CaptureContract policy, byte budget, origin rules, and freshness, then recording the durable Capture envelope and trigger event. Needs governed write.
 
-<a id="api-cruxible-automation"></a>
-
-### `Cruxible.automation`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-automation(name: str) -> Automation
-```
-
-Returns a handle on one accepted automation Procedure by name for governed succession (`cx.automation(name).succeed(procedure=..., carry_lines=True).preview()`), Mandate renewal, and line carry-over without manual multi-artifact rewiring.
-
 <a id="api-cruxible-whoami"></a>
 
 ### `Cruxible.whoami`
@@ -1776,6 +1600,18 @@ signer(principal_id: str | None = None, *, key: str | Path | None = None) -> Loc
 ```
 
 The local approval signer of one principal (default: who this connection acts as), for `proposal.approve(signer=cx.signer("reviewer"), reviewed=review)`. The key is found as the CLI and the MCP server find it: `key`, else `CRUXIBLE_PRINCIPAL_KEY` unless `CRUXIBLE_PRINCIPAL_ID` names another principal, else the settings `cruxible init` or `cruxible principal add` remembered for that principal on this instance, else the folder's identity record when it names it (a local socket connection only), else the default key directory `cruxible init` uses for that principal. It is never another principal's key. The key must sit outside the workspace. Opening it reads nothing from the daemon: `approve` checks it against the signer's registered principal in its challenge and refuses a key the instance does not hold for that principal, or an unknown principal, signing nothing. With no key found it raises `SigningKeyError` naming the repair (`no signing key for principal nobody here; repair: pass cx.signer('nobody', key=FILE), or start this process with its settings loaded: ...`).
+
+<a id="api-cruxible-attestation-signer"></a>
+
+### `Cruxible.attestation_signer`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+attestation_signer(principal_id: str | None = None, *, key: str | Path | None = None) -> LocalEd25519ClaimAttestationSigner
+```
+
+The local Claim-attestation signer of one principal (default: who this connection acts as), for `cx.attest(...)`. Strictly distinct from `cx.signer()` (proposal approval signing): it signs `ClaimAttestationV1` statements and cannot sign proposal approvals. Uses the same local key lookup as `cx.signer()` (`key`, `CRUXIBLE_PRINCIPAL_KEY`, remembered settings, folder identity, default key directory) and checks custody outside the workspace and daemon state root without reading the principal registry.
 
 <a id="api-cruxible-kits"></a>
 
@@ -1857,1061 +1693,6 @@ for row in page.rows:
 cx.inbox().ack(page.rows[0].item_id)
 ```
 
-<a id="api-writebatch"></a>
-
-## `WriteBatch`
-
-Import: `cruxible_client.authoring.sdk.WriteBatch`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-Obtained from `cx.changes(because=..., subject=...)`: value changes written
-together as one change set, accepted or refused whole. Change and document
-methods return the batch for chaining; `.section(id)` returns a citation,
-and `.write()` sends the batch.
-
-```text
-append_section(file, text='', *, heading=None, under=(), name=None, id=None) -> WriteBatch
-replace_section(file, section, text, *, expect=None, id=None) -> WriteBatch
-section(id: str) -> SectionEvidence
-create(kind, *, key=None, create_new=False, expect_new=False, role=None, evidence=None, label=None) -> CreatedSubject
-set(*operands, subject=None, evidence=None, supported_by=None, role=None, contend=False, expect=None) -> WriteBatch
-add(*operands, subject=None, evidence=None, supported_by=None, role=None, expect_absent=False) -> WriteBatch
-retire(target: str | ClaimRef | SubjectRef | SlotRef, *, because=None, reason='was-rescinded', expect=None, with_claims=False) -> WriteBatch
-write(*, dry_run=False, accept='if_allowed', at=<this context's coordinate>) -> WriteOutcome
-```
-
-`append_section` with `under=()` appends at the end of the file and is the
-only document method that creates a missing file. With `under=("Heading",
-...)` the file and that heading must already exist, and `replace_section`
-needs the file: otherwise the write refuses `cruxible.doc.section_not_found` and writes
-nothing. To start a new file under a heading, append the heading at the root
-first.
-
-`set` and `add` are spelled `set(field, value)` (about the batch's `subject`)
-or `set(subject, field, value)`. `set` replaces a single-value field, `add` puts
-one more value in a many-valued field, and `retire` ends one live Claim, by
-Claim ID or `SlotRef(field=...)`, or a Subject (`kind/id`: its key Claims
-retire with it, its other live Claims only with `with_claims=True`).
-`append_section(file, heading="Decision", text="body")` names the heading
-once; without `heading=`, `text` starts with the heading line. `create` makes a Subject of `kind` by its
-key in the same write (`key` is the value of a kind's one key, or `{field:
-value}` for each key field, a pair's end as `kind/id`, a handle or a draft;
-none for a minted kind) and returns its handle, which `set`, `add` and another
-`create`'s key take as a Subject; a key a live Subject holds lands on it
-(`expect_new=True` refuses instead). A `cx.new_subject(...)` draft works
-wherever a handle does:
-
-```python
-batch = cx.changes(because="Acme catalog 2026 adds the 2020 Civic.")
-civic = batch.create("catalog.vehicle", key={"name": "honda-civic-2020"})
-batch.add("catalog.part/bp-2210", "fits", civic)
-print(batch.write())
-# accepted (generation 10, bf79962037bd)
-#   create catalog.vehicle/honda-civic-2020: created
-#   add catalog.part/bp-2210 fits: catalog.vehicle/honda-civic-2020  [CLM-6a6b96c5…; verdict supported]
-#   + subject catalog.vehicle/honda-civic-2020
-# next: cx.get("catalog.vehicle/honda-civic-2020")
-```
-
-File and section evidence cite a workspace file by path; a file the catalog
-does not name is catalogued once the write is admitted, and
-`WriteOutcome.catalogued` lists it. `write()` returns the `WriteOutcome` (accepted
-in the same call when the approval policy and the caller's tier allow it,
-otherwise awaiting approval) or raises `WriteRefusalError`. The same changes
-are `cruxible write` on the CLI and `cruxible_write` on MCP.
-
-<a id="api-changesetdraft"></a>
-
-## `ChangeSetDraft`
-
-Import: `cruxible_client.authoring.sdk.ChangeSetDraft`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-Obtained from `cx.changes(rationale=...)`. Methods stage members; `prepare()`
-preflights the whole set and `submit()` compiles and submits it in one request. `claim`, `procedure`, `query_definition`, `line`, `trigger`, policy,
-contract, and attestation methods return this builder for chaining unless their
-signature returns a pending ref. The pending Subject/ClaimType references may
-be used by sibling Claims without pretending they already exist in accepted state.
-
-| Field | Type | Default / construction |
-|---|---|---|
-| `rationale` | `str \| None` | `None` |
-
-### Member semantics
-
-| Member | Return and effect | Additional requirements |
-|---|---|---|
-| `claim` | Stages one Claim; returns builder | Same value/evidence rules as `Cruxible.claim`. |
-| `subject` | Stages a definition; returns PendingSubjectRef | Sibling Claims may use it. |
-| `field` | Defines (or edits) `<kind>.<name>` with the short form's defaults; returns PendingClaimTypeRef | Lowers through the function `claim-type propose` uses: own-words evidence rule, description, enum member meanings, `key=True` for a key. An edit carries live Claims. |
-| `subject_kind` | Stages a SubjectKind: its keys, or minted | With no keys and not minted, takes the fields staged with `field(..., key=True)` for the kind. |
-| `claim_type` | Stages a definition; returns PendingClaimTypeRef | Use succeed_claim_type for an accepted predecessor. |
-| `succeed_claim_type` | Stages a full successor and closure dispositions | Exact reverse-pin closure; sibling reauthors retain Claim identity/subject/predicate. |
-| `retire_claim_type` | Retires an accepted field; its live Claims retire with it | Several per set; lands when policy allows. CLI: `cruxible claim-type retire`. |
-| `retire` | Stages an attributed Claim retirement | Explicit required dependents. |
-| `signed_attestation` | Stages supplied signed bytes | Does not re-sign or accept them. |
-| `attestation` | Reads/prepares the exact Claim, signs locally, then stages | Explicit signer; no implicit approval of the containing changeset. |
-| `capture_contract`, `resolution_contract` | Stage typed definitions | Existing artifact contracts and normal admission apply. |
-| `procedure`, `query_definition`, `procedure_mandate` | Stage the shared authoring inputs; `procedure` also takes a `Sequence` | Same validation as the corresponding individual draft. |
-| `line` | Stages a Line naming its Procedure and acquisition policy | Runs on `cx.line(name).run()`; its Triggers act only once it is enabled; omitted budgets inherit Procedure hard caps; admission still checks live authority. |
-| `trigger` | Stages a Trigger: one schedule aimed at one Line or internal action | A Line takes any schedule that supplies its input; an internal action takes a cadence, cron or generation-accepted schedule. Cron is always evaluated in UTC. |
-| `subject_kind` | Stages a SubjectKind: how Subjects of one kind are named (keys or minted); returns builder | Key ClaimTypes are literal, one-valued and about this kind only; accepted or defined in the set. |
-| `prepare` | Creates/preflights one durable intent | Atomic decision; malformed member refuses the set. |
-| `submit` | Compiles and submits the whole set in one request; returns the `Intent` | A refused set returns the same diagnostics `prepare` reports. |
-
-Definitions and successions precede dependent Claims during lowering. Two
-members cannot write the same artifact path. A live Claim cannot be carried
-unchanged through an object-kind change. The source of truth remains accepted
-artifacts; staging a definition does not mutate accepted state.
-
-<a id="api-changesetdraft-claim"></a>
-
-### `ChangeSetDraft.claim`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-claim(
-    *,
-    subject: str | SubjectRef | SubjectKeyReference,
-    predicate: str | ClaimTypeRef,
-    value: CanonicalValue | SubjectRef | SubjectKeyReference | LiteralValue | ExactContent,
-    role: ClaimRole | str,
-    rationale: str,
-    supported_by: EvidenceSelection | CaptureRef | None = None,
-    copied_from: EvidenceSelection | CaptureRef | None = None,
-    self_source: str | None = None,
-    qualifier: str | None = None,
-    effective_period: EffectivePeriod | None = None,
-    revises: str | ClaimRef | None = None,
-    dispositions: Mapping[str | ClaimRef, Disposition | str] | None = None,
-    subject_definition: SubjectDraft | None = None,
-    claim_type_definition: ClaimTypeDraft | None = None,
-) -> ChangeSetDraft
-```
-
-Add one Claim to this changeset; the signature is `Cruxible.claim`'s.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `subject` | Required | SubjectRef or accepted canonical Subject address; a Claim is about this Subject. |
-| `predicate` | Required | ClaimType reference or canonical predicate address. |
-| `value` | Required | Object value under the selected ClaimType; use SubjectRef or LiteralValue for the declared type. |
-| `role` | Required | Normative, observation, environment_binding, or derivation role admitted by the ClaimType. |
-| `rationale` | Required | Author-supplied explanation retained with this Claim/change decision. |
-| `supported_by` | `None` | Independent selected evidence or an evidence-role CaptureRef. Exactly one evidence-source argument is required. |
-| `copied_from` | `None` | Selected copied content or a reusable CaptureRef; does not upgrade it to independent evidence. |
-| `self_source` | `None` | Explicit self-asserted source text. Exactly one of supported_by, copied_from, self_source. |
-| `qualifier` | `None` | Optional qualifier of this Claim statement. |
-| `effective_period` | `None` | Optional effective start/end instants, distinct from capture and acceptance times. |
-| `revises` | `None` | Existing Claim identity to revise rather than minting a parallel lineage. |
-| `dispositions` | `None` | Existing contender Claim IDs mapped to explicit dispositions. Duplicate normalized IDs refuse. |
-| `subject_definition` | `None` | Subject draft carried with the Claim, if defining its Subject in the same operation. |
-| `claim_type_definition` | `None` | ClaimType draft carried with the Claim, if defining its predicate in the same operation. |
-
-<a id="api-changesetdraft-signed-attestation"></a>
-
-### `ChangeSetDraft.signed_attestation`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-signed_attestation(attestation: ClaimAttestation) -> ChangeSetDraft
-```
-
-Add an already signed statement, without changing its bytes or Claim.
-
-It becomes accepted only when this changeset passes ordinary approval
-and activation. The authenticated submitter need not be its signer.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `attestation` | Required | Already signed immutable ClaimAttestation envelope. |
-
-<a id="api-changesetdraft-attestation"></a>
-
-### `ChangeSetDraft.attestation`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-attestation(
-    claim: ClaimRef | str,
-    *,
-    stance: ClaimStance,
-    signer: ClaimAttestationSigner,
-    valid_until: datetime | None = None,
-) -> ChangeSetDraft
-```
-
-Sign an exact Claim and stage it in this governed batch.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `claim` | Required | Claim ID or typed ClaimRef; typed refs also assert their observed coordinate. |
-| `stance` | Required | Signed attestation stance admitted by ClaimStance. |
-| `signer` | Required | Caller-provisioned signing capability of the protocol required by this method. |
-| `valid_until` | `None` | Optional attestation expiry instant. |
-
-<a id="api-changesetdraft-subject"></a>
-
-### `ChangeSetDraft.subject`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-subject(definition: SubjectDraft | SubjectShell | SubjectCreationDraft) -> PendingSubjectRef
-```
-
-Define one Subject inside this changeset, and return a ref to it.
-
-A Claim member may still carry its Subject as a dependency draft; this
-is for the Subjects a set defines that no single Claim owns.
-
-The ref it returns is usable as `subject=` or `value=` in the same set,
-which is what lets one changeset define a Subject and say something
-about it without the caller retyping the address as a string.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `definition` | Required | Typed definition being authored; use the exact input type shown in this operation’s signature. |
-
-<a id="api-changesetdraft-contract"></a>
-
-### `ChangeSetDraft.contract`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-contract(definition: ContractInput, /) -> ChangeSetDraft
-contract(name: str, /, *, version: int = 1, fields: Mapping[str, str | ContractFieldInput], description: str | None = None) -> ChangeSetDraft
-```
-
-Define one Contract version inside this changeset, backed by `ContractInput` and the shared authoring-input lowering.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `name` / `definition` | Required | Either a `ContractInput` or the Contract name (with `fields=`). |
-| `version` | `1` | Contract version number (starting at 1). |
-| `fields` | Required (with `name`) | Field name to closed Contract type spelling or `ContractFieldInput`. |
-| `description` | `None` | Optional human-readable description of the Contract. |
-
-<a id="api-changesetdraft-capability"></a>
-
-### `ChangeSetDraft.capability`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-capability(definition: CapabilityInput, /) -> ChangeSetDraft
-capability(name: str, /, *, version: int = 1, description: str, effect: Literal['pure', 'external_read', 'external_mutation'], in_: str, out: str) -> ChangeSetDraft
-```
-
-Define one Capability version inside this changeset, backed by `CapabilityInput` and the shared authoring-input lowering. `in_` and `out` name accepted or same-changeset Contract versions (`name@N`). Provider packaging and publishing stays on the `cruxible provider publish` CLI.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `name` / `definition` | Required | Either a `CapabilityInput` or the Capability name. |
-| `version` | `1` | Capability version number (starting at 1). |
-| `description` | Required (with `name`) | What the capability does, led by its result. |
-| `effect` | Required (with `name`) | `pure`, `external_read`, or `external_mutation`. |
-| `in_` | Required (with `name`) | Request Contract version (`name@N`). |
-| `out` | Required (with `name`) | Result Contract version (`name@N`). |
-
-<a id="api-changesetdraft-capture-contract"></a>
-
-### `ChangeSetDraft.capture_contract`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-capture_contract(contract: CaptureContract | CaptureContractInputRecord) -> ChangeSetDraft
-```
-
-Define one CaptureContract inside this changeset.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `contract` | Required | Typed contract or exact contract reference named by the signature. |
-
-<a id="api-changesetdraft-resolution-contract"></a>
-
-### `ChangeSetDraft.resolution_contract`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-resolution_contract(contract: ResolutionContract) -> ChangeSetDraft
-```
-
-Define one ResolutionContract inside this changeset.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `contract` | Required | Typed contract or exact contract reference named by the signature. |
-
-<a id="api-changesetdraft-procedure"></a>
-
-### `ChangeSetDraft.procedure`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-procedure(*, definition: ProcedureInput | ProcedureSequence) -> ChangeSetDraft
-```
-
-Compose a Procedure with its Line and mandate in one existing changeset.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `definition` | Required | Typed definition being authored; use the exact input type shown in this operation’s signature. |
-
-<a id="api-changesetdraft-procedure-mandate"></a>
-
-### `ChangeSetDraft.procedure_mandate`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-procedure_mandate(definition: ProcedureMandateInput) -> ChangeSetDraft
-```
-
-Stage a typed mandate through the shared authoring-input lowering.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `definition` | Required | Typed definition being authored; use the exact input type shown in this operation’s signature. |
-
-<a id="api-changesetdraft-line"></a>
-
-### `ChangeSetDraft.line`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-line(
-    *,
-    name: str,
-    procedure: str,
-    bindings: Mapping[str, str] | None = None,
-    findings: LineFindings | None = None,
-    acquisition: Mapping[str, Mapping[str, object]] | None = None,
-    max_authority: Literal["observe", "propose", "settle"] | None = None,
-    trigger_input: str | None = None,
-    parameters: CanonicalValue | None = None,
-    budgets: Mapping[str, int] | None = None,
-    occurrence_epoch: int = 1,
-    retire: bool = False,
-) -> ChangeSetDraft
-```
-
-Define one Line inside this changeset, naming its Procedure and slot bindings.
-
-Define the Line with `line(...)`, then author its schedule with
-`trigger(...)`. Cron expressions are always evaluated in UTC.
-
-Lowering pins the Procedure's exact version (accepted at the base or defined
-earlier in this same set) and binds every slot to one exact `{build,
-operation}`: `bindings` maps a slot (or `<invoke node>.<slot>`) to
-`provider[/build]#operation`; a slot left out is fitted, and exactly one live
-operation must serve its capability and fit it. A Line runs when run
-explicitly (`cx.line(name).run()`), or, once it is enabled
-(`cx.line(name).enable()`), when a Trigger aimed at it fires; a Trigger aimed
-at a Line that is not enabled does nothing. It inherits the Procedure's hard
-caps as its budget unless one is given. `trigger_input` binds the triggering
-Capture to one capture output (`<alias>.<field>`); the Line then accepts only
-that field's exact CaptureContract event, and every Trigger aimed at it must
-fire on it.
-
-Lowering refuses a Procedure with an `exhaust_tap` node: no run path admits
-one. `acquisition` maps a capture output (`<alias>.<field>`) to `{max_age,
-on_unavailable, ...}`. `parameters` are the values of the Procedure's
-`params`: a Line run's input is empty, so a value a Line supplies is declared
-as a param (`line_parameters_refused` otherwise). `max_authority` (observe,
-propose or settle) caps this Line below its Procedure's own capability and
-defaults to it. A Line that proposes or settles also needs a live
-ProcedureMandate covering its Procedure before it can run or be enabled
-(enabling needs governed write even for an observe-only Line, which needs no
-mandate).
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `name` | Required | Definition identity name, not an arbitrary file path. |
-| `procedure` | Required | Procedure name: accepted, or defined earlier in the same changeset. |
-| `bindings` | `None` | Slot to `provider[/build]#operation`; a slot left out is fitted by capability. |
-| `findings` | `None` | Which run finding kinds go to the Line's inbox (`{"inbox": [...]}`); omitted routes none. |
-| `acquisition` | `None` | Per capture output (`<alias>.<field>`), its age bound and what to do when unavailable, stale or oversized. |
-| `max_authority` | `None` | Most this Line may do: `observe`, `propose` or `settle`. Defaults to its Procedure's capability; effective authority is checked at admission. |
-| `trigger_input` | `None` | Capture output (`<alias>.<field>`, of a call with that one capture field) receiving the exact triggering Capture; the Line accepts only that field's CaptureContract event, and Triggers aimed at it must fire on it. |
-| `parameters` | `None` | The Procedure's `params` values, checked against its params Contract over its parameter defaults. |
-| `budgets` | `None` | The Line's operating budget, within the Procedure's hard caps. |
-| `occurrence_epoch` | `1` | Positive epoch distinguishing Line occurrence identity; it advances when the accepted event changes. |
-| `retire` | `False` | Whether the authored Line is a retirement. Live Triggers aimed at it must be retired or retargeted in the same set. |
-
-<a id="api-changesetdraft-trigger"></a>
-
-### `ChangeSetDraft.trigger`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-trigger(
-    *,
-    name: str,
-    schedule: AuthoringTriggerSchedule,
-    line: str | None = None,
-    action: InternalActionName | None = None,
-    retire: bool = False,
-) -> ChangeSetDraft
-```
-
-Define one Trigger inside this changeset: a schedule aimed at one target.
-Name exactly one of `line` (an accepted Line, or one defined in this same
-set) or `action` (a registered internal action: `floor.refresh`,
-`evidence.sweep` or `prediction.anchor_retry`). A Line can
-have several Triggers, and they do nothing until the Line is enabled.
-
-`schedule` is a `CadenceSchedule(interval_seconds=...)`,
-`CronSchedule(expression=...)`, `GenerationAcceptedSchedule()`,
-`CaptureLandingByNameSchedule(capture_contract="security.advisory")` (from
-`cruxible_client.contracts.authoring.models`) or
-`WindowCloseAuthoringSchedule(window=...)` from the same module. A window is
-`FixedWindow(...)` or
-`CaptureEventByNameWindow(capture_contract="security.advisory", duration_seconds=60)`.
-Prepare resolves the named live contract at the pinned base or in the same
-ChangeSet, regardless of declaration order, and stores its exact identity, digest
-and pins. Inspect `intent.resolved_trigger_contracts` before submitting.
-Capture-based authoring takes a contract name only; exact `event` selectors
-are refused. With `retire=True`, core retains the predecessor's stored schedule
-and target without resolving a contract; the supplied schedule is ignored.
-Contract succession still needs the existing dependency-closure dispositions. Cron
-expressions are always evaluated in UTC: convert local times first (09:00 New
-York in winter is 14:00 UTC); a schedule that names a timezone is refused. An
-internal action takes a cadence, cron or generation-accepted schedule. A Line takes any schedule that supplies
-its input: a Line with `trigger_input` needs one that fires on its exact
-CaptureContract event. No Trigger fires retroactively: a new cadence first
-fires one interval after acceptance, a cron schedule at its first instant
-after acceptance, and Captures and windows count only when strictly after it.
-
-```python
-from cruxible_client.contracts.triggers import CronSchedule
-
-draft = cx.changes(rationale="Triage new findings each weekday morning")
-draft.line(name="triage", procedure="triage-procedure")
-draft.trigger(
-    name="triage-weekdays",
-    schedule=CronSchedule(expression="0 14 * * 1-5"),  # 09:00 New York (EST), in UTC
-    line="triage",
-)
-draft.submit()
-```
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `name` | Required | Trigger identity name (`triggers/<name>.json`). |
-| `schedule` | Required | Cadence, cron (UTC), generation accepted, capture landing, or window close. |
-| `line` | `None` | Accepted or same-set Line this Trigger runs; omit when naming an action. |
-| `action` | `None` | Registered internal action this Trigger fires (cadence or cron only); omit for a Line. |
-| `retire` | `False` | Whether the authored Trigger is a retirement. |
-
-<a id="api-changesetdraft-query-definition"></a>
-
-### `ChangeSetDraft.query_definition`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-query_definition(
-    definition: QueryDefinitionInput,
-    *,
-    vocabulary: Sequence[ClaimTypeRef] = (),
-) -> ChangeSetDraft
-```
-
-Add a named query after its vocabulary definitions in this changeset.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `definition` | Required | Typed definition being authored; use the exact input type shown in this operation’s signature. |
-| `vocabulary` | `()` | World ClaimType references used by the query, retaining stale-reference assertions. |
-
-<a id="api-changesetdraft-claim-type"></a>
-
-### `ChangeSetDraft.claim_type`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-claim_type(definition: ClaimTypeDraft | ClaimType) -> PendingClaimTypeRef
-```
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `definition` | Required | Typed definition being authored; use the exact input type shown in this operation’s signature. |
-
-<a id="api-changesetdraft-retire"></a>
-
-### `ChangeSetDraft.retire`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-retire(
-    claim: str | ClaimRef,
-    *,
-    reason: ClaimRetirementReason,
-    effective_until: datetime | None = None,
-    dependents: Sequence[ClaimRetireDependent] = (),
-) -> ChangeSetDraft
-```
-
-Retire one accepted Claim, and its live closure, inside this changeset.
-
-Takes a Claim ID in either spelling the SDK's rows and refs use
-(`CLM-...` or `Claim:CLM-...`). The member carries the one canonical bare
-spelling as `retires`, which is what keeps two spellings of one
-retirement on one member identity and one digest. `Cruxible.retire` is
-the typed write verb for the common case: it computes the closure.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `claim` | Required | Claim ID or typed ClaimRef; typed refs also assert their observed coordinate. |
-| `reason` | Required | Attributed reason for refusal, retirement, or operational action as specified by the API. |
-| `effective_until` | `None` | Optional effective-end instant for retirement. |
-| `dependents` | `()` | Explicit dependency-closure dispositions required by retirement or ClaimType succession. |
-
-<a id="api-changesetdraft-field"></a>
-
-### `ChangeSetDraft.field`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-field(
-    kind: str,
-    name: str,
-    value_type: FieldType | str,
-    *,
-    description: str | None = None,
-    many: bool | None = None,
-    members: Mapping[str | int | bool, str] | None = None,
-    key: bool = False,
-    default_role: ClaimRole | str | None = None,
-    evidence: Sequence[str] | None = None,
-    canonical_form: Sequence[str] | None = None,
-    sources: Sequence[str] = (),
-) -> PendingClaimTypeRef
-```
-
-Define (or edit) one field of a kind, with the short form's defaults. The
-same request through `cruxible claim-type propose` gives the same ClaimType and
-digest. `prepare()` returns its lint. `evidence=[...]` lists the shaped
-CaptureContracts that back the field; own words and workspace file and section
-citations need no entry. `sources=` is retired and refuses.
-
-```python
-from cruxible_client.contracts.shapes import EnumType
-
-changes = cx.changes(rationale="Project items.")
-changes.field("dev.item", "slug", "string{pattern: \"^[a-z0-9-]+$\", max_len: 80}",
-              description="The item's short name.", key=True)
-changes.field("dev.item", "state", EnumType(members=("open", "done")),
-              description="Whether it is done.",
-              members={"open": "Not done.", "done": "Done."})
-changes.field("dev.item", "blocks", "subject<dev.item>", many=True,
-              description="Items it blocks.")
-changes.subject_kind(name="dev.item", description="A planned piece of work.")
-intent = changes.prepare()   # intent.warnings: the lint, each naming its field
-intent.submit()
-```
-
-<a id="api-changesetdraft-retire-claim-type"></a>
-
-### `ChangeSetDraft.retire_claim_type`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-retire_claim_type(
-    predicate: str | ClaimTypeRef,
-    *,
-    reason: ClaimRetirementReason = "superseded",
-) -> ChangeSetDraft
-```
-
-Retire one accepted field. Its live Claims retire with `reason`; retired
-Claims and Documents in its closure are carried.
-
-<a id="api-changesetdraft-succeed-claim-type"></a>
-
-### `ChangeSetDraft.succeed_claim_type`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-succeed_claim_type(
-    successor: ClaimTypeDraft | ClaimType,
-    *,
-    dependents: Sequence[ClaimTypeSuccessionDependent] = (),
-) -> ChangeSetDraft
-```
-
-Succeed one accepted ClaimType, and settle its closure, in this set.
-
-Vocabulary evolution is one epistemic move -- "I need this distinction,
-and here is everything it changes" -- so it lands in the same signed
-generation as the Claims that speak the new vocabulary. Write the
-dependents with `carry`, `rescind`, `retire` and `re_author`; the
-closure must be exact, and preflight names every member of it that is
-still missing.
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `successor` | Required | Complete successor ClaimType naming its predecessor. |
-| `dependents` | `()` | Explicit dependency-closure dispositions required by retirement or ClaimType succession. |
-
-<a id="api-changesetdraft-subject-kind"></a>
-
-### `ChangeSetDraft.subject_kind`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-subject_kind(
-    *,
-    name: str,
-    keys: Sequence[str] = (),
-    uniqueness: Literal['unique', 'hint'] | None = None,
-    minted: bool = False,
-    description: str | None = None,
-    retire: bool = False,
-    normalizers: Mapping[str, KeyNormalizer] | None = None,
-) -> ChangeSetDraft
-```
-
-Declares how Subjects of one kind are named: by key ClaimTypes, or minted.
-Every new Subject is of a kind with an accepted SubjectKind. `keys` names the
-key ClaimTypes in key order (each about this kind only, literal and one-valued,
-accepted or defined in the same set); `uniqueness` `unique` (the default)
-refuses a second Subject with the same key, `hint` only surfaces it in the
-duplicates audit. `minted=True` has core mint opaque ids instead. `normalizers`
-maps a key to its identity normalizer, pinned by version. See [Defining a
-vocabulary](#defining-a-vocabulary).
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `name` | Required | The kind, e.g. `shop.part`. |
-| `keys` | `()` | Key ClaimTypes by predicate, in key order. |
-| `uniqueness` | `None` (`unique`) | `hint` admits a second holder of a key. |
-| `minted` | `False` | Ids are minted; no keys. |
-| `description` | `None` | What a Subject of the kind is. |
-| `retire` | `False` | Retire the kind's SubjectKind. |
-| `normalizers` | `None` | Key (predicate or last name) -> identity normalizer; unnamed keys take `none@1`. |
-
-<a id="api-changesetdraft-submit"></a>
-
-### `ChangeSetDraft.submit`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-submit(*, accept: Literal['if_allowed', 'never'] = 'if_allowed') -> Intent
-```
-
-Compiles and submits the whole set as one intent in one request. It lands when
-the approval policy and the caller allow; `accept="never"` keeps the proposal.
-`intent.outcome` says which; a refused set returns the same diagnostics
-`prepare` reports (`print(intent)` shows them).
-
-<a id="api-changesetdraft-prepare"></a>
-
-### `ChangeSetDraft.prepare`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-prepare() -> Intent
-```
-
-Compile and preflight the whole changeset as one intent.
-
-<a id="api-changesetdraft-merge"></a>
-
-### `ChangeSetDraft.merge`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-merge(*others: ChangeSetDraft, rationale: str | None = None) -> ChangeSetDraft
-```
-
-Pure, non-mutating merge combining this draft's members with one or more `ChangeSetDraft` instances targeting the same instance and base coordinate. Deduplicates identical members, rejects conflicting payloads for the same semantic identity, and returns a single combined `ChangeSetDraft` suitable for one reviewed proposal (for example combining multiple `pipe.bind_line(...)` drafts).
-
-<a id="api-changesetdraft-preview"></a>
-
-### `ChangeSetDraft.preview`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-preview() -> DraftPreview
-```
-
-Runs unified single-pass local shape checks merged over referenced accepted shapes alongside daemon preflight without submitting a proposal, returning all graph, layout, protected-path, bounded-string/enum, derive-grade, ClaimType evidence admission, and server diagnostics together.
-
-## Drafts, intents, proposals, and approvals
-
-`ClaimDraft`, `ProcedureDraft`, `QueryDraft`, and `SubjectDraft` inherit
-`prepare() -> Intent` and `submit(accept="if_allowed") -> Intent`. They expose `payload`, `reference_expectations`,
-`program_stamp`, and `source_map` for inspection. `prepare()` performs server
-compilation/preflight; `submit()` compiles and lands in one request when no
-approval is required and the caller may activate. `intent.outcome` reports
-`landed` with the accepted coordinate, `proposed` with the proposal ID,
-typed stop reason and next step, or `refused` (`AuthoringRefused`, reason
-`preflight_refused`, no proposal) when the payload failed preflight: running
-preflight again changes nothing, so its next step is a revised payload
-resubmitted to the same intent. `submit(accept="never")` keeps the proposal.
-The daemon preflights once, and a refused intent carries the same `refused` and
-`diagnostics` that `prepare()` reports; the program stamp is structured authoring provenance,
-not retained executable Python source. `ClaimTypeDraft.propose(...)` is a direct
-proposal helper and submits immediately; it is not a synonym for local staging. It
-returns a `ClaimTypeProposal`: the plain `Proposal` handle and the typed
-evidence-policy `lint` that `claim-type propose` serves for the same definition.
-
-`Intent` and `Proposal` are obtained from SDK factories. `from_preflight` is an
-advanced response adapter. Cached properties are not
-automatic status polling. `Intent.path_to_acceptance` calls status.
-A refused intent whose base the accepted head moved past advances to the head
-on `prepare()` or `submit()` when it checks clean there; a payload fault stays
-refused. `reprepare()` requires the same owning connection.
-
-`Proposal.review()` returns an immutable process-local `ReviewedProposal`.
-`approve(signer=..., reviewed=...)` checks exact proposal/candidate/session/instance
-binding, obtains current governance/challenge data, signs locally, and submits
-public approval; the approval that completes the candidate also activates it
-unless `hold=True`. The approval is bound to the reviewed candidate: if
-accepted state moved and the daemon proposed the change again at the head,
-`approve` raises `cruxible.approval.reviewed_candidate_changed`, naming the
-new proposal and whether its members are identical, and signs nothing; review
-that proposal and approve it. The daemon's refusal arrives as a `CoreError`
-(`cruxible_client.contracts.errors`) whose `error_code` is that code (not as an instance of the
-`ReviewedCandidateChanged` contract class, so test `error_code`); its `repair`
-is the review of the successor (`exc.repair.arguments["proposal_id"]`), and the
-message ends with that call in SDK syntax. The replaced proposal then reads
-`settled` with reason `superseded` and `superseded_by` naming its successor
-(`cx.get(proposal_id)`, `cx.proposals()`). Every acceptance moves the head, so
-with several proposals open, review each one after the one before it has
-landed: a review taken earlier names a candidate the daemon has since replaced. A
-`ProposalRecompiled` is returned only when every change is already live.
-A daemon older than this client cannot bind an approval: `approve` raises
-`cruxible.approval.reviewed_binding_unsupported` and signs nothing; upgrade
-the daemon.
-Activation
-refuses `cruxible.approval.requirement_unsatisfied` until the approvals are
-in, also when the base moved, and changes nothing; acting again on an accepted
-proposal refuses `cruxible.proposal.already_accepted`. Approval and activation
-receipts name the proposal a landed one replaces in `readmits`, and while
-approvals remain the approval receipt names `required_signers` and
-`eligible_signers`. A signer registered after the proposal's base cannot sign
-the reviewed candidate: the daemon lands the proposal at the head, and
-`approve` raises the same `cruxible.approval.reviewed_candidate_changed` naming
-the landed proposal to review and approve instead (a caller without approval rights gets
-`ApprovalSignerAfterBase`, `cruxible.approval.signer_after_base`, whose repair
-is the author's readmit). Approve, activate, readmit, reject and withdraw need a named principal: a connection that names none
-refuses `cruxible.identity.principal_unconfigured`. The review token's
-`.details` returns a fresh copy. The token is not proof a
-human read it. A new process must review again. Wait methods return the last
-observed status at timeout; they do not throw a synthetic failure or retry writes.
-
-<a id="api-claimdraft"></a>
-
-## `ClaimDraft`
-
-Import: `cruxible_client.authoring.sdk.ClaimDraft`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-| Field | Type | Default / construction |
-|---|---|---|
-| `payload` | `ClaimAuthoringPayload \| ProcedureAuthoringPayload \| SubjectAuthoringPayload \| ChangeSetAuthoringPayload \| QueryDefinitionAuthoringPayload` | `Required` |
-| `reference_expectations` | `tuple[AuthoringReferenceExpectation, ...]` | `Required` |
-| `program_stamp` | `AuthoringProgramStamp` | `Required` |
-| `source_map` | `DiagnosticSourceMap` | `Required` |
-
-<a id="api-claimdraft-derived-by"></a>
-
-### `ClaimDraft.derived_by`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-derived_by(derivation: object) -> ClaimDraft
-```
-
-<a id="api-proceduredraft"></a>
-
-## `ProcedureDraft`
-
-Import: `cruxible_client.authoring.sdk.ProcedureDraft`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-| Field | Type | Default / construction |
-|---|---|---|
-| `payload` | `ClaimAuthoringPayload \| ProcedureAuthoringPayload \| SubjectAuthoringPayload \| ChangeSetAuthoringPayload \| QueryDefinitionAuthoringPayload` | `Required` |
-| `reference_expectations` | `tuple[AuthoringReferenceExpectation, ...]` | `Required` |
-| `program_stamp` | `AuthoringProgramStamp` | `Required` |
-| `source_map` | `DiagnosticSourceMap` | `Required` |
-
-<a id="api-querydraft"></a>
-
-## `QueryDraft`
-
-Import: `cruxible_client.authoring.sdk.QueryDraft`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-| Field | Type | Default / construction |
-|---|---|---|
-| `payload` | `ClaimAuthoringPayload \| ProcedureAuthoringPayload \| SubjectAuthoringPayload \| ChangeSetAuthoringPayload \| QueryDefinitionAuthoringPayload` | `Required` |
-| `reference_expectations` | `tuple[AuthoringReferenceExpectation, ...]` | `Required` |
-| `program_stamp` | `AuthoringProgramStamp` | `Required` |
-| `source_map` | `DiagnosticSourceMap` | `Required` |
-
-<a id="api-subjectdraft"></a>
-
-## `SubjectDraft`
-
-Import: `cruxible_client.authoring.sdk.SubjectDraft`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-| Field | Type | Default / construction |
-|---|---|---|
-| `payload` | `ClaimAuthoringPayload \| ProcedureAuthoringPayload \| SubjectAuthoringPayload \| ChangeSetAuthoringPayload \| QueryDefinitionAuthoringPayload` | `Required` |
-| `reference_expectations` | `tuple[AuthoringReferenceExpectation, ...]` | `Required` |
-| `program_stamp` | `AuthoringProgramStamp` | `Required` |
-| `source_map` | `DiagnosticSourceMap` | `Required` |
-| `shell` | `SubjectShell` | `Required` |
-
-<a id="api-subjectdraft-address"></a>
-
-### `SubjectDraft.address`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-address: str
-```
-
-<a id="api-claimtypedraft"></a>
-
-## `ClaimTypeDraft`
-
-Import: `cruxible_client.authoring.sdk.ClaimTypeDraft`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-| Field | Type | Default / construction |
-|---|---|---|
-| `definition` | `ClaimType` | `Required` |
-
-<a id="api-claimtypedraft-predicate"></a>
-
-### `ClaimTypeDraft.predicate`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-predicate: str
-```
-
-<a id="api-claimtypedraft-propose"></a>
-
-### `ClaimTypeDraft.propose`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-propose(*, proposal_name: str) -> ClaimTypeProposal
-```
-
-Returns the proposal handle (`.proposal`) and its typed lint (`.lint`, an
-`api.ClaimTypeProposalLint` whose `warnings` are `ClaimTypeLintWarning`s).
-
-<a id="api-intent"></a>
-
-## `Intent`
-
-Import: `cruxible_client.authoring.sdk.Intent`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-`print(intent)` shows its state, proposal and outcome and, when refused, each
-diagnostic with its repair; `repr()` stays one line. A `WriteOutcome` and an
-`intent.outcome` print as the CLI prints them, through
-`contracts.text_display`. Every SDK result that prints as CLI text (write
-outcomes, landings, orient, next pages, get cards, proposal reviews, vocabulary
-results, inbox items and dispositions, Line enablements, Runbook previews and
-runs, proposal pages, whoami, kit status, and approval and activation receipts)
-has a `repr()` of that text's first line (a proposal page's counts it);
-`model_dump()` (or the result's fields) is the model.
-
-<a id="api-intent-from-preflight"></a>
-
-### `Intent.from_preflight`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-from_preflight(
-    cx: Cruxible,
-    draft: _IntentDraft,
-    result: api.AuthoringPreflightResult,
-) -> Intent
-```
-
-<a id="api-intent-intent-id"></a>
-
-### `Intent.intent_id`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-intent_id: str
-```
-
-<a id="api-intent-revision"></a>
-
-### `Intent.revision`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-revision: int
-```
-
-<a id="api-intent-refused"></a>
-
-### `Intent.refused`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-refused: bool
-```
-
-<a id="api-intent-lint"></a>
-
-### `Intent.lint`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-lint: api.ClaimTypeProposalLint | None
-```
-
-<a id="api-intent-warnings"></a>
-
-### `Intent.warnings`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-warnings: tuple[api.ClaimTypeLintWarning, ...]
-```
-
-<a id="api-intent-resolved-trigger-contracts"></a>
-
-### `Intent.resolved_trigger_contracts`
-
-```python
-@property
-def resolved_trigger_contracts(self) -> tuple[ResolvedTriggerCaptureContract, ...]
-```
-
-Contract identities and digests resolved by the last prepare, one row per
-Capture-based Trigger. Next: inspect each `event`, then `intent.submit()`.
-
-<a id="api-intent-diagnostics"></a>
-
-### `Intent.diagnostics`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-diagnostics: tuple[Diagnostic, ...]
-```
-
-<a id="api-intent-path-to-acceptance"></a>
-
-### `Intent.path_to_acceptance`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-path_to_acceptance: tuple[dict[str, object], ...]
-```
-
-<a id="api-intent-proposal"></a>
-
-### `Intent.proposal`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-proposal: Proposal | None
-```
-
-Last observed proposal identity, without a server read.
-
-Populated by resume_intent(), submit() or status(); None means no proposal was observed
-for this local intent revision. Call status() for fresh server state.
-This handle is not review, approval, or proof of activation eligibility.
-
-<a id="api-intent-prepare"></a>
-
-### `Intent.prepare`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-prepare() -> Intent
-```
-
-<a id="api-intent-reprepare"></a>
-
-### `Intent.reprepare`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-reprepare(*, draft: ClaimDraft | ProcedureDraft | SubjectDraft) -> Intent
-```
-
-<a id="api-intent-submit"></a>
-
-### `Intent.submit`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-submit(*, accept: WriteAccept = "if_allowed") -> Intent
-```
-
-<a id="api-intent-status"></a>
-
-### `Intent.status`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-status() -> api.CandidateStatusRecord
-```
-
-<a id="api-intent-wait-for-acceptance"></a>
-
-### `Intent.wait_for_acceptance`
-
-[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
-
-```text
-wait_for_acceptance(*, timeout: Duration, poll_interval: Duration) -> api.CandidateStatusRecord
-```
-
-Polls `status()` until the intent is accepted, terminal or superseded, or
-`timeout` passes, and returns the last status. `timeout` and `poll_interval`
-(like `Cruxible.next`'s `expiring_within`) are `cruxible_client.Duration`
-values, a whole number of microseconds: build one with `Duration.days(count=1)`,
-`Duration.hours(count=1)` or `Duration.microseconds(count=5_000_000)` (five
-seconds). A `datetime.timedelta` or an ISO 8601 string is not accepted.
-
 <a id="api-proposal"></a>
 
 ## `Proposal`
@@ -2944,14 +1725,18 @@ match the principal.
 [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
-review() -> ReviewedProposal
+review(
+    *,
+    limit: int | None = None,
+    cursor: str | None = None,
+    candidate_digest: str | None = None,
+    include_changes: bool = True,
+    include_blast_radius: bool | None = None,
+    evidence_only: bool = False,
+) -> ResolvedReviewedProposal | ReviewedProposalPage
 ```
 
-Fetch an immutable full review; read it before approving. `print(review)`
-shows what `cruxible proposal review` prints: each value change with what it
-cites and the cited text, then one block per definition. `review.summary` is
-that page as a `ProposalReviewSummary`, and `review.details` the full
-candidate review.
+Fetch an immutable full review (or a bounded `ReviewedProposalPage` when `limit` / `cursor` is passed); read it before approving. Passing `evidence_only=True` omits author rationale, item reasons, and `self_source` citation text while keeping primary external citations and exact candidate identity (continuing a paged review requires keeping the same `evidence_only` setting). `print(review)` shows what `cruxible proposal review` prints: each value change with what it cites and the cited text, then one block per definition. `review.summary` is that page as a `ProposalReviewSummary`, and `review.details` the full candidate review.
 
 <a id="api-proposal-activate"></a>
 
@@ -3305,7 +2090,7 @@ already says, and `re_author(claim)` alone is complete.
 
 ## Primary typed surface (`Cruxible`, `Subject`, `Tx`)
 
-The concise one-page guide lives in `packages/cruxible-client/README.md` (`python-sdk.md` when bundled). Low-level authoring, DAG, pipeline, kit, source, attestation, signing, and contract APIs are re-exported from `cruxible_client.advanced`.
+The concise one-page guide lives in `packages/cruxible-client/README.md` (`python-sdk.md` when bundled). Advanced escape-hatch helpers (proposal approval signers, pipeline handles/errors, `FileEvidence`, `SlotRef`, `Duration`, `AccessProfile`, `WholeValueUnavailable`, and `observe_next_workspace`) live in `cruxible_client.advanced`; low-level wire contracts live directly under `cruxible_client.contracts`.
 
 ### `Cruxible.tx`
 
@@ -3325,7 +2110,7 @@ Returns the rendered `.cruxible/schema.py` source text containing plain typed `S
 
 Reads Subjects of `model`'s kind as plain typed `Subject` instances.
 
-### `PipelineDraft.test`
+### `Pipeline.test`
 
 `test(fn: Callable[..., Any] | None = None, /, **inputs: Any) -> tuple[dict[str, list[dict[str, Any]]] | None, GateOutcome]`
 
@@ -3349,6 +2134,14 @@ Reads live `ClaimView` records for a Subject card at its exact coordinate via `r
 
 `schema(*models: type[Subject]) -> Tx` - stage `SubjectKind` and `ClaimType` definitions in the same atomic proposal as value writes (`T-S3`).
 
+### `Tx.migrate_claim_type`
+
+`migrate_claim_type(predicate: str, *, members=None, ordered=None, value=None, cardinality=None, allowed_subject_kinds=None, permitted_roles=None, default_role=_UNSET, policy=None, description=_UNSET, member_descriptions=_UNSET, dispositions=None, carry_unspecified=True) -> Tx` - stage a ClaimType succession with explicit dependent dispositions (`"becomes:<value>"`, `"retire:<reason>"`, `"carry"`, or mapping forms) while preserving omitted policy siblings via RFC 7396 merge-patch. Use `dry_run=True` to preview `receipt.affected_claims` and `receipt.resolved[predicate]` without creating proposals or writing ledger state.
+
+### `Tx.retire_claim_type`
+
+`retire_claim_type(predicate: str, *, reason="superseded", dispositions=None) -> Tx` - retire an accepted ClaimType and dispose its live Claims atomically (matching `cruxible claim-type retire`), exposing `receipt.affected_claims` and `receipt.resolved[predicate]` on both `dry_run=True` previews and governed application.
+
 ### `Tx.add_definitions`
 
 `add_definitions(*members: ChangeSetMemberInput) -> Tx` - append low-level definition members into this atomic transaction.
@@ -3359,7 +2152,15 @@ Reads live `ClaimView` records for a Subject card at its exact coordinate via `r
 
 ### `Tx.update`
 
-`update(model: type[S], subject_id: str | Ref[S], patch: Mapping[str, Any] | None = None, /, *, cite=None, based_on=None, role=None, **fields: Any) -> Ref[S]` - partially patch selected fields on an existing typed `Subject` (only supplied fields change).
+`update(target: Ref[S] | type[S], ...) -> Ref[S]` - partially patch selected fields on an existing typed `Subject` (accepts either `(typed_ref, patch=None, **fields)` or `(Model, subject_id, patch=None, **fields)`).
+
+### `Tx.add_member`
+
+`add_member(target: Ref[S] | type[S], ..., *, cite=None, based_on=None, role=None, expect_absent=False) -> Ref[S]` - add one member to a multi-valued collection field without restating or rewriting unrelated members (accepts `(typed_ref, field, value)` or `(Model, subject_id, field, value)`).
+
+### `Tx.remove_member`
+
+`remove_member(target: Ref[S] | type[S], ..., *, reason="was-rescinded", because=None, cite=None, expect=None) -> Ref[S]` - retire one member from a multi-valued collection field strictly without a hidden client fetch (accepts `(typed_ref, field, value)` or `(Model, subject_id, field, value)`).
 
 ### `Tx.retire`
 
@@ -3383,7 +2184,7 @@ Reads live `ClaimView` records for a Subject card at its exact coordinate via `r
 
 ### `Tx.stage`
 
-`stage(pipeline: Any, *, bindings=None, provider=None, operation=None, parameters=None, mandate=None, allow_create=None, expires=None, expires_at=None, schedule=None, carry_lines=True, renew_mandate=False, line_name=None, mandate_name=None, trigger_name=None, findings=None) -> Tx` - register or succeed a `PipelineDraft` (enforcing originating-instance binding and stale-preview checks at both `stage()` and `commit()`). On first registration, omitting Line options registers only the Procedure; passing Line/Mandate/Trigger options requires `provider=` or `bindings=`. On succession a carried Line keeps its fitting provider build and operation. Pass `provider=` to switch builds. Carried Mandates default to `propose`. Explicitly renew a targeted settle Mandate in the same proposal with `renew_mandate=True` and `expires=` or `expires_at=`. Use `mandate="none"` to retire active Mandates and `line_name=` to scope overrides to one Line.
+`stage(pipeline: Any, *, bindings=None, provider=None, operation=None, parameters=None, mandate=None, allow_create=None, expires=None, expires_at=None, schedule=None, carry_lines=True, renew_mandate=False, line_name=None, mandate_name=None, trigger_name=None, findings=None) -> Tx` - register or succeed a `Pipeline` (enforcing originating-instance binding and stale-preview checks at both `stage()` and `commit()`). On first registration, omitting Line options registers only the Procedure; passing Line/Mandate/Trigger options requires `provider=` or `bindings=`. On succession a carried Line keeps its fitting provider build and operation. Pass `provider=` to switch builds. Carried Mandates default to `propose`. Explicitly renew a targeted settle Mandate in the same proposal with `renew_mandate=True` and `expires=` or `expires_at=`. Use `mandate="none"` to retire active Mandates and `line_name=` to scope overrides to one Line.
 
 ### `Tx.renew_mandate`
 
@@ -3396,6 +2197,14 @@ Reads live `ClaimView` records for a Subject card at its exact coordinate via `r
 ### `Tx.note`
 
 `note(file: str, *, text: str, about: Sequence[str | Ref[Any]], heading: str | None = None, under: str | tuple[str, ...] | None = None) -> Tx` - append a Markdown section and link it `about` Subjects atomically.
+
+### `Tx.append_section`
+
+`append_section(file: str, *, text: str, under: str | Sequence[str] | None = None, heading: str | None = None, id: str | None = None) -> Tx` - append a Markdown section to `file` atomically within this transaction.
+
+### `Tx.replace_section`
+
+`replace_section(file: str, section: str | Sequence[str], *, text: str, expect: str | None = None, heading: str | None = None, id: str | None = None) -> Tx` - replace a Markdown section in `file` atomically within this transaction.
 
 ### `Tx.commit`
 
@@ -3433,8 +2242,7 @@ verified capture; `.content` (aliased as `.raw_bytes`) requires verified availab
 body bytes. `.text` (UTF-8 property) and `.decode(encoding)` can raise decoding
 errors; `.json()` can raise JSON decoding errors.
 
-`ExactContent` is retired and refuses with `ExactContentTypeError`. Prose lives
-in Documents; cite a Document section. `Duration` uses nonnegative integer microseconds and
+For prose, cite a Document section. `Duration` uses nonnegative integer microseconds and
 rejects booleans. EffectivePeriod normalizes UTC and requires end > start when
 both are supplied. AccessProfile requires a canonical nonblank ID and sorted,
 unique classes. Enum values below are the actual accepted SDK spellings.
@@ -3552,28 +2360,15 @@ Import: `cruxible_client.authoring.sdk_types.SourceRef`. [Source](https://github
 ## `SlotRef`
 
 One field of one Subject: the slot a single-value Claim fills, which
-`Cruxible.retire` and `WriteBatch.retire` take to end the Claim in it.
+`Cruxible.retire` and `Tx.retire` take to end the Claim in it.
 
-Import: `cruxible_client.SlotRef` (defined in `cruxible_client.contracts.write`). [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py)
+Import: `cruxible_client.advanced.SlotRef` (defined in `cruxible_client.contracts.write`). [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
 | `subject` | `str \| None` | `None` (a write batch's default subject) |
 | `field` | `str` | `Required` |
 | `value` | `bool \| int \| str \| None` | `None` |
-
-<a id="api-pendingsubjectref"></a>
-
-## `PendingSubjectRef`
-
-Import: `cruxible_client.authoring.sdk_types.PendingSubjectRef`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
-
-| Field | Type | Default / construction |
-|---|---|---|
-| `address` | `str` | `Required` |
-| `coordinate` | `AcceptedCoordinate` | `Required` |
-| `kind` | `ClassVar[RefKind]` | `RefKind.SUBJECT` |
-| `creation` | `str \| None` | `None` |
 
 <a id="api-subjectkeyreference"></a>
 
@@ -3598,19 +2393,6 @@ same declared canonical forms as mapping references.
 |---|---|---|
 | `subject_kind` | `str` | `Required` |
 | `key` | `dict[str, str \| int \| bool] \| str \| int \| bool` | `Required` (bare value for a one-key kind; mapping for composite keys) |
-
-<a id="api-pendingclaimtyperef"></a>
-
-## `PendingClaimTypeRef`
-
-Import: `cruxible_client.authoring.sdk_types.PendingClaimTypeRef`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
-
-| Field | Type | Default / construction |
-|---|---|---|
-| `address` | `str` | `Required` |
-| `coordinate` | `AcceptedCoordinate` | `Required` |
-| `kind` | `ClassVar[RefKind]` | `RefKind.CLAIM_TYPE` |
-| `value_type` | `FieldType` | `Required` |
 
 <a id="api-captureref"></a>
 
@@ -3686,18 +2468,6 @@ Import: `cruxible_client.authoring.sdk_types.LiteralValue`. [Source](https://git
 | `predicate` | `str` | `Required` |
 | `value` | `CanonicalValue` | `Required` |
 | `coordinate` | `AcceptedCoordinate` | `Required` |
-
-<a id="api-exactcontent"></a>
-
-## `ExactContent`
-
-Retired. Prose lives in Documents; cite a Document section.
-
-Import: `cruxible_client.authoring.sdk_types.ExactContent`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
-
-| Field | Type | Default / construction |
-|---|---|---|
-| `content` | `bytes` | `Required` |
 
 <a id="api-duration"></a>
 
@@ -3873,48 +2643,6 @@ Import: `cruxible_client.authoring.sdk_types.ReferentSensitivity`. [Source](http
 |---|---|
 | `IDENTITY` | `'identity'` |
 | `SHELL` | `'shell'` |
-
-<a id="api-diagnostic"></a>
-
-## `Diagnostic`
-
-Import: `cruxible_client.authoring.sdk_types.Diagnostic`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
-
-| Field | Type | Default / construction |
-|---|---|---|
-| `code` | `str` | `Required` |
-| `stage` | `str` | `Required` |
-| `offending_element` | `str` | `Required` |
-| `message` | `str` | `Required` |
-| `repair` | `tuple[object, ...]` | `Required` |
-| `owner` | `str \| None` | `Required` |
-| `disposition` | `str \| None` | `Required` |
-| `call_site` | `CallSite \| None` | `Required` |
-
-<a id="api-callsite"></a>
-
-## `CallSite`
-
-Import: `cruxible_client.authoring.sdk_types.CallSite`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
-
-| Field | Type | Default / construction |
-|---|---|---|
-| `logical_file` | `str` | `Required` |
-| `line` | `int` | `Required` |
-| `column` | `int \| None` | `Required` |
-| `expression` | `str \| None` | `Required` |
-
-<a id="api-sourcemapentry"></a>
-
-## `SourceMapEntry`
-
-Import: `cruxible_client.authoring.sdk_types.SourceMapEntry`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
-
-| Field | Type | Default / construction |
-|---|---|---|
-| `builder_path` | `str` | `Required` |
-| `emitted_paths` | `tuple[str, ...]` | `Required` |
-| `call_site` | `CallSite` | `Required` |
 
 ## Source selection
 
@@ -4317,6 +3045,18 @@ Import: `cruxible_client.authoring.sdk.ProcedureRun`. [Source](https://github.co
 run_id: str | None
 ```
 
+<a id="api-procedurerun-mandate-name"></a>
+
+### `ProcedureRun.mandate_name`
+
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
+
+```text
+mandate_name: str | None
+```
+
+Derived read-time name of the active `ProcedureMandate` resolved for this run, if uniquely identifiable.
+
 <a id="api-procedurerun-status"></a>
 
 ### `ProcedureRun.status`
@@ -4406,10 +3146,9 @@ what it would change without making it; `depublish` releases a block's
 registration at the daemon. `repin(..., render=True)` writes the body from the
 block's one query backing, and `repin(..., dry_run=True)` returns the stamp it
 would write and writes nothing. The marker grammar is in the CLI
-reference under "Projection block markers"; MCP agents use the
-`cruxible_block_repin`, `cruxible_block_sync` (read-only) and
-`cruxible_block_detach` (the page edit, previewed) tools, which
-run this same adapter.
+reference under "Projection block markers"; projection block repin, sync,
+and detach run through the CLI and Python SDK (`cruxible block ...` and
+`cx.block.*`), not the 16-tool MCP surface.
 
 <a id="api-projectionblocks"></a>
 
@@ -4655,7 +3394,7 @@ sign_claim_attestation_v2(statement: ClaimAttestationStatement) -> ClaimAttestat
 
 ## Exported contract constructors
 
-These models are directly exported from `cruxible_client`. Construct them with
+Import these models from the indicated `cruxible_client.contracts` modules. Construct them with
 keyword fields or validate mappings through `model_validate(...)`; serialize
 with `model_dump(...)` / `model_dump_json(...)`, and inspect the full validation
 schema with `model_json_schema()`. Validation occurs at construction, independently
@@ -4670,7 +3409,7 @@ A `Field(...)` without a default is required even when it also declares bounds.
 
 ### `ArtifactIdentity`
 
-Import: `cruxible_client.ArtifactIdentity`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py)
+Import: `cruxible_client.contracts.artifacts.ArtifactIdentity`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py)
 
 Kind and name must already be NFC-normalized and canonical. `qualified` returns `kind:name`; it performs no lookup.
 
@@ -4683,7 +3422,7 @@ Kind and name must already be NFC-normalized and canonical. `qualified` returns 
 
 ### `ArtifactLifecycle`
 
-Import: `cruxible_client.ArtifactLifecycle`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py)
+Import: `cruxible_client.contracts.artifacts.ArtifactLifecycle`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py)
 
 An optional predecessor is a tagged artifact digest. Lifecycle metadata does not itself retire an artifact; it is admitted with the governed definition.
 
@@ -4696,7 +3435,7 @@ An optional predecessor is a tagged artifact digest. Lifecycle metadata does not
 
 ### `ArtifactPin`
 
-Import: `cruxible_client.ArtifactPin`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py)
+Import: `cruxible_client.contracts.artifacts.ArtifactPin`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py)
 
 `role` must be canonical. `artifact_digest` is a tagged artifact digest; the identity alone does not pin a version.
 
@@ -4710,7 +3449,7 @@ Import: `cruxible_client.ArtifactPin`. [Source](https://github.com/cruxible-ai/c
 
 ### `ClaimAdmissionPolicy`
 
-Import: `cruxible_client.ClaimAdmissionPolicy`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py)
+Import: `cruxible_client.contracts.policies.ClaimAdmissionPolicy`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py)
 
 Requirement groups must be sorted and unique by requirement ID, with IDs unique across kinds. Unknown freeze transition exceptions are refused.
 
@@ -4724,7 +3463,7 @@ Requirement groups must be sorted and unique by requirement ID, with IDs unique 
 
 ### `ClaimResolutionPolicy`
 
-Import: `cruxible_client.ClaimResolutionPolicy`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py)
+Import: `cruxible_client.contracts.policies.ClaimResolutionPolicy`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py)
 
 Eligible verdicts are nonempty, sorted, and unique; basis kinds are sorted and unique. Many-cardinality requires `selector="all"`; one-cardinality cannot select all contenders.
 
@@ -4742,7 +3481,7 @@ Eligible verdicts are nonempty, sorted, and unique; basis kinds are sorted and u
 
 ### `CanonicalDuration`
 
-Import: `cruxible_client.CanonicalDuration`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py)
+Import: `cruxible_client.contracts.captures.CanonicalDuration`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py)
 
 Duration is represented in integer microseconds, not floating-point seconds. Procedure budgets/caps additionally require their wall-clock duration to be nonzero.
 
@@ -4755,7 +3494,7 @@ Duration is represented in integer microseconds, not floating-point seconds. Pro
 
 ### `ProcedureBudget`
 
-Import: `cruxible_client.ProcedureBudget`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
+Import: `cruxible_client.contracts.procedures.models.ProcedureBudget`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
 
 Wall-clock budget must be nonzero. Omitted optional result/item limits do not disable effective daemon policy. Bounds in the field declarations remain enforced.
 
@@ -4773,7 +3512,7 @@ Wall-clock budget must be nonzero. Omitted optional result/item limits do not di
 
 ### `ProcedureDefinition`
 
-Import: `cruxible_client.ProcedureDefinition`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
+Import: `cruxible_client.contracts.procedures.models.ProcedureDefinition`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
 
 The one Procedure graph format (8), the stored form a `ProcedureSpec` lowers to. Every dependency field names a governed identity; an execution plan resolves each to its exact pin at the run's accepted coordinate. `slots` names, per slot, the capability its provider calls go through (pinned by digest at acceptance) and optionally `may_truncate`; the Procedure never names a provider, and a Line binds every slot to one exact build and operation when it is accepted.
 
@@ -4798,7 +3537,7 @@ The one Procedure graph format (8), the stored form a `ProcedureSpec` lowers to.
 
 ### `ProcedureHardCaps`
 
-Import: `cruxible_client.ProcedureHardCaps`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
+Import: `cruxible_client.contracts.procedures.models.ProcedureHardCaps`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
 
 Maximum wall-clock duration must be nonzero. Caps constrain declared/effective execution; their values do not grant execution authority.
 
@@ -4823,7 +3562,7 @@ Maximum wall-clock duration must be nonzero. Caps constrain declared/effective e
 
 ### `ProjectNode`
 
-Import: `cruxible_client.ProjectNode`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
+Import: `cruxible_client.contracts.procedures.nodes.ProjectNode`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py)
 
 Pure projection under the declared output contract. It does not invoke a provider or mutate accepted state.
 
@@ -4843,7 +3582,7 @@ Pure projection under the declared output contract. It does not invoke a provide
 
 ### `TransformNode`
 
-Import: `cruxible_client.TransformNode`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
+Import: `cruxible_client.contracts.procedures.nodes.TransformNode`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py)
 
 A contracted built-in transformation, restricted to the transform kind/specification in the versioned graph contract.
 
@@ -5263,22 +4002,22 @@ Inspect the live method signatures and typed contracts directly with
 
 | Family | Handling |
 |---|---|
-| SdkError | Local SDK refusal, also a ValueError/CoreError; inspect code and error-specific fields. |
-| QueryNameError | A query named a kind, field or query that does not exist; `nearest` lists the closest valid names. |
-| ClaimRoleNotPermittedError | A write or Claim named a role its ClaimType does not permit. |
-| WholeValueUnavailable | `read_whole` or `read_whole_many` was given a `TruncatedText` that names no whole read (a plain query row cell, a write's `after`); or `read_whole_many` was given one Claim previewed at two generations, or a daemon that cannot pin a batched read to a git oid. |
-| WriteRefusalError, ReadRefusalError | A served write or read refused; the outcome or refusal carries its code, nearest names and repair. |
-| ReferenceKindError, LiteralValueTypeError, ExactContentTypeError | Wrong reference/object relationship; repair the typed authoring input. |
-| AbsentSubject, ClaimValueError, SourceSelectionError | Missing vocabulary/Subject, invalid constrained value, or invalid source selection. |
-| CapabilityNotServed | Explicit unsupported feature with capability, code, and repair. |
-| ProcedureCompositionError | Contains `.preview`, including per-step errors and pending checks. |
-| ApprovalReviewMismatch | Review/signing context does not match; obtain and inspect a new review rather than silently signing a changed candidate. |
-| `CoreError` with `error_code` `cruxible.approval.reviewed_candidate_changed` | The reviewed proposal was proposed again at the head; nothing was signed. `exc.repair.arguments["proposal_id"]` names the successor to review and approve. `cruxible.approval.creator_forbidden` refuses a proposal's own author under independent approval. |
-| SigningKeyError | `cx.signer(...)` found no key for the principal, or the key is not the one the instance holds for it; the message names the repair. |
-| ProjectionMarkerError, ProjectionRepinError, ProjectionSyncError | Invalid/corrupt declaration, refused repin, or policy-enforced sync failure. |
-| IncompatibleDaemonVersion | Client and daemon authoring contract snapshots differ: across release series every call refuses; within one `major.minor` series reads serve and writes refuse before sending. Upgrade deliberately. |
-| ServerUnreachableError | Connection failure or timeout; a timed-out mutation may have completed. |
-| AuthenticationError / PermissionDeniedError / typed daemon errors | Repair credentials, scope, authority, or the server’s structured refusal. |
+| `cruxible_client.authoring.sdk_types.SdkError` | Local SDK refusal, also a ValueError/CoreError; inspect code and error-specific fields. |
+| `cruxible_client.authoring.compact_query.QueryNameError` | A query named a kind, field or query that does not exist; `nearest` lists the closest valid names. |
+| `cruxible.write.role_not_permitted` | Choose a role permitted by the ClaimType from the write refusal’s candidates. |
+| `cruxible_client.advanced.WholeValueUnavailable` | `read_whole` or `read_whole_many` was given a `TruncatedText` that names no whole read (a plain query row cell, a write's `after`); or `read_whole_many` was given one Claim previewed at two generations, or a daemon that cannot pin a batched read to a git oid. |
+| `cruxible_client.contracts.errors.WriteRefusalError`, `cruxible_client.contracts.errors.ReadRefusalError` | A served write or read refused; the outcome or refusal carries its code, nearest names and repair. |
+| `cruxible_client.authoring.sdk_types.ReferenceKindError` | Wrong reference/object relationship; repair the typed authoring input. |
+| `cruxible_client.authoring.sdk_types.AbsentSubject`, `cruxible_client.authoring.sdk_types.ClaimValueError`, `cruxible_client.authoring.sdk_types.SourceSelectionError` | Missing vocabulary/Subject, invalid constrained value, or invalid source selection. |
+| `cruxible_client.authoring.sdk_types.CapabilityNotServed` | Explicit unsupported feature with capability, code, and repair. |
+| `cruxible_client.authoring.procedures.ProcedureCompositionError` | Contains `.preview`, including per-step errors and pending checks. |
+| `cruxible_client.authoring.approval.ApprovalReviewMismatch` | Review/signing context does not match; obtain and inspect a new review rather than silently signing a changed candidate. |
+| `cruxible_client.errors.CoreError` with `error_code` `cruxible.approval.reviewed_candidate_changed` | The reviewed proposal was proposed again at the head; nothing was signed. `exc.repair.arguments["proposal_id"]` names the successor to review and approve. `cruxible.approval.creator_forbidden` refuses a proposal's own author under independent approval. |
+| `cruxible_client.contracts.errors.SigningKeyError` | `cx.signer(...)` found no key for the principal, or the key is not the one the instance holds for it; the message names the repair. |
+| `cruxible_client.contracts.declared_blocks.ProjectionMarkerError`, `cruxible_client.authoring.blocks.ProjectionRepinError`, `cruxible_client.authoring.blocks.ProjectionSyncError` | Invalid/corrupt declaration, refused repin, or policy-enforced sync failure. |
+| `cruxible_client.authoring.sdk_types.IncompatibleDaemonVersion` | Client and daemon authoring contract snapshots differ: across release series every call refuses; within one `major.minor` series reads serve and writes refuse before sending. Upgrade deliberately. |
+| `cruxible_client.errors.ServerUnreachableError` | Connection failure or timeout; a timed-out mutation may have completed. |
+| `cruxible_client.errors.AuthenticationError` / `cruxible_client.errors.PermissionDeniedError` / typed daemon errors | Repair credentials, scope, authority, or the server’s structured refusal. |
 
 `ClaimDraft.derived_by()` always raises the unavailable derivation-carry refusal.
 
@@ -5485,11 +4224,10 @@ preview.pending_checks  # what only prepare and admission can check: capability 
 spec = sequence.spec()  # the ProcedureSpec every surface submits
 ```
 
-With an existing `cx`, `cx.procedure(definition=sequence).prepare()` creates and
-preflights an authoring intent. Submission, review, approval where required,
-and acceptance remain separate operations. To include related definitions,
-use `cx.changes(rationale=...).procedure(definition=sequence)` before preparing
-the changeset.
+With an existing `cx`, submit `sequence.build()` inside `with cx.tx(because=...) as tx:`
+via `tx.add_definitions(sequence.build())` alongside any related definitions;
+use `dry_run=True` to preflight without submitting, or `accept="never"` to hold
+the proposal for review and approval.
 
 Kit and provider upgrades return `automation_carries` alongside `repins`/`moved`
 and true retirement `stops`. Its discriminated `kind` is `line` (successor arrives

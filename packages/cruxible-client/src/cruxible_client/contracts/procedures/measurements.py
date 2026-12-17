@@ -17,8 +17,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from cruxible_client.contracts.artifacts import ArtifactPin
 from cruxible_client.contracts.canonical import (
     CanonicalValue,
-    Sha256Value,
     normalize_canonical,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.captures import CanonicalDuration
 from cruxible_client.contracts.errors import CanonicalEncodingError
@@ -169,11 +169,7 @@ class ClaimAttestationProcedureMeasurement(_StrictMeasurementModel):
     stances: tuple[Literal["support", "contradict", "unsure"], ...]
     expect: ProcedureMeasurementExpectation
 
-    @field_validator("claim_statement_digest")
-    @classmethod
-    def _statement_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _statement_digest = field_validator("claim_statement_digest")(validate_sha256_tagged)
 
     @field_validator("stances")
     @classmethod
@@ -204,11 +200,7 @@ class ClaimStatementProcedureMeasurement(_StrictMeasurementModel):
         ...,
     ]
 
-    @field_validator("claim_statement_digest")
-    @classmethod
-    def _statement_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _statement_digest = field_validator("claim_statement_digest")(validate_sha256_tagged)
 
     @field_validator("acceptable_verdicts")
     @classmethod

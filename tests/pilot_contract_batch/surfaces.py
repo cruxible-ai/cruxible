@@ -495,7 +495,7 @@ def layout_coverage_gap(instance: Any, *, kind: str, package: Any) -> str | None
     """
 
     from cruxible_client.contracts.capability_fit import FitUnresolved
-    from cruxible_client.contracts.capture_layouts import DeclaredCaptureKind, layout_covers
+    from cruxible_client.contracts.procedures.extract import DeclaredCaptureKind, layout_covers
     from cruxible_client.contracts.provider_registration import PackageRegistration
     from cruxible_client.contracts.shapes import edge_refusal
     from cruxible_core.providers.operation_index import projection_capability_side

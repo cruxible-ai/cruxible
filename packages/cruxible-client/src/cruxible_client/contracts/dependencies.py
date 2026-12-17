@@ -102,6 +102,7 @@ def dependency_pins(
         "cruxible-line-v9",
         "cruxible-provider-v6",
         "cruxible-provider-v7",
+        "cruxible-provider-v8",
         "cruxible-provider-identity-v3",
         "cruxible-capture-contract-v4",
     }:

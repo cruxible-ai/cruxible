@@ -8,278 +8,47 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from cruxible_client.contracts._read_limits import (
-    CURATION_LIST_DEFAULT_LIMIT as CURATION_LIST_DEFAULT_LIMIT,
-)
-from cruxible_client.contracts._read_limits import (
-    CURATION_LIST_MAX_LIMIT as CURATION_LIST_MAX_LIMIT,
-)
-from cruxible_client.contracts._read_limits import (
-    NEXT_DEFAULT_LIMIT as NEXT_DEFAULT_LIMIT,
-)
-from cruxible_client.contracts._read_limits import (
-    NEXT_MAX_LIMIT as NEXT_MAX_LIMIT,
-)
-from cruxible_client.contracts._read_limits import (
-    PROPOSAL_LIST_DEFAULT_LIMIT as PROPOSAL_LIST_DEFAULT_LIMIT,
-)
-from cruxible_client.contracts._read_limits import (
-    PROPOSAL_LIST_MAX_LIMIT as PROPOSAL_LIST_MAX_LIMIT,
-)
-from cruxible_client.contracts.actions import (
-    ActionRunOutcome as ActionRunOutcome,
-)
-from cruxible_client.contracts.actions import (
-    ActionRunOutcomeStatus as ActionRunOutcomeStatus,
-)
-from cruxible_client.contracts.actions import (
-    ActionRunRequest as ActionRunRequest,
-)
-from cruxible_client.contracts.actions import ActionRunResult as ActionRunResult
+from cruxible_client.contracts._repr import one_line_repr
 from cruxible_client.contracts.approval_policy import ApprovalPolicyMode
 from cruxible_client.contracts.authoring.inputs import AuthoringInput
-from cruxible_client.contracts.authoring.models import (
-    BlockSyncItem as BlockSyncItem,
-)
-from cruxible_client.contracts.authoring.models import (
-    BlockSyncReadRequest as BlockSyncReadRequest,
-)
-from cruxible_client.contracts.authoring.models import (
-    BlockSyncReadResult as BlockSyncReadResult,
-)
-from cruxible_client.contracts.authoring.models import (
-    BlockSyncResult as BlockSyncResult,
-)
-from cruxible_client.contracts.authoring.models import (
-    BlockSyncSuccessorCandidate as BlockSyncSuccessorCandidate,
-)
 from cruxible_client.contracts.authoring.models import (
     DiagnosticFrontier as DiagnosticFrontier,
 )
 from cruxible_client.contracts.authoring.models import (
     PreflightCertificate as PreflightCertificate,
 )
-from cruxible_client.contracts.authoring.models import (
-    ProjectionCheckRequest as ProjectionCheckRequest,
-)
-from cruxible_client.contracts.authoring.models import (
-    ProjectionCheckResult as ProjectionCheckResult,
-)
 from cruxible_client.contracts.authoring.models import ResolvedTriggerCaptureContract
-from cruxible_client.contracts.authoring_landing import (
-    AuthoringLanded as AuthoringLanded,
-)
 from cruxible_client.contracts.authoring_landing import (
     AuthoringLanding as AuthoringLanding,
 )
-from cruxible_client.contracts.authoring_landing import (
-    AuthoringProposed as AuthoringProposed,
-)
-from cruxible_client.contracts.authoring_landing import (
-    AuthoringRefused as AuthoringRefused,
-)
 from cruxible_client.contracts.blast_radius import BlastRadius
-from cruxible_client.contracts.capture_contract_inputs import (
-    CaptureContractInputRecord as CaptureContractInputRecord,
-)
 from cruxible_client.contracts.capture_reads import BodyRestricted as BodyRestricted
 from cruxible_client.contracts.change_control import StateCoordinate
 from cruxible_client.contracts.claim_evidence import ClaimsDiagnostic, RunCompleteness
-from cruxible_client.contracts.claim_type_structure import (
-    is_observation_only_claim_type as is_observation_only_claim_type,
+from cruxible_client.contracts.claim_type_inputs import (
+    ClaimTypeLintCode as ClaimTypeLintCode,
+)
+from cruxible_client.contracts.claim_type_inputs import (
+    ClaimTypeLintWarning as ClaimTypeLintWarning,
+)
+from cruxible_client.contracts.claim_type_inputs import (
+    ClaimTypeProposalLint as ClaimTypeProposalLint,
 )
 from cruxible_client.contracts.claims import ClaimStatementCard as ClaimStatementCard
-from cruxible_client.contracts.codes import CurrentCode
-from cruxible_client.contracts.compact_query import (
-    QUERY_ANSWER_MAX_RESULTS as QUERY_ANSWER_MAX_RESULTS,
-)
-from cruxible_client.contracts.compact_query import (
-    QUERY_DEFAULT_LIMIT as QUERY_DEFAULT_LIMIT,
-)
-from cruxible_client.contracts.compact_query import (
-    QUERY_MAX_LIMIT as QUERY_MAX_LIMIT,
-)
-from cruxible_client.contracts.compact_query import QueryClaimValue as QueryClaimValue
-from cruxible_client.contracts.compact_query import QueryColumn as QueryColumn
-from cruxible_client.contracts.compact_query import QueryFilterContains as QueryFilterContains
-from cruxible_client.contracts.compact_query import QueryFilterEq as QueryFilterEq
-from cruxible_client.contracts.compact_query import QueryFilterExists as QueryFilterExists
-from cruxible_client.contracts.compact_query import QueryFilterGt as QueryFilterGt
-from cruxible_client.contracts.compact_query import QueryFilterGte as QueryFilterGte
-from cruxible_client.contracts.compact_query import QueryFilterIn as QueryFilterIn
-from cruxible_client.contracts.compact_query import QueryFilterLt as QueryFilterLt
-from cruxible_client.contracts.compact_query import QueryFilterLte as QueryFilterLte
-from cruxible_client.contracts.compact_query import QueryFilterNe as QueryFilterNe
-from cruxible_client.contracts.compact_query import QueryFollow as QueryFollow
-from cruxible_client.contracts.compact_query import QueryReceipt as QueryReceipt
-from cruxible_client.contracts.compact_query import QueryRequest as QueryRequest
-from cruxible_client.contracts.compact_query import QueryResultRecord as QueryResultRecord
 from cruxible_client.contracts.compiler_upgrade import CompilerUpgradeNotice
 from cruxible_client.contracts.floor import FloorDelta
 from cruxible_client.contracts.gate_outcome import (
     GateOutcome as GateOutcome,
 )
-from cruxible_client.contracts.gate_outcome import (
-    GateOutcomeCause as GateOutcomeCause,
-)
-from cruxible_client.contracts.gate_outcome import (
-    GateOutcomeStatus as GateOutcomeStatus,
-)
 from cruxible_client.contracts.gate_outcome import gate_outcome_for_procedure_run
-from cruxible_client.contracts.line_dispatch import (
-    LineDispatchItem as LineDispatchItem,
-)
-from cruxible_client.contracts.line_dispatch import (
-    LineDispatchRequest as LineDispatchRequest,
-)
-from cruxible_client.contracts.line_dispatch import (
-    LineDispatchResult as LineDispatchResult,
-)
-from cruxible_client.contracts.line_dispatch import (
-    LineEnablement as LineEnablement,
-)
-from cruxible_client.contracts.line_dispatch import (
-    LineEnablementOutcome as LineEnablementOutcome,
-)
-from cruxible_client.contracts.line_dispatch import (
-    LineEnablementPrincipal as LineEnablementPrincipal,
-)
-from cruxible_client.contracts.line_dispatch import (
-    LineEnablementStopReason as LineEnablementStopReason,
-)
-from cruxible_client.contracts.line_dispatch import (
-    LineEvaluateRequest as LineEvaluateRequest,
-)
-from cruxible_client.contracts.line_dispatch import (
-    LineEvaluateResult as LineEvaluateResult,
-)
-from cruxible_client.contracts.line_dispatch import (
-    LineTriggerOccurrence as LineTriggerOccurrence,
-)
-from cruxible_client.contracts.line_dispatch import (
-    LineTriggerVersion as LineTriggerVersion,
-)
-from cruxible_client.contracts.line_inbox import (
-    INBOX_ITEM_MAX_BYTES as INBOX_ITEM_MAX_BYTES,
-)
-from cruxible_client.contracts.line_inbox import (
-    INBOX_LIST_DEFAULT_LIMIT as INBOX_LIST_DEFAULT_LIMIT,
-)
-from cruxible_client.contracts.line_inbox import INBOX_LIST_MAX_LIMIT as INBOX_LIST_MAX_LIMIT
-from cruxible_client.contracts.line_inbox import (
-    INBOX_RECENT_DISPOSITIONS as INBOX_RECENT_DISPOSITIONS,
-)
-from cruxible_client.contracts.line_inbox import (
-    INBOX_RECENT_SIGHTINGS as INBOX_RECENT_SIGHTINGS,
-)
-from cruxible_client.contracts.line_inbox import (
-    INBOX_RUN_ITEM_CAP_DEFAULT as INBOX_RUN_ITEM_CAP_DEFAULT,
-)
-from cruxible_client.contracts.line_inbox import (
-    INBOX_RUN_ITEM_CAP_MAX as INBOX_RUN_ITEM_CAP_MAX,
-)
-from cruxible_client.contracts.line_inbox import (
-    INBOX_RUN_MAX_BYTES as INBOX_RUN_MAX_BYTES,
-)
-from cruxible_client.contracts.line_inbox import InboxAcknowledged as InboxAcknowledged
-from cruxible_client.contracts.line_inbox import InboxDismissed as InboxDismissed
-from cruxible_client.contracts.line_inbox import InboxDismissRequest as InboxDismissRequest
-from cruxible_client.contracts.line_inbox import InboxDisposition as InboxDisposition
-from cruxible_client.contracts.line_inbox import (
-    InboxDispositionResult as InboxDispositionResult,
-)
-from cruxible_client.contracts.line_inbox import InboxItem as InboxItem
-from cruxible_client.contracts.line_inbox import InboxItemEnvelope as InboxItemEnvelope
-from cruxible_client.contracts.line_inbox import InboxItemStatus as InboxItemStatus
-from cruxible_client.contracts.line_inbox import InboxLinked as InboxLinked
-from cruxible_client.contracts.line_inbox import InboxLinkProposal as InboxLinkProposal
-from cruxible_client.contracts.line_inbox import InboxLinkRequest as InboxLinkRequest
-from cruxible_client.contracts.line_inbox import InboxLinkSubject as InboxLinkSubject
-from cruxible_client.contracts.line_inbox import InboxLinkTarget as InboxLinkTarget
-from cruxible_client.contracts.line_inbox import InboxList as InboxList
-from cruxible_client.contracts.line_inbox import InboxListEntry as InboxListEntry
-from cruxible_client.contracts.line_inbox import InboxRow as InboxRow
-from cruxible_client.contracts.line_inbox import InboxRows as InboxRows
-from cruxible_client.contracts.line_inbox import InboxSighting as InboxSighting
-from cruxible_client.contracts.line_run import LineRunRequest as LineRunRequest
 from cruxible_client.contracts.next_reads import (
     CoverageAccessProfile as CoverageAccessProfile,
 )
-from cruxible_client.contracts.next_reads import NextFinding as NextFinding
-from cruxible_client.contracts.next_reads import NextHealth as NextHealth
-from cruxible_client.contracts.next_reads import NextItem as NextItem
-from cruxible_client.contracts.next_reads import NextReason as NextReason
-from cruxible_client.contracts.next_reads import NextRefusalCode as NextRefusalCode
-from cruxible_client.contracts.next_reads import NextRepair as NextRepair
-from cruxible_client.contracts.next_reads import NextRepairGate as NextRepairGate
-from cruxible_client.contracts.next_reads import NextRepairOperand as NextRepairOperand
-from cruxible_client.contracts.next_reads import NextRepairOperation as NextRepairOperation
-from cruxible_client.contracts.next_reads import (
-    NextRepairRequirement as NextRepairRequirement,
-)
-from cruxible_client.contracts.next_reads import NextResult as NextResult
-from cruxible_client.contracts.next_reads import NextSeverity as NextSeverity
-from cruxible_client.contracts.next_reads import NextStatus as NextStatus
 from cruxible_client.contracts.next_reads import (
     PriorRefusalCoverage as PriorRefusalCoverage,
 )
 from cruxible_client.contracts.operational_reads import GetRunNode, GetRunTerminalSummary
-from cruxible_client.contracts.orient import (
-    ORIENT_DEFAULT_LIMIT as ORIENT_DEFAULT_LIMIT,
-)
-from cruxible_client.contracts.orient import (
-    ORIENT_MAX_LIMIT as ORIENT_MAX_LIMIT,
-)
-from cruxible_client.contracts.orient import (
-    Head as Head,
-)
-from cruxible_client.contracts.orient import (
-    OrientFloor as OrientFloor,
-)
-from cruxible_client.contracts.orient import (
-    OrientResult as OrientResult,
-)
-from cruxible_client.contracts.orient import (
-    OrientSection as OrientSection,
-)
-from cruxible_client.contracts.orient import (
-    OrientSurface as OrientSurface,
-)
-from cruxible_client.contracts.orient import (
-    OrientVocabularyFile as OrientVocabularyFile,
-)
-from cruxible_client.contracts.orient import (
-    OrientWorkspaceFiles as OrientWorkspaceFiles,
-)
 from cruxible_client.contracts.policy_rows import PolicyInForce as PolicyInForce
-from cruxible_client.contracts.policy_rows import PolicyKind as PolicyKind
-from cruxible_client.contracts.predictions import (
-    ObservationSettlementEvidence as ObservationSettlementEvidence,
-)
-from cruxible_client.contracts.predictions import (
-    PredictionEqualityRule as PredictionEqualityRule,
-)
-from cruxible_client.contracts.predictions import (
-    PredictionObservationSelector as PredictionObservationSelector,
-)
-from cruxible_client.contracts.predictions import (
-    PredictionPresenceRule as PredictionPresenceRule,
-)
-from cruxible_client.contracts.predictions import (
-    PredictionThresholdRule as PredictionThresholdRule,
-)
-from cruxible_client.contracts.predictions import (
-    PredictRequest as PredictRequest,
-)
-from cruxible_client.contracts.predictions import PredictResult as PredictResult
-from cruxible_client.contracts.predictions import (
-    ResolutionContractInput as ResolutionContractInput,
-)
-from cruxible_client.contracts.predictions import SettleRequest as SettleRequest
-from cruxible_client.contracts.predictions import SettleResult as SettleResult
-from cruxible_client.contracts.predictions import (
-    TerminalSettlementEvidence as TerminalSettlementEvidence,
-)
 from cruxible_client.contracts.primitives import canonical_json
 from cruxible_client.contracts.principals import AuthoringRefusal
 from cruxible_client.contracts.procedures.artifacts import (
@@ -289,18 +58,6 @@ from cruxible_client.contracts.procedures.artifacts import (
     ProcedureNodeSupport,
     ProcedureRunnable,
 )
-from cruxible_client.contracts.procedures.dispositions import (
-    ProcedureMeasurementReview as ProcedureMeasurementReview,
-)
-from cruxible_client.contracts.procedures.dispositions import (
-    ProcedureResolutionDispositionRequest as ProcedureResolutionDispositionRequest,
-)
-from cruxible_client.contracts.procedures.dispositions import (
-    ProcedureResolutionDispositionResult as ProcedureResolutionDispositionResult,
-)
-from cruxible_client.contracts.procedures.dispositions import (
-    ResolutionDispositionSummary as ResolutionDispositionSummary,
-)
 from cruxible_client.contracts.procedures.node_summary import (
     ReobservationRefusalReason as _ReobservationRefusalReason,
 )
@@ -309,36 +66,6 @@ from cruxible_client.contracts.procedures.node_summary import (
 )
 from cruxible_client.contracts.procedures.node_summary import (
     SummaryCount as _SummaryCount,
-)
-from cruxible_client.contracts.procedures.readings import (
-    ProcedureMeasurementContractStatus as ProcedureMeasurementContractStatus,
-)
-from cruxible_client.contracts.procedures.readings import (
-    ProcedureMeasurementEligibility as ProcedureMeasurementEligibility,
-)
-from cruxible_client.contracts.procedures.readings import (
-    ProcedureMeasurementRefusalCode as ProcedureMeasurementRefusalCode,
-)
-from cruxible_client.contracts.procedures.readings import (
-    ProcedureMeasurementResolutionSummary as ProcedureMeasurementResolutionSummary,
-)
-from cruxible_client.contracts.procedures.readings import (
-    ProcedureMeasurementRow as ProcedureMeasurementRow,
-)
-from cruxible_client.contracts.procedures.readings import (
-    ProcedureMeasureRequest as ProcedureMeasureRequest,
-)
-from cruxible_client.contracts.procedures.readings import (
-    ProcedureMeasureResult as ProcedureMeasureResult,
-)
-from cruxible_client.contracts.procedures.readings import (
-    ProcedureReadingsRequest as ProcedureReadingsRequest,
-)
-from cruxible_client.contracts.procedures.readings import (
-    ProcedureReadingsResult as ProcedureReadingsResult,
-)
-from cruxible_client.contracts.procedures.readings import (
-    ProcedureReadingSummary as ProcedureReadingSummary,
 )
 from cruxible_client.contracts.procedures.results import (
     ProcedureChildInvocation,
@@ -353,124 +80,33 @@ from cruxible_client.contracts.procedures.results import (
 from cruxible_client.contracts.procedures.windows import (
     LineTriggerBinding,
 )
-from cruxible_client.contracts.procedures.windows import (
-    TriggerEventReference as TriggerEventReference,
-)
 from cruxible_client.contracts.projection import AcceptedCoordinate as AcceptedCoordinate
-from cruxible_client.contracts.projection import (
-    WorkspaceFloorStatus as WorkspaceFloorStatus,
-)
-from cruxible_client.contracts.proposal_list import ProposalList as ProposalList
-from cruxible_client.contracts.proposal_list import ProposalListEntry as ProposalListEntry
 from cruxible_client.contracts.proposal_models import OriginatingLine as OriginatingLine
 from cruxible_client.contracts.proposal_models import ProposalItemReason as ProposalItemReason
 from cruxible_client.contracts.proposal_summary import (
     ProposalReviewSummary as ProposalReviewSummary,
 )
 from cruxible_client.contracts.proposal_summary import (
+    ReviewedProviderCodeDiff as ReviewedProviderCodeDiff,
+)
+from cruxible_client.contracts.proposal_summary import (
     ReviewGuidance as ReviewGuidance,
 )
-from cruxible_client.contracts.provider_installation import (
-    InstalledProvider as InstalledProvider,
-)
-from cruxible_client.contracts.provider_installation import (
-    ProviderBuildResolutionV1 as ProviderBuildResolutionV1,
-)
-from cruxible_client.contracts.provider_installation import (
-    ProviderBuildSummaryV1 as ProviderBuildSummaryV1,
-)
-from cruxible_client.contracts.provider_installation import (
-    ProviderCatalog as ProviderCatalog,
-)
-from cruxible_client.contracts.provider_installation import (
-    ProviderInstallRequest as ProviderInstallRequest,
-)
-from cruxible_client.contracts.provider_installation import (
-    ProviderInstallResult as ProviderInstallResult,
-)
-from cruxible_client.contracts.provider_installation import (
-    ProviderMoveRequest as ProviderMoveRequest,
-)
-from cruxible_client.contracts.provider_installation import ProviderMoveResult as ProviderMoveResult
-from cruxible_client.contracts.provider_installation import (
-    ProviderOperationReadiness as ProviderOperationReadiness,
-)
-from cruxible_client.contracts.provider_installation import (
-    ProviderPackageSummary as ProviderPackageSummary,
-)
-from cruxible_client.contracts.provider_installation import ProviderRepinV1 as ProviderRepinV1
-from cruxible_client.contracts.provider_installation import (
-    ProviderRetireRequest as ProviderRetireRequest,
-)
-from cruxible_client.contracts.provider_installation import (
-    ProviderRetireResult as ProviderRetireResult,
-)
-from cruxible_client.contracts.provider_installation import (
-    ProviderWheelObject as ProviderWheelObject,
-)
-from cruxible_client.contracts.provider_installation import (
-    StoppedAutomationV1 as StoppedAutomationV1,
-)
-from cruxible_client.contracts.public_names import NamePair as NamePair
 from cruxible_client.contracts.public_names import PublicNameMap as PublicNameMap
 from cruxible_client.contracts.read_values import ClaimLine as ClaimLine
-from cruxible_client.contracts.read_values import TruncatedText as TruncatedText
-from cruxible_client.contracts.read_values import WholeValueRead as WholeValueRead
 from cruxible_client.contracts.recompilation import ProposalRecompiled as ProposalRecompiled
 from cruxible_client.contracts.refusal_receipts import PriorRefusalReceipt as PriorRefusalReceipt
 from cruxible_client.contracts.refusal_receipts import ProposalReasonCode
 from cruxible_client.contracts.resolution_contracts import (
-    ClaimVersionReference as ClaimVersionReference,
-)
-from cruxible_client.contracts.resolution_contracts import (
     InvestigationBinding,
-)
-from cruxible_client.contracts.resolution_contracts import (
-    ResolutionContract as ResolutionContract,
-)
-from cruxible_client.contracts.resolution_contracts import (
-    ResolutionContractReference as ResolutionContractReference,
-)
-from cruxible_client.contracts.resolution_contracts import (
-    ResolutionContractsRequest as ResolutionContractsRequest,
-)
-from cruxible_client.contracts.resolution_contracts import (
-    ResolutionContractsResult as ResolutionContractsResult,
 )
 from cruxible_client.contracts.runtime_credentials import (
     RuntimeCredentialPermissionMode as RuntimeCredentialPermissionMode,
 )
 from cruxible_client.contracts.shapes import Contract as _Contract
-from cruxible_client.contracts.triggers import (
-    CadenceSchedule as CadenceSchedule,
-)
-from cruxible_client.contracts.triggers import (
-    CaptureLandingSchedule as CaptureLandingSchedule,
-)
-from cruxible_client.contracts.triggers import (
-    CronSchedule as CronSchedule,
-)
-from cruxible_client.contracts.triggers import (
-    Trigger as Trigger,
-)
-from cruxible_client.contracts.triggers import (
-    WindowCloseSchedule as WindowCloseSchedule,
-)
 from cruxible_client.contracts.workspace_advertisement import (
     NOT_ATTACHED_ADVERTISEMENT,
     WorkspaceAdvertisement,
-)
-from cruxible_client.contracts.workspace_file import (
-    ExecutedWorkspaceFileSourceRequestV2 as ExecutedWorkspaceFileSourceRequestV2,
-)
-from cruxible_client.contracts.workspace_file import (
-    SourceReadReceipt as SourceReadReceipt,
-)
-from cruxible_client.contracts.workspace_file import (
-    WorkspaceFileSourceRequest as WorkspaceFileSourceRequest,
-)
-from cruxible_client.contracts.workspace_file import (
-    WorkspaceFileSourceRequestV2 as WorkspaceFileSourceRequestV2,
 )
 
 HostStatus = Literal["created", "already_exists", "would_create"]
@@ -513,19 +149,19 @@ ProviderLaneUnavailableCode: TypeAlias = Literal[
 ]
 
 
-class GitWorkspaceNote(BaseModel):
-    """Client-side advisory when CWD wins over inherited Git selectors."""
-
+class _StrictContractModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class GitWorkspaceNote(_StrictContractModel):
+    """Client-side advisory when CWD wins over inherited Git selectors."""
 
     code: Literal["inherited_git_workspace_ignored"]
     cwd_workspace_root: str
     inherited_workspace_root: str
 
 
-class HostResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class HostResult(_StrictContractModel):
     instance_id: str
     status: HostStatus
     git_workspace_note: GitWorkspaceNote | None = None
@@ -534,10 +170,8 @@ class HostResult(BaseModel):
     coordinate: StateCoordinate | None = None
 
 
-class HostWorkspaceRegistration(BaseModel):
+class HostWorkspaceRegistration(_StrictContractModel):
     """Whether one daemon host has a daemon-local workspace registration."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-host-workspace-registration-v1"] = (
         "playbill-host-workspace-registration-v1"
@@ -565,18 +199,14 @@ HostCompatibilityReasonCode: TypeAlias = Literal[
 ]
 
 
-class HostCompatibilityReason(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class HostCompatibilityReason(_StrictContractModel):
     code: HostCompatibilityReasonCode
     detail: str
     repair_commands: tuple[str, ...]
 
 
-class HostInspection(BaseModel):
+class HostInspection(_StrictContractModel):
     """Credential-safe compatibility view of one governed daemon host."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-host-inspection-v1"] = "playbill-host-inspection-v1"
     instance_id: str
@@ -661,9 +291,7 @@ class RuntimeCredentialListResult(BaseModel):
     credentials: list[RuntimeCredentialMetadata] = Field(default_factory=list)
 
 
-class ProviderLaneStatus(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ProviderLaneStatus(_StrictContractModel):
     tag: Literal["cruxible-provider-lane-status-v1"] = "cruxible-provider-lane-status-v1"
     # `not_applicable` is a third answer, not a softer `unavailable`: the lane
     # is not broken, it is not part of this deployment's surface. A hosted
@@ -695,10 +323,8 @@ class ProviderLaneStatus(BaseModel):
         return self
 
 
-class ConsumerStatus(BaseModel):
+class ConsumerStatus(_StrictContractModel):
     """One daemon consumer on one instance: an enabled Line, or a built-in worker."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-consumer-status-v1"] = "playbill-consumer-status-v1"
     instance_id: str
@@ -743,7 +369,7 @@ class ServerStopResult(BaseModel):
     pid: int
 
 
-class IsolatedExecutorRegistration(BaseModel):
+class IsolatedExecutorRegistration(_StrictContractModel):
     """What a runtime must publish to be a REGISTERED isolated executor.
 
     A shared hosted profile executes Provider code only through an executor
@@ -755,19 +381,15 @@ class IsolatedExecutorRegistration(BaseModel):
     covers.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
     tag: Literal["isolated-executor-registration-v1"] = "isolated-executor-registration-v1"
     backend_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9._-]*$")
     implementation_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     capabilities: tuple[str, ...] = ()
 
 
-class InitBaseKit(BaseModel):
+class InitBaseKit(_StrictContractModel):
     """The base kit creation installs: ``accepted`` at once, or ``proposed`` under
     independent approval, with the proposal that awaits a second approver."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     kit_id: str
     version: str
@@ -775,9 +397,7 @@ class InitBaseKit(BaseModel):
     proposal_id: str | None = None
 
 
-class InitResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class InitResult(_StrictContractModel):
     tag: Literal["playbill-init-v1"] = "playbill-init-v1"
     instance_id: str
     coordinate: AcceptedCoordinate
@@ -791,18 +411,14 @@ class InitResult(BaseModel):
     base_kit: InitBaseKit | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
-class CasObjectResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class CasObjectResult(_StrictContractModel):
     digest: str
     present: bool
     byte_length: int | None
     redacted: bool
 
 
-class ProposalInspection(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ProposalInspection(_StrictContractModel):
     tag: Literal["playbill-proposal-inspection-v1"] = "playbill-proposal-inspection-v1"
     #: ``admitted``: ``proposal`` is the admitted proposal (its own evaluation
     #: says whether it passed). ``would_propose``/``would_block``: a preview that
@@ -833,17 +449,13 @@ class ProposalInspection(BaseModel):
     warnings: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
 
 
-class ProposalSelectorResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ProposalSelectorResult(_StrictContractModel):
     tag: Literal["playbill-proposal-selector-result-v1"] = "playbill-proposal-selector-result-v1"
     selector: str
     proposal_id: str
 
 
-class ProposalReadmitResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ProposalReadmitResult(_StrictContractModel):
     tag: Literal["playbill-proposal-readmit-result-v1"]
     #: ``already_live``: every change the stale proposal carried is live at the
     #: head; nothing was proposed, the source closed as answered, and
@@ -860,9 +472,7 @@ class ProposalReadmitResult(BaseModel):
     )
 
 
-class ProposalWithdrawResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ProposalWithdrawResult(_StrictContractModel):
     tag: Literal["playbill-proposal-withdraw-result-v1"] = "playbill-proposal-withdraw-result-v1"
     #: ``would_withdraw`` answers a preview, which recorded nothing.
     status: Literal["withdrawn", "would_withdraw"] = "withdrawn"
@@ -878,9 +488,7 @@ class ProposalWithdrawResult(BaseModel):
     coordinate: AcceptedCoordinate | None = None
 
 
-class ProposalRejectResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ProposalRejectResult(_StrictContractModel):
     tag: Literal["playbill-proposal-reject-result-v1"] = "playbill-proposal-reject-result-v1"
     #: ``would_reject`` answers a preview, which recorded nothing.
     status: Literal["rejected", "would_reject"] = "rejected"
@@ -896,9 +504,7 @@ class ProposalRejectResult(BaseModel):
     coordinate: AcceptedCoordinate | None = None
 
 
-class WhoAmI(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class WhoAmI(_StrictContractModel):
     tag: Literal["playbill-whoami-v1"] = "playbill-whoami-v1"
     # None only for an unbound credential, which acts as no principal.
     actor_id: str | None
@@ -927,15 +533,10 @@ class WhoAmI(BaseModel):
 
         return "\n".join(whoami_lines(self))
 
-    def __repr__(self) -> str:
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
-class SemanticFieldValue(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class SemanticFieldValue(_StrictContractModel):
     state: Literal["absent", "present"]
     value: Any
 
@@ -946,18 +547,14 @@ class SemanticFieldValue(BaseModel):
         return self
 
 
-class SemanticFieldDelta(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class SemanticFieldDelta(_StrictContractModel):
     tag: Literal["playbill-semantic-field-delta-v1"] = "playbill-semantic-field-delta-v1"
     field_path: str
     before: SemanticFieldValue
     after: SemanticFieldValue
 
 
-class ReviewedMember(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ReviewedMember(_StrictContractModel):
     path: str
     artifact_kind: str
     disposition: str
@@ -975,9 +572,7 @@ class ReviewedMember(BaseModel):
     prior_refusals: list[PriorRefusalReceipt] = Field(default_factory=list)
 
 
-class ProjectionAdvisory(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ProjectionAdvisory(_StrictContractModel):
     tag: Literal["playbill-projection-advisory-v1"] = "playbill-projection-advisory-v1"
     unprojected_count: int = Field(ge=1)
     artifact_identities: list[str]
@@ -997,10 +592,8 @@ class ProjectionAdvisory(BaseModel):
         return self
 
 
-class ProjectionEvidence(BaseModel):
+class ProjectionEvidence(_StrictContractModel):
     """Whether one bounded workspace projection observation informed review."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-projection-evidence-v1"] = "playbill-projection-evidence-v1"
     status: Literal["used", "rejected"]
@@ -1025,9 +618,7 @@ class ProjectionEvidence(BaseModel):
         return self
 
 
-class ProposalReview(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ProposalReview(_StrictContractModel):
     tag: Literal["playbill-proposal-review-v1"] = "playbill-proposal-review-v1"
     coordinate_kind: Literal["provisional"] = "provisional"
     proposal_id: str
@@ -1066,6 +657,23 @@ class ProposalReview(BaseModel):
     #: C14: candidate values and evidence drawn from Captures withheld from this
     #: reader are left out; the candidate digest and every commitment stay.
     withheld: BodyRestricted | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Candidate-bound per-member per-field authoring origin attribution keyed by member path.
+    authoring_origins: dict[
+        str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]
+    ] = Field(default_factory=dict, exclude_if=lambda value: not value)
+    #: True when activating this proposal requires ADMIN (e.g. executable Provider code changes).
+    requires_admin: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: Source listings / unified diffs for staged executable Provider code in this proposal.
+    code_diffs: tuple[ReviewedProviderCodeDiff, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+
+    @property
+    def code_diff(self) -> str | None:
+        """Combined staged source / unified diff across executable Provider code changes."""
+
+        parts = [item.diff for item in self.code_diffs if item.diff]
+        return "\n".join(parts) if parts else None
 
 
 ProposalReviewResponse: TypeAlias = Annotated[
@@ -1073,9 +681,7 @@ ProposalReviewResponse: TypeAlias = Annotated[
 ]
 
 
-class ApprovalChallenge(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ApprovalChallenge(_StrictContractModel):
     tag: Literal["playbill-approval-challenge-v1"] = "playbill-approval-challenge-v1"
     proposal_id: str
     signer_principal: dict[str, Any]
@@ -1087,9 +693,7 @@ class ApprovalChallenge(BaseModel):
     )
 
 
-class ActivationReceipt(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ActivationReceipt(_StrictContractModel):
     tag: Literal["playbill-activation-receipt-v1"] = "playbill-activation-receipt-v1"
     proposal_id: str
     activated_by: str
@@ -1107,10 +711,7 @@ class ActivationReceipt(BaseModel):
 
         return "\n".join(approval_result_lines(self))
 
-    def __repr__(self) -> str:
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 #: Why an approval did not activate its candidate: the signer held activation
@@ -1119,14 +720,12 @@ class ActivationReceipt(BaseModel):
 ApprovalNotActivated = Literal["held", "approvals_remaining", "activation_not_permitted", "stale"]
 
 
-class ApprovalReceipt(BaseModel):
+class ApprovalReceipt(_StrictContractModel):
     """One recorded approval, and the activation it completed or why there was none.
 
     An approval that leaves nothing outstanding activates the candidate in the
     same call unless the signer held it (``hold``) or may not activate.
     """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-approval-receipt-v1"] = "playbill-approval-receipt-v1"
     proposal_id: str
@@ -1155,20 +754,15 @@ class ApprovalReceipt(BaseModel):
 
         return "\n".join(approval_result_lines(self))
 
-    def __repr__(self) -> str:
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 ProposalActivationResult = ActivationReceipt | ProposalRecompiled
 ProposalApprovalResult = ApprovalReceipt | ActivationReceipt | ProposalRecompiled
 
 
-class FloorRefreshResult(BaseModel):
+class FloorRefreshResult(_StrictContractModel):
     """Client-owned truth about the optional workspace floor refresh."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-floor-refresh-result-v1"] = "playbill-floor-refresh-result-v1"
     status: Literal["not_configured", "refreshed", "failed"]
@@ -1179,27 +773,21 @@ class FloorRefreshResult(BaseModel):
     message: str | None = None
 
 
-class FileContext(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class FileContext(_StrictContractModel):
     tag: Literal["playbill-source-context-v1"] = "playbill-source-context-v1"
     accepted_coordinate: AcceptedCoordinate
     documents: list[dict[str, Any]]
 
 
-class FileCheckResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class FileCheckResult(_StrictContractModel):
     tag: Literal["playbill-source-check-v1"] = "playbill-source-check-v1"
     compilation_digest: str
     accepted_coordinate: AcceptedCoordinate
     alignments: list[dict[str, Any]]
 
 
-class NextRebuildResult(BaseModel):
+class NextRebuildResult(_StrictContractModel):
     """Receipt for rebuilding the next worker's facts and rows from nothing."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-next-rebuild-result-v1"] = "playbill-next-rebuild-result-v1"
     instance_id: str
@@ -1213,10 +801,8 @@ class NextRebuildResult(BaseModel):
     rows: int
 
 
-class InstanceDecommissionResult(BaseModel):
+class InstanceDecommissionResult(_StrictContractModel):
     """Receipt for the terminal lifecycle state of one governed instance."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-instance-decommission-result-v1"] = (
         "playbill-instance-decommission-result-v1"
@@ -1231,7 +817,7 @@ class InstanceDecommissionResult(BaseModel):
     coordinate: AcceptedCoordinate
 
 
-class LedgerMirror(BaseModel):
+class LedgerMirror(_StrictContractModel):
     """Where one instance publishes its ledger, and whether that copy is current.
 
     `ledger set-mirror` binds a remote and waits boundedly for initial publication;
@@ -1241,8 +827,6 @@ class LedgerMirror(BaseModel):
     so this model is safe to print, log and hand to anyone who may read the
     instance at all.
     """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-ledger-mirror-v1"] = "playbill-ledger-mirror-v1"
     instance_id: str
@@ -1262,14 +846,12 @@ class LedgerMirror(BaseModel):
     detail: str | None = None
 
 
-class LedgerMirrorCleared(BaseModel):
+class LedgerMirrorCleared(_StrictContractModel):
     """The mirror an instance stopped publishing to, or would stop on a preview.
 
     Clearing calls nothing back: what was already sent stays on the remote.
     ``already_clear`` answers an instance that had no mirror bound.
     """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["cruxible-ledger-mirror-cleared-v1"] = "cruxible-ledger-mirror-cleared-v1"
     instance_id: str
@@ -1279,54 +861,7 @@ class LedgerMirrorCleared(BaseModel):
     coordinate: AcceptedCoordinate | None = None
 
 
-ClaimTypeLintCode: TypeAlias = Literal[
-    "cruxible.claim_type.evidence_policy_admits_no_accepted_contract",
-    "cruxible.claim_type.anticipated_source_contract_omitted",
-    "cruxible.claim_type.attestation_threshold_disabled",
-    # A permitted role no evidence rule admits: a write in that role lands uncovered.
-    "cruxible.claim_type.permitted_role_unadmitted",
-    # The field's short name is reserved, so it always reads by its full predicate.
-    "cruxible.claim_type.field_name_reserved",
-    "cruxible.claim_type.inverse_on_enum_or_boolean",
-    "cruxible.claim_type.stale_eligible_never_current",
-    "cruxible.claim_type.description_missing",
-    "cruxible.claim_type.subject_kind_undeclared",
-    # Definition-time modelling hints: a field naming what the ledger records, a
-    # long free string (prose), an enum whose members name things (a kind).
-    "cruxible.claim_type.field_restates_ledger",
-    "cruxible.claim_type.string_holds_prose",
-    "cruxible.claim_type.enum_members_name_things",
-]
-
-
-class ClaimTypeLintWarning(BaseModel):
-    """One advisory finding about a ClaimType's evidence policy, with its fix."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    code: Annotated[ClaimTypeLintCode, CurrentCode]
-    field_path: str
-    source_id: str | None = None
-    # Evidence-policy warnings name the contract they concern; others name none.
-    contract_identity: str | None = None
-    contract_digest: str | None = None
-    #: The rule fragment that would resolve the warning, as authored input.
-    replacement_rule_fragment: dict[str, Any]
-    #: The definition warned about (``ClaimType:<predicate>``,
-    #: ``SubjectKind:<name>``) when one lint covers several: a change set's.
-    artifact: str | None = Field(default=None, exclude_if=lambda value: value is None)
-
-
-class ClaimTypeProposalLint(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    tag: Literal["playbill-claim-type-proposal-lint-v1"] = "playbill-claim-type-proposal-lint-v1"
-    warnings: tuple[ClaimTypeLintWarning, ...]
-
-
-class ClaimTypeInputProposalResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ClaimTypeInputProposalResult(_StrictContractModel):
     tag: Literal["playbill-claim-type-input-proposal-result-v1"] = (
         "playbill-claim-type-input-proposal-result-v1"
     )
@@ -1334,9 +869,7 @@ class ClaimTypeInputProposalResult(BaseModel):
     lint: ClaimTypeProposalLint
 
 
-class ClaimTypeMigrationPreflight(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ClaimTypeMigrationPreflight(_StrictContractModel):
     tag: Literal["playbill-claim-type-migration-preflight-v1"] = (
         "playbill-claim-type-migration-preflight-v1"
     )
@@ -1351,9 +884,7 @@ class ClaimTypeMigrationPreflight(BaseModel):
     )
 
 
-class ClaimTypeMigrationResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ClaimTypeMigrationResult(_StrictContractModel):
     tag: Literal["playbill-claim-type-migration-result-v3"] = (
         "playbill-claim-type-migration-result-v3"
     )
@@ -1371,9 +902,7 @@ class ClaimTypeMigrationResult(BaseModel):
 ClaimTypeMigrationResponse: TypeAlias = ClaimTypeMigrationPreflight | ClaimTypeMigrationResult
 
 
-class CaptureEvidenceAdmission(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class CaptureEvidenceAdmission(_StrictContractModel):
     tag: Literal["cruxible-capture-evidence-admission-v2"]
     status: Literal["admitted", "not_admitted"]
     rule_id: str | None = None
@@ -1382,9 +911,7 @@ class CaptureEvidenceAdmission(BaseModel):
     closest_rule_id: str | None = None
 
 
-class CaptureAdmissionAccount(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class CaptureAdmissionAccount(_StrictContractModel):
     tag: Literal["cruxible-capture-admission-account-v2"]
     citation_id: str
     capture_digest: str
@@ -1396,9 +923,7 @@ class CaptureAdmissionAccount(BaseModel):
     decision: CaptureEvidenceAdmission | None
 
 
-class ClaimViewRecord(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class ClaimViewRecord(_StrictContractModel):
     tag: Literal["playbill-claim-read-v2"]
     coordinate_kind: Literal["canonical"]
     coordinate: AcceptedCoordinate
@@ -1409,9 +934,7 @@ class ClaimViewRecord(BaseModel):
     statement: ClaimStatementCard
 
 
-class CandidateStatusRecord(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class CandidateStatusRecord(_StrictContractModel):
     tag: Literal["playbill-candidate-status-v1"] = "playbill-candidate-status-v1"
     state: Literal[
         "draft",
@@ -1432,17 +955,13 @@ class CandidateStatusRecord(BaseModel):
     accepted_generation: AcceptedCoordinate | None = None
 
 
-class AuthoringIntentViewRecord(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuthoringIntentViewRecord(_StrictContractModel):
     tag: Literal["playbill-authoring-intent-view-v1"] = "playbill-authoring-intent-view-v1"
     intent: dict[str, Any]
 
 
-class AuthoringExampleResult(BaseModel):
+class AuthoringExampleResult(_StrictContractModel):
     """One model-constructed, executable authoring input example."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-authoring-example-result-v1"] = "playbill-authoring-example-result-v1"
     name: AuthoringExampleName
@@ -1451,16 +970,12 @@ class AuthoringExampleResult(BaseModel):
     note: str | None = None
 
 
-class AuthoringIntentListRecord(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuthoringIntentListRecord(_StrictContractModel):
     tag: Literal["playbill-authoring-intent-list-v1"] = "playbill-authoring-intent-list-v1"
     intents: list[dict[str, Any]] = Field(default_factory=list)
 
 
-class AuthoringPreflightResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuthoringPreflightResult(_StrictContractModel):
     tag: Literal["playbill-authoring-preflight-result-v1"] = (
         "playbill-authoring-preflight-result-v1"
     )
@@ -1482,9 +997,7 @@ class AuthoringPreflightResult(BaseModel):
     unchanged: bool = Field(default=False, exclude_if=lambda value: value is False)
 
 
-class AuthoringSubmitResultRecord(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuthoringSubmitResultRecord(_StrictContractModel):
     tag: Literal["playbill-authoring-submit-result-v1"] = "playbill-authoring-submit-result-v1"
     outcome: AuthoringLanding
     #: Each kit-bundled definition this change retires, said once (S7): it
@@ -1507,7 +1020,7 @@ class AuthoringSubmitResultRecord(BaseModel):
     )
 
 
-class BlockDeclareResult(BaseModel):
+class BlockDeclareResult(_StrictContractModel):
     """One projection block registered with the instance that governs its page.
 
     A block declared with `block repin` was known only to the bytes in the page:
@@ -1518,8 +1031,6 @@ class BlockDeclareResult(BaseModel):
     not what the marker says.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
     tag: Literal["playbill-block-declare-result-v1"] = "playbill-block-declare-result-v1"
     source_id: str
     block_id: str
@@ -1528,15 +1039,13 @@ class BlockDeclareResult(BaseModel):
     coordinate: AcceptedCoordinate
 
 
-class BlockDepublishResult(BaseModel):
+class BlockDepublishResult(_StrictContractModel):
     """One declared block released from the registration that demanded it.
 
     A registration nothing released kept `next` demanding the frame back for a
     block a later ruling had deleted, with the repair "restore it". This is the
     transition out, addressed the way the page names it: a source and a block.
     """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-block-depublish-result-v1"] = "playbill-block-depublish-result-v1"
     source_id: str
@@ -1546,10 +1055,8 @@ class BlockDepublishResult(BaseModel):
     coordinate: AcceptedCoordinate
 
 
-class ProcedureReadiness(BaseModel):
+class ProcedureReadiness(_StrictContractModel):
     """How one accepted Procedure can run, with its exact artifact (SDK internal read)."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-procedure-readiness-result-v2"] = (
         "playbill-procedure-readiness-result-v2"
@@ -1566,9 +1073,7 @@ class ProcedureReadiness(BaseModel):
     next_operation: dict[str, Any]
 
 
-class PolicyInForceList(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class PolicyInForceList(_StrictContractModel):
     tag: Literal["playbill-policy-in-force-list-v1"] = "playbill-policy-in-force-list-v1"
     coordinate: AcceptedCoordinate
     policies: list[PolicyInForce]
@@ -1576,13 +1081,14 @@ class PolicyInForceList(BaseModel):
     next_cursor: str | None = None
 
 
-class ProcedureRunState(BaseModel):
+class ProcedureRunState(_StrictContractModel):
     investigation: InvestigationBinding | None = None
     trigger_binding: LineTriggerBinding | None = None
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-procedure-run-state-v2"] = "playbill-procedure-run-state-v2"
     run_id: str | None
+    #: The authorizing mandate at the run's coordinate, when uniquely identifiable.
+    mandate_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
     procedure_identity: dict[str, Any]
     procedure_artifact_digest: str
     bound_coordinate: AcceptedCoordinate
@@ -1655,10 +1161,8 @@ class ProcedureRunState(BaseModel):
         return self.bound_coordinate
 
 
-class BlockObserveResult(BaseModel):
+class BlockObserveResult(_StrictContractModel):
     """The declared blocks of the pages a client read, recorded for block-churn detection."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-block-observe-result-v1"] = "playbill-block-observe-result-v1"
     #: ``would_record`` answers a preview, which appended nothing.
@@ -1668,10 +1172,8 @@ class BlockObserveResult(BaseModel):
     observation_coverage: dict[str, Any]
 
 
-class AuditFactors(BaseModel):
+class AuditFactors(_StrictContractModel):
     """Exact integer factors behind one audit row's rank."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     unique_dependent_count: int = Field(ge=0)
     qualifying_consumption_touch_count: int = Field(ge=0)
@@ -1687,9 +1189,7 @@ class AuditFactors(BaseModel):
     staleness: int = Field(ge=1)
 
 
-class AuditEvidenceRef(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuditEvidenceRef(_StrictContractModel):
     kind: Literal[
         "accepted_claim",
         "claim_attestation",
@@ -1704,9 +1204,7 @@ class AuditEvidenceRef(BaseModel):
     facts: dict[str, Any] = Field(default_factory=dict)
 
 
-class AuditRow(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuditRow(_StrictContractModel):
     tag: Literal["playbill-audit-claim-row-v1"] = "playbill-audit-claim-row-v1"
     claim_path: str
     claim_identity: dict[str, Any]
@@ -1723,24 +1221,18 @@ class AuditRow(BaseModel):
     statement: ClaimLine | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
-class AuditScope(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuditScope(_StrictContractModel):
     tag: Literal["playbill-audit-scope-v1"] = "playbill-audit-scope-v1"
     claim_type_identities: list[str] = Field(default_factory=list)
     subject_kinds: list[str] = Field(default_factory=list)
 
 
-class AuditCoveredClaim(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuditCoveredClaim(_StrictContractModel):
     claim_identity: dict[str, Any]
     artifact_digest: str
 
 
-class AuditCoverage(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuditCoverage(_StrictContractModel):
     tag: Literal["playbill-audit-coverage-v1"] = "playbill-audit-coverage-v1"
     access_permitted: bool
     declared_scope: AuditScope
@@ -1751,9 +1243,7 @@ class AuditCoverage(BaseModel):
     omission_reasons: list[Literal["byte_budget_exceeded", "row_budget_exceeded"]]
 
 
-class AuditCursor(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class AuditCursor(_StrictContractModel):
     tag: Literal["playbill-audit-cursor-v1"] = "playbill-audit-cursor-v1"
     coordinate: AcceptedCoordinate
     evaluation_time: str
@@ -1763,10 +1253,8 @@ class AuditCursor(BaseModel):
     cursor_digest: str
 
 
-class AuditResult(BaseModel):
+class AuditResult(_StrictContractModel):
     """Read-only ranked Claim patrol plus completed-run coverage accounting."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-audit-result-v1"] = "playbill-audit-result-v1"
     coordinate: AcceptedCoordinate
@@ -1816,9 +1304,7 @@ def _validate_since_access_profile(value: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
-class SinceCursor(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class SinceCursor(_StrictContractModel):
     tag: Literal["playbill-since-cursor-v1"] = "playbill-since-cursor-v1"
     instance_id: str
     lower_generation: int = Field(ge=0)
@@ -1842,9 +1328,7 @@ class SinceCursor(BaseModel):
         return self
 
 
-class SinceRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class SinceRequest(_StrictContractModel):
     tag: Literal["playbill-since-request-v1"] = "playbill-since-request-v1"
     generation: int = Field(ge=0)
     at: AcceptedCoordinate | None = None
@@ -1856,9 +1340,7 @@ class SinceRequest(BaseModel):
     _profile = field_validator("access_profile")(_validate_since_access_profile)
 
 
-class SinceRow(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class SinceRow(_StrictContractModel):
     tag: Literal["playbill-since-row-v1"] = "playbill-since-row-v1"
     generation: int = Field(ge=1)
     changeset_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
@@ -1894,9 +1376,7 @@ class SinceRow(BaseModel):
         return value
 
 
-class SinceResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class SinceResult(_StrictContractModel):
     tag: Literal["playbill-since-result-v1"] = "playbill-since-result-v1"
     coordinate: AcceptedCoordinate
     generation: int = Field(ge=0)
@@ -1915,7 +1395,7 @@ class SinceResult(BaseModel):
         return self
 
 
-class CoverageResult(BaseModel):
+class CoverageResult(_StrictContractModel):
     """One resolved coverage answer: the whole `playbill-coverage-result-v1`.
 
     ``result`` carries the frozen coverage grammar verbatim -- span results,
@@ -1925,8 +1405,6 @@ class CoverageResult(BaseModel):
     a successful outer read may additionally append a local consumption touch,
     which enters neither this answer nor accepted state.
     """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-coverage-result-v1"] = "playbill-coverage-result-v1"
     coordinate: AcceptedCoordinate
@@ -1939,9 +1417,7 @@ class CoverageResult(BaseModel):
     observation_receipt: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
-class FloorFile(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
+class FloorFile(_StrictContractModel):
     path: str
     content_base64: str
 
@@ -1954,7 +1430,7 @@ FloorExportPart = Literal["discovery"]
 """
 
 
-class FloorExport(BaseModel):
+class FloorExport(_StrictContractModel):
     """The deterministic greppable floor as base64 bytes keyed by floor path.
 
     ``manifest`` is the decoded compact root ``manifest.json``: it binds
@@ -1963,18 +1439,14 @@ class FloorExport(BaseModel):
     so materializing the directory is the client's act.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
     tag: Literal["playbill-floor-export-v7"] = "playbill-floor-export-v7"
     coordinate: AcceptedCoordinate
     manifest: dict[str, Any]
     files: list[FloorFile]
 
 
-class WorkspaceFloorWriteResult(BaseModel):
+class WorkspaceFloorWriteResult(_StrictContractModel):
     """A verified floor export materialized by the workspace writer."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-workspace-floor-write-result-v1"] = (
         "playbill-workspace-floor-write-result-v1"
@@ -1989,20 +1461,18 @@ class WorkspaceFloorWriteResult(BaseModel):
     git_workspace_note: GitWorkspaceNote | None = None
 
 
-class FloorDeliveryResult(BaseModel):
+class FloorDeliveryResult(_StrictContractModel):
     """The same floor delta and write receipt returned by a daemon delivery."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
     tag: Literal["playbill-floor-delivery-result-v1"] = "playbill-floor-delivery-result-v1"
     delta: FloorDelta
     written: WorkspaceFloorWriteResult
     export: FloorExport | None = None
 
 
-class FloorConsumerOutcome(BaseModel):
+class FloorConsumerOutcome(_StrictContractModel):
     """One floor refresh at an accepted head, including a typed stalled outcome."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
     tag: Literal["playbill-floor-consumer-outcome-v1"] = "playbill-floor-consumer-outcome-v1"
     generation: int = Field(ge=0)
     status: Literal["written", "unchanged", "failed"]
@@ -2010,21 +1480,17 @@ class FloorConsumerOutcome(BaseModel):
     error: str | None = None
 
 
-class FloorDeliverNowRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+class FloorDeliverNowRequest(_StrictContractModel):
     include: tuple[FloorExportPart, ...] = ()
     at: AcceptedCoordinate | None = None
 
 
-class FloorDeliveryRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+class FloorDeliveryRequest(_StrictContractModel):
     enabled: bool
 
 
-class WorkspaceAttachResult(BaseModel):
+class WorkspaceAttachResult(_StrictContractModel):
     """Client-owned result of binding local config to an existing daemon host."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-workspace-attach-result-v1"] = "playbill-workspace-attach-result-v1"
     instance_id: str
@@ -2034,7 +1500,7 @@ class WorkspaceAttachResult(BaseModel):
     git_workspace_note: GitWorkspaceNote | None = None
 
 
-class WorkspaceDetachResult(BaseModel):
+class WorkspaceDetachResult(_StrictContractModel):
     """One daemon host released from the Git worktree it was attached to.
 
     The registry exclusivity is a UNIQUE index on (backend, workspace_root), so
@@ -2043,8 +1509,6 @@ class WorkspaceDetachResult(BaseModel):
     either, and the rollback that does exactly this was reachable only from an
     initialization failure.
     """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-workspace-detach-result-v1"] = "playbill-workspace-detach-result-v1"
     instance_id: str
@@ -2056,7 +1520,7 @@ class WorkspaceDetachResult(BaseModel):
     coordinate: StateCoordinate | None = None
 
 
-class HostWorkspaceAttachResult(BaseModel):
+class HostWorkspaceAttachResult(_StrictContractModel):
     """One daemon host attached to a folder (Git or not), before or after its init.
 
     An initialized host attaches a plain folder, or a Git worktree in the
@@ -2065,8 +1529,6 @@ class HostWorkspaceAttachResult(BaseModel):
     already has (its ledger mirror is rebound). ``would_attach`` answers a
     preview, which registered nothing.
     """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-host-workspace-attach-result-v1"] = (
         "playbill-host-workspace-attach-result-v1"

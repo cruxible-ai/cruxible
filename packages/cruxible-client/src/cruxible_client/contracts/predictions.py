@@ -6,7 +6,10 @@ from typing import Annotated, Any, Literal, TypeAlias, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from cruxible_client.contracts.canonical import Sha256Value, normalize_canonical
+from cruxible_client.contracts.canonical import (
+    normalize_canonical,
+    validate_sha256_tagged,
+)
 from cruxible_client.contracts.procedures.windows import TriggerEventReference
 from cruxible_client.contracts.resolution_contracts import (
     ClaimIdInput,
@@ -83,11 +86,7 @@ class TerminalSettlementEvidence(_StrictPredictionModel):
     run_id: str
     terminal_record_digest: str
 
-    @field_validator("terminal_record_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("terminal_record_digest")(validate_sha256_tagged)
 
 
 PredictionSettlementEvidence: TypeAlias = Annotated[

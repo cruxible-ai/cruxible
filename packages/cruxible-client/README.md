@@ -9,7 +9,7 @@ Typed, governed state for `cruxible python SCRIPT` (`cruxible python --check SCR
 | `cx.tx` | `cx.tx(*, because, dry_run=False, accept="if_allowed", at=...)` | Atomic write context (`because` 1 line `<= 280` chars); `tx.receipt` |
 | `tx.schema` | `tx.schema(*models)` | Register/extend `Subject` kinds and `ClaimType` fields |
 | `tx.put` | `tx.put(record, *, cite=None, based_on=None, role=None) -> Ref` | Create/replace a `Subject` and its field Claims |
-| `tx.update` | `tx.update(Model, id, patch=None, /, *, cite=None, based_on=None, role=None, keep_citations=False, **fields)` | Partial patch; `keep_citations=True` keeps live non-self Captures |
+| `tx.update` | `tx.update(Ref(Model, id) \| Model, ..., patch=None, *, cite=None, keep_citations=False, **fields)` | Partial patch; `tx.add_member` / `tx.remove_member` edit collection items |
 | `tx.rebind` | `tx.rebind(target=None, *, cite=None, file=None, section=None, snapshot=None, capture=None, citation=None)` | Rebind drifted citations (`citation=` accepts 12+ hex prefix) |
 | `tx.repin` | `tx.repin(targets=None, *, all_stale=False, from_upstream=None, allow_value_changed=False)` | Refresh stale pins (same-tx ok over pure citation `tx.rebind`) |
 | `tx.retire` | `tx.retire(Model \| "CLM-...", id=None, field=None, *, reason="was-rescinded", cite=None)` | Single-arg `"CLM-..."` or Subject/field retire |
@@ -20,10 +20,10 @@ Typed, governed state for `cruxible python SCRIPT` (`cruxible python --check SCR
 | `cx.capture` | `cx.capture(capture_ref, *, max_bytes=4194304) -> CaptureView` | Fetch raw Capture (`view.text`, `view.raw_bytes`, `view.json()`) |
 | `cx.run_source_captures` | `cx.run_source_captures(run_id, *, include_derived=False) -> list[RunSourceCapture]` | Bounded primary consumed Captures for one `ProcedureRun` |
 | `cite` / `SnapshotEvidence` | `cite(target, *, lines=None, section=None, anchor=None, whole=False, snapshot=False, source_id=None, replace=False)` | Workspace paths stay live; external `/abs/path` snapshots into CAS |
-| `cx.pipeline` | `cx.pipeline(name, *, inputs, outputs=None, fn=None, refusals=(), description=None)` | Declare deterministic reducer pipeline |
+| `Pipeline` / `Emit` / `Derive` | `Pipeline(name, inputs=..., fn=...\|steps=..., output=Emit(...)\|outputs={...})` | Reusable declaration; `pipe.plan()`, `pipe.test()`, `pipe.write_types(cx)` |
 | `cx.file_input` / `files_input` | `cx.file_input(name, *, capture_contract, logical_source, path_param="path", path=None, optional=False)` / `cx.files_input(name, *, glob, max_files=100)` | Single file or bounded path-sorted glob input (`CaptureView`) |
 | `cx.state_input` | `cx.state_input(name, *, model=None, fields=None, field=None, query=None, subject=None)` | Multi-field `model=M` -> `list[dict]` (or single `field=` / named `query=`) |
-| `pipe.publish_provider` / `test` | `pipe.publish_provider(file, *, fn=None, wheelhouse=None, offline=False)` / `pipe.test(**inputs) -> (rows, GateOutcome)` | Build/publish reducer wheel (defaults `fn`, refreshes coordinate) |
+| `pipe.test` / `cx.replay` | `pipe.test(cx, inputs=..., isolated=False, from_run=None)` / `cx.replay(run_id)` | Simulated local/isolated/from-run test (`settled=False`) & daemon pinned replay |
 
 ## Defining a vocabulary
 
@@ -46,7 +46,7 @@ class Decision(Subject):
     review_by: date | None = None
 ```
 
-- Types: `str`, `int`, `float`, `bool`, `date`, `datetime`, `Literal[...]`, `list[T]` (`cardinality="many"`), `T | None`, `Ref[K]` / `Ref[A | B]`. Strings have no 256-char default cap (64 KiB UTF-8 max).
+- Types: `str`, `int`, `bool`, `date`, `datetime`, `Literal[...]`, `list[T]` (`cardinality="many"`), `T | None`, `Ref[K]` / `Ref[A | B]`. Use a scaled `int` (e.g. `confidence_pct: int`) for canonical numbers or a decimal `str` to preserve exact text. Strings have no 256-char default cap (64 KiB UTF-8 max).
 - `Field(*, default=..., max_len=None, min_len=None, pattern=None, min=None, max=None, role=None, permitted_roles=None, key=False, description=None, predicate=None, evidence=None, revision_evidence="replace", contracts=None, ordered=False, max_items=None, list_value=False)`. `role="observation"` needs unversioned `contracts=("sec.scan",)`. Submit colliding enum successions in their own proposal first.
 
 ## Atomic writes (`cx.tx`), reads, and `cite`
@@ -113,4 +113,4 @@ cruxible repin ... | cruxible rebind ...               # heavy >8KiB reads auto-
 
 ## Exports
 
-Primary (`cruxible_client`, 20 exports): `Cruxible`, `CruxibleClient`, `Subject`, `Ref`, `ref`, `Field`, `Tx`, `TxReceipt`, `TxRefusalError`, `TxStatus`, `cite`, `CitationSpec`, `SnapshotEvidence`, `GateOutcome`, `RunSourceCapture`, `ContendedClaimError`, `SchemaDefinitionError`, `advanced`, `contracts`, `errors`. Low-level (`cruxible_client.advanced`, `docs/advanced-sdk.md`): includes `CaptureView`, `ChangeSetDraft`, and `ProcedureSequence`.
+Primary (`cruxible_client`): `Cruxible`, `CruxibleClient`, `Subject`, `Ref`, `ref`, `Field`, `ClaimPolicy`, `CLEAR`, `Tx`, `TxReceipt`, `TxRefusalError`, `TxStatus`, `cite`, `CitationSpec`, `SnapshotEvidence`, `CaptureView`, `GateOutcome`, `RunSourceCapture`, `ClaimAttestationSigner`, `LocalEd25519ClaimAttestationSigner`, `LocalClaimAttestationKeyUnavailable`, `ContendedClaimError`, `SchemaDefinitionError`, `Resolved*`, `PolicyAuthorityDelta`, `advanced`, `contracts`, `errors`. Escape hatch (`cruxible_client.advanced`, 15 exports, `docs/advanced-sdk.md`): approval/signing, `Pipeline` errors, `FileEvidence`, `SlotRef`, `Duration`, `AccessProfile`, `WholeValueUnavailable`, `observe_next_workspace`. Wire contracts live under `cruxible_client.contracts`.

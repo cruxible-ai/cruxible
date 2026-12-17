@@ -399,38 +399,55 @@ def test_a_direct_run_reaches_its_terminal_under_an_ephemeral_line(tmp_path):
     """F01/C4: a direct run has no accepted Line, so no Mandate covers it -- but
     it still runs its own terminal under an ephemeral Line, capped at propose.
 
-    Before the fix, any terminal node (even rung-0 ``emit_capture``) made the
+    Before the fix, any terminal node (even rung-0 ``post_inbox``) made the
     Procedure ``unsupported_node`` for a direct run, before a run ever existed.
     """
 
-    from cruxible_client.contracts.captures import capture_contract_path, render_capture_contract
+    from cruxible_client.contracts.procedures.authored import InboxStep
+    from cruxible_client.contracts.shapes import Contract, contract_path, render_contract
     from cruxible_core.procedures.nested import authority_line
     from cruxible_core.service.procedures.procedure_runs import (
         ProcedureRunRequest,
         service_run_playbill_procedure,
     )
     from tests.core_support._identity_support import accept_tree
-    from tests.core_support._light_capture_support import procedure_contract
 
     instance = world(tmp_path)
-    contract = procedure_contract()
+    item_contract = Contract.model_validate(
+        {"name": "test.inbox-item", "version": 1, "fields": {"value": {"type": "int"}}}
+    )
     accept_tree(
         instance,
-        {capture_contract_path(contract.identity.name): render_capture_contract(contract)},
-        name="capture-contract",
+        {contract_path(item_contract.name, item_contract.version): render_contract(item_contract)},
+        name="inbox-item-contract",
     )
-    author_procedure(instance, emitting_spec())
+    inbox_spec = procedure_spec(
+        reference_text=True,
+        base=slotted_spec().model_dump(mode="json", by_alias=True),
+        steps=[
+            CallStep(call="result", slot="compute", input={"value": "$params.value"}),
+            InboxStep(inbox="test.inbox-item@1", fields={"value": "$result.value"}),
+        ],
+        hard_caps=procedure_limits(provider_calls=1, capture_bytes=65536),
+    )
+    author_procedure(instance, inbox_spec)
+    invoker = Invoker()
     result = service_run_playbill_procedure(
         instance,
         name="test.slotted",
         request=ProcedureRunRequest(input={}, parameters={"value": 4}, evaluation_time=NOW),
         actor_context=actor(),
-        provider_runtime_operator=Operator(Invoker()),  # type: ignore[arg-type]
+        provider_runtime_operator=Operator(invoker),  # type: ignore[arg-type]
     )
-    assert result.status == "succeeded", result
-    assert result.terminal is None
-    (digest,) = _produced_captures(instance, result.run_id)
-    assert digest.startswith("sha256:")
+    # Admission is no longer the lane that stops this run: the provider runs
+    # and the post_inbox terminal itself is reached (refusing only because
+    # post_inbox delivers under an accepted Line, never pre-empted at admission).
+    assert result.status != "admission_refused", result.terminal
+    assert result.run_id is not None
+    assert len(invoker.contexts) == 1
+    assert result.status == "node_refused", result.terminal
+    assert result.terminal is not None
+    assert result.terminal.code == "terminal_egress_unverified"
     # A direct run still has no real Line: invoked-child delegation and the
     # Mandate authority lookup both read it as absent, exactly as before.
     from types import SimpleNamespace
@@ -744,7 +761,7 @@ def test_authored_removed_nouns_are_refused_naming_their_replacement(tmp_path, p
 
 
 def test_an_invoked_child_uses_the_parent_lines_binding_under_its_node_path(tmp_path):
-    from cruxible_client.contracts.providers import provider_digest
+    """Historical InvokeNode Line bindings stay parseable, while execution refuses at admission."""
 
     first, second = operation_build(build="a"), operation_build(build="d")
     instance = slotted_world(tmp_path, first, second)
@@ -778,8 +795,10 @@ def test_an_invoked_child_uses_the_parent_lines_binding_under_its_node_path(tmp_
     assert set(line.bindings) == {"child.compute"}
     assert line.bindings["child.compute"].build.target == second.identity
     state, invoker = run_line(instance, name="test.parent-line")
-    assert state.status == "succeeded", state
-    assert [item.build_digest for item in invoker.contexts] == [provider_digest(second).tagged]
+    assert state.status == "admission_refused", state
+    assert state.terminal is not None
+    assert state.terminal.code == "unsupported_node"
+    assert invoker.contexts == []
 
 
 # --- Source worlds: the core-seeded workspace.file operation ------------------
@@ -1727,27 +1746,148 @@ def emitting_spec(*, description=None):  # type: ignore[no-untyped-def]
 
 
 def test_a_procedure_produced_capture_verifies_at_its_exact_producer_version(tmp_path):
-    """F08: the Capture names the Procedure version that made it, never the head."""
+    """F08: a frozen historical Procedure-produced Capture names the exact version that made it."""
 
-    from cruxible_client.contracts.captures import capture_contract_path, render_capture_contract
+    from cruxible_client.contracts.canonical import canonical_bytes
+    from cruxible_client.contracts.captures import (
+        CaptureRunCoordinate,
+        build_procedure_capture_v2,
+        capture_contract_digest,
+        capture_contract_path,
+        render_capture_contract,
+    )
     from cruxible_client.contracts.cas_contracts import BodyAccessContext
+    from cruxible_client.contracts.temporal import format_datetime
+    from cruxible_core.exhaust.writer import ProcedureExhaustWriter
+    from cruxible_core.procedures.egress import (
+        ProcedureProducerReceiptV1,
+        TerminalEgressChildReceiptV1,
+        TerminalEgressReceiptV2,
+        procedure_producer_receipt_digest,
+    )
     from cruxible_core.service.evidence.capture_reads import verify_accepted_capture
+    from cruxible_core.service.procedures import procedure_runs as procedure_run_service
+    from cruxible_core.service.procedures.measurements import _journal
     from tests.core_support._identity_support import accept_tree
     from tests.core_support._light_capture_support import procedure_contract
 
     first, second = operation_build(build="a"), operation_build(build="d")
     instance = world(tmp_path, first)
     contract = procedure_contract()
+    contract_digest = capture_contract_digest(contract).tagged
     accept_tree(
         instance,
         {capture_contract_path(contract.identity.name): render_capture_contract(contract)},
         name="capture-contract",
     )
-    author_procedure(instance, emitting_spec())
+    author_procedure(instance, slotted_spec())
     author_line(instance)
     state, _ = run_line(instance)
     assert state.status == "succeeded", state.terminal
+
+    # Append frozen historical emit_capture provenance records to verify exact-producer
+    # verification survives Procedure succession, Line succession, and provider moves.
+    journal, stream = _journal(instance)
+    started = next(
+        stored.record
+        for stored in journal.select_records(stream, event_kind="attempt_started")
+        if stored.record.run_id == state.run_id
+    )
+    assert started.procedure_artifact_digest is not None
+    assert started.admission_binding_digest is not None
+    item_manifest_digest = "sha256:" + "3" * 64
+    producer_receipt = ProcedureProducerReceiptV1(
+        admission_binding_digest=started.admission_binding_digest,
+        run_id=state.run_id,
+        accepted_coordinate=started.accepted_coordinate,
+        procedure_identity=state.procedure_identity,
+        procedure_artifact_digest=started.procedure_artifact_digest,
+        terminal_node_id="emit",
+        item_manifest_digests=(item_manifest_digest,),
+        capture_contract_digest=contract_digest,
+    )
+    producer_receipt_digest = procedure_producer_receipt_digest(producer_receipt)
+    built = build_procedure_capture_v2(
+        store=instance.body_store(),
+        contract=contract,
+        source_body=canonical_bytes({"value": 2}),
+        run_coordinate=CaptureRunCoordinate(
+            run_kind="procedure",
+            run_id=state.run_id,
+            bound_generation=started.accepted_coordinate.generation_root,
+            executable_identity=state.procedure_identity,
+            executable_digest=started.procedure_artifact_digest,
+        ),
+        producer_receipt_digest=producer_receipt_digest,
+        producer=state.procedure_identity,
+        producer_binding_digest=started.procedure_artifact_digest,
+        observed_at=started.recorded_at,
+    )
+    terminal_receipt = TerminalEgressReceiptV2(
+        kind="emit_capture",
+        run_id=state.run_id,
+        node_id="emit",
+        disposition="emitted",
+        bound_artifact_digest=contract_digest,
+        children=(
+            TerminalEgressChildReceiptV1(
+                child_index=0,
+                item_key="result",
+                egress_digest=built.capture_digest,
+            ),
+        ),
+        producer_receipt_digest=producer_receipt_digest,
+    )
+    writer = ProcedureExhaustWriter(
+        journal=journal,
+        bodies=instance.body_store(),
+        fencing_token=procedure_run_service.PROCEDURE_RUN_FENCING_TOKEN,
+    )
+    for event_kind, event_payload in (
+        (
+            "terminal_egress",
+            {
+                "node_id": "emit",
+                "kind": "emit_capture",
+                "verdict": "delivered",
+                "children": [
+                    {
+                        "child_index": 0,
+                        "item_key": "result",
+                        "manifest_digest": item_manifest_digest,
+                    }
+                ],
+                "receipt": terminal_receipt.model_dump(mode="json"),
+            },
+        ),
+        (
+            "produced_capture",
+            {
+                "tag": "playbill-procedure-produced-capture-v1",
+                "node_id": "emit",
+                "capture_digest": built.capture_digest,
+                "capture_contract_digest": contract_digest,
+                "producer_receipt_digest": producer_receipt_digest,
+                "observed_at": format_datetime(started.recorded_at),
+            },
+        ),
+    ):
+        writer.append(
+            stream=started.stream,
+            partition_id=started.partition_id,
+            event_kind=event_kind,  # type: ignore[arg-type]
+            accepted_coordinate=started.accepted_coordinate,
+            definition_digest=started.definition_digest,
+            actor_context=started.actor_context,
+            recorded_at=started.recorded_at,
+            payload=event_payload,
+            run_id=state.run_id,
+            procedure_artifact_digest=started.procedure_artifact_digest,
+            admission_binding_digest=started.admission_binding_digest,
+        )
+
     (digest,) = _produced_captures(instance, state.run_id)
+    assert digest == built.capture_digest
     access = BodyAccessContext(principal_id="reader", can_read_body=True)
     before = instance.body_store().read(digest, access=access)
 
@@ -1759,7 +1899,7 @@ def test_a_procedure_produced_capture_verifies_at_its_exact_producer_version(tmp
 
     verifies()
     # A Procedure successor: the head digest is no longer the producer's.
-    _succeed_procedure_and_line(instance, emitting_spec(description="A new description."), LINE)
+    _succeed_procedure_and_line(instance, slotted_spec(description="A new description."), LINE)
     verifies()
     # A Line successor over it, then a provider move of that Line.
     author(instance, _line_input(instance, LINE, parameters={"value": 2}), name="line-v2")

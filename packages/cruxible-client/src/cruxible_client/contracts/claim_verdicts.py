@@ -10,7 +10,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from cruxible_client.contracts.accepted_attestations import ClaimAttestationEvidence
 from cruxible_client.contracts.artifacts import ArtifactIdentity
-from cruxible_client.contracts.canonical import ArtifactDigest, CasDigest, Sha256Value, typed_digest
+from cruxible_client.contracts.canonical import (
+    ArtifactDigest,
+    CasDigest,
+    Sha256Value,
+    typed_digest,
+    validate_sha256_tagged,
+)
 from cruxible_client.contracts.captures import CanonicalDuration
 from cruxible_client.contracts.claim_types import (
     ClaimType,
@@ -19,7 +25,7 @@ from cruxible_client.contracts.claim_types import (
 )
 from cruxible_client.contracts.content_memo import ValueMemo, seal, sealed_derive, sealed_memo
 from cruxible_client.contracts.policies import ClaimEvidenceAdmissionPolicy
-from cruxible_client.contracts.providers import ProviderV1
+from cruxible_client.contracts.providers import ProviderAny
 
 EvidenceBasisKind = Literal[
     "origin_only",
@@ -103,11 +109,7 @@ class ClaimAdjudicationRule(_StrictVerdictModel):
     origin_supports: bool = False
     origin_replay_exempt: bool = False
 
-    @field_validator("claim_type_digest", "evidence_policy_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("claim_type_digest", "evidence_policy_digest")(validate_sha256_tagged)
 
     @model_validator(mode="after")
     def _thresholds(self) -> "ClaimAdjudicationRule":
@@ -337,7 +339,7 @@ def _control_closure(
     *,
     control_domain: str,
     upstream: tuple[ArtifactIdentity, ...],
-    providers: Mapping[str, ProviderV1],
+    providers: Mapping[str, ProviderAny],
 ) -> set[str]:
     closure = {f"control:{control_domain}"}
     pending = list(upstream)
@@ -362,7 +364,7 @@ def evidence_control_components(
     captures: tuple[CaptureVerdictEvidence, ...],
     attestations: tuple[ClaimAttestationEvidence, ...],
     *,
-    providers: Mapping[str, ProviderV1],
+    providers: Mapping[str, ProviderAny],
 ) -> tuple[EvidenceControlComponent, ...]:
     """Collapse shared ultimate control/upstream provenance into independence groups."""
 
@@ -504,11 +506,9 @@ class ClaimVerdictResult(_StrictVerdictModel):
     freshness_expirations: tuple[EvidenceFreshnessExpiration, ...] = ()
     refusal_codes: tuple[str, ...] = ()
 
-    @field_validator("claim_statement_digest", "adjudication_rule_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("claim_statement_digest", "adjudication_rule_digest")(
+        validate_sha256_tagged
+    )
 
     @field_validator("evaluation_time")
     @classmethod
@@ -615,7 +615,7 @@ def evaluate_claim_verdict(
     evaluation_time: datetime,
     captures: tuple[CaptureVerdictEvidence, ...],
     attestations: tuple[ClaimAttestationEvidence, ...],
-    providers: Mapping[str, ProviderV1],
+    providers: Mapping[str, ProviderAny],
     claim_effective_from: datetime | None = None,
     claim_effective_until: datetime | None = None,
     referent_current: bool = True,

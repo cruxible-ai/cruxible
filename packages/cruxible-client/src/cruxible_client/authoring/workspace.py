@@ -203,12 +203,6 @@ def _quick_local_root_aliases(root: Path) -> dict[str, Path]:
     return load_local_root_aliases(resolved_root)
 
 
-def _quick_local_observed_roots(root: Path) -> tuple[str, ...]:
-    aliases = _quick_local_root_aliases(root)
-    present = [name for name, directory in aliases.items() if directory.is_dir()]
-    return tuple(sorted(set(present), key=lambda item: item.encode("utf-8")))
-
-
 _FLOOR_MANIFEST_V7_TAG = "playbill-floor-manifest-v7"
 
 _CONFIG_PATH = PurePosixPath(".cruxible/coverage.json")
@@ -231,14 +225,7 @@ _EXCLUDE_RULES = (
 _WORKSPACE_IGNORE_CONTENT = b"floor/\ninspect/\n"
 _FLOOR_INDEX_CACHE_PATH = ".cruxible/floor-index.cache.json"
 _FLOOR_DOMAIN = FLOOR_FORMAT
-# A workspace's floor_output profile names a format; live workspaces still hold
-# profiles written as v2, v5 or v6, which refresh to the current floor unchanged.
-_FLOOR_PROFILE_FORMATS = {
-    "playbill-floor-export-v2",
-    "playbill-floor-export-v5",
-    "playbill-floor-export-v6",
-    _FLOOR_DOMAIN,
-}
+_FLOOR_PROFILE_FORMATS = {_FLOOR_DOMAIN}
 _WORKSPACE_CONFIG_TAG = "playbill-coverage-workspace-config-v2"
 _FLOOR_OUTPUT = {
     "tag": "playbill-floor-output-v1",
@@ -263,7 +250,9 @@ def _profile_include(output: Mapping[str, Any]) -> tuple[contracts.FloorExportPa
         raise WorkspaceError("coverage floor_output.include is not a list of export parts")
     if include != sorted(set(include)) or not include and "include" in output:
         raise WorkspaceError("coverage floor_output.include must be sorted and nonempty")
-    return cast(tuple[contracts.FloorExportPart, ...], tuple(include))
+    # Evaluating this type at runtime imports the entire contract catalog on
+    # the first configured floor observation, before next even reaches head.
+    return cast("tuple[contracts.FloorExportPart, ...]", tuple(include))
 
 
 _WORKSPACE_CONFIG_FIELDS = frozenset(
@@ -1968,6 +1957,43 @@ def _has_v1_sources_catalog(root: Path) -> bool:
     return isinstance(raw_cat, dict) and raw_cat.get("format") == "cruxible-sources-v1"
 
 
+# Only the exact, plain scalar header emitted by render_vocabulary_file.
+# Everything else (including a potentially numeric YAML OID) must go through
+# the strict vocabulary reader with its duplicate-key and scalar checks.
+_EXPORTED_HEADER = re.compile(
+    rb"(?:#[ -~]*\n)*format: cruxible-vocabulary-v1\ninstance: inst_[a-zA-Z0-9_-]+\n"
+    rb"based_on:\n  git_oid: (?P<git_oid>[0-9a-f]{40})\n"
+    rb"  semantic_root: (?P<semantic_root>sha256:[0-9a-f]{64})\n"
+    rb"  generation_root: (?P<generation_root>sha256:[0-9a-f]{64})\n"
+    rb"  compiler_digest: (?P<compiler_digest>sha256:[0-9a-f]{64})\n"
+    rb"  vocabulary_digest: sha256:[0-9a-f]{64}\nkinds:"
+)
+
+
+def _next_vocabulary_observation(root: Path) -> dict[str, object] | None:
+    """Avoid importing the authoring compiler for an ordinary export header."""
+    try:
+        content = read_regular_file(root / VOCABULARY_FILE_PATH)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"tag": "playbill-next-vocabulary-file-v1", "git_oid": None}
+    match = _EXPORTED_HEADER.match(content)
+    if match and re.search(rb"[acdf]", match["git_oid"]):
+        coordinate = AcceptedCoordinate.model_validate(
+            {key: value.decode("ascii") for key, value in match.groupdict().items()}
+        )
+        return {"tag": "playbill-next-vocabulary-file-v1", "git_oid": coordinate.git_oid}
+
+    from cruxible_client.contracts.vocabulary_file import read_vocabulary_header
+
+    baseline = read_vocabulary_header(content)
+    return {
+        "tag": "playbill-next-vocabulary-file-v1",
+        "git_oid": None if baseline is None else baseline.git_oid,
+    }
+
+
 def observe_next_workspace(
     workspace: str | Path,
     *,
@@ -1994,9 +2020,9 @@ def observe_next_workspace(
             "presentation_policy": _default_presentation_policy_dict(),
             "presentation_policy_notes": [],
         }
-    root = _workspace_root(workspace)
+    root = unchecked  # resolved and checked above
     refuse_legacy_file_catalogs(root)
-    floor = inspect_workspace_floor(workspace, current_coordinate=None)
+    floor = inspect_workspace_floor(root, current_coordinate=None)
     observation: dict[str, object] = {
         "tag": "playbill-next-workspace-observation-v1",
         "floor_status": floor.status,
@@ -2012,9 +2038,7 @@ def observe_next_workspace(
     # The vocabulary file's export baseline (its header alone); next names a file
     # behind accepted state.
     if (root / VOCABULARY_FILE_PATH).exists():
-        from cruxible_client.authoring.vocabulary_file import vocabulary_file_observation
-
-        vocabulary = vocabulary_file_observation(root)
+        vocabulary = _next_vocabulary_observation(root)
         if vocabulary is not None:
             observation["vocabulary_file"] = vocabulary
     try:
@@ -2034,7 +2058,7 @@ def observe_next_workspace(
     except (OSError, ValueError, CruxibleError):
         _observe_presentation_policy(observation, root, known_source_ids=())
         return observation
-    is_v1_sources_file = skip_uncited_v1_sources and _has_v1_sources_catalog(root)
+    is_v1_sources_file = skip_uncited_v1_sources and sources.is_v1_sources_file
     _observe_presentation_policy(
         observation,
         root,
@@ -2591,9 +2615,11 @@ def observe_next_workspace_with_coverage(
         )
     unchecked = Path(workspace).expanduser().resolve()
     valid_workspace = workspace_directory_conflict(unchecked) is None
-    root = _workspace_root(workspace) if valid_workspace else unchecked
+    root = unchecked
     local_aliases = _quick_local_root_aliases(root) if valid_workspace else {}
-    observed_roots = _quick_local_observed_roots(root) if valid_workspace else ()
+    observed_roots = sorted(
+        (name for name, directory in local_aliases.items() if directory.is_dir()), key=str.encode
+    )
 
     # Read ONLY cited / Document-linked / Note-linked governed workspace sources so
     # idle `next` reads never scale with uncited workspace registrations, or ONLY the

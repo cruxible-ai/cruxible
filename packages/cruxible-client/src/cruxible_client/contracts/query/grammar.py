@@ -19,7 +19,7 @@ from typing import Annotated, Any, Literal, get_args, get_origin
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 from cruxible_client.contracts.canonical import canonical_bytes, normalize_canonical
-from cruxible_client.contracts.claim_type_structure import ClaimRole
+from cruxible_client.contracts.claim_type_structure import ClaimRole, HistoricalClaimRole
 from cruxible_client.contracts.claim_verdicts import EvidenceRelativeClaimVerdictV1
 from cruxible_client.contracts.errors import FormatError
 
@@ -48,6 +48,11 @@ QueryClaimField = Literal["role", "verdict"]
 #: ``visible_verdicts`` is written in.
 QUERY_CLAIM_FIELD_VALUES: dict[QueryClaimField, tuple[str, ...]] = {
     "role": tuple(sorted(get_args(ClaimRole))),
+    "verdict": tuple(sorted(get_args(EvidenceRelativeClaimVerdictV1))),
+}
+#: The full historical value set persisted QueryDefinitions may compare against.
+HISTORICAL_QUERY_CLAIM_FIELD_VALUES: dict[QueryClaimField, tuple[str, ...]] = {
+    "role": tuple(sorted(get_args(HistoricalClaimRole))),
     "verdict": tuple(sorted(get_args(EvidenceRelativeClaimVerdictV1))),
 }
 
@@ -330,9 +335,15 @@ class QueryClaimFieldRef(_StrictQueryModel):
 
     @property
     def vocabulary(self) -> tuple[str, ...]:
-        """The closed value set this field reads."""
+        """The active closed value set this field reads for newly authored queries."""
 
         return QUERY_CLAIM_FIELD_VALUES[self.field]
+
+    @property
+    def historical_vocabulary(self) -> tuple[str, ...]:
+        """The historical closed value set persisted QueryDefinitions may compare against."""
+
+        return HISTORICAL_QUERY_CLAIM_FIELD_VALUES[self.field]
 
     @property
     def references(self) -> QueryReferenceInventory:
@@ -433,9 +444,10 @@ def validate_claim_field_operands(
         raise ValueError(f"{label}: a Claim role or verdict compares as value_type string")
     for field in fields:
         for item in operands:
-            if isinstance(item, QueryLiteralRef) and item.value not in field.vocabulary:
+            if isinstance(item, QueryLiteralRef) and item.value not in field.historical_vocabulary:
                 raise ValueError(
-                    f"{label}: a Claim {field.field} is one of {', '.join(field.vocabulary)}"
+                    f"{label}: a Claim {field.field} is one of "
+                    f"{', '.join(field.historical_vocabulary)}"
                 )
 
 
@@ -995,9 +1007,35 @@ class QueryBudgets(_StrictQueryModel):
         return True
 
 
+def query_filter_uses_retired_claim_role(query_filter: QueryFilter | None) -> bool:
+    """Return True when ``query_filter`` compares a Claim role literal outside active roles."""
+
+    if query_filter is None:
+        return False
+    operands: tuple[QueryValueRef, ...]
+    if isinstance(query_filter, QueryComparisonFilter):
+        operands = (query_filter.left, query_filter.right)
+    elif isinstance(query_filter, QueryMembershipFilter):
+        operands = (query_filter.left, *query_filter.values)
+    elif isinstance(query_filter, (QueryConjunctionFilter, QueryDisjunctionFilter)):
+        return any(query_filter_uses_retired_claim_role(child) for child in query_filter.filters)
+    elif isinstance(query_filter, QueryNegationFilter):
+        return query_filter_uses_retired_claim_role(query_filter.operand)
+    else:
+        return False
+    fields = [item for item in operands if isinstance(item, QueryClaimFieldRef)]
+    return any(
+        isinstance(item, QueryLiteralRef) and item.value not in field.vocabulary
+        for field in fields
+        for item in operands
+    )
+
+
 __all__ = [
+    "HISTORICAL_QUERY_CLAIM_FIELD_VALUES",
     "QueryBudgets",
     "QUERY_CLAIM_FIELD_VALUES",
+    "query_filter_uses_retired_claim_role",
     "QueryClaimField",
     "QueryClaimFieldRef",
     "QueryClaimPresenceFilter",

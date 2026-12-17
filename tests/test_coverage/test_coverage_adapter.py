@@ -41,7 +41,7 @@ from tests.core_support._coverage_support import (
     PREAMBLE,
     SCRATCH,
     capture,
-    index,
+    index_v2,
     sha256,
     unmaterialized_wanted,
 )
@@ -225,7 +225,7 @@ def test_the_working_set_scope_form_observes_every_declared_path(tmp_path: Path)
 
 
 def test_the_overlay_finds_cited_content_that_moved_and_keeps_its_identity() -> None:
-    citations = index(capture(HANDBOOK, CITED))
+    citations = index_v2(capture(HANDBOOK, CITED))
     wanted = unmaterialized_wanted(citations)
 
     before = build_overlay((observe_working_source(HANDBOOK, PREAMBLE + CITED),), wanted=wanted)

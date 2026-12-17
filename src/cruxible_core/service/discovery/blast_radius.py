@@ -52,6 +52,7 @@ _TRIGGER_PRIORITY: dict[BlastRadiusTrigger, int] = {
 
 #: Raw index-row cap for the O(1) Claim-card ``has_live_dependents`` hint.
 _HAS_DEPENDENTS_SCAN_LIMIT = 64
+HAS_DEPENDENTS_SCAN_LIMIT = _HAS_DEPENDENTS_SCAN_LIMIT
 
 #: Cap on historical revision digests probed per Claim for legacy digest-only inputs.
 _MAX_PRIOR_DIGESTS = 32
@@ -264,13 +265,35 @@ class PriorDigestsResult:
 PriorDigestsLookup = Callable[[str], PriorDigestsResult | Iterable[str]]
 
 
-def _candidate_digests(
+def prior_digests_from_history(
+    history: Any,
     identity: str,
+    *,
+    limit: int | None = None,
+) -> PriorDigestsResult:
+    """Bounded per-identity lookup of prior Claim digests via an open history reader."""
+
+    cap = max(1, _MAX_PRIOR_DIGESTS if limit is None else limit)
+    path = claim_path(_short_claim_id(identity))
+    digests, truncated = history.recent_digests_by_path(path, identity=identity, limit=cap)
+    return PriorDigestsResult(digests=digests, truncated=truncated)
+
+
+def claim_candidate_digests(
+    identity: str,
+    *,
     artifact_digest: str | None,
     predecessor_digest: str | None,
     revision: int,
-    prior_digests: PriorDigestsLookup | None,
-) -> tuple[tuple[str, ...], bool]:
+    prior_digests: PriorDigestsLookup | None = None,
+) -> PriorDigestsResult:
+    """Bounded candidate digests for ``identity`` (current + predecessor + capped history).
+
+    Shared across MVCC ``has_live_dependents`` / ``compute_blast_radius`` and direct-ledger
+    scoped reads so prior-revision ``claim_input_digest`` discovery and truncation semantics
+    never drift.
+    """
+
     digests: list[str] = []
     seen: set[str] = set()
     for d in (artifact_digest, predecessor_digest):
@@ -291,14 +314,31 @@ def _candidate_digests(
             if d and d not in seen:
                 seen.add(d)
                 digests.append(d)
-    return tuple(digests), truncated
+    return PriorDigestsResult(digests=tuple(digests), truncated=truncated)
+
+
+def _candidate_digests(
+    identity: str,
+    artifact_digest: str | None,
+    predecessor_digest: str | None,
+    revision: int,
+    prior_digests: PriorDigestsLookup | None,
+) -> tuple[tuple[str, ...], bool]:
+    result = claim_candidate_digests(
+        identity,
+        artifact_digest=artifact_digest,
+        predecessor_digest=predecessor_digest,
+        revision=revision,
+        prior_digests=prior_digests,
+    )
+    return result.digests, result.truncated
 
 
 def history_prior_digests_lookup(
     instance: PlaybillInstance,
     coordinate: AcceptedProjectionCoordinate,
     *,
-    limit: int = _MAX_PRIOR_DIGESTS,
+    limit: int | None = None,
 ) -> Callable[[str], PriorDigestsResult]:
     """Lazy, bounded per-identity lookup of prior Claim digests via ``versions_by_path``."""
 
@@ -306,16 +346,14 @@ def history_prior_digests_lookup(
 
     cache: dict[str, PriorDigestsResult] = {}
     served = AcceptedCoordinate.from_internal(coordinate)
-    cap = max(1, limit)
+    cap = max(1, _MAX_PRIOR_DIGESTS if limit is None else limit)
 
     def lookup(identity: str) -> PriorDigestsResult:
         cached = cache.get(identity)
         if cached is not None:
             return cached
-        path = claim_path(_short_claim_id(identity))
         with instance.accepted_history_reader(at=served) as history:
-            digests, truncated = history.recent_digests_by_path(path, identity=identity, limit=cap)
-        result = PriorDigestsResult(digests=digests, truncated=truncated)
+            result = prior_digests_from_history(history, identity, limit=cap)
         cache[identity] = result
         return result
 
@@ -484,6 +522,118 @@ def _iter_direct_neighbors(
                 )
 
 
+def claim_has_live_dependency_on(
+    candidate: Any,
+    *,
+    target_identity: str,
+    candidate_digests: Iterable[str],
+) -> bool:
+    """Whether ``candidate`` (a parsed ``ClaimArtifact``) is a live direct dependent of target.
+
+    Matches the exact edge predicates checked by SQL ``has_live_dependents``
+    (``BASED_ON_CLAIM_PIN_ROLE`` pin targeting ``target_identity`` or a
+    ``backing.input_claim_digests`` digest matching ``candidate_digests``).
+    """
+    if candidate.lifecycle.state != "live":
+        return False
+    for pin in candidate.pins:
+        if pin.role == BASED_ON_CLAIM_PIN_ROLE and pin.target.qualified == target_identity:
+            return True
+    digest_set = (
+        candidate_digests
+        if isinstance(candidate_digests, (set, frozenset))
+        else set(candidate_digests)
+    )
+    if digest_set and any(d in digest_set for d in candidate.backing.input_claim_digests):
+        return True
+    return False
+
+
+@dataclass(frozen=True)
+class BoundedDependentCandidates:
+    """Shared bounded reverse-link candidate set from ``history.sqlite3``."""
+
+    target_identity: str
+    candidate_digests: frozenset[str]
+    candidate_paths: tuple[str, ...]
+    truncated: bool
+
+
+def collect_bounded_dependent_candidates(
+    history: Any,
+    *,
+    target_identity: str,
+    target_path: str,
+    artifact_digest: str | None,
+    predecessor_digest: str | None = None,
+    revision: int = 1,
+    prior_digests: PriorDigestsLookup | None = None,
+    scan_limit: int = _HAS_DEPENDENTS_SCAN_LIMIT,
+) -> BoundedDependentCandidates:
+    """Shared O(1) bounded reverse-link probe over ``history.sqlite3``.
+
+    Used identically by BOTH retained MVCC (``has_live_dependents`` with ``history``)
+    and evicted direct-ledger (``_probe_direct_ledger_live_dependents``) so both
+    paths evaluate the exact same distinct-path cap, raw-row cap, and conservative
+    truncation policy.
+    """
+    limit = max(1, int(scan_limit))
+    lookup = prior_digests or (lambda ident: prior_digests_from_history(history, ident))
+    candidates = claim_candidate_digests(
+        target_identity,
+        artifact_digest=artifact_digest,
+        predecessor_digest=predecessor_digest,
+        revision=revision,
+        prior_digests=lookup,
+    )
+    digest_set = frozenset(candidates.digests)
+    if candidates.truncated:
+        return BoundedDependentCandidates(
+            target_identity=target_identity,
+            candidate_digests=digest_set,
+            candidate_paths=(),
+            truncated=True,
+        )
+    pin_paths, pin_truncated = history.linked_paths_bounded(
+        target_keys=(target_identity,),
+        link_kinds=("claim_pin",),
+        limit=limit,
+    )
+    if pin_truncated:
+        return BoundedDependentCandidates(
+            target_identity=target_identity,
+            candidate_digests=digest_set,
+            candidate_paths=(),
+            truncated=True,
+        )
+    dig_paths, dig_truncated = history.linked_paths_bounded(
+        target_keys=candidates.digests,
+        link_kinds=("claim_input_digest",),
+        limit=limit,
+    )
+    if dig_truncated:
+        return BoundedDependentCandidates(
+            target_identity=target_identity,
+            candidate_digests=digest_set,
+            candidate_paths=(),
+            truncated=True,
+        )
+    merged = tuple(p for p in dict.fromkeys((*pin_paths, *dig_paths)) if p and p != target_path)
+    if len(merged) > limit:
+        return BoundedDependentCandidates(
+            target_identity=target_identity,
+            candidate_digests=digest_set,
+            candidate_paths=(),
+            truncated=True,
+        )
+    return BoundedDependentCandidates(
+        target_identity=target_identity,
+        candidate_digests=digest_set,
+        candidate_paths=merged,
+        truncated=False,
+    )
+
+
 def has_live_dependents(
     connection: sqlite3.Connection,
     claim_id: str,
@@ -492,6 +642,7 @@ def has_live_dependents(
     predecessor_digest: str | None = None,
     revision: int = 1,
     prior_digests: PriorDigestsLookup | None = None,
+    history: Any = None,
     scan_limit: int = _HAS_DEPENDENTS_SCAN_LIMIT,
 ) -> bool:
     """Bounded O(1) check whether a live Claim directly depends on ``claim_id``.
@@ -499,10 +650,92 @@ def has_live_dependents(
     Returns ``True`` when a live dependent is found OR when the bounded probe hits its
     scan cap / prior-digest cap before exhausting all candidates (conservative: never
     suppresses the discovery hint on an incomplete scan).
+
+    When ``history`` (a coordinate-bound ``HistoryReader``) is provided, drives
+    candidate discovery through ``collect_bounded_dependent_candidates`` — the exact
+    same bounded policy used by direct-ledger reads — then verifies only the bounded
+    candidates against ``claims`` and ``pins`` via indexed PK seeks.
     """
 
     identity = _claim_identity(claim_id)
     limit = max(1, scan_limit)
+    digest = claim_digest
+    pred = predecessor_digest
+    rev = revision
+    if digest is None:
+        loaded = _load_claim(connection, identity)
+        if loaded is not None:
+            digest = loaded.artifact_digest
+            pred = loaded.predecessor_digest
+            rev = loaded.revision
+
+    if history is not None:
+        from cruxible_core.indexes.sql_batch import select_in
+
+        probe = collect_bounded_dependent_candidates(
+            history,
+            target_identity=identity,
+            target_path=claim_path(_short_claim_id(identity)),
+            artifact_digest=digest,
+            predecessor_digest=pred,
+            revision=rev,
+            prior_digests=prior_digests,
+            scan_limit=limit,
+        )
+        if probe.truncated:
+            return True
+        if not probe.candidate_paths:
+            return False
+        cand_ids = tuple(
+            "Claim:" + p.rsplit("/", 1)[-1].removesuffix(".json")
+            for p in probe.candidate_paths
+            if p.startswith("claims/") and p.endswith(".json")
+        )
+        if not cand_ids:
+            return False
+        live_ids = tuple(
+            str(row[0])
+            for row in select_in(
+                connection,
+                "SELECT identity FROM claims WHERE identity IN ({}) AND lifecycle = 'live'",
+                cand_ids,
+            )
+        )
+        if not live_ids:
+            return False
+        placeholders = ",".join("?" for _ in live_ids)
+        if (
+            connection.execute(
+                f"SELECT 1 FROM pins WHERE source_identity IN ({placeholders}) "
+                "AND edge_kind = 'required_pin' AND target_identity = ? AND pin_role = ? LIMIT 1",
+                (*live_ids, identity, BASED_ON_CLAIM_PIN_ROLE),
+            ).fetchone()
+            is not None
+        ):
+            return True
+        if (
+            connection.execute(
+                f"SELECT 1 FROM pins WHERE source_identity IN ({placeholders}) "
+                "AND edge_kind = 'consumed_claim_input' AND target_identity = ? LIMIT 1",
+                (*live_ids, identity),
+            ).fetchone()
+            is not None
+        ):
+            return True
+        if probe.candidate_digests:
+            for candidate_digest in sorted(probe.candidate_digests):
+                if (
+                    connection.execute(
+                        "SELECT 1 FROM pins INDEXED BY pins_by_target_digest "
+                        "WHERE target_digest = ? AND edge_kind = 'consumed_claim_input' "
+                        f"AND source_identity IN ({placeholders}) LIMIT 1",
+                        (candidate_digest, *live_ids),
+                    ).fetchone()
+                    is not None
+                ):
+                    return True
+        return False
+
     inconclusive = False
 
     req_rows = connection.execute(_HAS_REQUIRED_CANDIDATES_SQL, (identity, limit + 1)).fetchall()
@@ -519,15 +752,6 @@ def has_live_dependents(
     if len(con_rows) > limit:
         inconclusive = True
 
-    digest = claim_digest
-    pred = predecessor_digest
-    rev = revision
-    if digest is None:
-        loaded = _load_claim(connection, identity)
-        if loaded is not None:
-            digest = loaded.artifact_digest
-            pred = loaded.predecessor_digest
-            rev = loaded.revision
     candidate_digests, prior_truncated = _candidate_digests(
         identity, digest, pred, rev, prior_digests
     )
@@ -1307,8 +1531,13 @@ def proposal_blast_radius_with_slot_snapshot(
 
 __all__ = [
     "BlastRadiusSeed",
+    "BoundedDependentCandidates",
+    "HAS_DEPENDENTS_SCAN_LIMIT",
     "PriorDigestsResult",
+    "claim_candidate_digests",
+    "claim_has_live_dependency_on",
     "claim_statement_and_pins_unchanged",
+    "collect_bounded_dependent_candidates",
     "compute_blast_radius",
     "compute_subject_blast_radius",
     "compute_subject_field_blast_radius",
@@ -1316,6 +1545,7 @@ __all__ = [
     "history_prior_digests_lookup",
     "live_slot_incumbents",
     "live_slot_incumbents_bounded",
+    "prior_digests_from_history",
     "proposal_blast_radius",
     "proposal_blast_radius_with_slot_snapshot",
     "proposal_member_blast_radius_target",

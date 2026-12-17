@@ -48,6 +48,7 @@ def test_section_reads_one_section_by_path_or_catalog_name(
     reads: _Reads, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _catalogued(tmp_path, monkeypatch)
+    reads.requests.clear()
     text = _run("section", "notes.md#Notes/Triage")
     assert text.exit_code == 0, text.output
     # Its own body: the heading and prose, never the subsection's.

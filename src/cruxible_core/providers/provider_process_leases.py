@@ -630,8 +630,10 @@ class ProviderProcessLeaseStore:
         process_group_termination_timeout_seconds: float = (
             DEFAULT_PROVIDER_PROCESS_GROUP_TERMINATION_TIMEOUT_SECONDS
         ),
+        ephemeral_preview: bool = False,
     ) -> None:
         self.root = root
+        self._ephemeral_preview = ephemeral_preview
         self.acquisition_timeout_seconds = acquisition_timeout_seconds
         self.recovery_timeout_seconds = recovery_timeout_seconds
         self.recovery_aggregate_timeout_seconds = recovery_aggregate_timeout_seconds
@@ -827,6 +829,11 @@ class ProviderProcessLeaseStore:
     def prepare_control_path(self, invocation_id: str) -> Path:
         """Remove only a stale socket before a deterministic invocation retry."""
 
+        if not self._ephemeral_preview:
+            from cruxible_core.storage.preview_fence import refuse_write_while_previewing
+
+            refuse_write_while_previewing("provider process lease store")
+
         _record_path, control_path = self.paths(invocation_id)
         try:
             mode = control_path.lstat().st_mode
@@ -857,6 +864,11 @@ class ProviderProcessLeaseStore:
         process_group_id: int,
     ) -> Path:
         """Atomically publish the exact spawned process identity for later echo proof."""
+
+        if not self._ephemeral_preview:
+            from cruxible_core.storage.preview_fence import refuse_write_while_previewing
+
+            refuse_write_while_previewing("provider process lease store")
 
         if pid <= 0 or process_group_id <= 0:
             raise ProviderLocalRuntimeRefused(

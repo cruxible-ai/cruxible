@@ -42,10 +42,9 @@ def _served(tmp_path, monkeypatch):
     return instance, instance_id
 
 
-@pytest.mark.parametrize("surface", ["sdk", "mcp", "cli", "http"])
+@pytest.mark.parametrize("surface", ["sdk", "cli", "http"])
 def test_every_surface_refuses_an_upgrade_with_no_edge(tmp_path, monkeypatch, host_client, surface):
     from cruxible_core.cli.commands import playbill as commands
-    from cruxible_core.mcp import handlers
 
     instance, instance_id = _served(tmp_path, monkeypatch)
     before = instance.accepted_coordinate()
@@ -58,15 +57,6 @@ def test_every_surface_refuses_an_upgrade_with_no_edge(tmp_path, monkeypatch, ho
         with pytest.raises(Exception, match=code):
             client.propose_compiler_upgrade(
                 instance_id, target=UNKNOWN_COMPILER, base=base, proposal_name="upgrade"
-            )
-    elif surface == "mcp":
-        monkeypatch.setattr(handlers, "_get_client", lambda: client)
-        with pytest.raises(Exception, match=code):
-            handlers.handle_playbill_compiler_upgrade(
-                instance_id,
-                target_compiler_digest=UNKNOWN_COMPILER.rule_digest,
-                base=base.model_dump(mode="json"),
-                proposal_name="upgrade",
             )
     elif surface == "cli":
         monkeypatch.setattr(commands, "_server_call", lambda op, **_: op(client, instance_id))

@@ -31,20 +31,27 @@ from cruxible_client.contracts.procedures.artifacts import (
     procedure_artifact_digest,
     procedure_path,
 )
-from cruxible_client.contracts.procedures.line_specs import line_identity_digest
+from cruxible_client.contracts.procedures.line_specs import line_identity_digest, line_spec_path
+from cruxible_client.contracts.procedures.nodes import ReadNode
 from cruxible_client.contracts.runbooks import parse_runbook
 from cruxible_client.contracts.shapes import Contract, contract_path_for_identity, parse_contract
+from cruxible_client.contracts.sources import (
+    SourceRegistration,
+    parse_source,
+    source_path,
+)
 from cruxible_core.consumers.protocol import ConsumerHealth, ConsumerWork
 from cruxible_core.consumers.state import DisposableState
-from cruxible_core.exhaust.line_dispatch import LineDispatchStore
+from cruxible_core.exhaust.line_dispatch import LineDispatchStore, dispatch_root
 from cruxible_core.procedures.declared_inputs import declared_inputs, parameter_description
 from cruxible_core.providers.automation_carry import parse_carry_line
 
 _STATE = DisposableState(
     "next/line-inputs",
     """
-CREATE TABLE progress (singleton INTEGER PRIMARY KEY, generation INTEGER NOT NULL) STRICT;
-INSERT INTO progress VALUES(1,0);
+CREATE TABLE progress (singleton INTEGER PRIMARY KEY, generation INTEGER NOT NULL,
+ git_oid TEXT NOT NULL DEFAULT '') STRICT;
+INSERT INTO progress VALUES(1,0,'');
 CREATE TABLE inputs (line TEXT NOT NULL, node_id TEXT NOT NULL, line_id TEXT NOT NULL,
  relative_path TEXT NOT NULL, workspace TEXT, parameter TEXT, description TEXT,
  max_bytes INTEGER, PRIMARY KEY(line,node_id)) STRICT;
@@ -53,6 +60,9 @@ CREATE TABLE runbook_lines (runbook TEXT NOT NULL, line TEXT NOT NULL,
  PRIMARY KEY(runbook,line)) STRICT;
 CREATE TABLE runbook_named_lines (line TEXT PRIMARY KEY, runbooks INTEGER NOT NULL
  CHECK(runbooks > 0)) STRICT;
+CREATE TABLE line_sources (source_id TEXT NOT NULL, line TEXT NOT NULL,
+ PRIMARY KEY(source_id,line)) STRICT;
+CREATE INDEX line_sources_by_line ON line_sources(line);
 """,
 )
 
@@ -77,27 +87,53 @@ def _blob(instance: Any, git_oid: str, path: str) -> bytes | None:
         return None
 
 
-def _line_inputs(instance: Any, git_oid: str, raw: bytes, path: str) -> list[tuple[Any, ...]]:
-    """The rows one accepted Line version contributes: its workspace-file inputs."""
+def _source_at(instance: Any, git_oid: str, source_id: str) -> SourceRegistration | None:
+    path = source_path(source_id)
+    raw = _blob(instance, git_oid, path)
+    if raw is None:
+        return None
+    try:
+        return parse_source(raw, path=path)
+    except ValueError:
+        return None
+
+
+def _line_inputs(
+    instance: Any, git_oid: str, raw: bytes, path: str
+) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    """The rows one accepted Line version contributes and its referenced native Source IDs."""
 
     line = parse_carry_line(raw, path=path)
     if line.lifecycle.state != "live":
-        return []
+        return [], ()
     procedure_bytes = _blob(instance, git_oid, procedure_path(line.procedure.target.name))
     if procedure_bytes is None:
-        return []
+        return [], ()
     procedure = parse_procedure(procedure_bytes, path=procedure_path(line.procedure.target.name))
     if procedure_artifact_digest(procedure).tagged != line.procedure.artifact_digest:
         # Not the version the Line pins: the Line cannot run as accepted here.
-        return []
+        return [], ()
     definition = procedure.definition
+    source_ids = tuple(
+        sorted(
+            {
+                node.source_id
+                for node in definition.nodes
+                if isinstance(node, ReadNode) and node.reads_source and node.source_id is not None
+            }
+        )
+    )
     wanted = [
         item
-        for item in declared_inputs(definition, line)
+        for item in declared_inputs(
+            definition,
+            line,
+            sources=lambda sid: _source_at(instance, git_oid, sid),
+        )
         if item.kind == "workspace_file" and item.location is not None
     ]
     if not wanted:
-        return []
+        return [], source_ids
     contract: Contract | None = None
     if definition.parameter_contract is not None:
         contract_path = contract_path_for_identity(definition.parameter_contract.target.name)
@@ -127,7 +163,30 @@ def _line_inputs(instance: Any, git_oid: str, raw: bytes, path: str) -> list[tup
                 max_bytes,
             )
         )
-    return rows
+    return rows, source_ids
+
+
+def _replace_line_inputs(
+    connection: Any,
+    instance: Any,
+    git_oid: str,
+    *,
+    line_identity: str,
+    raw: bytes | None,
+    path: str,
+) -> None:
+    connection.execute("DELETE FROM inputs WHERE line=?", (line_identity,))
+    connection.execute("DELETE FROM line_sources WHERE line=?", (line_identity,))
+    if raw is None:
+        return
+    rows, source_ids = _line_inputs(instance, git_oid, raw, path)
+    if rows:
+        connection.executemany("INSERT OR REPLACE INTO inputs VALUES(?,?,?,?,?,?,?,?)", rows)
+    if source_ids:
+        connection.executemany(
+            "INSERT OR REPLACE INTO line_sources VALUES(?,?)",
+            [(source_id, line_identity) for source_id in source_ids],
+        )
 
 
 def _replace_runbook_lines(connection: Any, runbook: str, lines: list[str]) -> None:
@@ -166,41 +225,120 @@ def _replace_runbook_lines(connection: Any, runbook: str, lines: list[str]) -> N
         )
 
 
-def catch_up(instance: Any, *, through: int | None = None) -> None:
-    """Fold only the Line and Runbook versions accepted after the persisted cursor."""
+def _versions_under(history: Any, sequence: int, prefixes: tuple[str, ...]) -> tuple[Any, ...]:
+    if hasattr(history, "versions_at_under"):
+        return tuple(history.versions_at_under(sequence, prefixes))
+    return tuple(v for v in history.versions_at(sequence) if v.path.startswith(prefixes))
 
-    with instance.accepted_history_reader() as history, _STATE.open(instance) as connection:
-        assert connection is not None
-        (cursor,) = connection.execute("SELECT generation FROM progress").fetchone()
-        end = history.sequence if through is None else min(through, history.sequence)
-        for sequence in range(cursor + 1, end + 1):
-            versions = tuple(
-                v
-                for v in history.versions_at(sequence)
-                if v.path.startswith(("lines/", "runbooks/"))
-            )
-            if not versions:
-                continue
-            git_oid = history.generation(sequence).git_oid
-            for version in versions:
-                raw = instance.blob_at(git_oid, version.path)
-                if raw is None:
-                    raise ValueError(f"accepted bytes unavailable: {version.identity}")
-                if version.path.startswith("runbooks/"):
-                    runbook = parse_runbook(raw, path=version.path)
-                    named = (
-                        [line.qualified for line in runbook.lines]
-                        if runbook.lifecycle.state == "live"
-                        else []
+
+_MAX_REWIND_RETRIES = 16
+
+
+def catch_up(instance: Any, *, through: int | None = None) -> None:
+    """Fold only the Line, Runbook, and Source versions accepted after the persisted cursor."""
+
+    seen_mismatch: tuple[int, str] | None = None
+    for _ in range(_MAX_REWIND_RETRIES):
+        with instance.accepted_history_reader() as history:
+            head = history.sequence
+            end = head if through is None else min(through, head)
+            end_oid = history.generation(end).git_oid
+            with _STATE.open(instance, create=False) as ro:
+                if ro is not None:
+                    cursor_raw, cursor_oid = ro.execute(
+                        "SELECT generation,git_oid FROM progress"
+                    ).fetchone()
+                    cursor = int(cursor_raw)
+                    rewound = cursor > head or (
+                        bool(cursor_oid) and history.generation(cursor).git_oid != cursor_oid
                     )
-                    _replace_runbook_lines(connection, version.identity, named)
-                    continue
-                connection.execute("DELETE FROM inputs WHERE line=?", (version.identity,))
-                connection.executemany(
-                    "INSERT OR REPLACE INTO inputs VALUES(?,?,?,?,?,?,?,?)",
-                    _line_inputs(instance, git_oid, raw, version.path),
+                    if not rewound and cursor >= end:
+                        return
+                    if rewound and (cursor, cursor_oid) != seen_mismatch:
+                        # Revalidate with a fresh history snapshot before assuming rewind:
+                        # a concurrent writer may have advanced the instance and projection
+                        # after this reader acquired its history snapshot.
+                        seen_mismatch = (cursor, cursor_oid)
+                        continue
+            with _STATE.open(instance) as connection:
+                assert connection is not None
+                cursor_raw, cursor_oid = connection.execute(
+                    "SELECT generation,git_oid FROM progress"
+                ).fetchone()
+                cursor = int(cursor_raw)
+                rewound = cursor > head or (
+                    bool(cursor_oid) and history.generation(cursor).git_oid != cursor_oid
                 )
-        connection.execute("UPDATE progress SET generation=?", (end,))
+                if not rewound and cursor >= end:
+                    if not cursor_oid and end == 0:
+                        connection.execute(
+                            "UPDATE progress SET generation=?,git_oid=?", (0, end_oid)
+                        )
+                    return
+                if rewound:
+                    if (cursor, cursor_oid) != seen_mismatch:
+                        seen_mismatch = (cursor, cursor_oid)
+                        continue
+                    for table in ("inputs", "runbook_lines", "runbook_named_lines", "line_sources"):
+                        connection.execute(f"DELETE FROM {table}")
+                    cursor = 0
+                for sequence in range(cursor + 1, end + 1):
+                    versions = _versions_under(
+                        history, sequence, ("lines/", "runbooks/", "sources/")
+                    )
+                    if not versions:
+                        continue
+                    git_oid = history.generation(sequence).git_oid
+                    refreshed_lines: set[str] = set()
+                    changed_sources: list[str] = []
+                    for version in versions:
+                        if version.path.startswith("sources/"):
+                            changed_sources.append(version.identity.removeprefix("Source:"))
+                            continue
+                        raw = instance.blob_at(git_oid, version.path)
+                        if raw is None:
+                            raise ValueError(f"accepted bytes unavailable: {version.identity}")
+                        if version.path.startswith("runbooks/"):
+                            runbook = parse_runbook(raw, path=version.path)
+                            named = (
+                                [line.qualified for line in runbook.lines]
+                                if runbook.lifecycle.state == "live"
+                                else []
+                            )
+                            _replace_runbook_lines(connection, version.identity, named)
+                            continue
+                        _replace_line_inputs(
+                            connection,
+                            instance,
+                            git_oid,
+                            line_identity=version.identity,
+                            raw=raw,
+                            path=version.path,
+                        )
+                        refreshed_lines.add(version.identity)
+                    for source_id in dict.fromkeys(changed_sources):
+                        affected = [
+                            str(row[0])
+                            for row in connection.execute(
+                                "SELECT line FROM line_sources WHERE source_id=?",
+                                (source_id,),
+                            ).fetchall()
+                        ]
+                        for line_identity in affected:
+                            if line_identity in refreshed_lines:
+                                continue
+                            l_path = line_spec_path(line_identity.removeprefix("Line:"))
+                            _replace_line_inputs(
+                                connection,
+                                instance,
+                                git_oid,
+                                line_identity=line_identity,
+                                raw=_blob(instance, git_oid, l_path),
+                                path=l_path,
+                            )
+                            refreshed_lines.add(line_identity)
+                connection.execute("UPDATE progress SET generation=?,git_oid=?", (end, end_oid))
+                return
 
 
 _CHUNK = 500
@@ -234,15 +372,17 @@ def needed_workspace_inputs(instance: Any) -> tuple[LineWorkspaceInput, ...]:
     """
 
     catch_up(instance)
-    with LineDispatchStore(instance).locked() as dispatch:
-        enabled = sorted(
-            {
-                str(row[0])
-                for row in dispatch.execute(
-                    "SELECT line_id FROM sessions INDEXED BY active_session WHERE active=1"
-                )
-            }
-        )
+    enabled: list[str] = []
+    if dispatch_root(instance).exists():
+        with LineDispatchStore(instance).locked() as dispatch:
+            enabled = sorted(
+                {
+                    str(row[0])
+                    for row in dispatch.execute(
+                        "SELECT line_id FROM sessions INDEXED BY active_session WHERE active=1"
+                    )
+                }
+            )
     with _STATE.open(instance, create=False) as connection:
         if connection is None:
             return ()

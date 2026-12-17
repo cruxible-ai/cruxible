@@ -27,7 +27,7 @@ def test_slot_and_provider_help_names_capabilities_and_operations() -> None:
         "ProcedureSpec.slots": ProcedureSpec.model_fields["slots"].description or "",
         "ProcedureDefinition": ProcedureDefinition.__doc__ or "",
         "CallNode": CallNode.__doc__ or "",
-        "cruxible_provider_list": TOOL_DESCRIPTIONS["cruxible_provider_list"],
+        **{f"mcp:{name}": desc for name, desc in TOOL_DESCRIPTIONS.items()},
     }
     help_text = CliRunner().invoke(cli, ["kit", "build", "--help"])
     assert help_text.exit_code == 0, help_text.output

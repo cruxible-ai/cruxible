@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 import json
-import shlex
+import os
+import stat
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from threading import RLock
@@ -27,6 +29,7 @@ from cruxible_client.contracts import (
     NextRepairOperation,
     NextSeverity,
     ProviderLaneStatus,
+    WorkLease,
 )
 from cruxible_client.contracts.accepted_attestations import AcceptedClaimAttestationEvidence
 from cruxible_client.contracts.artifacts import parse_artifact_identity
@@ -104,11 +107,7 @@ from cruxible_client.contracts.procedures.line_specs import (
 )
 from cruxible_client.contracts.public_names import public_name
 from cruxible_client.contracts.refusal_receipts import PriorRefusalCoverage
-from cruxible_client.contracts.repair_spelling import (
-    CLI_ONLY_OPERATIONS,
-    _mcp_call,
-    _sdk_example,
-)
+from cruxible_client.contracts.repair_spelling import CLI_ONLY_OPERATIONS
 from cruxible_client.contracts.repair_spelling import (
     next_repair_command as _repair_command,
 )
@@ -127,6 +126,10 @@ from cruxible_client.contracts.temporal import ensure_utc, format_datetime, pars
 from cruxible_client.contracts.triggers import INTERNAL_ACTIONS
 from cruxible_client.contracts.validation_messages import validation_summary
 from cruxible_client.contracts.workspace_layout import VOCABULARY_FILE_PATH
+from cruxible_core.authoring.registrations import (
+    _declaration_root,
+    source_projection_blocks,
+)
 from cruxible_core.claims.claim_slots import classify_claim_slot
 from cruxible_core.compiler.compiler import compiler_revision_label, current_compiler_coordinate
 from cruxible_core.consumers.protocol import ConsumerHealth
@@ -179,6 +182,10 @@ from cruxible_core.service.evidence.evidence import (
     service_evaluate_playbill_claim_verdict,
 )
 from cruxible_core.service.proposals.proposals import (
+    ProposalAwaitingActivation,
+    ProposalAwaitingApproval,
+    StaleProposal,
+    caller_proposal_work,
     proposals_awaiting_activation,
     proposals_awaiting_approval,
     stale_proposals_awaiting_approval,
@@ -188,6 +195,7 @@ from cruxible_core.service.proposals.publications import (
     ProjectionBlockRegistration,
     registered_projection_blocks,
 )
+from cruxible_core.storage.capture_metadata import capture_envelope
 from cruxible_core.storage.cas import BodyAccessContext
 from cruxible_core.storage.read_positions import read_body
 
@@ -526,6 +534,7 @@ class NextRequest(_StrictNextModel):
     # process still remembers yields only the rows that are new since it; one it
     # does not -- a restart, an eviction, a digest from elsewhere -- yields the
     # whole queue, which is always a correct answer to "what is outstanding".
+    include_claimed: bool = Field(default=False, exclude_if=lambda value: not value)
     since_result_digest: str | None = None
     # One page of the answer. A cursor continues the answer its first page
     # began: it carries that page's evaluation instant, coordinate, attestation
@@ -704,6 +713,7 @@ class PlaybillNextFindingV1(_StrictNextModel):
 class PlaybillNextItemV1(_StrictNextModel):
     tag: Literal["playbill-next-item-v1"] = "playbill-next-item-v1"
     item_id: str
+    lease: WorkLease | None = Field(default=None, exclude_if=lambda value: value is None)
     severity: NextSeverity
     reason: NextReason
     subject_identity: str
@@ -747,8 +757,6 @@ class PlaybillNextItemV1(_StrictNextModel):
     @model_validator(mode="after")
     def _identity(self) -> "PlaybillNextItemV1":
         _repair_or_requirement(self.repair, self.repair_requires)
-        if self.item_id != playbill_next_item_id(self):
-            raise ValueError("next item ID does not reproduce")
         return self
 
 
@@ -876,6 +884,7 @@ class PlaybillNextResultV2(_StrictNextModel):
     # changed rows -- of which `items` is one page. Neither this count nor the
     # cursor is in the digest preimage: `result_digest` names the whole queue
     # on every page, which is what binds a cursor to it.
+    leased_count: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
     total_items: int = Field(ge=0)
     next_cursor: str | None = None
     result_digest: str
@@ -944,31 +953,22 @@ class PlaybillNextResultV2(_StrictNextModel):
         return self.delta_since is None and len(self.items) == self.total_items
 
 
-_ATTESTATION_REPAIR_EXAMPLES: Mapping[str, str] = {
-    "cite_supporting_evidence": "claim-cite-supporting-evidence",
-    "adjudicate_unreviewed_evidence": "claim-adjudicate-unreviewed-evidence",
-}
-
-
 NextCallerSurface: TypeAlias = Literal["cli", "mcp", "sdk"]
 
 #: Every repair operation's served door: the tool that performs it. The tool's
-#: entry in ``TOOL_PERMISSIONS`` is the tier the repair needs on every surface,
-#: and an MCP caller must also advertise the tool. ``None`` is a repair with no
-#: served door to gate. Block repin and sync run in the client-side adapter on
-#: every surface (MCP included): repin declares the block at the instance, and
-#: sync reads its backings.
+#: entry in ``PERMISSION_REQUIREMENTS`` is the tier the repair needs on every
+#: surface. When ``tool`` is in ``TOOL_PERMISSIONS`` (one of the 16 MCP tools),
+#: an MCP caller must also advertise the tool (otherwise an allowlist exclusion
+#: withholds it). Operations whose door is not in ``TOOL_PERMISSIONS`` (retired
+#: MCP operations and CLI-only operations) render on MCP as explicit CLI
+#: fallbacks while still enforcing tier and authoring checks. ``None`` is a
+#: repair with no served door to gate.
 _REPAIR_TOOLS: Mapping[str, str | None] = {
-    # The template starts the repair; compile is the door that performs it.
-    "cruxible.authoring.example": "cruxible_authoring_compile",
-    # A payload the queue filled in full: submitting it is the repair.
-    "cruxible.authoring.submit": "cruxible_authoring_submit",
-    "cruxible.authoring.bind": "cruxible_authoring_bind",
-    "cruxible.claim.retire": "cruxible_retire",
+    "cruxible.claim.retire": "cruxible_write",
     # A re-bind is one change kind of the typed write; it has no tool of its own.
     "cruxible.rebind": "cruxible_write",
     "cruxible.get": "cruxible_get",
-    "cruxible.set": "cruxible_set",
+    "cruxible.set": "cruxible_write",
     "cruxible.write": "cruxible_write",
     "cruxible.floor.export": "cruxible_floor_export",
     "cruxible.block.depublish": "cruxible_block_depublish",
@@ -1292,12 +1292,54 @@ def _contradicting_capture_repair(
     )
 
 
+def _finding_identity_payload(entry: Mapping[str, object]) -> dict[str, object]:
+    """Caller- and surface-independent finding identity fields for ``item_id``.
+
+    Repairs (``repair``, ``repair_requires``) vary by caller surface, permission
+    tier, tool allowlist and authoring eligibility; ``detail["signer_id"]`` names
+    the viewing approver on shared proposal rows; and
+    ``detail["oldest_obligations"][*]["repair"]`` varies by restricted-body
+    access. Excluding those keeps one canonical ``item_id`` across every caller,
+    surface and humanization mode so work leases and admin force-releases target
+    the same underlying finding.
+    """
+
+    detail = entry.get("detail")
+    if isinstance(detail, Mapping):
+        normalized_detail: dict[str, object] | None = None
+        if "signer_id" in detail:
+            normalized_detail = {k: v for k, v in detail.items() if k != "signer_id"}
+        obligations = detail.get("oldest_obligations")
+        if isinstance(obligations, list | tuple) and any(
+            isinstance(row, Mapping) and "repair" in row for row in obligations
+        ):
+            if normalized_detail is None:
+                normalized_detail = dict(detail)
+            normalized_detail["oldest_obligations"] = [
+                {k: v for k, v in row.items() if k != "repair"} if isinstance(row, Mapping) else row
+                for row in obligations
+            ]
+        if normalized_detail is not None:
+            detail = normalized_detail
+    return {
+        "severity": entry["severity"],
+        "reason": entry["reason"],
+        "subject_identity": entry["subject_identity"],
+        "related_identities": entry["related_identities"],
+        "detail": detail,
+    }
+
+
 def playbill_next_item_id(item: PlaybillNextItemV1) -> str:
-    payload = item.model_dump(mode="json")
-    payload.pop("tag")
-    payload.pop("item_id")
-    # When a row's condition began describes the row; it does not identify it.
-    payload.pop("since", None)
+    raw = item.model_dump(mode="json")
+    payload = _finding_identity_payload(raw)
+    findings = raw.get("findings")
+    if findings:
+        payload["findings"] = [
+            _finding_identity_payload(finding)
+            for finding in findings
+            if isinstance(finding, Mapping)
+        ]
     return typed_digest(Sha256Value, NEXT_ITEM_ID_DOMAIN, payload).tagged
 
 
@@ -1329,34 +1371,6 @@ def _item(
         surface=surface,
         operands=repair.operands_to_add,
     )
-    example = (
-        _ATTESTATION_REPAIR_EXAMPLES.get(repair.required_change)
-        if repair.operation == "cruxible.authoring.example"
-        else None
-    )
-    if example is not None and isinstance(repair.arguments, Mapping):
-        claim_id = repair.arguments.get("claim_id")
-        capture_digest = repair.arguments.get("capture_digest")
-        if isinstance(claim_id, str) and isinstance(capture_digest, str) and surface == "mcp":
-            command = _mcp_call(
-                "cruxible_authoring_example",
-                name=example,
-                claim_id=claim_id,
-                capture_digest=capture_digest,
-            )
-        elif isinstance(claim_id, str) and isinstance(capture_digest, str) and surface == "sdk":
-            command = _sdk_example(example, claim_id=claim_id, capture_digest=capture_digest)
-        elif isinstance(claim_id, str) and isinstance(capture_digest, str):
-            command = " ".join(
-                (
-                    "cruxible authoring example",
-                    shlex.quote(example),
-                    "--attestation-claim-id",
-                    shlex.quote(claim_id),
-                    "--capture-digest",
-                    shlex.quote(capture_digest),
-                )
-            )
     repair = repair.model_copy(
         update={
             "command": command,
@@ -1686,24 +1700,40 @@ class _Holds:
         | None = None,
         evaluation_time: datetime,
         accepted: tuple[ClaimAttestation, ...] | None = None,
+        claim_versions: Mapping[str, tuple[str, str]] | None = None,
     ) -> None:
         """``accepted`` replaces reading every current Claim's accepted examined attestations.
 
         A caller that holds the rows of a few Claims (the stored rows) passes
         those Claims' own, with every door examined event of their current
-        versions instead of the folded events.
+        versions instead of the folded events. When ``claim_versions`` is given
+        (``claim_id -> (artifact_digest, predicate)`` from Layer 1 ``claim_facts``),
+        holds are decided without parsing ``ClaimArtifact`` payloads or recomputing
+        ``claim_artifact_digest``.
         """
 
         self._instance = instance
         self._coordinate = coordinate
         self._evaluation_time = evaluation_time
-        live = {
-            claim.identity.qualified: claim for claim in claims if claim.lifecycle.state == "live"
-        }
-        self._current = {
-            identity: claim_artifact_digest(claim).tagged for identity, claim in live.items()
-        }
-        self._claims = live
+        if claim_versions is not None:
+            self._current = {
+                identity: digest for identity, (digest, _predicate) in claim_versions.items()
+            }
+            self._predicates = {
+                identity: predicate for identity, (_digest, predicate) in claim_versions.items()
+            }
+        else:
+            live = {
+                claim.identity.qualified: claim
+                for claim in claims
+                if claim.lifecycle.state == "live"
+            }
+            self._current = {
+                identity: claim_artifact_digest(claim).tagged for identity, claim in live.items()
+            }
+            self._predicates = {
+                identity: claim.statement.predicate for identity, claim in live.items()
+            }
         self._hold_for: dict[str, timedelta] = {}
         self._seen: dict[tuple[str, tuple[tuple[str, str], ...]], bool] = {}
 
@@ -1854,8 +1884,7 @@ class _Holds:
     def _lapses(self, identity: str, hold: _UnsureHold) -> datetime:
         if hold.valid_until is not None:
             return hold.valid_until
-        claim = self._claims[identity]
-        predicate = claim.statement.predicate
+        predicate = self._predicates[identity]
         if predicate not in self._hold_for:
             raw = self._instance.blob_at(self._coordinate.git_oid, claim_type_path(predicate))
             declared = (
@@ -2365,7 +2394,7 @@ def _claim_threshold_rows(
                     )
                     if rule.stance == "contradict"
                     else _restating_repair(
-                        "cruxible.authoring.example",
+                        "cruxible.write",
                         target=claim.identity.qualified,
                         required_change="resolve_attestation_threshold",
                         arguments={
@@ -2433,7 +2462,7 @@ def _contradicting_attestation_rows(
                 # Restate it if it stands, else state what holds or retire it:
                 # no Capture to cite, so the authoring door is a plain revision.
                 repair=_restating_repair(
-                    "cruxible.authoring.example",
+                    "cruxible.write",
                     target=claim.identity.qualified,
                     required_change=required_change,
                     arguments=(
@@ -2584,7 +2613,7 @@ def _claim_slot_rows(
                 _contest_repair(subject, identities, arguments)
                 if len(identities) <= _MAX_CONTEST_OPTIONS
                 else PlaybillNextRepairV1(
-                    operation="cruxible.authoring.example",
+                    operation="cruxible.write",
                     target=subject,
                     required_change="revise_claims_into_distinct_qualifiers",
                     arguments=arguments,
@@ -2641,7 +2670,7 @@ def _claim_slot_rows(
                         "verdict": verdict.verdict,
                     },
                     repair=_evidence_repair(
-                        "cruxible.authoring.bind",
+                        "cruxible.rebind",
                         target=claim.identity.qualified,
                         required_change="recapture_expired_evidence",
                         claim_id=claim.identity.name,
@@ -2685,7 +2714,7 @@ def _claim_slot_rows(
                             "predicate": claim.statement.predicate,
                         },
                         repair=_evidence_repair(
-                            "cruxible.authoring.bind",
+                            "cruxible.rebind",
                             target=claim.identity.qualified,
                             required_change="recapture_expiring_evidence",
                             claim_id=claim.identity.name,
@@ -2726,7 +2755,7 @@ def _claim_slot_rows(
                 # the repair reads the ClaimType's rules instead of restating it.
                 repair=(
                     _evidence_repair(
-                        "cruxible.authoring.bind",
+                        "cruxible.rebind",
                         target=claim.identity.qualified,
                         required_change="add_admissible_evidence",
                         claim_id=claim.identity.name,
@@ -2786,7 +2815,7 @@ def _contest_repair(
     if "qualifier_field" in arguments:
         options.append(
             PlaybillNextRepairV1(
-                operation="cruxible.authoring.example",
+                operation="cruxible.write",
                 target=subject,
                 required_change="revise_claims_into_distinct_qualifiers",
                 arguments=dict(arguments),
@@ -2960,6 +2989,162 @@ def _citation_commitments(
 
 
 _CITATION_READER = BodyAccessContext(principal_id="playbill-next", can_read_body=True)
+_UNSET_SET_ARGUMENTS = object()
+
+
+def _claim_predecessor_citation_filter(
+    instance: PlaybillInstance,
+    *,
+    claim: ClaimArtifact,
+    coordinate: AcceptedProjectionCoordinate,
+    history_reader: Any = None,
+) -> tuple[CitationLineageNote | None, frozenset[str]]:
+    """Return ``(lineage_note, excluded_predecessor_captures)`` for one live Claim."""
+
+    predecessor_digest = claim.lifecycle.predecessor_digest
+    if predecessor_digest is None:
+        return None, frozenset()
+    predecessor = _historical_claim_artifact(
+        instance,
+        coordinate=coordinate,
+        identity=claim.identity.qualified,
+        digest=predecessor_digest,
+        history_reader=history_reader,
+    )
+    if predecessor is None:
+        return "predecessor_unresolved", frozenset()
+    if claim.statement != _statement_with_claim_type_digest(
+        predecessor.statement, claim.statement.claim_type_digest
+    ):
+        return None, frozenset(predecessor.backing.capture_digests)
+    return None, frozenset()
+
+
+def _citation_commitment_for_use(
+    claim: ClaimArtifact,
+    *,
+    citation_id: str,
+    cap_digest: str,
+    citation_role: str | None,
+    effective_captures: AbstractSet[str],
+    lineage_note: CitationLineageNote | None,
+    store: Any,
+    get_set_arguments: Callable[[], tuple[tuple[str, object], ...] | None],
+    source_ref_kind: str | None = None,
+) -> tuple[_CitationCommitment | None, _UnavailableCitation | None]:
+    """Build one citation commitment (or unavailable record) reusing immutable Capture metadata."""
+
+    # A located section is a copy, so it does not have to contribute to
+    # the verdict. Its location still commits to drift: located own words
+    # (self_source) or an older pair's located copy (independent). A copy
+    # with no section label (unlocated own words) drops out below.
+    location_copy = citation_role == "copy"
+    if cap_digest not in effective_captures and not location_copy:
+        return None, None
+    if (
+        cap_digest not in effective_captures
+        and location_copy
+        and source_ref_kind is not None
+        and source_ref_kind != "external"
+    ):
+        # Non-external copy captures (e.g. unlocated own-words CAS captures) can never
+        # carry an ExternalSourceReference section label. Check presence via the landing
+        # index without reading or parsing Capture envelope bytes from CAS.
+        from cruxible_core.storage.read_positions import body_present
+
+        present = body_present(store, cap_digest)
+        if present is False:
+            return (
+                None,
+                _UnavailableCitation(
+                    citation_id=citation_id,
+                    capture_digest=cap_digest,
+                    claim_identity=claim.identity.qualified,
+                ),
+            )
+        if present is True:
+            return None, None
+    # Present as of the read's landing position, or missing to it.
+    try:
+        envelope = capture_envelope(store, cap_digest, access=_CITATION_READER)
+    except CruxibleError:
+        return (
+            None,
+            _UnavailableCitation(
+                citation_id=citation_id,
+                capture_digest=cap_digest,
+                claim_identity=claim.identity.qualified,
+            ),
+        )
+    selector = (
+        envelope.source.selector if isinstance(envelope.source, ExternalSourceReference) else None
+    )
+    window = (
+        selector.get("working_selection") or selector.get("snapshot_selection") or selector
+        if isinstance(selector, Mapping)
+        else None
+    )
+    label = window.get("section") if isinstance(window, Mapping) else None
+    whole = bool(window.get("whole")) if isinstance(window, Mapping) else False
+    if cap_digest not in effective_captures and not isinstance(label, Mapping):
+        return None, None
+    heading_path = label.get("path") if isinstance(label, Mapping) else None
+    source_id: str | None = None
+    source_digest: str | None = None
+    source_kind: Literal["foreign", "snapshot"] | None = None
+    selector_json: str | None = None
+    if (
+        isinstance(envelope.source, ExternalSourceReference)
+        and envelope.source.coordinate_type
+        in (FOREIGN_SOURCE_COORDINATE_TYPE, SNAPSHOT_SOURCE_COORDINATE_TYPE)
+        and isinstance(envelope.source.coordinate, Mapping)
+    ):
+        observed_digest = envelope.source.coordinate.get("source_content_digest")
+        if isinstance(observed_digest, str):
+            try:
+                Sha256Value.from_tagged(observed_digest)
+            except ValueError:
+                pass
+            else:
+                source_id = envelope.source.source_identity
+                source_digest = observed_digest
+                if envelope.source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE:
+                    source_kind = "snapshot"
+                    snap_sel = (
+                        selector.get("snapshot_selection")
+                        if isinstance(selector, Mapping)
+                        else None
+                    )
+                    if isinstance(snap_sel, Mapping):
+                        selector_json = canonical_json(snap_sel)
+                else:
+                    source_kind = "foreign"
+    selection_span = _source_selection_span(envelope)
+    return (
+        _CitationCommitment(
+            citation_id=citation_id,
+            commitment_digest=envelope.commitment.digest,
+            byte_length=envelope.commitment.byte_length or 0,
+            claim_identity=claim.identity.qualified,
+            source_id=source_id,
+            source_digest=source_digest,
+            original_start=None if selection_span is None else selection_span[0],
+            original_end=None if selection_span is None else selection_span[1],
+            lineage_note=lineage_note,
+            subject_path=claim.statement.subject.artifact_path,
+            predicate=claim.statement.predicate,
+            source_kind=source_kind,
+            selector_json=selector_json,
+            whole=whole,
+            section=(
+                tuple(str(item) for item in heading_path)
+                if isinstance(heading_path, list | tuple)
+                else None
+            ),
+            set_arguments=get_set_arguments(),
+        ),
+        None,
+    )
 
 
 def claim_citation_commitments(
@@ -2972,12 +3157,16 @@ def claim_citation_commitments(
     effective_captures_override: set[str] | None = None,
     read_context: Any = None,
     history_reader: Any = None,
+    include_accepted_inline: bool | None = None,
+    staged_live_attachments: Sequence[Any] | None = None,
+    set_arguments: object = _UNSET_SET_ARGUMENTS,
 ) -> tuple[tuple[_CitationCommitment, ...], tuple[_UnavailableCitation, ...]]:
     """One live Claim's citation commitments: what each effective citation committed to.
 
     Reads the Claim's law record, its predecessor version when it has one, and
-    the Capture envelope of each effective citation. ``claim_types`` is a
-    per-caller ClaimType memo for the restating ``set`` arguments.
+    the Capture envelope of each effective citation (reusing immutable Capture
+    metadata by digest). ``claim_types`` is a per-caller ClaimType memo for the
+    restating ``set`` arguments, which are prepared at most once per Claim.
 
     A citation whose cited Capture envelope cannot be read -- missing,
     corrupt, or refused -- is named in the second tuple instead of raising:
@@ -3003,131 +3192,128 @@ def claim_citation_commitments(
                 path=path,
                 at=coordinate,
             )
+        from cruxible_core.service.evidence.attachments import (
+            active_attachment_verdict_captures,
+        )
+
         effective_captures = {item.capture_digest for item in evidence.verdict_captures}
-        predecessor_digest = claim.lifecycle.predecessor_digest
-        if predecessor_digest is not None:
-            predecessor = _historical_claim_artifact(
+        effective_captures.update(
+            item.capture_digest
+            for item in active_attachment_verdict_captures(
                 instance,
-                coordinate=coordinate,
-                identity=claim.identity.qualified,
-                digest=predecessor_digest,
-                history_reader=history_reader,
+                coordinate,
+                claim.identity.qualified,
+                history=history_reader,
+                note_paths=None if read_context is None else read_context.note_paths,
             )
-            if predecessor is None:
-                lineage_note = "predecessor_unresolved"
-            elif claim.statement != _statement_with_claim_type_digest(
-                predecessor.statement, claim.statement.claim_type_digest
-            ):
-                effective_captures.difference_update(predecessor.backing.capture_digests)
+        )
+        lineage_note, excluded_predecessor = _claim_predecessor_citation_filter(
+            instance,
+            claim=claim,
+            coordinate=coordinate,
+            history_reader=history_reader,
+        )
+        if excluded_predecessor:
+            effective_captures.difference_update(excluded_predecessor)
+    citation_rows: list[tuple[str, str, str | None, str | None]]
+    use_accepted_inline = (
+        effective_captures_override is None
+        if include_accepted_inline is None
+        else include_accepted_inline
+    )
+    if use_accepted_inline and isinstance(instance, PlaybillInstance):
+        with instance.bind_accepted_projection(coordinate) as projection:
+            citation_rows = [
+                (
+                    str(use_key),
+                    str(cap_digest),
+                    None if role is None else str(role),
+                    None if src_kind is None else str(src_kind),
+                )
+                for use_key, cap_digest, role, src_kind in projection.typed.connection.execute(
+                    "SELECT u.use_key, u.capture_digest, u.role, "
+                    "(SELECT s.kind FROM captures c "
+                    "CROSS JOIN source_references s ON s.source_ref_key = c.source_ref_key "
+                    "WHERE c.capture_digest = u.capture_digest LIMIT 1) "
+                    "FROM citation_uses u "
+                    "WHERE u.owner_kind='Claim' AND u.owner_key=? ORDER BY u.use_key",
+                    (claim.identity.qualified,),
+                )
+            ]
+        seen_ids = {row[0] for row in citation_rows}
+        for ref in claim_citation_references(claim):
+            if ref.citation_id not in seen_ids:
+                citation_rows.append(
+                    (ref.citation_id, ref.capture_digest, getattr(ref, "role", None), None)
+                )
+    else:
+        citation_rows = [
+            (ref.citation_id, ref.capture_digest, getattr(ref, "role", None), None)
+            for ref in claim_citation_references(claim)
+        ]
+        seen_ids = {row[0] for row in citation_rows}
+        if staged_live_attachments is not None:
+            for att in staged_live_attachments:
+                for cit in att.backing.citations:
+                    if cit.citation_id not in seen_ids:
+                        seen_ids.add(cit.citation_id)
+                        citation_rows.append((cit.citation_id, cit.capture_digest, cit.role, None))
+        elif isinstance(instance, PlaybillInstance):
+            with instance.bind_accepted_projection(coordinate) as projection:
+                for use_key, cap_digest, role in projection.typed.connection.execute(
+                    "SELECT u.citation_id, u.capture_digest, u.role "
+                    "FROM claim_evidence_uses u "
+                    "JOIN claim_evidence ce ON ce.identity = u.evidence_identity "
+                    "WHERE ce.lifecycle = 'live' AND ce.claim_identity = ? "
+                    "ORDER BY u.citation_id",
+                    (claim.identity.qualified,),
+                ):
+                    use_id = str(use_key)
+                    if use_id not in seen_ids:
+                        seen_ids.add(use_id)
+                        citation_rows.append(
+                            (use_id, str(cap_digest), None if role is None else str(role), None)
+                        )
+    # Prepare Claim-level repair arguments once per Claim, never once per citation.
+    set_args_loaded = set_arguments is not _UNSET_SET_ARGUMENTS
+    cached_set_args: tuple[tuple[str, object], ...] | None = (
+        cast(tuple[tuple[str, object], ...] | None, set_arguments) if set_args_loaded else None
+    )
+
+    def _get_set_arguments() -> tuple[tuple[str, object], ...] | None:
+        nonlocal set_args_loaded, cached_set_args
+        if not set_args_loaded:
+            restated = _claim_set_arguments(
+                claim,
+                _claim_type_at(
+                    instance,
+                    coordinate.git_oid,
+                    claim.statement.predicate,
+                    claim_types,
+                ),
+            )
+            cached_set_args = None if restated is None else tuple(sorted(restated.items()))
+            set_args_loaded = True
+        return cached_set_args
+
     commitments: list[_CitationCommitment] = []
     unavailable: list[_UnavailableCitation] = []
-    for citation in claim_citation_references(claim):
-        # A located section is a copy, so it does not have to contribute to
-        # the verdict. Its location still commits to drift: located own words
-        # (self_source) or an older pair's located copy (independent). A copy
-        # with no section label (unlocated own words) drops out below.
-        location_copy = getattr(citation, "role", None) == "copy"
-        if citation.capture_digest not in effective_captures and not location_copy:
-            continue
-        # Present as of the read's landing position, or missing to it.
-        try:
-            envelope = parse_capture_envelope(
-                read_body(store, citation.capture_digest, access=_CITATION_READER)
-            )
-        except CruxibleError:
-            unavailable.append(
-                _UnavailableCitation(
-                    citation_id=citation.citation_id,
-                    capture_digest=citation.capture_digest,
-                    claim_identity=claim.identity.qualified,
-                )
-            )
-            continue
-        selector = (
-            envelope.source.selector
-            if isinstance(envelope.source, ExternalSourceReference)
-            else None
+    for citation_id, cap_digest, citation_role, source_ref_kind in citation_rows:
+        commitment, missing = _citation_commitment_for_use(
+            claim,
+            citation_id=citation_id,
+            cap_digest=cap_digest,
+            citation_role=citation_role,
+            effective_captures=effective_captures,
+            lineage_note=lineage_note,
+            store=store,
+            get_set_arguments=_get_set_arguments,
+            source_ref_kind=source_ref_kind,
         )
-        window = (
-            selector.get("working_selection") or selector.get("snapshot_selection") or selector
-            if isinstance(selector, Mapping)
-            else None
-        )
-        label = window.get("section") if isinstance(window, Mapping) else None
-        whole = bool(window.get("whole")) if isinstance(window, Mapping) else False
-        if citation.capture_digest not in effective_captures and not isinstance(label, Mapping):
-            continue
-        heading_path = label.get("path") if isinstance(label, Mapping) else None
-        source_id: str | None = None
-        source_digest: str | None = None
-        source_kind: Literal["foreign", "snapshot"] | None = None
-        selector_json: str | None = None
-        if (
-            isinstance(envelope.source, ExternalSourceReference)
-            and envelope.source.coordinate_type
-            in (FOREIGN_SOURCE_COORDINATE_TYPE, SNAPSHOT_SOURCE_COORDINATE_TYPE)
-            and isinstance(envelope.source.coordinate, Mapping)
-        ):
-            observed_digest = envelope.source.coordinate.get("source_content_digest")
-            if isinstance(observed_digest, str):
-                try:
-                    Sha256Value.from_tagged(observed_digest)
-                except ValueError:
-                    pass
-                else:
-                    source_id = envelope.source.source_identity
-                    source_digest = observed_digest
-                    if envelope.source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE:
-                        source_kind = "snapshot"
-                        snap_sel = (
-                            selector.get("snapshot_selection")
-                            if isinstance(selector, Mapping)
-                            else None
-                        )
-                        if isinstance(snap_sel, Mapping):
-                            selector_json = canonical_json(snap_sel)
-                    else:
-                        source_kind = "foreign"
-        selection_span = _source_selection_span(envelope)
-        commitments.append(
-            _CitationCommitment(
-                citation_id=citation.citation_id,
-                commitment_digest=envelope.commitment.digest,
-                byte_length=envelope.commitment.byte_length or 0,
-                claim_identity=claim.identity.qualified,
-                source_id=source_id,
-                source_digest=source_digest,
-                original_start=None if selection_span is None else selection_span[0],
-                original_end=None if selection_span is None else selection_span[1],
-                lineage_note=lineage_note,
-                subject_path=claim.statement.subject.artifact_path,
-                predicate=claim.statement.predicate,
-                source_kind=source_kind,
-                selector_json=selector_json,
-                whole=whole,
-                section=(
-                    tuple(str(item) for item in heading_path)
-                    if isinstance(heading_path, list | tuple)
-                    else None
-                ),
-                set_arguments=(
-                    None
-                    if (
-                        restated := _claim_set_arguments(
-                            claim,
-                            _claim_type_at(
-                                instance,
-                                coordinate.git_oid,
-                                claim.statement.predicate,
-                                claim_types,
-                            ),
-                        )
-                    )
-                    is None
-                    else tuple(sorted(restated.items()))
-                ),
-            )
-        )
+        if commitment is not None:
+            commitments.append(commitment)
+        elif missing is not None:
+            unavailable.append(missing)
     return tuple(commitments), tuple(unavailable)
 
 
@@ -3240,6 +3426,8 @@ class _AttestationLineageArtifact:
     claim: ClaimArtifact
     artifact_digest: str
     tree: Mapping[str, bytes]
+    coordinate: AcceptedProjectionCoordinate | None = None
+    effective_claim: ClaimArtifact | None = None
 
 
 def _attestation_claim_lineage(
@@ -3250,17 +3438,22 @@ def _attestation_claim_lineage(
 ) -> tuple[tuple[_AttestationLineageArtifact, ...], bool]:
     """Recover one Claim lineage at the request coordinate, oldest first."""
 
+    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
     path = claim_path(claim_identity)
     current_tree = ClaimVerdictReadContext(instance, coordinate).tree
     raw = current_tree.get(path)
     if raw is None:
         return (), True
     current = parse_claim(raw, path=path)
+    effective_current = claim_with_active_attachments(instance, coordinate, current)
     found = [
         _AttestationLineageArtifact(
             claim=current,
             artifact_digest=claim_artifact_digest(current).tagged,
             tree=current_tree,
+            coordinate=coordinate,
+            effective_claim=effective_current,
         )
     ]
     expected = current.lifecycle.predecessor_digest
@@ -3279,6 +3472,8 @@ def _attestation_claim_lineage(
                 claim=predecessor,
                 artifact_digest=expected,
                 tree=ClaimVerdictReadContext(instance, predecessor_coordinate).tree,
+                coordinate=predecessor_coordinate,
+                effective_claim=predecessor,
             )
         )
         seen.add(expected)
@@ -3323,14 +3518,47 @@ def _attestation_resolving_accounts(
                 try:
                     accounts_by_authority[authority_digest] = _claim_admission_accounts(
                         instance,
-                        claim=authority.claim,
+                        claim=authority.effective_claim or authority.claim,
                         tree=authority.tree,
                         law=law,
+                        coordinate=authority.coordinate,
                     )
                 except (CruxibleError, ValueError):
                     accounts_by_authority[authority_digest] = ()
                     incomplete = True
-        artifact_accounts[artifact.artifact_digest] = accounts_by_authority[authority_digest]
+        accounts = accounts_by_authority[authority_digest]
+        if (
+            artifact is lineage[-1]
+            and artifact.effective_claim is not None
+            and artifact.effective_claim is not artifact.claim
+            and authority_digest != artifact.artifact_digest
+        ):
+            # Mechanical ClaimType rederivation preserves the predecessor's
+            # authority accounts for inline citations while active attachments
+            # live at the current coordinate and still resolve door attestations.
+            current_law = law_by_artifact.get(
+                (path, artifact.artifact_digest)
+            ) or law_by_artifact.get((path, authority_digest))
+            if current_law is None:
+                incomplete = True
+            else:
+                try:
+                    current_accounts = _claim_admission_accounts(
+                        instance,
+                        claim=artifact.effective_claim,
+                        tree=artifact.tree,
+                        law=current_law,
+                        coordinate=artifact.coordinate,
+                    )
+                except (CruxibleError, ValueError):
+                    incomplete = True
+                else:
+                    seen_ids = {item.citation_id for item in accounts}
+                    accounts = (
+                        *accounts,
+                        *(item for item in current_accounts if item.citation_id not in seen_ids),
+                    )
+        artifact_accounts[artifact.artifact_digest] = accounts
         predecessor = artifact
     return artifact_accounts, incomplete
 
@@ -3512,7 +3740,9 @@ class _DoorFold:
             captures.update(
                 citation.capture_digest
                 for artifact in lineage[0]
-                for citation in claim_citation_references(artifact.claim)
+                for citation in claim_citation_references(
+                    artifact.effective_claim or artifact.claim
+                )
             )
         return tuple(sorted(captures))
 
@@ -3638,7 +3868,7 @@ class _DoorFold:
                         )
                         if statement.stance == "contradict"
                         else _restating_repair(
-                            "cruxible.authoring.example",
+                            "cruxible.write",
                             target=statement.claim_identity.qualified,
                             required_change=required_change,
                             arguments={
@@ -4082,12 +4312,51 @@ def _source_scan_defect_notes(
     return notes or None
 
 
+@dataclass(frozen=True)
+class _ObservedSourceIndex:
+    """Pre-indexed lookup tables for one ``NextSourceObservation``.
+
+    Built once per observed source so checking ``C`` citations on that source
+    is ``O(C)`` rather than ``O(C^2)``, while preserving exact occurrence and
+    window ordering.
+    """
+
+    observed: NextSourceObservation
+    scan_defect_notes: tuple[str, ...] | None
+    proved_keys: frozenset[tuple[str, str, str, int]]
+    occurrences_by_key: Mapping[tuple[str, str, str, int], tuple[WorkingOccurrence, ...]]
+    windows_by_citation: Mapping[str, tuple[CitationWindowObservation, ...]]
+
+
+def _index_source_observation(observed: NextSourceObservation) -> _ObservedSourceIndex:
+    proved_keys = frozenset(
+        (proof.source.plane, proof.source.identity, proof.commitment_digest, proof.byte_length)
+        for proof in observed.commitment_scan_proofs
+    )
+    occ_buckets: dict[tuple[str, str, str, int], list[WorkingOccurrence]] = defaultdict(list)
+    for occ in observed.occurrences:
+        occ_buckets[
+            (occ.source.plane, occ.source.identity, occ.observed_commitment_digest, occ.byte_length)
+        ].append(occ)
+    win_buckets: dict[str, list[CitationWindowObservation]] = defaultdict(list)
+    for win in observed.citation_window_observations:
+        win_buckets[win.citation_id].append(win)
+    return _ObservedSourceIndex(
+        observed=observed,
+        scan_defect_notes=_source_scan_defect_notes(observed),
+        proved_keys=proved_keys,
+        occurrences_by_key={key: tuple(bucket) for key, bucket in occ_buckets.items()},
+        windows_by_citation={key: tuple(bucket) for key, bucket in win_buckets.items()},
+    )
+
+
 def _source_citation_item(
     *,
     citation_id: str,
     commitment: _CitationCommitment,
     observed: NextSourceObservation | None,
     coordinate: AcceptedCoordinate,
+    observed_index: _ObservedSourceIndex | None = None,
 ) -> PlaybillNextItemV1 | None:
     source_id = commitment.source_id
     assert source_id is not None and commitment.source_digest is not None
@@ -4101,25 +4370,38 @@ def _source_citation_item(
                 drift_state="changed",
                 observed_window_digest=observed.observed_source_digest,
             )
-        if _source_scan_defect_notes(observed) is not None:
+        defect_notes = (
+            observed_index.scan_defect_notes
+            if observed_index is not None
+            else _source_scan_defect_notes(observed)
+        )
+        if defect_notes is not None:
             return _citation_unobserved_item(commitment)
         return None
-    expected_source = LogicalSourceIdentity(plane="external", identity=source_id)
-    proved = any(
-        proof.source == expected_source
-        and proof.commitment_digest == commitment.commitment_digest
-        and proof.byte_length == commitment.byte_length
-        for proof in observed.commitment_scan_proofs
-    )
-    if not proved:
-        return _citation_unobserved_item(commitment)
-    occurrences = tuple(
-        item
-        for item in observed.occurrences
-        if item.source == expected_source
-        and item.observed_commitment_digest == commitment.commitment_digest
-        and item.byte_length == commitment.byte_length
-    )
+    if observed_index is not None:
+        if commitment.commitment_digest is None or commitment.byte_length is None:
+            return _citation_unobserved_item(commitment)
+        key = ("external", source_id, commitment.commitment_digest, commitment.byte_length)
+        if key not in observed_index.proved_keys:
+            return _citation_unobserved_item(commitment)
+        occurrences = observed_index.occurrences_by_key.get(key, ())
+    else:
+        expected_source = LogicalSourceIdentity(plane="external", identity=source_id)
+        proved = any(
+            proof.source == expected_source
+            and proof.commitment_digest == commitment.commitment_digest
+            and proof.byte_length == commitment.byte_length
+            for proof in observed.commitment_scan_proofs
+        )
+        if not proved:
+            return _citation_unobserved_item(commitment)
+        occurrences = tuple(
+            item
+            for item in observed.occurrences
+            if item.source == expected_source
+            and item.observed_commitment_digest == commitment.commitment_digest
+            and item.byte_length == commitment.byte_length
+        )
     if len(occurrences) == 1:
         return None
     if len(occurrences) > 1:
@@ -4131,9 +4413,14 @@ def _source_citation_item(
         )
     if commitment.original_start is None or commitment.original_end is None:
         return _citation_unobserved_item(commitment)
+    window_candidates = (
+        observed_index.windows_by_citation.get(citation_id, ())
+        if observed_index is not None
+        else observed.citation_window_observations
+    )
     windows = tuple(
         item
-        for item in observed.citation_window_observations
+        for item in window_candidates
         if item.citation_id == citation_id
         and item.commitment_digest == commitment.commitment_digest
         and item.original_start == commitment.original_start
@@ -4201,7 +4488,7 @@ def _citation_unobserved_item(
             **collapsed_detail,
         },
         repair=_restating_repair(
-            "cruxible.authoring.bind",
+            "cruxible.rebind",
             target=commitment.claim_identity,
             required_change="observe_cited_source",
             arguments={
@@ -4820,6 +5107,7 @@ def _workspace_items(
             else {}
         )
         defective_commitments: dict[str, list[_CitationCommitment]] = defaultdict(list)
+        observed_indexes: dict[str, _ObservedSourceIndex] = {}
         for citation_id in sorted(inventory.by_id, key=lambda item: item.encode("ascii")):
             commitment = inventory.by_id[citation_id]
             if (
@@ -4856,11 +5144,19 @@ def _workspace_items(
                 if observation.observed_roots is not None and not observation.observed_roots:
                     unobserved_roots.add("default")
                     continue
+            src_obs = observed.get(commitment.source_id)
+            src_index: _ObservedSourceIndex | None = None
+            if src_obs is not None:
+                src_index = observed_indexes.get(commitment.source_id)
+                if src_index is None:
+                    src_index = _index_source_observation(src_obs)
+                    observed_indexes[commitment.source_id] = src_index
             item = _source_citation_item(
                 citation_id=citation_id,
                 commitment=commitment,
-                observed=observed.get(commitment.source_id),
+                observed=src_obs,
                 coordinate=coordinate,
+                observed_index=src_index,
             )
             if item is None:
                 continue
@@ -5107,7 +5403,7 @@ def _line_demotion_repair(line_identity: str, spec: LineSpec | None) -> Playbill
 
     if spec is None:
         return PlaybillNextRepairV1(
-            operation="cruxible.authoring.example",
+            operation="cruxible.write",
             target=line_identity,
             required_change="demote_the_line_to_propose_or_bind_a_fixed_procedure",
             arguments={"example": "line"},
@@ -5129,10 +5425,11 @@ def _line_demotion_repair(line_identity: str, spec: LineSpec | None) -> Playbill
         occurrence_epoch=spec.occurrence_epoch,
     )
     return PlaybillNextRepairV1(
-        operation="cruxible.authoring.submit",
+        operation="cruxible.write",
+        operands_to_add=("because",),
         target=line_identity,
         required_change="demote_the_line_to_propose_or_bind_a_fixed_procedure",
-        arguments={"line": spec.identity.name, "payload": payload.model_dump(mode="json")},
+        arguments={"line": spec.identity.name, "definitions": [payload.model_dump(mode="json")]},
     )
 
 
@@ -5814,15 +6111,17 @@ def _evidence_erased_items(
     with instance.bind_accepted_projection(coordinate) as projection:
         connection = projection.typed.connection
         for row in found:
-            cited = {
-                str(item[0])
+            cited_rows = [
+                (str(item[0]), str(item[1]))
                 for item in connection.execute(
-                    "SELECT u.capture_digest FROM citation_uses u "
+                    "SELECT u.use_key, u.capture_digest FROM citation_uses u "
                     "JOIN claims c ON c.identity=u.owner_key "
-                    "WHERE u.owner_kind='Claim' AND u.owner_key=? AND c.lifecycle='live'",
+                    "WHERE u.owner_kind='Claim' AND u.owner_key=? AND c.lifecycle='live' "
+                    "ORDER BY u.use_key",
                     (row.claim_identity,),
                 )
-            }
+            ]
+            cited = {cap for _use_key, cap in cited_rows}
             captures = tuple(digest for digest in row.capture_digests if digest in cited)
             if not captures or not all(capture_erased(instance, digest) for digest in captures):
                 continue
@@ -5832,11 +6131,7 @@ def _evidence_erased_items(
                 continue
             claim = parse_claim(content, path=claim_path(claim_id))
             citation = next(
-                (
-                    item.citation_id
-                    for item in claim_citation_references(claim)
-                    if item.capture_digest in captures
-                ),
+                (use_key for use_key, cap in cited_rows if cap in captures),
                 None,
             )
             items.append(
@@ -6161,7 +6456,7 @@ def _triggers_health(
         message="; ".join(f"no trigger schedules {action}" for action in unscheduled),
     )
     author = PlaybillNextRepairV1(
-        operation="cruxible.authoring.example",
+        operation="cruxible.write",
         target=unscheduled[0],
         required_change="author_a_trigger_aimed_at_the_unscheduled_action",
         arguments={"example": "trigger"},
@@ -6444,6 +6739,7 @@ def _proposal_items(
     coordinate: AcceptedCoordinate,
     caller_principal_id: str | None,
     access_profile: CoverageAccessProfile,
+    stale: tuple[StaleProposal, ...] | None = None,
 ) -> tuple[PlaybillNextItemV1, ...]:
     """Stale proposals: admitted work the head changed what it touches since its base.
 
@@ -6465,9 +6761,12 @@ def _proposal_items(
         return ()
     evidence = instance.proposal_evidence()
     items: list[PlaybillNextItemV1] = []
-    for proposal in stale_unreadmitted_proposals(
-        instance, coordinate, actor_id=caller_principal_id
-    ):
+    proposals = (
+        stale
+        if stale is not None
+        else stale_unreadmitted_proposals(instance, coordinate, actor_id=caller_principal_id)
+    )
+    for proposal in proposals:
         detail: dict[str, object] = {
             "actor_id": proposal.actor_id,
             "admitted_at": proposal.admitted_at,
@@ -6514,12 +6813,27 @@ def _proposal_items(
     return tuple(items)
 
 
+def _ordinary_principal_ids(
+    instance: PlaybillInstance, coordinate: AcceptedProjectionCoordinate
+) -> frozenset[str]:
+    with instance.bind_accepted_projection(coordinate) as projection:
+        return frozenset(
+            row[0]
+            for row in projection.typed.connection.execute(
+                "SELECT principal_id FROM principals WHERE status='active' AND kind='ordinary'"
+            )
+        )
+
+
 def _approval_items(
     instance: PlaybillInstance,
     *,
     coordinate: AcceptedProjectionCoordinate,
     caller_principal_id: str | None,
     access_profile: CoverageAccessProfile,
+    ordinary: frozenset[str] | None = None,
+    awaiting: tuple[ProposalAwaitingApproval, ...] | None = None,
+    stale_awaiting: tuple[tuple[StaleProposal, int, int], ...] | None = None,
 ) -> tuple[PlaybillNextItemV1, ...]:
     """Open proposals waiting on an approval the calling principal may give.
 
@@ -6533,13 +6847,19 @@ def _approval_items(
 
     if caller_principal_id is None or not access_profile.permits("instance"):
         return ()
-    with instance.bind_accepted_projection(coordinate) as projection:
-        ordinary = frozenset(
-            row[0]
-            for row in projection.typed.connection.execute(
-                "SELECT principal_id FROM principals WHERE status='active' AND kind='ordinary'"
-            )
+    resolved_ordinary = (
+        ordinary if ordinary is not None else _ordinary_principal_ids(instance, coordinate)
+    )
+    proposals = (
+        awaiting
+        if awaiting is not None
+        else proposals_awaiting_approval(
+            instance,
+            AcceptedCoordinate.from_internal(coordinate),
+            principal_id=caller_principal_id,
+            ordinary_principal_ids=resolved_ordinary,
         )
+    )
     return tuple(
         _item(
             severity="repair",
@@ -6567,17 +6887,13 @@ def _approval_items(
                 },
             ),
         )
-        for proposal in proposals_awaiting_approval(
-            instance,
-            AcceptedCoordinate.from_internal(coordinate),
-            principal_id=caller_principal_id,
-            ordinary_principal_ids=ordinary,
-        )
+        for proposal in proposals
     ) + _stale_approval_items(
         instance,
         coordinate=coordinate,
         caller_principal_id=caller_principal_id,
-        ordinary=ordinary,
+        ordinary=resolved_ordinary,
+        stale_awaiting=stale_awaiting,
     )
 
 
@@ -6605,6 +6921,7 @@ def _stale_approval_items(
     coordinate: AcceptedProjectionCoordinate,
     caller_principal_id: str,
     ordinary: frozenset[str],
+    stale_awaiting: tuple[tuple[StaleProposal, int, int], ...] | None = None,
 ) -> tuple[PlaybillNextItemV1, ...]:
     """Stale proposals the caller would approve: stale, awaiting the author's readmit.
 
@@ -6622,6 +6939,16 @@ def _stale_approval_items(
         tool=tool,
         tier=_TIER_BY_RUNG[min(_tool_rung(tool), len(_TIER_BY_RUNG) - 1)],
         because=("author",),
+    )
+    proposals = (
+        stale_awaiting
+        if stale_awaiting is not None
+        else stale_proposals_awaiting_approval(
+            instance,
+            AcceptedCoordinate.from_internal(coordinate),
+            principal_id=caller_principal_id,
+            ordinary_principal_ids=ordinary,
+        )
     )
     return tuple(
         _item(
@@ -6649,12 +6976,7 @@ def _stale_approval_items(
             repair=None,
             repair_requires=requires,
         )
-        for proposal, eligible, minimum in stale_proposals_awaiting_approval(
-            instance,
-            AcceptedCoordinate.from_internal(coordinate),
-            principal_id=caller_principal_id,
-            ordinary_principal_ids=ordinary,
-        )
+        for proposal, eligible, minimum in proposals
         if proposal.actor_id != caller_principal_id
     )
 
@@ -6665,6 +6987,8 @@ def _activation_items(
     coordinate: AcceptedProjectionCoordinate,
     caller_principal_id: str | None,
     access_profile: CoverageAccessProfile,
+    ordinary: frozenset[str] | None = None,
+    ready: tuple[ProposalAwaitingActivation, ...] | None = None,
 ) -> tuple[PlaybillNextItemV1, ...]:
     """The calling principal's own open proposals that activation is next for.
 
@@ -6677,13 +7001,19 @@ def _activation_items(
 
     if caller_principal_id is None or not access_profile.permits("instance"):
         return ()
-    with instance.bind_accepted_projection(coordinate) as projection:
-        ordinary = frozenset(
-            row[0]
-            for row in projection.typed.connection.execute(
-                "SELECT principal_id FROM principals WHERE status='active' AND kind='ordinary'"
-            )
+    resolved_ordinary = (
+        ordinary if ordinary is not None else _ordinary_principal_ids(instance, coordinate)
+    )
+    proposals = (
+        ready
+        if ready is not None
+        else proposals_awaiting_activation(
+            instance,
+            AcceptedCoordinate.from_internal(coordinate),
+            principal_id=caller_principal_id,
+            ordinary_principal_ids=resolved_ordinary,
         )
+    )
     return tuple(
         _item(
             severity="repair",
@@ -6709,12 +7039,7 @@ def _activation_items(
                 arguments={"proposal_id": proposal.proposal_id},
             ),
         )
-        for proposal in proposals_awaiting_activation(
-            instance,
-            AcceptedCoordinate.from_internal(coordinate),
-            principal_id=caller_principal_id,
-            ordinary_principal_ids=ordinary,
-        )
+        for proposal in proposals
     )
 
 
@@ -6790,7 +7115,8 @@ def _mandate_items(
                         "expires_at": format_datetime(mandate.expires_at),
                     },
                     repair=PlaybillNextRepairV1(
-                        operation="cruxible.authoring.example",
+                        operation="cruxible.write",
+                        operands_to_add=("because",),
                         target=identity,
                         required_change="renew_or_retire_mandate",
                         arguments={
@@ -6861,7 +7187,7 @@ def _undeclared_kind_items(
                     },
                 },
                 repair=PlaybillNextRepairV1(
-                    operation="cruxible.authoring.example",
+                    operation="cruxible.write",
                     target=f"SubjectKind:{kind}",
                     required_change="author_a_subject_kind_declaring_how_new_subjects_are_named",
                     arguments={"example": "subject-kind"},
@@ -6877,6 +7203,45 @@ def _registered_blocks(
     """Fold every block this instance registers, keyed on the pair the page names."""
 
     return registered_projection_blocks(instance)
+
+
+_DEFAULT_REGISTERED_BLOCKS = _registered_blocks
+
+
+def _registered_blocks_for_sources(
+    instance: PlaybillInstance, source_ids: Sequence[str]
+) -> frozenset[tuple[str, str]] | None:
+    """Resolve registered block identities only for ``source_ids`` (fail-closed ``None``).
+
+    Verifies that the declaration root itself is accessible and enumerable in O(1)
+    (without scanning all ``B_total`` unrelated source directories) before reading
+    declarations only for the observed ``source_ids``.
+    """
+
+    decl_root = _declaration_root(instance)
+    try:
+        root_stat = os.stat(decl_root)
+    except FileNotFoundError:
+        return frozenset()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(root_stat.st_mode):
+        return None
+    try:
+        fd = os.open(decl_root, os.O_RDONLY | os.O_DIRECTORY)
+        os.close(fd)
+    except OSError:
+        return None
+    if not os.access(decl_root, os.R_OK | os.X_OK):
+        return None
+    pairs: set[tuple[str, str]] = set()
+    for source_id in dict.fromkeys(source_ids):
+        blocks = source_projection_blocks(instance, source_id)
+        if blocks is None:
+            return None
+        for block_id in blocks:
+            pairs.add((source_id, block_id))
+    return frozenset(pairs)
 
 
 def _projection_marker_invalid_item(
@@ -6955,10 +7320,16 @@ def _projection_items(
     if not observed_sources:
         return ()
 
-    # One fold per `next`: the queue used to reach it from three places and once
-    # more per syncable block.
-    folded = _registered_blocks(instance)
-    registrations: frozenset[tuple[str, str]] | None = None if folded is None else frozenset(folded)
+    # Resolve registered block declarations only for the observed sources so
+    # unrelated declared blocks elsewhere in the instance are never opened.
+    # Preserves test monkeypatches on ``_registered_blocks`` directly.
+    if _registered_blocks is _DEFAULT_REGISTERED_BLOCKS:
+        registrations = _registered_blocks_for_sources(
+            instance, tuple(source.source_id for source in observed_sources)
+        )
+    else:
+        folded = _registered_blocks(instance)
+        registrations = None if folded is None else frozenset(folded)
     items: list[PlaybillNextItemV1] = []
     for source in observed_sources:
         observed_block_ids = {marker.stamp.block_id for marker in source.marker_summaries}
@@ -6999,6 +7370,7 @@ def _projection_items(
         verdicts_by_identity=verdicts_by_identity,
         resolution_statuses=resolution_statuses,
         backed_states=None if served is None else served.backed,
+        registered_blocks=registrations,
     )
     for source in sources:
         for marker in source.marker_summaries:
@@ -7234,13 +7606,13 @@ class _CallerView:
             # The tool's own tier is a dry-run read; enqueueing the range, or
             # running steps that retain their journals, writes.
             return _GOVERNED_WRITE_RUNG
-        if repair.operation == "cruxible.block.sync" and self.surface not in ("mcp", "sdk"):
-            # The tool's own tier is a pure check. The CLI's rendering of
-            # this repair runs `block sync --all` with no `--check`, which
-            # converges stale rendered blocks and records their pages'
-            # observations (a GOVERNED_WRITE write) by default; MCP and the
-            # SDK facade never converge or record on their own, so they stay
-            # at the tool's own read tier.
+        if repair.operation == "cruxible.block.sync" and self.surface != "sdk":
+            # The tool's own tier is a pure check. The CLI's rendering of this
+            # repair (and MCP's CLI fallback) runs `block sync --all` with no
+            # `--check`, which converges stale rendered blocks and records their
+            # pages' observations (a GOVERNED_WRITE write) by default; the SDK
+            # facade never converges or records on its own, so it stays at the
+            # tool's own read tier.
             return _GOVERNED_WRITE_RUNG
         if repair.operation != "cruxible.line.dispatch":
             return static
@@ -7266,12 +7638,19 @@ class _CallerView:
     def requirement(self, repair: PlaybillNextRepairV1) -> PlaybillNextRepairRequirementV1 | None:
         """What this caller lacks to run ``repair``, or ``None`` when it can run it."""
 
+        from cruxible_core.runtime.permissions import TOOL_PERMISSIONS
+
         tool = _REPAIR_TOOLS[repair.operation]
         if tool is None:
             return None
+        # Only operations backed by one of the 16 MCP tools can be excluded by
+        # an MCP allowlist (`CRUXIBLE_MCP_TOOLS`). Retired MCP operations and
+        # CLI-only operations have no MCP tool to advertise and instead render
+        # as CLI fallbacks, while still enforcing tier and authoring gates.
         unadvertised = (
             self.surface == "mcp"
             and self.tools is not None
+            and tool in TOOL_PERMISSIONS
             and tool not in self.tools
             and repair.operation not in _CLI_ONLY_REPAIRS
         )
@@ -7285,7 +7664,7 @@ class _CallerView:
         if self.caller_rung is not None and self.caller_rung < rung:
             because.append("tier")
         if unadvertised:
-            because.append("profile")
+            because.append("allowlist")
         if unauthored:
             because.append("authoring")
         if not because:
@@ -7294,7 +7673,7 @@ class _CallerView:
             operation=repair.operation,
             tool=tool,
             tier=_TIER_BY_RUNG[min(rung, len(_TIER_BY_RUNG) - 1)],
-            profile="full" if unadvertised else None,
+            profile=None,
             because=tuple(because),
             authoring_refusal=self.authoring_refusal if unauthored else None,
         )
@@ -7572,6 +7951,16 @@ def _queue_at(
     consumer_healths = _consumer_healths(
         instance, evaluation_time=request.evaluation_time, access_profile=request.access_profile
     )
+    ordinary_principals: frozenset[str] | None = None
+    proposal_work = None
+    if caller_principal_id is not None and request.access_profile.permits("instance"):
+        ordinary_principals = _ordinary_principal_ids(instance, coordinate)
+        proposal_work = caller_proposal_work(
+            instance,
+            public_coordinate,
+            principal_id=caller_principal_id,
+            ordinary_principal_ids=ordinary_principals,
+        )
     found = (
         *(
             stored.rows
@@ -7612,18 +8001,24 @@ def _queue_at(
             coordinate=public_coordinate,
             caller_principal_id=caller_principal_id,
             access_profile=request.access_profile,
+            stale=None if proposal_work is None else proposal_work.stale_authored,
         ),
         *_approval_items(
             instance,
             coordinate=coordinate,
             caller_principal_id=caller_principal_id,
             access_profile=request.access_profile,
+            ordinary=ordinary_principals,
+            awaiting=None if proposal_work is None else proposal_work.awaiting_approval,
+            stale_awaiting=None if proposal_work is None else proposal_work.stale_awaiting_approval,
         ),
         *_activation_items(
             instance,
             coordinate=coordinate,
             caller_principal_id=caller_principal_id,
             access_profile=request.access_profile,
+            ordinary=ordinary_principals,
+            ready=None if proposal_work is None else proposal_work.awaiting_activation,
         ),
         *_mandate_items(
             instance,
@@ -8028,7 +8423,12 @@ def _humanize_next_items(
     humanized: list[PlaybillNextItemV1] = []
     for item in items:
         new_subject = preferred(item.subject_identity)
-        new_related = tuple(preferred(r) for r in item.related_identities)
+        new_related = tuple(
+            sorted(
+                {preferred(r) for r in item.related_identities},
+                key=lambda value: value.encode("utf-8"),
+            )
+        )
         new_detail = rewrite_detail(item.detail, item.subject_identity, new_subject)
         new_repair = None if item.repair is None else rewrite_repair(item.repair)
         new_findings = tuple(rewrite_finding(f) for f in item.findings)
@@ -8050,7 +8450,9 @@ def _humanize_next_items(
                 "findings": new_findings,
             }
         )
-        humanized.append(updated.model_copy(update={"item_id": playbill_next_item_id(updated)}))
+        # Preserve the canonical pre-humanization item_id so work leases match
+        # identically between humanized (default) and full_ids=True reads.
+        humanized.append(updated)
     return tuple(sorted(humanized, key=_item_sort_key))
 
 
@@ -8164,6 +8566,19 @@ def service_playbill_next(
     items = _stamp_since(instance, queue.items, coordinate=public_coordinate)
     if not request.full_ids:
         items = _humanize_next_items(instance, coordinate, items, surface=request.caller_surface)
+    # Match only the rows this queue actually carries. Resolved findings cannot
+    # reserve space or contribute to leased_count. Never enumerate the lease table.
+    from cruxible_core.exhaust.work_leases import active_work_leases
+
+    active = active_work_leases(instance.work_lease_path(), (item.item_id for item in items))
+    if active:
+        items = tuple(
+            item.model_copy(update={"lease": active[item.item_id]})
+            if item.item_id in active
+            else item
+            for item in items
+            if request.include_claimed or item.item_id not in active
+        )
     held = queue.held
     terminal = instance.descriptor.decommissioned
     status = PlaybillNextStatusV1(
@@ -8254,6 +8669,7 @@ def service_playbill_next(
         "status": status,
         "items": items,
         "total_items": len(items),
+        "leased_count": len(active),
         "attestation_head_digest": attestation_head,
     }
     provisional = PlaybillNextResultV2.model_construct(
@@ -8266,6 +8682,9 @@ def service_playbill_next(
     scope = _queue_scope(
         instance,
         request,
+        observed_domains=observed,
+        observed_source_ids=queue.observed_source_ids,
+        workspace_files_observed=workspace_file_reader is not None,
         caller_principal_id=caller_principal_id,
         caller_rung=caller_rung,
         caller_authoring_refusal=caller_authoring_refusal,
@@ -8301,10 +8720,14 @@ def _queue_scope(
     instance: PlaybillInstance,
     request: NextRequest,
     *,
+    observed_domains: tuple[NextDomain, ...],
+    observed_source_ids: tuple[str, ...] | None = None,
+    workspace_files_observed: bool = False,
     caller_principal_id: str | None,
     caller_rung: int | None = None,
     caller_authoring_refusal: AuthoringRefusal | None = None,
 ) -> str:
+    obs = request.workspace_observation
     return typed_digest(
         Sha256Value,
         "playbill-next-queue-scope-v1",
@@ -8313,7 +8736,7 @@ def _queue_scope(
             "access_profile": request.access_profile.model_dump(mode="json"),
             "caller_principal_id": caller_principal_id,
             # A delta names removed rows, so a queue filtered or rendered for one
-            # caller never diffs against one read for another.
+            # caller -- or one observation scope -- never diffs against a wider one.
             "caller_surface": request.caller_surface,
             "caller_tools": None if request.caller_tools is None else sorted(request.caller_tools),
             "caller_rung": caller_rung,
@@ -8321,6 +8744,23 @@ def _queue_scope(
                 None if caller_authoring_refusal is None else caller_authoring_refusal.code
             ),
             "full_ids": request.full_ids,
+            "include_claimed": request.include_claimed,
+            "expiring_within_us": request.expiring_within.microseconds,
+            "observed_domains": list(observed_domains),
+            "observed_roots": (
+                None if obs is None or obs.observed_roots is None else list(obs.observed_roots)
+            ),
+            "observed_source_ids": (
+                None if observed_source_ids is None else list(observed_source_ids)
+            ),
+            "source_observations_present": obs is not None and obs.source_observations is not None,
+            "drift_citation_ids": (
+                None
+                if obs is None or obs.drift_observations is None
+                else [item.citation_id for item in obs.drift_observations]
+            ),
+            "vocabulary_file_observed": obs is not None and obs.vocabulary_file is not None,
+            "workspace_files_observed": workspace_files_observed,
         },
     ).tagged
 
@@ -8357,15 +8797,14 @@ def _delta_of(
     changed = tuple(
         sorted(
             (
-                # A new row, or a kept one whose ``since`` moved: ``since`` is
-                # outside ``item_id`` (the row is the same finding), so a delta
-                # compares it to carry the row's current age to its reader.
-                # Removed rows are reported solely in ``removed_item_ids`` and
-                # never echoed back into ``items``.
+                # A new row, or a kept one whose presentation changed (since,
+                # lease, repair, or humanized ref): those sit outside item_id
+                # (the row is the same finding), so a delta carries the row's
+                # current rendering to its reader. Removed rows are reported
+                # solely in ``removed_item_ids`` and never echoed into ``items``.
                 item
                 for item in full.items
-                if item.item_id not in previous_ids
-                or previous_by_id[item.item_id].since != item.since
+                if item.item_id not in previous_ids or previous_by_id[item.item_id] != item
             ),
             key=_item_sort_key,
         )

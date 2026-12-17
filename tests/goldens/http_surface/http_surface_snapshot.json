@@ -17,27 +17,6 @@
   "/api/v1/{instance_id}/audit": {
     "POST": "AuditResult"
   },
-  "/api/v1/{instance_id}/authoring/compile": {
-    "POST": "AuthoringPreflightResult"
-  },
-  "/api/v1/{instance_id}/authoring/intents": {
-    "GET": "AuthoringIntentListRecord"
-  },
-  "/api/v1/{instance_id}/authoring/intents/{intent_id}": {
-    "GET": "AuthoringIntentViewRecord"
-  },
-  "/api/v1/{instance_id}/authoring/intents/{intent_id}/preflight": {
-    "POST": "AuthoringPreflightResult"
-  },
-  "/api/v1/{instance_id}/authoring/intents/{intent_id}/status": {
-    "GET": "CandidateStatusRecord"
-  },
-  "/api/v1/{instance_id}/authoring/intents/{intent_id}/submit": {
-    "POST": "AuthoringSubmitResultRecord"
-  },
-  "/api/v1/{instance_id}/authoring/submit": {
-    "POST": "AuthoringSubmitResultRecord | AuthoringPreflightResult"
-  },
   "/api/v1/{instance_id}/backlinks": {
     "POST": "BacklinksResult"
   },
@@ -53,9 +32,6 @@
   "/api/v1/{instance_id}/bodies": {
     "POST": "CasObjectResult"
   },
-  "/api/v1/{instance_id}/capture-contracts/proposals": {
-    "POST": "ProposalInspection"
-  },
   "/api/v1/{instance_id}/captures/erase": {
     "POST": "CaptureEraseResult"
   },
@@ -70,9 +46,6 @@
   },
   "/api/v1/{instance_id}/claim-types/migrations": {
     "POST": "ClaimTypeMigrationPreflight | ClaimTypeMigrationResult"
-  },
-  "/api/v1/{instance_id}/claim-types/proposals": {
-    "POST": "ClaimTypeInputProposalResult"
   },
   "/api/v1/{instance_id}/claims/backings": {
     "POST": "ClaimBackingsResult"
@@ -183,6 +156,19 @@
   "/api/v1/{instance_id}/next": {
     "POST": "NextResult"
   },
+  "/api/v1/{instance_id}/next/claim": {
+    "POST": "WorkLeaseResult"
+  },
+  "/api/v1/{instance_id}/next/lease-policy": {
+    "GET": "WorkLeasePolicy",
+    "POST": "WorkLeasePolicy"
+  },
+  "/api/v1/{instance_id}/next/release": {
+    "POST": "WorkLeaseResult"
+  },
+  "/api/v1/{instance_id}/next/renew": {
+    "POST": "WorkLeaseResult"
+  },
   "/api/v1/{instance_id}/orient": {
     "GET": "OrientResult"
   },
@@ -203,6 +189,12 @@
   },
   "/api/v1/{instance_id}/procedure-runs/{run_id}": {
     "GET": "ProcedureRunState"
+  },
+  "/api/v1/{instance_id}/procedure-runs/{run_id}/replay": {
+    "POST": "ProcedureRunReplayResult"
+  },
+  "/api/v1/{instance_id}/procedure-runs/{run_id}/replay-inputs": {
+    "GET": "ProcedureRunReplayInputs"
   },
   "/api/v1/{instance_id}/procedures/{name}/measurements": {
     "POST": "ProcedureMeasureResult"
@@ -270,9 +262,6 @@
   "/api/v1/{instance_id}/repin": {
     "POST": "RepinOutcome"
   },
-  "/api/v1/{instance_id}/retire": {
-    "POST": "WriteOutcome"
-  },
   "/api/v1/{instance_id}/runbooks/{name}/preview": {
     "GET": "RunbookPreview"
   },
@@ -292,9 +281,6 @@
   "/api/v1/{instance_id}/runtime/credentials/{credential_id}/rotate": {
     "POST": "RuntimeCredentialResult"
   },
-  "/api/v1/{instance_id}/set": {
-    "POST": "WriteOutcome"
-  },
   "/api/v1/{instance_id}/since": {
     "POST": "SinceResult"
   },
@@ -303,6 +289,12 @@
   },
   "/api/v1/{instance_id}/sources/{source_id}/admit-capture": {
     "POST": "SourceCaptureAdmissionResult"
+  },
+  "/api/v1/{instance_id}/sources/{source_id}/landings": {
+    "GET": "SourceCaptureLandings"
+  },
+  "/api/v1/{instance_id}/sql": {
+    "POST": "SqlReadResponse"
   },
   "/api/v1/{instance_id}/uploads": {
     "POST": "CaptureUploadSession"

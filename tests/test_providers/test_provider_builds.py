@@ -5,11 +5,11 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
+from cruxible_client.contracts._legacy.providers import ProviderBuild
 from cruxible_client.contracts.artifacts import ArtifactLifecycle
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.providers import (
     AcceptedProvider,
-    ProviderBuild,
     evaluate_provider_law,
     parse_provider,
     provider_build_key,

@@ -212,11 +212,11 @@ def test_one_tx_creates_typed_keyed_and_minted_subjects_and_updates_existing(
 
 
 def test_key_starting_with_digit_gets_x_prefixed_id(typed: Cruxible) -> None:
-    batch = typed.changes(because="Numeric slug.")
-    batch.create(DECISION, key="123-abc")
-    out = batch.write()
-    assert out.status == "accepted"
-    assert out.changes[0].subject == f"{DECISION}/x123-abc"
+    with typed.tx(because="Numeric slug.") as tx:
+        tx.put_raw(DECISION, "123-abc")
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+    assert tx.receipt.outcome is not None
+    assert tx.receipt.outcome.changes[0].subject == f"{DECISION}/x123-abc"
 
 
 @pytest.mark.parametrize("reader", ["sdk", "low_level", "batch"])
@@ -239,18 +239,22 @@ def test_ordinary_sdk_get_keeps_nearest_subject_suggestions(typed: Cruxible, rea
 
 
 def test_a_hint_key_two_subjects_hold_is_ambiguous_to_create_or_resolve(typed: Cruxible) -> None:
-    first_batch = typed.changes(because="One.")
-    first_batch.create(NOTE, key="Same")
-    assert first_batch.write().status == "accepted"
-    second_batch = typed.changes(because="Another thing, same name.")
-    second_batch.create(NOTE, key="same", create_new=True)
-    second = second_batch.write()
+    from cruxible_client.contracts.write import CreateChange, WriteRequest
+
+    with typed.tx(because="One.") as first_tx:
+        first_tx.put_raw(NOTE, "Same")
+    assert first_tx.receipt is not None and first_tx.receipt.status == "accepted"
+    second = typed._write(  # noqa: SLF001
+        WriteRequest(
+            because="Another thing, same name.",
+            changes=(CreateChange(label="c1", subject_kind=NOTE, key="same", create_new=True),),
+        )
+    )
     assert second.status == "accepted"
     assert second.changes[0].subject is not None and second.changes[0].subject != f"{NOTE}/same"
     with pytest.raises(WriteRefusalError) as refused:
-        ambiguous_batch = typed.changes(because="Which one?")
-        ambiguous_batch.create(NOTE, key="SAME")
-        ambiguous_batch.write()
+        with typed.tx(because="Which one?") as amb_tx:
+            amb_tx.put_raw(NOTE, "SAME")
     assert refused.value.error_code == "cruxible.subject.key_ambiguous"
 
     with pytest.raises(ReadRefusalError) as ambiguous:

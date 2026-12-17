@@ -72,9 +72,8 @@ only its client.
   it directly without copying tokens into client JSON.
 
 **Initialization and cosign.** Setup (starting a daemon, `cruxible init`,
-adding principals) is operator work on the CLI. On MCP, `cruxible_init` is the
-only setup tool: it takes `principal_id` and creates the owner only under
-`self_approval_allowed`.
+adding principals) is operator work on the CLI (not part of the 16-tool MCP
+surface).
 
 - **New instance with cosign**: run `cruxible init
   --require-independent-approval`. It creates the reviewer's key and settings
@@ -89,8 +88,7 @@ only setup tool: it takes `principal_id` and creates the owner only under
 
 ~~~bash
 cruxible principal add reviewer --key-dir DIR --signer-key OWNER_KEY --mode graph_write
-cruxible authoring example approval-policy > policy.json
-cruxible authoring submit policy.json
+cruxible write policy.json
 ~~~
 
 Some operator acts have no MCP tool, so an agent asks for them or runs them
@@ -179,14 +177,16 @@ from a kit, and `create-state`, `automate-state` and `review-state` cover the
 work after that. Optional Claude Code and Codex plugin bundles (which package
 the same five skills with `uvx cruxible mcp`) also live in `plugins/README.md`.
 
-The `default` MCP profile advertises 13 tools, the everyday loop: `orient`,
-`query`, `get`, `next`, `set`, `retire`, `write`, `proposal_list`,
-`proposal_review`, `proposal_approve`, `proposal_activate`, `whoami` and
-`server_info` (each prefixed `cruxible_`), with compact read and write payloads
-so MCP-only clients stay within tight token budgets. Set
-`CRUXIBLE_MCP_PROFILE=full` for the rest: authoring, ClaimTypes, Procedures,
-Lines, predictions, files, coverage, blocks, kits and providers. Profiles
-change what is advertised; the credential's tier still gates every call.
+The MCP server exposes a single 16-tool surface for the everyday agent loop:
+`orient`, `query`, `sql`, `get`, `backlinks`, `next`, `write`,
+`proposal_list`, `proposal_review`, `proposal_approve`, `proposal_withdraw`,
+`proposal_activate`, `inbox_ack`, `inbox_dismiss`, `whoami` and `server_info`
+(each prefixed `cruxible_`), with compact read and write payloads so MCP-only
+clients stay within tight token budgets. Specialized administration and
+authoring (init, providers, kits, blocks, captures, vocabulary files,
+Procedures, Lines, Runbooks, predictions and principals) stay on the CLI and
+Python SDK. `CRUXIBLE_MCP_TOOLS` narrows the advertised set further, and
+`CRUXIBLE_MODE` and the credential's tier still gate every call.
 
 **CLI.** Primary shell interface, with `--json` for structured output and
 `--full-ids` when full 32-hex Claim IDs are needed (default output prints
@@ -487,7 +487,7 @@ The value verbs on each surface:
 |---|---|---|
 | SDK | `cx.set(...)`, `cx.retire(...)`, `cx.rebind(...)`, `cx.repin(...)` | `with cx.tx(because=...) as tx:` (`tx.schema`, `tx.put`, `tx.update`, `tx.rebind`, `tx.repin`, `tx.retire`, `tx.note`, `tx.stage`) |
 | CLI | `cruxible set`, `add`, `retire`, `rebind` | `cruxible write FILE` or `write -` |
-| MCP (optional) | `cruxible_set`, `cruxible_retire` | `cruxible_write` (`set`, `add`, `retire` changes, plus `docs`) |
+| MCP (optional) | `cruxible_write` (one `set` or `retire` change) | `cruxible_write` (`create`, `set`, `add`, `retire`, `rebind`, `about`, `docs`, `definitions`) |
 
 An atomic transaction can author the note and the Claim that cites it together:
 
@@ -608,25 +608,27 @@ and `cruxible python --check script.py` type-checks it against the vocabulary
 
 ### Definitions
 
-`cx.change_set(rationale=...)` (alias of `cx.changes(rationale=...)`) collects
-definitions, automation, and Claims into one change set that lands whole or not
-at all. Add fields with `.field(...)`, and chain `.subject_kind(...)`, `.contract(...)`,
-`.capability(...)`, `.capture_contract(...)`, `.procedure(...)`, `.line(...)`,
-`.procedure_mandate(...)`, and `.trigger(...)` using `cruxible_client.advanced`
-exports (`ContractInput`, `CapabilityInput`, `CaptureContractInputRecord`,
-`ProcedureSequence`, `ProcedureMandateInput`, `item_ref`, and schedule types):
+`with cx.tx(because=...) as tx:` collects schema definitions (`tx.schema(...)`),
+low-level definitions (`tx.add_definitions(...)`), pipelines (`tx.stage(...)`),
+and value changes (`tx.put(...)`, `tx.update(...)`, `tx.put_raw(...)`) into one
+atomic change set that lands whole or not at all. Low-level definition inputs
+(`SubjectKindInput`, `ClaimTypeInput`, `ContractInput`, `CapabilityInput`,
+`CaptureContractInput`, `ProcedureInput`, `LineInput`, `ProcedureMandateInput`,
+`TriggerInput`, and schedule types) live in
+`cruxible_client.contracts.authoring.inputs` (with `Sequence` in
+`cruxible_client.authoring.procedures` and `item_ref` in
+`cruxible_client.contracts.refs`):
 
 ~~~python
-draft = cx.changes(rationale="Record a fitment finding as a note.")
-note = draft.subject(cx.new_subject("catalog.note", key="af-208-civic-fit"))  # usable in this set
-draft.claim(subject=note, predicate="catalog.note.about", value="catalog.part/af-208",
-            role="observation", rationale="Checked at the shop.", self_source="about: af-208\n")
-intent = draft.submit()            # intent.outcome.status: 'landed'
+with cx.tx(because="Record a fitment finding as a note.") as tx:
+    tx.put_raw("catalog.note", "af-208-civic-fit", about=["catalog.part/af-208"], role="observation")
+tx.receipt.status                  # 'accepted'
 ~~~
 
-`.submit(accept="never")` keeps the proposal, and `.prepare()` checks
-without submitting. On the CLI, `cruxible authoring submit FILE|-`;
-`cruxible authoring example NAME` prints a template for every input kind.
+`accept="never"` keeps the proposal open for review, and `dry_run=True` checks
+without submitting. On the CLI, pass a JSON or YAML document (or `-` from stdin)
+with `definitions` and/or `changes` to `cruxible write FILE|-` (`cruxible write
+--schema` prints the full JSON schema).
 
 ### Evolving vocabulary
 
@@ -634,8 +636,7 @@ The ordinary way to change kinds and fields is the vocabulary file:
 `cruxible vocabulary export` writes `.cruxible/vocabulary.yaml` from accepted
 state, you edit it, `plan` shows what would change (and the Claims an enum
 mapping moves), and `apply` submits it as one change set. The SDK spelling is
-`cx.vocabulary.export()`, `.plan()` and `.apply()`; MCP has
-`cruxible_vocabulary_export`, `_plan` and `_apply` in the `full` profile.
+`cx.vocabulary.export()`, `.plan()` and `.apply()`.
 `orient` and `next` say when the file is behind accepted state
 (`vocabulary_file_behind`); `vocabulary export` repairs it. [Evolving your
 vocabulary](evolving-your-vocabulary.md#the-vocabulary-file) has the format.
@@ -660,9 +661,10 @@ leaves the answer `unknown`. On a rerun, a match in a new file can surface in
 changes outside cited passages and scanned scopes can go unnoticed.
 
 For a change that needs a judgment per Claim, the SDK states it directly.
-`ChangeSetDraft.succeed_claim_type(successor, dependents=[...])` changes a
-field together with what happens to every Claim written under it, so "I need
-this distinction, and here is everything it changes" lands as one generation.
+Stage a `ClaimTypeSuccessionInput` via `tx.add_definitions(...)` inside
+`with cx.tx(because=...) as tx:` to change a field together with what happens to
+every Claim written under it, so "I need this distinction, and here is
+everything it changes" lands as one generation.
 The successor names its predecessor and pins its current digest. Each
 dependent takes one disposition:
 
@@ -695,9 +697,8 @@ then refuses `cruxible.approval.reviewed_candidate_changed`, names the new
 proposal, says whether its members are identical, and signs nothing: review
 the new proposal and approve it. Without a digest, approve signs the new
 proposal in the same call when its members are identical.
-A signer outside the MCP process uses the full-profile pair
-`cruxible_proposal_approve_prepare` (the exact statement to sign) and
-`cruxible_proposal_approve_submit` (the public signature).
+A signer outside the MCP process approves through the CLI (`cruxible proposal
+approve`) or the Python SDK.
 
 Review the candidate first: `proposal review` (MCP `cruxible_proposal_review`,
 SDK `str()` of the summary) prints each value change with what it cites and
@@ -725,14 +726,15 @@ Lines run Procedures on schedules and events; the [Lines and
 automation](lines-and-automation.md) guide walks through one. From the SDK:
 
 - A Procedure is authored in one typed form, the `ProcedureSpec` (JSON over
-  MCP/HTTP, YAML on the CLI). In Python, import `ProcedureSequence` (alias of
-  `cruxible_client.authoring.procedures.Sequence`), `ContractInput`,
-  `CapabilityInput`, `CaptureContractInputRecord`, `LineInput`,
-  `ProcedureMandateInput`, `TriggerInput`, and `item_ref` directly from
-  `cruxible_client`, and author them together via `cx.change_set(rationale=...)`
-  with `.contract(...)`, `.capability(...)`, `.capture_contract(...)`,
-  `.procedure(...)`, `.line(...)`, `.procedure_mandate(...)`, and `.trigger(...)`.
-  `ProcedureSequence` provides `read`, `call` (fetch, then derive), `extract`,
+  MCP/HTTP, YAML on the CLI). In Python, import `Sequence` (from
+  `cruxible_client.authoring.procedures`), `ContractInput`, `CapabilityInput`,
+  `LineInput`, `ProcedureMandateInput`, and `TriggerInput` (from
+  `cruxible_client.contracts.authoring.inputs`), `CaptureContractInputRecord`
+  (from `cruxible_client.contracts.capture_contract_inputs`), and `item_ref`
+  (from `cruxible_client.contracts.refs`), and stage them atomically via
+  `with cx.tx(because=...) as tx: tx.add_definitions(...)` (or `tx.stage(pipe, ...)`
+  for declarative `cx.pipeline(...)` reducers).
+  `Sequence` provides `read`, `call` (fetch, then derive), `extract`,
   `transform` (filter and dedupe), `claims` and `inbox` steps, typed references
   (`handle["field"]`) and typed predicates (`eq`, `gt`, `present`, `all_of`, ...),
   with `.preview()` before submitting. Every other step kind refuses

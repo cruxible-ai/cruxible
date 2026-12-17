@@ -14,12 +14,12 @@ from __future__ import annotations
 
 import pytest
 
-from cruxible_client.authoring.sdk import (
+from cruxible_client.authoring.sdk import _enum
+from cruxible_client.authoring.sdk_types import (
     Cardinality,
     ClaimRole,
     Disposition,
     ReferentSensitivity,
-    _enum,
 )
 
 VOCABULARIES = [

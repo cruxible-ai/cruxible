@@ -143,7 +143,7 @@ def test_a_retired_source_contract_refuses_new_captures_at_every_write_site(
     from cruxible_client.contracts.write import FileEvidence
     from cruxible_core.authoring import lowering
     from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
-    from cruxible_core.service.evidence.capture_contracts import service_propose_capture_contract
+    from tests.core_support._definition_proposal_support import propose_capture_contract_fixture
     from tests.core_support._write_support import report_evidence
 
     instance, _ = seed_write_surface(tmp_path)
@@ -189,7 +189,7 @@ def test_a_retired_source_contract_refuses_new_captures_at_every_write_site(
     assert installed.status == "accepted", installed
     name = foreign_source_capture_contract("repo.notes").identity.name
     path = capture_contract_path(name)
-    retiring = service_propose_capture_contract(
+    retiring = propose_capture_contract_fixture(
         instance,
         input=CaptureContractInputRecord(name=name, lifecycle="retired"),
         actor_id="owner",

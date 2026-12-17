@@ -148,8 +148,8 @@ COMPUTED_PRODUCERS: Mapping[tuple[str, str], Mapping[str, frozenset[str]]] = {
         "cruxible.get": frozenset({"ref", "detail", "range"})
     },
     ("src/cruxible_core/service/discovery/next.py", "_restating_repair"): {
-        "cruxible.authoring.bind": frozenset({"claim_id", "citation_id", "source_id"}),
-        "cruxible.authoring.example": frozenset({"example", "claim_id", "capture_digest"}),
+        "cruxible.rebind": frozenset({"claim_id", "citation_id", "source_id"}),
+        "cruxible.write": frozenset({"example", "claim_id", "capture_digest", "rule_id"}),
         "cruxible.set": frozenset(
             {"subject", "field", "value", "role", "capture_digest", "evidence_contract", "claim_id"}
         ),
@@ -165,10 +165,10 @@ COMPUTED_PRODUCERS: Mapping[tuple[str, str], Mapping[str, frozenset[str]]] = {
         )
     },
     ("src/cruxible_core/service/discovery/next.py", "_claim_slot_rows"): {
-        "cruxible.authoring.example": frozenset({"example", "claim_id", "capture_digest"})
+        "cruxible.write": frozenset({"claim_ids", "qualifier_field"})
     },
     ("src/cruxible_core/service/discovery/next.py", "_contest_repair"): {
-        "cruxible.authoring.example": frozenset({"example", "claim_id", "capture_digest"})
+        "cruxible.write": frozenset({"claim_ids", "qualifier_field"})
     },
     ("src/cruxible_core/service/discovery/next.py", "_citation_drift_item"): {
         "cruxible.rebind": frozenset({"claim_id", "citation", "section_file", "section"}),
@@ -214,6 +214,8 @@ PLACEHOLDER_EXECUTION_EXCEPTIONS: Mapping[tuple[str, str], str] = {}
 
 _REPAIR_CALLS = {"RepairOperation", "PlaybillNextRepairV1", "NextRepair", "ConsumerRepair"}
 _CHANGE_CALLS = {"change_scope", "state_change_scope", "ChangeMode", "_pin", "ChangeRefusedError"}
+# Calls whose ``operation=`` keyword names a Provider operation rather than a repair operation.
+_NON_REPAIR_CALLEES = frozenset({"compile_pipeline_definitions"})
 
 
 #: Source kept in the tree but served by no surface in this release: its repairs
@@ -260,6 +262,8 @@ def producer_keys() -> Mapping[str, frozenset[str]]:
         kw = {item.arg: item.value for item in call.keywords if item.arg}
         op = kw["operation"]
         literal = isinstance(op, ast.Constant) and isinstance(op.value, str)
+        if callee in _NON_REPAIR_CALLEES:
+            continue
         is_repair = callee in _REPAIR_CALLS
         is_change = callee in _CHANGE_CALLS or "dry_run" in kw
         if not (is_repair or is_change):
@@ -497,14 +501,11 @@ def _mcp_tools() -> Mapping[str, Any]:
 
     from cruxible_core.mcp.server import create_server
 
-    previous = os.environ.get("CRUXIBLE_MCP_PROFILE")
-    os.environ["CRUXIBLE_MCP_PROFILE"] = "full"
+    previous = os.environ.pop("CRUXIBLE_MCP_PROFILE", None)
     try:
         server = create_server()
     finally:
-        if previous is None:
-            os.environ.pop("CRUXIBLE_MCP_PROFILE", None)
-        else:
+        if previous is not None:
             os.environ["CRUXIBLE_MCP_PROFILE"] = previous
     return dict(server._tool_manager._tools)
 
@@ -800,8 +801,9 @@ def test_a_preview_and_a_commit_render_as_the_real_surface_spells_them(operation
     """(a) The real command, tool or method decides whether there is a preview."""
 
     spelling = REPAIR_SPELLINGS[operation]
-    required = {key: _value_for(spelling, key) for key in spelling.required}
     for surface in _SURFACES:
+        keys = _surface_keys(spelling, surface)
+        required = {key: _value_for(spelling, key) for key in spelling.required if key in keys}
         for dry_run in (True, False):
             arguments = {**required, "dry_run": dry_run}
             line = render_repair(
@@ -859,7 +861,8 @@ def test_a_line_evaluation_preview_never_dispatches() -> None:
     )
     cli_line = render_repair(evaluate, surface="cli")
     assert "--dry-run" in cli_line.split() and "--dispatch" not in cli_line.split()
-    assert '"dry_run": true' in render_repair(evaluate, surface="mcp")
+    mcp_line = render_repair(evaluate, surface="mcp")
+    assert "--dry-run" in mcp_line and "the MCP has no form for cruxible.line.evaluate" in mcp_line
     assert "dry_run=True" in render_repair(evaluate, surface="sdk")
 
 
@@ -1067,8 +1070,9 @@ def test_a_value_left_out_of_a_reasoned_set_only_previews() -> None:
         "--because 'The source now reports this status.'"
     )
     assert render_repair(repair, surface="mcp") == (
-        'cruxible_set(dry_run=true, subject="dev.item/a", field="status", value="<VALUE>", '
-        'because="The source now reports this status.")'
+        "cruxible set dev.item/a status '<VALUE>' --dry-run "
+        "--because 'The source now reports this status.'  "
+        "(on the CLI; the MCP has no form for cruxible.set)"
     )
     assert render_repair(repair, surface="sdk") == (
         'cx.set("dev.item/a", "status", "<VALUE>", '

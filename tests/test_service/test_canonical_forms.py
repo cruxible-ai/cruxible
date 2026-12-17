@@ -129,7 +129,7 @@ def test_the_claim_law_refuses_a_literal_that_is_not_canonical(
 
     monkeypatch.setattr(lowering, "_canonical_object", lambda value, _claim_type: value)
     monkeypatch.setattr(
-        coordinator_module, "canonical_authored_claims", lambda payload, _read: payload
+        coordinator_module, "canonical_authored_claims", lambda payload, _read, **_kwargs: payload
     )
     coordinator = AuthoringIntentCoordinator.for_instance(instance)
     result = coordinator.compile(

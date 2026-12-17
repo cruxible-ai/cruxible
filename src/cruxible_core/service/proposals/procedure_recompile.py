@@ -255,11 +255,16 @@ def procedure_input(
         return sink.after_recompiled(recompiled_request, prepared, successor_id=successor_id)
 
     def authorize(
-        current: AcceptedProjectionCoordinate, _tree: Mapping[str, bytes]
+        current: AcceptedProjectionCoordinate, tree: Mapping[str, bytes]
     ) -> Mapping[str, bytes]:
         with instance.bind_accepted_projection(current) as projection:
             require_procedure_mandate_at_head(
-                authority_request, admission=admission, projection=projection, delegation=delegation
+                authority_request,
+                admission=admission,
+                projection=projection,
+                current_tree=tree,
+                candidate_tree=prepared.candidate_tree,
+                delegation=delegation,
             )
         return claim_outputs
 

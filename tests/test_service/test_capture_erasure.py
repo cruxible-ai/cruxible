@@ -187,7 +187,8 @@ def test_a_contract_that_does_not_authorize_erasure_refuses_with_the_repair(
     assert "retention_erasure_policy" not in text and "playbill." not in text
     assert isinstance(error.repair, HandEditRepair)
     assert error.repair.hand_edit.target == world.contract.identity.qualified
-    assert "capture-contract propose" in error.repair.hand_edit.required_change
+    assert "cruxible write" in error.repair.hand_edit.required_change
+    assert "capture-contract propose" not in error.repair.hand_edit.required_change
     status, body = error_to_response(error)
     assert status == 409 and body.error_code == "cruxible.capture.erasure_prohibited"
     assert body.repair == error.repair
@@ -569,3 +570,347 @@ def test_get_of_an_erased_capture_never_cited_resolves_to_its_erasure(
         card = service_playbill_get(world.instance, request=GetRequest(ref=ref), access=READ).card
         assert card.erased is not None, ref  # type: ignore[union-attr]
         assert (card.erased.by, card.erased.because) == ("owner", BECAUSE)  # type: ignore[union-attr]
+
+
+def test_item9_preview_sees_caught_up_erasure_journal_without_writing_disk(
+    world: ErasureWorld,
+) -> None:
+    """Item 9: CaptureErasureStore._locked() keeps caught-up journal rows visible during
+    previewing() without creating or modifying erasures.sqlite3 on disk (when missing,
+    behind the journal, or on an older schema version).
+    """
+    import sqlite3
+
+    from cruxible_core.storage.preview_fence import previewing
+
+    erased = _erase(world, dry_run=False, at=_erase(world).coordinate.digest)
+    assert erased.erasure is not None
+    store = CaptureErasureStore(world.instance)
+    assert store.path.is_file()
+    hex_prefix = world.capture.removeprefix("sha256:")[:12]
+
+    # Case A: SQLite cache missing on disk during preview -> sees journal rows, leaves disk clean.
+    store.path.unlink()
+    assert not store.path.exists()
+    with previewing():
+        rec_a = store.for_capture(world.capture)
+        bodies_a = store.for_bodies((world.body,))
+        prefix_a = store.captures_with_prefix(hex_prefix, limit=10)
+    assert rec_a == erased.erasure
+    assert world.body in bodies_a and bodies_a[world.body].record == erased.erasure
+    assert prefix_a == (world.capture,)
+    assert not store.path.exists()
+    assert (
+        sorted(p.name for p in store.root.iterdir() if p.name.startswith("erasures.sqlite3")) == []
+    )
+
+    # Case B: SQLite cache exists on disk BEHIND the erasure journal -> sees caught-up rows,
+    # leaves SQLite bytes untouched on disk.
+    assert store.for_capture(world.capture) == erased.erasure
+    assert store.path.is_file()
+    with sqlite3.connect(store.path) as raw_conn:
+        raw_conn.execute("DELETE FROM erasures")
+        raw_conn.execute("DELETE FROM erased_bodies")
+        raw_conn.execute("UPDATE progress SET sequence=0 WHERE singleton=1")
+        raw_conn.commit()
+    behind_bytes = store.path.read_bytes()
+    with previewing():
+        rec_b = store.for_capture(world.capture)
+        bodies_b = store.for_bodies((world.body,))
+        prefix_b = store.captures_with_prefix(hex_prefix, limit=10)
+    assert rec_b == erased.erasure
+    assert world.body in bodies_b and bodies_b[world.body].record == erased.erasure
+    assert prefix_b == (world.capture,)
+    assert store.path.read_bytes() == behind_bytes
+
+    # Case C: SQLite cache on an outdated user_version -> preview catches up in memory
+    # without upgrading or mutating the disk file.
+    with sqlite3.connect(store.path) as raw_conn:
+        raw_conn.execute("PRAGMA user_version=1")
+        raw_conn.commit()
+    old_ver_bytes = store.path.read_bytes()
+    with previewing():
+        rec_c = store.for_capture(world.capture)
+    assert rec_c == erased.erasure
+    assert store.path.read_bytes() == old_ver_bytes
+
+    # Non-preview read still catches up and persists the SQLite projection normally.
+    assert store.for_capture(world.capture) == erased.erasure
+    with sqlite3.connect(store.path) as raw_conn:
+        assert raw_conn.execute("SELECT COUNT(*) FROM erasures").fetchone()[0] == 1
+
+
+def test_r1_erasure_preview_is_o1_and_creates_no_wal_shm_sidecars(
+    world: ErasureWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Astra R1 #1 & #5: preview lookups stay O(1) across 10 vs 1,000 rows without calling
+    sqlite3.Connection.backup, and never create -wal/-shm sidecars on closed WAL databases
+    (while still reading active uncheckpointed WAL frames without mutating self.root).
+    """
+    import hashlib
+    import sqlite3
+    from typing import Any
+
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+    from cruxible_core.evidence import capture_erasures as ce_mod
+    from cruxible_core.indexes.resident import close_idle_connections
+    from cruxible_core.storage.preview_fence import previewing
+
+    erased = _erase(world, dry_run=False, at=_erase(world).coordinate.digest)
+    assert erased.erasure is not None
+    store = CaptureErasureStore(world.instance)
+    assert store.for_capture(world.capture) == erased.erasure
+    assert store.path.is_file()
+
+    def _root_snapshot() -> dict[str, tuple[int, str]]:
+        return {
+            p.name: (p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest())
+            for p in sorted(store.root.iterdir())
+            if p.is_file()
+        }
+
+    # --- Finding #5a: closed WAL-mode erasures.sqlite3 creates ZERO -wal/-shm sidecars ---
+    raw_conn = sqlite3.connect(store.path)
+    try:
+        assert str(raw_conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower() == "wal"
+        raw_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        raw_conn.close()
+    close_idle_connections()
+    assert not Path(f"{store.path}-wal").exists()
+    assert not Path(f"{store.path}-shm").exists()
+    snap_closed_wal = _root_snapshot()
+    with previewing():
+        assert store.for_capture(world.capture) == erased.erasure
+        assert world.body in store.for_bodies((world.body,))
+        assert store.captures_with_prefix(world.capture.removeprefix("sha256:")[:12], limit=5) == (
+            world.capture,
+        )
+    assert _root_snapshot() == snap_closed_wal
+    assert not Path(f"{store.path}-wal").exists()
+    assert not Path(f"{store.path}-shm").exists()
+
+    # --- Finding #5b: active uncheckpointed WAL frame is visible without mutating store.root ---
+    extra_cap = "sha256:" + "ab" * 32
+    extra_body = "sha256:" + "cd" * 32
+    extra_rec = erased.erasure.model_copy(
+        update={
+            "capture_digest": extra_cap,
+            "body_digests": (extra_body,),
+            "because": "uncheckpointed wal row",
+        }
+    )
+    coord_json = AcceptedCoordinate.from_internal(
+        world.instance.accepted_coordinate()
+    ).model_dump_json()
+    wal_writer = sqlite3.connect(store.path)
+    try:
+        wal_writer.execute("PRAGMA wal_autocheckpoint=0")
+        wal_writer.execute(
+            "INSERT INTO erasures VALUES (?,?,?,?)",
+            (999_999, extra_cap, extra_rec.model_dump_json(), coord_json),
+        )
+        wal_writer.execute(
+            "INSERT INTO erased_bodies VALUES (?,?,?)",
+            (extra_body, 999_999, extra_cap),
+        )
+        wal_writer.execute("INSERT OR REPLACE INTO progress VALUES (1,?)", (999_999,))
+        wal_writer.commit()
+        assert Path(f"{store.path}-wal").stat().st_size > 0
+        snap_active_wal = _root_snapshot()
+        with previewing():
+            assert store.for_capture(extra_cap) == extra_rec
+            assert extra_body in store.for_bodies((extra_body,))
+        assert _root_snapshot() == snap_active_wal
+    finally:
+        wal_writer.execute("DELETE FROM erasures WHERE sequence=999999")
+        wal_writer.execute("DELETE FROM erased_bodies WHERE sequence=999999")
+        wal_writer.execute("INSERT OR REPLACE INTO progress VALUES (1,1)")
+        wal_writer.commit()
+        wal_writer.execute("PRAGMA journal_mode=DELETE")
+        wal_writer.close()
+
+    # --- Finding #1: two-size O(1) cost check (10 rows vs 1,000 rows, 0 journal delta) ---
+    def _seed_rows(total: int) -> tuple[str, str]:
+        raw_conn = sqlite3.connect(store.path)
+        try:
+            existing = int(
+                raw_conn.execute("SELECT MAX(sequence) FROM erasures").fetchone()[0] or 1
+            )
+            last_cap = world.capture
+            last_body = world.body
+            for seq in range(existing + 1, total + 1):
+                cap = f"sha256:{seq:08x}" + "0" * 56
+                body = f"sha256:{(seq + 1_000_000):08x}" + "0" * 56
+                rec = erased.erasure.model_copy(
+                    update={
+                        "capture_digest": cap,
+                        "body_digests": (body,),
+                        "because": f"scale row {seq}",
+                    }
+                )
+                raw_conn.execute(
+                    "INSERT INTO erasures VALUES (?,?,?,?)",
+                    (seq, cap, rec.model_dump_json(), coord_json),
+                )
+                raw_conn.execute("INSERT INTO erased_bodies VALUES (?,?,?)", (body, seq, cap))
+                last_cap, last_body = cap, body
+            raw_conn.execute("INSERT OR REPLACE INTO progress VALUES (1,?)", (total,))
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+        return last_cap, last_body
+
+    def _measure_preview_work(target_cap: str, target_body: str, *, clear_cache: bool) -> int:
+        if clear_cache:
+            ce_mod._LAST_SYNCED_LOG.clear()  # noqa: SLF001
+            close_idle_connections()
+        steps = 0
+        orig_connect = sqlite3.connect
+
+        class _CountingConnection(sqlite3.Connection):
+            def backup(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+                raise AssertionError("preview must not call sqlite3.Connection.backup")
+
+        def _traced_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+            kwargs.setdefault("factory", _CountingConnection)
+            conn = orig_connect(*args, **kwargs)
+
+            def _tick() -> int:
+                nonlocal steps
+                steps += 1
+                return 0
+
+            conn.set_progress_handler(_tick, 1)
+            return conn
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sqlite3, "connect", _traced_connect)
+            with previewing():
+                got_cap = store.for_capture(target_cap)
+                got_bodies = store.for_bodies((target_body,))
+                got_prefix = store.captures_with_prefix(
+                    target_cap.removeprefix("sha256:")[:16], limit=5
+                )
+        assert got_cap is not None and got_cap.capture_digest == target_cap
+        assert target_body in got_bodies
+        assert target_cap in got_prefix
+        return steps
+
+    cap_10, body_10 = _seed_rows(10)
+    steps_10_cold = _measure_preview_work(cap_10, body_10, clear_cache=True)
+    steps_10_warm = _measure_preview_work(cap_10, body_10, clear_cache=False)
+
+    cap_1000, body_1000 = _seed_rows(1000)
+    steps_1000_cold = _measure_preview_work(cap_1000, body_1000, clear_cache=True)
+    steps_1000_warm = _measure_preview_work(cap_1000, body_1000, clear_cache=False)
+
+    assert steps_1000_warm <= int(steps_10_warm * 1.5) + 64, (
+        f"preview warm VM steps grew: 10={steps_10_warm}, 1000={steps_1000_warm}"
+    )
+    assert steps_1000_cold <= int(steps_10_cold * 1.5) + 64, (
+        f"preview cold VM steps grew: 10={steps_10_cold}, 1000={steps_1000_cold}"
+    )
+
+
+def test_r2_captures_with_prefix_stays_bounded_under_repeated_erasures(
+    world: ErasureWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Astra R2 #2: repeated erasure rows for the exact same Capture digest must NOT make
+    captures_with_prefix(limit=2) linear in preview or non-preview mode.
+    """
+    import sqlite3
+    from typing import Any
+
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+    from cruxible_core.storage.preview_fence import previewing
+
+    erased = _erase(world, dry_run=False, at=_erase(world).coordinate.digest)
+    assert erased.erasure is not None
+    store = CaptureErasureStore(world.instance)
+    assert store.for_capture(world.capture) == erased.erasure
+    coord_json = AcceptedCoordinate.from_internal(
+        world.instance.accepted_coordinate()
+    ).model_dump_json()
+
+    repeated_cap = "sha256:" + "a" * 64
+    second_cap = "sha256:" + "a" * 12 + "b" * 52
+    prefix = "a" * 12
+
+    def _seed_repeated(count: int, *, include_second: bool) -> None:
+        raw_conn = sqlite3.connect(store.path)
+        try:
+            raw_conn.execute("DELETE FROM erasures WHERE sequence > 1")
+            raw_conn.execute("DELETE FROM erased_bodies WHERE sequence > 1")
+            for seq in range(2, count + 2):
+                rec = erased.erasure.model_copy(
+                    update={"capture_digest": repeated_cap, "because": f"repeat {seq}"}
+                )
+                raw_conn.execute(
+                    "INSERT INTO erasures VALUES (?,?,?,?)",
+                    (seq, repeated_cap, rec.model_dump_json(), coord_json),
+                )
+            max_seq = count + 1
+            if include_second:
+                max_seq += 1
+                rec2 = erased.erasure.model_copy(
+                    update={"capture_digest": second_cap, "because": "second distinct"}
+                )
+                raw_conn.execute(
+                    "INSERT INTO erasures VALUES (?,?,?,?)",
+                    (max_seq, second_cap, rec2.model_dump_json(), coord_json),
+                )
+            raw_conn.execute("INSERT OR REPLACE INTO progress VALUES (1,?)", (max_seq,))
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+
+    def _measure_prefix_steps(*, preview: bool) -> tuple[tuple[str, ...], int]:
+        steps = 0
+        orig_connect = sqlite3.connect
+
+        def _traced_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+            conn = orig_connect(*args, **kwargs)
+
+            def _tick() -> int:
+                nonlocal steps
+                steps += 1
+                return 0
+
+            conn.set_progress_handler(_tick, 1)
+            return conn
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sqlite3, "connect", _traced_connect)
+            if preview:
+                with previewing():
+                    res = store.captures_with_prefix(prefix, limit=2)
+            else:
+                res = store.captures_with_prefix(prefix, limit=2)
+        return res, steps
+
+    # Single repeated digest (10 vs 1,000 duplicates): both preview and non-preview stay O(log N)!
+    _seed_repeated(10, include_second=False)
+    res_p10, steps_p10 = _measure_prefix_steps(preview=True)
+    res_n10, steps_n10 = _measure_prefix_steps(preview=False)
+    assert res_p10 == res_n10 == (repeated_cap,)
+
+    _seed_repeated(1000, include_second=False)
+    res_p1000, steps_p1000 = _measure_prefix_steps(preview=True)
+    res_n1000, steps_n1000 = _measure_prefix_steps(preview=False)
+    assert res_p1000 == res_n1000 == (repeated_cap,)
+
+    assert steps_p1000 <= int(steps_p10 * 1.5) + 64, (
+        f"preview repeated-erasure prefix steps grew: 10={steps_p10}, 1000={steps_p1000}"
+    )
+    assert steps_n1000 <= int(steps_n10 * 1.5) + 64, (
+        f"non-preview repeated-erasure prefix steps grew: 10={steps_n10}, 1000={steps_n1000}"
+    )
+
+    # Also verify exact multi-digest results when a second distinct digest follows 1,000 repeats.
+    _seed_repeated(1000, include_second=True)
+    res_both_p, _ = _measure_prefix_steps(preview=True)
+    res_both_n, _ = _measure_prefix_steps(preview=False)
+    assert res_both_p == res_both_n == (repeated_cap, second_cap)

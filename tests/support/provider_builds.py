@@ -1,11 +1,12 @@
 """Current build artifacts from historical package-runtime test fixtures."""
 
+from cruxible_client.contracts._legacy.providers import ProviderBuild
 from cruxible_client.contracts.captures import CaptureContract, NamedCaptureContract
 from cruxible_client.contracts.providers import (
     AcceptedProvider,
-    ProviderBuild,
+    BuiltProvider,
     ProviderRuntimeArtifactPayload,
-    ProviderV2,
+    RuntimeProvider,
     provider_build_key,
     provider_digest,
     provider_expected_implementation_records,
@@ -13,7 +14,7 @@ from cruxible_client.contracts.providers import (
 )
 
 
-def as_build(provider: ProviderV2) -> ProviderBuild:
+def as_build(provider: RuntimeProvider) -> ProviderBuild:
     payload = provider.model_dump(mode="json")
     payload["artifact_format"] = "cruxible-provider-v4"
     payload["runtime_artifact"]["schema_version"] = 2
@@ -38,7 +39,7 @@ def as_build(provider: ProviderV2) -> ProviderBuild:
     return ProviderBuild.model_validate(payload)
 
 
-def accepted_build(provider: ProviderV2) -> AcceptedProvider:
+def accepted_build(provider: RuntimeProvider) -> AcceptedProvider:
     build = as_build(provider)
     return AcceptedProvider(
         path=provider_path(build.identity.name),
@@ -47,7 +48,7 @@ def accepted_build(provider: ProviderV2) -> AcceptedProvider:
     )
 
 
-def capture_provider_build(contract: CaptureContract, *, named: bool = True) -> ProviderBuild:
+def capture_provider_build(contract: CaptureContract, *, named: bool = True) -> BuiltProvider:
     """A current package build declaring the PC-C fixture's CaptureContract.
 
     Providers no longer pin a ProviderInterface (removed, B2 C12): this build

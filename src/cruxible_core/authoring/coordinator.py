@@ -99,7 +99,7 @@ class AuthoringProgramStampError(CruxibleError):
 
 
 #: Revising an intent that cannot take the revision: the revision starts a new intent.
-_NEW_INTENT_REPAIR = RepairOperation(operation="cruxible.authoring.compile")
+_NEW_INTENT_REPAIR = RepairOperation(operation="cruxible.write")
 
 
 def _intent_submitted(current: AuthoringIntent) -> AuthoringIntentRefused:
@@ -202,6 +202,7 @@ class AuthoringIntentCoordinator:
         reference_expectations: tuple[AuthoringExpectation, ...] | None = None,
         program_stamp: AuthoringProgramStamp | None = None,
         intent_id: str | None = None,
+        coexisting_many_members: tuple[str, ...] = (),
     ) -> AuthoringIntentView:
         """Open one authoring draft against the accepted coordinate.
 
@@ -254,6 +255,7 @@ class AuthoringIntentCoordinator:
                     "cruxible.authoring.program_stamp_contract_mismatch",
                     "a v3 program stamp requires the v2 reference-assertion envelope",
                 )
+        identity_map: dict[str, str] = {}
         intent = self._draft_intent(
             actor=actor,
             payload=payload,
@@ -261,6 +263,7 @@ class AuthoringIntentCoordinator:
             at=at,
             reference_expectations=reference_expectations,
             intent_id=intent_id or self.store.mint_intent_id(),
+            identity_map=identity_map,
         )
         operation_key = typed_digest(
             Sha256Value,
@@ -271,13 +274,33 @@ class AuthoringIntentCoordinator:
                 "instance_id": intent.instance_id,
             },
         ).tagged
+        resolved_coexisting: tuple[str, ...] = ()
+        if coexisting_many_members:
+            raw_set = set(coexisting_many_members)
+            if identity_map:
+                # Map each pre-canonical member identity to its exact post-canonical
+                # identity (never by index, because canonicalization re-sorts members).
+                remapped = [identity_map[cid] for cid in raw_set if cid in identity_map]
+                resolved_coexisting = tuple(
+                    sorted(set(remapped), key=lambda item: item.encode("ascii"))
+                )
+            else:
+                resolved_coexisting = tuple(sorted(raw_set, key=lambda item: item.encode("ascii")))
         self.finalize_completed()
-        stored = self.store.create(intent, operation_key=operation_key)
+        stored = self.store.create(
+            intent,
+            operation_key=operation_key,
+            coexisting_many_members=resolved_coexisting,
+        )
         if stored.intent_id != intent.intent_id and self._end_if_closed(stored):
             # The same content was authored before and its proposal was since
             # withdrawn or rejected (a crash between the close and its intent's
             # end leaves this): that intent is over, so this one starts anew.
-            stored = self.store.create(intent, operation_key=operation_key)
+            stored = self.store.create(
+                intent,
+                operation_key=operation_key,
+                coexisting_many_members=resolved_coexisting,
+            )
         if reference_expectations is not None and (
             stored.reference_expectations != reference_expectations
         ):
@@ -294,10 +317,20 @@ class AuthoringIntentCoordinator:
             )
         return AuthoringIntentView(intent=stored)
 
-    def _canonical_payload(self, payload: AuthoringPayload, *, git_oid: str) -> AuthoringPayload:
+    def _canonical_payload(
+        self,
+        payload: AuthoringPayload,
+        *,
+        git_oid: str,
+        identity_map: dict[str, str] | None = None,
+    ) -> AuthoringPayload:
         """The payload with every authored Claim literal in its canonical form (v8)."""
 
-        return canonical_authored_claims(payload, lambda path: self.instance.blob_at(git_oid, path))
+        return canonical_authored_claims(
+            payload,
+            lambda path: self.instance.blob_at(git_oid, path),
+            identity_map=identity_map,
+        )
 
     def _draft_intent(
         self,
@@ -308,10 +341,11 @@ class AuthoringIntentCoordinator:
         at: AcceptedCoordinate,
         reference_expectations: tuple[AuthoringExpectation, ...] | None,
         intent_id: str,
+        identity_map: dict[str, str] | None = None,
     ) -> AuthoringIntent:
         """Build one draft intent in memory, minting its identities; nothing is stored."""
 
-        payload = self._canonical_payload(payload, git_oid=at.git_oid)
+        payload = self._canonical_payload(payload, git_oid=at.git_oid, identity_map=identity_map)
         semantic_identity = self._mint_semantic_identity(payload)
         status = CandidateStatus(
             state="draft",

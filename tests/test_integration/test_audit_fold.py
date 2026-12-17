@@ -10,13 +10,13 @@ from typing import Any
 
 import pytest
 
-from cruxible_client.contracts.artifacts import ArtifactIdentity
-from cruxible_client.contracts.canonical import Sha256Value, typed_digest
-from cruxible_client.contracts.captures import CanonicalDuration
-from cruxible_client.contracts.claim_attestations import (
+from cruxible_client.contracts._legacy.claim_attestations import (
     ClaimAttestationStatementV1,
     VerifiedClaimAttestationV1,
 )
+from cruxible_client.contracts.artifacts import ArtifactIdentity
+from cruxible_client.contracts.canonical import Sha256Value, typed_digest
+from cruxible_client.contracts.captures import CanonicalDuration
 from cruxible_client.contracts.claim_verdicts import CaptureVerdictEvidence, ClaimVerdictResult
 from cruxible_client.contracts.claims import (
     AcceptedClaim,

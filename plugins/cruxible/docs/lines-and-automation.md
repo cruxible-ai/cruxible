@@ -78,8 +78,8 @@ in the same proposal; existing compatible `CaptureContract`s are reused intact.
 
 A pipeline reducer is a plain synchronous Python function (no `@derive`
 decorator). Each `CaptureView` parameter reads `.json()` / `.text` /
-`.raw_bytes`, each `state_input(model=..., field=...)` receives a Claim view
-dict containing `"subject"` and `"value"` (or a list of rows for `query=`), and
+`.raw_bytes`, each `Read(Model, ...)` / `Read.query(...)` receives a list of
+projected rows (or a Claim view dict for a single ClaimType predicate), and
 the return value is a list of plain wire dicts (single-target) or a dict keyed
 by the output `TypedDict` fields (multi-target). Keep `.cruxible/schema.py`
 imports under `if TYPE_CHECKING:` with `from __future__ import annotations` so
@@ -104,11 +104,12 @@ class SyncOutputs(TypedDict):
 
 def reduce(feed, policy) -> SyncOutputs:
     data = feed.json() if hasattr(feed, "json") else feed
-    if policy.get("value"):
+    frozen = next((row for row in policy if row.get("freeze")), None)
+    if frozen is not None:
         raise decline(
             "sync_frozen",
             "Catalog sync is frozen by governed policy.",
-            affected_identities=[policy["subject"]],
+            affected_identities=[f"catalog.sync_policy/{frozen['subject_id']}"],
             repair="Clear catalog.sync_policy/default#freeze before re-running.",
         )
     parts: list[PartRow] = [
@@ -118,102 +119,91 @@ def reduce(feed, policy) -> SyncOutputs:
     return {"parts": parts, "batches": batches}
 ~~~
 
-Validate locally with `pipe.test(...)` using the same input shapes the Line
-supplies at runtime, then register the pipeline atomically via `tx.stage(pipe)`
+Declare the reusable pipeline at module scope in `supplier_pipeline.py` (with
+explicit `Emit(...)` targets and zero network I/O on import), validate locally
+with `supplier_sync.test(...)`, and register atomically via `tx.stage(supplier_sync)`
 (with `accept="never"` so an independent reviewer approves the proposal):
 
 ~~~python
 from __future__ import annotations
 
-from cruxible_client import Cruxible
-from schema import SyncPolicy
+from cruxible_client import Cruxible, Emit, Pipeline, Read
+from cruxible_client.contracts.authoring.models import CaptureLandingByNameSchedule
+from schema import Batch, Part, SyncPolicy
 from supplier_reducer import reduce
 
-with Cruxible.connect() as cx:
-    pipe = cx.pipeline(
-        "catalog.supplier_sync",
-        inputs={
-            "feed": cx.source_input(
-                "feed",
-                source_id="acme-discontinued-feed",
-                capture_contract="catalog.acme_raw",
-            ),
-            "policy": cx.state_input(
-                "policy", model=SyncPolicy, field="freeze", subject="default"
-            ),
-        },
-        fn=reduce,
-        refusals={
-            "sync_frozen": "Catalog sync is frozen by governed policy.",
-        },
-        rationale="Sync supplier discontinuation feed under governed freeze policy.",
-    )
-    rows, verdict = pipe.test(
-        feed={"batch_id": "b1", "items": [{"part": "af-208"}]},
-        policy={"subject": "catalog.sync_policy/default", "value": False},
-    )
-    assert verdict.status == "settled"
-    with cx.tx(because="Register catalog.supplier_sync pipeline", accept="never") as tx:
-        tx.stage(pipe)
-    # Independent reviewer approves and activates tx.receipt.proposal_id.
+supplier_sync = Pipeline(
+    "catalog.supplier_sync",
+    inputs={
+        "feed": Read.source(
+            "feed",
+            source_id="acme-discontinued-feed",
+            capture_contract="catalog.acme_raw",
+        ),
+        "policy": Read(SyncPolicy, fields=("freeze",), subject="default"),
+    },
+    outputs={
+        "parts": Emit(Part),
+        "batches": Emit(Batch),
+    },
+    fn=reduce,
+    refusals={
+        "sync_frozen": "Catalog sync is frozen by governed policy.",
+    },
+    rationale="Sync supplier discontinuation feed under governed freeze policy.",
+)
+
+if __name__ == "__main__":
+    with Cruxible.connect() as cx:
+        result = supplier_sync.test(
+            cx,
+            inputs={
+                "feed": {"batch_id": "b1", "items": [{"part": "af-208"}]},
+                "policy": [{"subject_id": "default", "freeze": False}],
+            },
+        )
+        assert result.status == "would_write" and not result.settled
+        with cx.tx(
+            because="Register and bind catalog.supplier_sync pipeline",
+            accept="never",
+        ) as tx:
+            tx.stage(
+                supplier_sync,
+                line_name="catalog.supplier_sync",
+                mandate="settle",
+                expires="P30D",
+                trigger_name="catalog.on_acme_feed",
+                schedule=CaptureLandingByNameSchedule(
+                    kind="capture_landing",
+                    capture_contract="catalog.acme_raw",
+                ),
+            )
+        # Independent reviewer approves and activates tx.receipt.proposal_id.
 ~~~
 
-### 2. Publish the reducer with `--pipeline`
+### 2. Inspect, test, stage, and replay from the CLI
 
-Once the pipeline registration proposal is accepted, publish the reducer file
-against it (pass `--offline` with local wheel paths in offline environments, or
-call `pipe.publish_provider(file, offline=True, ...)` from Python):
+Declarative pipelines stage their Procedure, reducer code, Line, Trigger, and
+Mandate in one governed proposal — no separate provider build step is needed for
+plain Python reducers (pass `code=Path("pkg.whl")` or `--code pkg.whl` when
+distributing a packaged wheel):
 
 ~~~bash
-cruxible provider publish supplier_reducer.py --pipeline catalog.supplier_sync --yes --json
-cruxible provider publish supplier_reducer.py --pipeline catalog.supplier_sync \
-  --yes --json --offline --runtime-wheel wheels/cruxible_provider_runtime-*.whl
+cruxible pipeline plan supplier_pipeline.py:supplier_sync --json
+cruxible pipeline test supplier_pipeline.py:supplier_sync --isolated --inputs fixtures.json --json
+cruxible pipeline stage supplier_pipeline.py:supplier_sync --expect-new --yes --json
+cruxible pipeline replay RUN_ID --json
 ~~~
 
-### 3. Bind Line, Mandate, and Trigger, then enable and dispatch
+### 3. Enable and dispatch
 
-Once the provider registration proposal is approved and activated, bind the
-Line, Mandate, and optional Trigger in one reviewed `cx.tx` via `tx.stage(...)`
-(multiple `tx.stage(...)` calls in one transaction automatically deduplicate
-shared pipeline definitions for parameterized Lines):
+Once the single staging proposal is approved and activated, enable the Line and
+dispatch runs (multiple `tx.stage(...)` calls in one transaction automatically
+deduplicate shared pipeline definitions for parameterized Lines):
 
-~~~python
-from __future__ import annotations
-
-from cruxible_client import Cruxible
-from cruxible_client.contracts.authoring.models import CaptureLandingByNameSchedule
-from schema import SyncPolicy
-from supplier_reducer import reduce
-
-with Cruxible.connect() as cx:
-    pipe = cx.pipeline(
-        "catalog.supplier_sync",
-        inputs={
-            "feed": cx.source_input(
-                "feed",
-                source_id="acme-discontinued-feed",
-                capture_contract="catalog.acme_raw",
-            ),
-            "policy": cx.state_input(
-                "policy", model=SyncPolicy, field="freeze", subject="default"
-            ),
-        },
-        fn=reduce,
-        refusals={"sync_frozen": "Catalog sync is frozen by governed policy."},
-    )
-    with cx.tx(because="Bind supplier_sync Line and Mandate", accept="never") as tx:
-        tx.stage(
-            pipe,
-            line_name="catalog.supplier_sync",
-            provider="supplier-reducer/0.1.0",
-            mandate="settle",
-            expires="P30D",
-            trigger_name="catalog.on_acme_feed",
-            schedule=CaptureLandingByNameSchedule(
-                kind="capture_landing_by_name",
-                capture_contract="catalog.acme_raw",
-            ),
-        )
+~~~bash
+cruxible line enable catalog.supplier_sync
+cruxible line run catalog.supplier_sync --json
 ~~~
 
 Enable the Line before dispatching (manual dispatch refuses with
@@ -228,12 +218,13 @@ cruxible line dispatch catalog.supplier_sync
 cruxible line dispatch catalog.supplier_sync --resolve OCC_ID --because "Reviewed and resolved"
 ~~~
 
-When the pipeline or its Mandate needs to evolve later, re-stage `pipe` with
-`tx.stage(next_pipe, carry_lines=True, renew_mandate=True, expires="P30D")` for single-proposal
-succession, or use `cx.automation("catalog.supplier_sync").succeed(...)` and
-`cx.line("catalog.supplier_sync").renew_mandate(mandate_name, preserve_scope=True, expires="P30D").preview()`.
-Low-level `pipe.preview()`, `pipe.submit()`, `pipe.bind_line(...)`, and
-`ChangeSetDraft.merge(...)` remain available when assembling custom drafts.
+When the pipeline or its Mandate needs to evolve later, re-stage `pipe` inside
+`with cx.tx(because=...) as tx:` via
+`tx.stage(next_pipe, carry_lines=True, renew_mandate=True, expires="P30D")` for
+single-proposal succession, or renew a Mandate in place with
+`tx.renew_mandate(mandate_name, preserve_scope=True, expires="P30D")`. Use
+`dry_run=True` on `cx.tx(...)` to preview without submitting, and
+`accept="never"` to keep the proposal open for review.
 
 ## A worked example: discontinued parts
 
@@ -295,13 +286,12 @@ that names each record's Subject, a row Contract that types the record, and
 the rule for each field. Every Procedure that reads the kind reads it through
 that one declaration.
 
-The row Contract comes first, as a change set (`row.json`):
+The row Contract comes first, as a write payload (`row.json`):
 
 ~~~json
 {
-  "kind": "change_set",
-  "rationale": "The row Contract for Acme's discontinued-parts file.",
-  "members": [
+  "because": "The row Contract for Acme's discontinued-parts file.",
+  "definitions": [
     {
       "kind": "contract",
       "name": "catalog.discontinued-line",
@@ -316,30 +306,34 @@ The row Contract comes first, as a change set (`row.json`):
 Then the kind, with its decoding and layout (`supplier-file.yaml`):
 
 ~~~yaml
-name: catalog.acme-discontinued
-shape: http_response
-decoding:
-  format: csv
-  csv: {header: true}
-  limits: {decoded_bytes: 1048576, depth: 4, records: 10000}
-layout:
-  records:
-    parts:
-      at: /*
-      key:
-        part: {at: part, type: "key_part<catalog.part:name>"}
-      row: catalog.discontinued-line@1
-      fields:
-        reason: {at: reason}
+because: Add Acme discontinued-parts capture contract.
+definitions:
+  - kind: capture_contract
+    capture_contract:
+      name: catalog.acme-discontinued
+      shape: http_response
+      decoding:
+        format: csv
+        csv: {header: true}
+        limits: {decoded_bytes: 1048576, depth: 4, records: 10000}
+      layout:
+        records:
+          parts:
+            at: /*
+            key:
+              part: {at: part, type: "key_part<catalog.part:name>"}
+            row: catalog.discontinued-line@1
+            fields:
+              reason: {at: reason}
 ~~~
 
 ~~~text
-$ cruxible authoring submit row.json --brief
-outcome: accepted
+$ cruxible write row.json
+status: accepted
 ...
-$ cruxible capture-contract propose --input supplier-file.yaml
-admitted  sha256:6f108ce0…  verdict=candidate
-landed: accepted at f5091acc7af1
+$ cruxible write supplier-file.yaml
+status: accepted
+coordinate: f5091acc7af1
 ~~~
 
 A layout needs a `json` or `csv` decoding. A CSV record set is every data row
@@ -392,8 +386,8 @@ procedure.claims(
     subject={"kind": "catalog.part", "key": {"name": item("key", "part")}},
 )
 
-cx.changes(rationale="The Acme discontinued-parts check.") \
-    .procedure(definition=procedure).submit()
+with cx.tx(because="The Acme discontinued-parts check.") as tx:
+    tx.add_definitions(procedure.build())
 ~~~
 
 The pieces:
@@ -469,13 +463,12 @@ nothing. Each file counts as one provider call against the run's budget.
 ### Write the Line, its Trigger and its mandate
 
 A Line, its Triggers and its mandate are definitions like any other, so they
-go in through authoring as one change set, saved here as `automation.json`:
+go in through `cruxible write` as one payload, saved here as `automation.json`:
 
 ~~~json
 {
-  "kind": "change_set",
-  "rationale": "Check Acme's discontinued-parts list every morning; propose what it lists for review.",
-  "members": [
+  "because": "Check Acme's discontinued-parts list every morning; propose what it lists for review.",
+  "definitions": [
     {
       "kind": "line",
       "name": "catalog.acme-discontinued",
@@ -503,8 +496,8 @@ go in through authoring as one change set, saved here as `automation.json`:
 ~~~
 
 ~~~text
-$ cruxible authoring submit automation.json --brief
-outcome: accepted
+$ cruxible write automation.json
+status: accepted
 ...
 ~~~
 
@@ -546,7 +539,7 @@ it authorizes. Its validity is `expires_at` (an instant) or `expires` (a span:
 the change was prepared, and the span counts from it. The accepted Mandate
 holds both as instants, so a template with `expires` is portable and its
 window starts when it is submitted. Cron schedules are always UTC: 06:00 UTC, here. `cruxible
-authoring example line`, `trigger` and `procedure-mandate` print templates.
+write --schema` prints the `line`, `trigger`, and `procedure_mandate` definition schemas.
 
 ### Run it once
 
@@ -1154,21 +1147,20 @@ rule). The output and the
 proposal's review say which applied: `retains observation settle on ...;
 retains Line enablement`, or `settle -> propose:` and the reason.
 
-In Python, use `cx.change_set(rationale=...)` with top-level `cruxible_client`
-exports (`ContractInput`, `CapabilityInput`, `CaptureContractInputRecord`,
-`ProcedureSequence`, `LineInput`, `ProcedureMandateInput`, `TriggerInput`,
-`item_ref`) in first-install order:
+In Python, stage `ContractInput`, `CapabilityInput`, `CaptureContractInput`,
+`LineInput`, `ProcedureMandateInput`, and `TriggerInput` (from
+`cruxible_client.contracts.authoring.inputs`, alongside `Sequence` from
+`cruxible_client.authoring.procedures`)
+inside `with cx.tx(because=...) as tx:` in first-install order:
 
 1. Publish and register the provider first with `cruxible provider publish FILE`
-   (either author its Contracts, `pure` Capability, CaptureContract, and
-   Procedure first via `cx.change_set(...)`, or pass the Contracts and
+   (either stage its Contracts, `pure` Capability, CaptureContract, and
+   Procedure first via `tx.add_definitions(...)`, or pass the Contracts and
    CaptureKinds in `--declares FILE` and accept the provider registration).
-2. Once the provider build is registered on the instance, submit the Line,
-   Mandate, and Trigger in `cx.change_set(rationale=...)` by chaining
-   `.line(...)`, `.procedure_mandate(...)`, and `.trigger(...)` (alongside any
-   remaining `.contract(...)`, `.capability(...)`, `.capture_contract(...)`,
-   and `.procedure(...)` members) so the Line's slot binds to the accepted
-   provider build.
+2. Once the provider build is registered on the instance, stage the `LineInput`,
+   `ProcedureMandateInput`, and `TriggerInput` via `tx.add_definitions(...)`
+   (alongside any remaining definitions) so the Line's slot binds to the
+   accepted provider build.
 
 ## Recovering missed work
 

@@ -20,8 +20,7 @@ from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.captures import (
     AcceptedCaptureContract,
-    CaptureEnvelope,
-    CaptureEnvelopeV1,
+    CaptureEnvelopeAny,
 )
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
 from cruxible_client.contracts.claim_reads import (
@@ -60,6 +59,10 @@ from cruxible_core.service.claims.claims import (
     _accepted_generation_time,
     _public_claim,
     materialize_playbill_claim_view,
+)
+from cruxible_core.service.evidence.attachments import (
+    batch_active_claim_evidence_attachments,
+    merge_claim_with_attachments,
 )
 from cruxible_core.service.evidence.body_access import (
     NO_RESTRICTED_ACCESS,
@@ -260,6 +263,40 @@ def service_read_claim_batch(
         if request.claim_ids:
             raise ClaimNotFoundError("the accepted generation contains no Claims")
         return ClaimReadBatchResult(coordinate=resolved_at, claims=())
+    from cruxible_core.runtime.direct_ledger import (
+        run_with_direct_ledger_fallback,
+        scope_for_claim_reads,
+    )
+
+    result, _notices = run_with_direct_ledger_fallback(
+        instance,
+        coordinate,
+        scope_factory=lambda: scope_for_claim_reads(
+            subject_paths=request.subject_paths,
+            claim_ids=request.claim_ids,
+        ),
+        operation=lambda: _execute_read_claim_batch(
+            instance,
+            coordinate=coordinate,
+            resolved_at=resolved_at,
+            request=request,
+            after=after,
+            access=access,
+        ),
+        access=access,
+    )
+    return result
+
+
+def _execute_read_claim_batch(
+    instance: PlaybillInstance,
+    *,
+    coordinate: AcceptedProjectionCoordinate,
+    resolved_at: ClientAcceptedCoordinate,
+    request: ClaimReadBatchRequest,
+    after: str,
+    access: BodyAccessContext | None,
+) -> ClaimReadBatchResult:
     truncated = False
     with instance.bind_accepted_projection(coordinate) as projection:
         if request.claim_ids:
@@ -392,7 +429,7 @@ def service_read_claim_batch(
             _accepted_generation_time(instance, coordinate) if public_views else None
         )
         bodies = instance.body_store() if public_views else None
-        parsed_envelopes: dict[str, CaptureEnvelopeV1 | CaptureEnvelope | None] = {}
+        parsed_envelopes: dict[str, CaptureEnvelopeAny | None] = {}
         superseded_contracts: dict[str, AcceptedCaptureContract | None] = {}
         # Reuse sealed Claim parses keyed by immutable (path, artifact_digest),
         # reading Git blobs only for Claims not yet in the instance memo.
@@ -411,6 +448,22 @@ def service_read_claim_batch(
                 missing_claim_paths.append(path)
         if missing_claim_paths:
             projection.typed.prefetch_members(tuple(missing_claim_paths))
+        attached_by_claim = (
+            batch_active_claim_evidence_attachments(
+                instance,
+                coordinate,
+                identities,
+                connection=projection.typed.connection,
+            )
+            if public_views
+            else {}
+        )
+        effective_access = access or NO_RESTRICTED_ACCESS
+        access_resolver = (
+            None
+            if effective_access.can_read_restricted or not public_views
+            else capture_access_resolver(instance, coordinate, projection=projection)
+        )
         materialized: list[tuple[ClaimArtifact, CoreClaimViewRecord]] = []
         with artifact_request():
             for public, (path, artifact_digest), cached_claim in zip(
@@ -428,6 +481,14 @@ def service_read_claim_batch(
                         )
                 else:
                     parsed_claim = cached_claim
+                attached = attached_by_claim.get(parsed_claim.identity.qualified, ())
+                effective_claim = (
+                    merge_claim_with_attachments(
+                        parsed_claim, tuple(att for _att_path, att in attached)
+                    )
+                    if attached
+                    else parsed_claim
+                )
                 view = materialize_playbill_claim_view(
                     instance,
                     public=public,
@@ -437,18 +498,21 @@ def service_read_claim_batch(
                     law=claim_history.law_evidence.get(path),
                     bodies=bodies,
                     claim=parsed_claim,
+                    effective_claim=effective_claim,
+                    connection=projection.typed.connection,
                     claim_types=parsed_claim_types,
                     contracts=parsed_contracts,
                     envelopes=parsed_envelopes,
                     superseded_contracts=superseded_contracts,
+                    projection=projection,
+                    access_resolver=access_resolver,
                 )
-                materialized.append((parsed_claim, view))
+                materialized.append((effective_claim, view))
         evaluation_time_str = (
             str(_EVALUATION_TIME_ADAPTER.dump_python(evaluation_time, mode="json"))
             if evaluation_time is not None
             else ""
         )
-        effective_access = access or NO_RESTRICTED_ACCESS
         if effective_access.can_read_restricted or not materialized:
             views.extend(
                 _to_client_claim_view(
@@ -459,7 +523,9 @@ def service_read_claim_batch(
         else:
             # One access memo for every view, checked in a single batched pass so
             # clean/unwithheld Claims skip model_dump + model_validate completely.
-            resolver = capture_access_resolver(instance, coordinate, projection=projection)
+            resolver = access_resolver or capture_access_resolver(
+                instance, coordinate, projection=projection
+            )
             view_captures = [
                 _claim_view_capture_digests(parsed_claim, view)
                 for parsed_claim, view in materialized
@@ -577,17 +643,59 @@ def service_read_claim_values(
     and are reused across coordinates wherever its reads still hold.
     """
 
-    from cruxible_client.contracts.claim_reads import MAX_CLAIM_VALUE_ROWS
-    from cruxible_client.contracts.errors import FormatError as ValuesFormatError
-    from cruxible_core.service.discovery.claim_status import claim_resolution_statuses
-    from cruxible_core.service.evidence.evidence import ClaimVerdictReadContext
-
     coordinate = accepted_coordinate_at(
         instance,
         AcceptedCoordinate.model_validate(request.at.model_dump())
         if request.at is not None
         else None,
     )
+    from cruxible_core.runtime.direct_ledger import (
+        _BASE_VOCABULARY_PREFIXES,
+        DirectLedgerReadScope,
+        run_with_direct_ledger_fallback,
+        scope_for_claim_reads,
+    )
+
+    def _values_scope() -> DirectLedgerReadScope:
+        if request.subject_kind is not None:
+            return DirectLedgerReadScope(
+                tree_prefixes=(
+                    *_BASE_VOCABULARY_PREFIXES,
+                    f"subjects/{request.subject_kind}",
+                    "claims",
+                    "attestations",
+                ),
+                target_subject_kinds=frozenset({request.subject_kind}),
+                include_backlinks=False,
+                label="claim_values_kind_direct_ledger",
+            )
+        return scope_for_claim_reads(subject_paths=request.subject_paths)
+
+    from cruxible_core.service.evidence.body_access import active_body_access
+
+    result, _notices = run_with_direct_ledger_fallback(
+        instance,
+        coordinate,
+        scope_factory=_values_scope,
+        operation=lambda: _execute_read_claim_values(
+            instance, coordinate=coordinate, request=request
+        ),
+        access=active_body_access(),
+    )
+    return result
+
+
+def _execute_read_claim_values(
+    instance: PlaybillInstance,
+    *,
+    coordinate: AcceptedProjectionCoordinate,
+    request: ClaimValuesRequest,
+) -> ClaimValuesResult:
+    from cruxible_client.contracts.claim_reads import MAX_CLAIM_VALUE_ROWS
+    from cruxible_client.contracts.errors import FormatError as ValuesFormatError
+    from cruxible_core.service.discovery.claim_status import claim_resolution_statuses
+    from cruxible_core.service.evidence.evidence import ClaimVerdictReadContext
+
     at = AcceptedCoordinate.from_internal(coordinate)
     clauses = ["lifecycle='live'"]
     values: list[object]

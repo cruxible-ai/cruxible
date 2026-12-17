@@ -36,12 +36,6 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cruxible_client.contracts.authoring.inputs import (
-    ClaimInput,
-    LiteralObjectInput,
-    SelfSourceInput,
-    WorkingSelectionInput,
-)
 from cruxible_client.contracts.captures import (
     COORDINATOR_SELF_SOURCE_CONTRACT_ID,
 )
@@ -51,7 +45,6 @@ from cruxible_client.contracts.policies import (
 )
 from cruxible_core.cli.main import cli
 from cruxible_core.coverage.render import BATCH_SUMMARY_PREFIX
-from tests.core_support._claim_type_support import claim_type_input_from_artifact
 from tests.core_support._knowledge_loop_support import SUBJECT_KIND
 from tests.core_support._subject_kind_support import create_by_slug_input
 from tests.test_claims.test_claims import _claim_type
@@ -60,6 +53,7 @@ from tests.test_cli.test_playbill_knowledge_loop_smoke import (  # noqa: F401
     _Cli,
     _proposal_id,
     _write,
+    _write_claim_type,
     served_cli,
 )
 
@@ -95,16 +89,14 @@ def _govern_the_bytes(cruxible: _Cli, tmp_path: Path) -> str:
     """Store exact bytes and accept one Claim whose Capture cites exactly them."""
 
     claim_type = _claim_type()
-    proposed = cruxible.json(
-        "claim-type",
-        "propose",
-        "--input",
-        _write(tmp_path / "claim-type.json", claim_type_input_from_artifact(claim_type)),
-        "--name",
-        "seed-claim-type",
+    proposed = _write_claim_type(
+        cruxible,
+        tmp_path / "claim-type.json",
+        claim_type,
+        because="Seed ClaimType for governed bytes.",
     )
-    # The propose lands it: policy and this caller allow it (one landing rule).
-    assert proposed["proposal"]["outcome"]["status"] == "landed", proposed
+    # The write lands it: policy and this caller allow it (one landing rule).
+    assert proposed["status"] == "accepted", proposed
 
     _author_and_accept(
         cruxible,
@@ -112,26 +104,28 @@ def _govern_the_bytes(cruxible: _Cli, tmp_path: Path) -> str:
         create_by_slug_input(SUBJECT_KIND, "wi-42", declare=True).model_dump(mode="json"),  # type: ignore[attr-defined]
     )
 
-    authoring = ClaimInput(
-        kind="claim",
-        subject="project.work_item/wi-42",
-        predicate=claim_type.predicate,
-        object=LiteralObjectInput(kind="literal", value="ready"),
-        role="observation",
-        rationale="The handbook records the reviewer's acceptance.",
-        source=SelfSourceInput(
-            kind="self_source",
-            body=GOVERNED_BYTES.decode("utf-8"),
-        ),
-    )
+    write_payload = {
+        "because": "The handbook records the reviewer's acceptance.",
+        "changes": [
+            {
+                "op": "set",
+                "subject": "project.work_item/wi-42",
+                "field": "status",
+                "value": "ready",
+                "role": "observation",
+                "evidence": [{"kind": "self", "self": GOVERNED_BYTES.decode("utf-8")}],
+            }
+        ],
+    }
     submitted = cruxible.json(
-        "authoring",
-        "submit",
+        "write",
         "--no-accept",
-        _write(tmp_path / "claim.json", authoring.model_dump(mode="json")),
+        _write(tmp_path / "claim.json", write_payload),
     )
-    cruxible.accept(str(submitted["status"]["proposal_id"]))
-    return f"Claim:{submitted['intent']['semantic_identity']}"
+    cruxible.accept(_proposal_id(submitted))
+    claim_handle = str(submitted["changes"][0]["claim"])
+    proof = cruxible.json("get", claim_handle, "--detail", "proof-full", "--inline")["proof"]
+    return str(proof["envelope"]["identity"])
 
 
 def _govern_a_foreign_span(
@@ -173,19 +167,14 @@ def _govern_a_foreign_span(
             )
         }
     )
-    proposed = cruxible.json(
-        "claim-type",
-        "propose",
-        "--input",
-        _write(
-            tmp_path / "foreign-claim-type.json",
-            claim_type_input_from_artifact(claim_type, source_ids=(identity,)),
-        ),
-        "--name",
-        "seed-claim-type",
+    proposed = _write_claim_type(
+        cruxible,
+        tmp_path / "foreign-claim-type.json",
+        claim_type,
+        because="Seed ClaimType for foreign span coverage.",
     )
-    # The propose lands it: policy and this caller allow it (one landing rule).
-    assert proposed["proposal"]["outcome"]["status"] == "landed", proposed
+    # The write lands it: policy and this caller allow it (one landing rule).
+    assert proposed["status"] == "accepted", proposed
 
     _author_and_accept(
         cruxible,
@@ -193,21 +182,7 @@ def _govern_a_foreign_span(
         create_by_slug_input(SUBJECT_KIND, "wi-77", declare=True).model_dump(mode="json"),  # type: ignore[attr-defined]
     )
 
-    authoring = ClaimInput(
-        kind="claim",
-        subject="project.work_item/wi-77",
-        predicate=claim_type.predicate,
-        object=LiteralObjectInput(kind="literal", value="done"),
-        role="observation",
-        rationale="The foreign handbook records the reviewer's acceptance.",
-        source=WorkingSelectionInput(
-            kind="working_selection",
-            source_id=identity,
-        ),
-        citation_role="evidence",
-    )
-    stub = _write(tmp_path / "foreign-claim.json", authoring.model_dump(mode="json"))
-    # The presented file is catalogued, evidence-only, under the stub's source name.
+    # The presented file is catalogued, evidence-only, under the logical source name.
     catalog = tmp_path / "presented-workspace" / ".cruxible" / "files.yaml"
     catalog.parent.mkdir(parents=True, exist_ok=True)
     (catalog.parent.parent / "presented.md").write_bytes(FOREIGN_BYTES)
@@ -216,27 +191,25 @@ def _govern_a_foreign_span(
         f"  - name: {identity}\n    locator: presented.md\n",
         encoding="utf-8",
     )
-    preflight = cruxible.json(
-        "authoring",
-        "bind",
-        "--file",
-        str(catalog.parent.parent / "presented.md"),
+    submitted = cruxible.json(
+        "set",
+        "project.work_item/wi-77",
+        "status",
+        "done",
+        "--role",
+        "observation",
+        "--because",
+        "The foreign handbook records the reviewer's acceptance.",
         "--workspace-root",
         str(catalog.parent.parent),
-        "--anchor",
-        GOVERNED_LINE.decode("utf-8").strip(),
-        "--payload-file",
-        stub,
-    )
-    submitted = cruxible.json(
-        "authoring",
-        "submit",
+        "--evidence-file",
+        f"presented.md#{GOVERNED_LINE.decode('utf-8').strip()}",
         "--no-accept",
-        "--intent-id",
-        str(preflight["certificate"]["intent_id"]),
     )
-    cruxible.accept(str(submitted["status"]["proposal_id"]))
-    return f"Claim:{submitted['intent']['semantic_identity']}"
+    cruxible.accept(_proposal_id(submitted))
+    claim_handle = str(submitted["changes"][0]["claim"])
+    proof = cruxible.json("get", claim_handle, "--detail", "proof-full", "--inline")["proof"]
+    return str(proof["envelope"]["identity"])
 
 
 def _resolve_foreign(

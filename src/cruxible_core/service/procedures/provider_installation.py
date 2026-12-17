@@ -37,11 +37,13 @@ from cruxible_client.contracts.provider_installation import (
     StoppedAutomationV1,
 )
 from cruxible_client.contracts.providers import (
-    Provider,
+    BuiltProvider,
+    PackageRuntimeProvider,
     ProviderAny,
-    ProviderBuild,
     ProviderLocalDistributionPin,
     evaluate_provider_law,
+    is_package_runtime_provider,
+    is_provider_build,
     parse_provider,
     provider_digest,
     provider_path,
@@ -81,6 +83,7 @@ from cruxible_core.providers.package_probe import run_package_probe
 from cruxible_core.providers.package_registration import PackageRegistrationDocumentV1
 from cruxible_core.providers.provider_local_runtime import (
     AllowedProviderBuildKey,
+    LocalProviderDeploymentV1,
     provider_build_identity_tuple,
     verification_format_upgrade,
     verify_provider_installation,
@@ -550,7 +553,7 @@ def _source_files(
 
 
 def _refuse_unproven_provider(
-    provider: ProviderBuild,
+    provider: BuiltProvider,
     sibling_control_domains: frozenset[str],
 ) -> None:
     """The Provider law, before anything is proposed, over what the build carries.
@@ -621,9 +624,9 @@ def _carried_from_newest(
 def _definition_changes(
     instance: PlaybillInstance,
     document: PackageRegistrationDocumentV1,
-    provider: Provider,
+    provider: PackageRuntimeProvider,
     accepted_oid: str,
-) -> tuple[Mapping[str, bytes], tuple[str, ...], ProviderBuild]:
+) -> tuple[Mapping[str, bytes], tuple[str, ...], BuiltProvider]:
     """The paths an install adds: the build's own path. No existing Provider is
     written, so no live definition owes a successor and the install never strands
     one. Every operation Contract is pinned to the package's own carried copy."""
@@ -634,7 +637,7 @@ def _definition_changes(
     runtime = provider.runtime_artifact
     assert isinstance(runtime.distribution, ProviderLocalDistributionPin)
     assert runtime.local_env is not None
-    desired: ProviderBuild = document.provider_definition(
+    desired: BuiltProvider = document.provider_definition(
         distribution=runtime.distribution,
         local_env=runtime.local_env,
         control_domain=provider.control_domain,
@@ -674,7 +677,7 @@ def _definition_changes(
                     )
                 ),
             )
-        assert isinstance(current, ProviderBuild)
+        assert is_provider_build(current)
         return candidate, tuple(sorted(changed)), current
     carried = _carried_from_newest(instance, tree, desired.provider_name, accepted_oid)
     if carried is not None:
@@ -731,7 +734,7 @@ def _with_build_move(
     base: AcceptedProjectionCoordinate,
     candidate: Mapping[str, bytes],
     changed: tuple[str, ...],
-    build: ProviderBuild,
+    build: BuiltProvider,
     only: tuple[str, ...],
 ) -> tuple[Mapping[str, bytes], tuple[str, ...], _InstallMove]:
     """The install's candidate with ``provider move --to <build>`` in the same change.
@@ -799,7 +802,7 @@ def _with_build_move(
 _PREPARED_PROVIDER: TypeAdapter[ProviderAny] = TypeAdapter(ProviderAny)
 
 
-def _prepared_provider(value: object) -> Provider:
+def _prepared_provider(value: object) -> PackageRuntimeProvider:
     """A retained preparation's Provider, in whichever format it was written.
 
     Only its runtime pins, implementations and control domain are read: the
@@ -807,14 +810,14 @@ def _prepared_provider(value: object) -> Provider:
     """
 
     provider = _PREPARED_PROVIDER.validate_python(value)
-    if not isinstance(provider, Provider):
+    if not is_package_runtime_provider(provider):
         raise ConfigError("a retained provider preparation names no package runtime")
     return provider
 
 
 def _retained_registration(
     prepared_path: Path,
-) -> tuple[PackageRegistrationDocumentV1, Provider]:
+) -> tuple[PackageRegistrationDocumentV1, PackageRuntimeProvider]:
     """A retained preparation's registration document and Provider."""
 
     saved = json.loads(prepared_path.read_bytes())
@@ -1172,7 +1175,9 @@ def _refuse_unavailable_lane(operator: ProviderRuntimeOperator) -> None:
 
 
 def _register_deployment(
-    operator: ProviderRuntimeOperator, configured: ProviderDeploymentConfigV1, provider: Provider
+    operator: ProviderRuntimeOperator,
+    configured: ProviderDeploymentConfigV1,
+    provider: PackageRuntimeProvider,
 ) -> None:
     """Publish the deployment; an operator config that already names it otherwise refuses typed.
 
@@ -1210,14 +1215,14 @@ class PreparedProviderRegistration:
     merge into the kit's single combined candidate tree."""
 
     provider_id: str
-    build: ProviderBuild
+    build: BuiltProvider
     path: str
     rendered: bytes
     operator: ProviderRuntimeOperator
     configured: ProviderDeploymentConfigV1
     prepared_path: Path
     document: PackageRegistrationDocumentV1
-    provider: Provider
+    provider: PackageRuntimeProvider
     rewrite_prepared: bool
     operations: tuple[ProviderOperationReadiness, ...]
     already_registered: bool
@@ -1357,7 +1362,7 @@ class _PreparedInstallation:
     """A package prepared here: its registration document, Provider and deployment."""
 
     document: PackageRegistrationDocumentV1
-    provider: Provider
+    provider: PackageRuntimeProvider
     configured: ProviderDeploymentConfigV1
     deployment: Any
     #: The retained preparation must be rewritten (a newer verification proof).
@@ -1745,7 +1750,7 @@ def _install_locked(
 
 def _operation_readiness(
     document: PackageRegistrationDocumentV1,
-    provider: Provider,
+    provider: PackageRuntimeProvider,
     deployment: Any,
     operator: ProviderRuntimeOperator,
     request: ProviderInstallRequest,
@@ -1832,15 +1837,120 @@ class _ProviderReferences:
         self.build_names.update(other.build_names)
 
 
-def _record_provider_refs(provider: ProviderAny, refs: _ProviderReferences) -> None:
+def _operator_deployments(operator: Any) -> tuple[LocalProviderDeploymentV1, ...]:
+    """Return registered operator deployments, tolerating lightweight test doubles."""
+
+    raw = getattr(operator, "deployments", None)
+    if isinstance(raw, Mapping):
+        return tuple(raw.values())
+    return ()
+
+
+def _cas_wheel_deployment_env_info(
+    deployment: LocalProviderDeploymentV1,
+) -> tuple[str | None, str | None, str | None]:
+    """Extract ``(dist_sha256, lock_hex, mat_dir)`` from a CAS-wheel deployment."""
+
+    verification = deployment.installation_verification
+    dist_sha = None if verification is None else verification.distribution_digest
+    lock_hex: str | None = None
+    mat_dir: str | None = None
+    if verification is not None:
+        lock_hex = str(verification.lock_digest).removeprefix("sha256:")
+        mat_dir = str(verification.materialization_digest).replace(":", "-")
+    parts = deployment.environment_path.parts
+    if len(parts) >= 3 and parts[-3] == "raw-locks":
+        lock_hex = lock_hex or parts[-2]
+        mat_dir = mat_dir or parts[-1]
+    return dist_sha, lock_hex, mat_dir
+
+
+def _cas_wheel_deployments_for_pin_keys(
+    *,
+    operator: Any = None,
+    deployments: Sequence[LocalProviderDeploymentV1] = (),
+    pin_keys: Collection[str],
+) -> tuple[LocalProviderDeploymentV1, ...]:
+    """Resolve CAS-wheel deployments by ``environment_pin_key`` via O(|pin_keys|) index."""
+
+    if not pin_keys:
+        return ()
+    indexed = getattr(operator, "cas_wheel_deployments_for_pin_keys", None)
+    if callable(indexed):
+        return tuple(indexed(pin_keys))
+    wanted = set(pin_keys)
+    pool = deployments if deployments else _operator_deployments(operator)
+    return tuple(dep for dep in pool if dep.environment_pin_key in wanted)
+
+
+def _cas_wheel_deployments_for_lock_hexes(
+    *,
+    operator: Any = None,
+    deployments: Sequence[LocalProviderDeploymentV1] = (),
+    lock_hexes: Collection[str],
+) -> tuple[LocalProviderDeploymentV1, ...]:
+    """Resolve CAS-wheel deployments by lock hex via O(|lock_hexes|) secondary index."""
+
+    if not lock_hexes:
+        return ()
+    indexed = getattr(operator, "cas_wheel_deployments_for_lock_hexes", None)
+    if callable(indexed):
+        return tuple(indexed(lock_hexes))
+    wanted = {item.removeprefix("sha256:") for item in lock_hexes}
+    pool = deployments if deployments else _operator_deployments(operator)
+    matched: list[LocalProviderDeploymentV1] = []
+    for dep in pool:
+        if not dep.environment_pin_key.startswith("cas-wheel-"):
+            continue
+        _dist_sha, dep_lock_hex, _mat_dir = _cas_wheel_deployment_env_info(dep)
+        if dep_lock_hex in wanted:
+            matched.append(dep)
+    return tuple(matched)
+
+
+def _record_provider_refs(
+    provider: ProviderAny,
+    refs: _ProviderReferences,
+    *,
+    operator: Any = None,
+    deployments: Sequence[LocalProviderDeploymentV1] = (),
+) -> None:
+    from cruxible_client.contracts._provider_shared import (
+        ProviderCasWheelPin,
+        cas_wheel_environment_pin_key,
+    )
+
     refs.build_names.add(provider.identity.name)
     runtime = getattr(provider, "runtime_artifact", None)
     local_env = getattr(runtime, "local_env", None)
+    distribution = getattr(runtime, "distribution", None)
     if local_env is None:
+        if isinstance(distribution, ProviderCasWheelPin) and runtime is not None:
+            if distribution.lock_sha256 is not None:
+                refs.lock_hashes.add(distribution.lock_sha256.removeprefix("sha256:"))
+            expected_pin_keys = {
+                cas_wheel_environment_pin_key(distribution.extras, dist=distribution)
+            }
+            for impl in runtime.manifest.implementations:
+                expected_pin_keys.add(
+                    cas_wheel_environment_pin_key(impl.requires_extras, dist=distribution)
+                )
+            for dep in _cas_wheel_deployments_for_pin_keys(
+                operator=operator,
+                deployments=deployments,
+                pin_keys=expected_pin_keys,
+            ):
+                dist_sha, lock_hex, mat_dir = _cas_wheel_deployment_env_info(dep)
+                if dist_sha is not None and dist_sha != distribution.sha256:
+                    continue
+                refs.deployment_digests.add(dep.deployment_digest)
+                if lock_hex and mat_dir:
+                    refs.env_keys.add((lock_hex, mat_dir))
+                elif lock_hex:
+                    refs.lock_hashes.add(lock_hex)
         return
     lock_sha256 = str(local_env.lock_sha256)
     lock_hex = lock_sha256.removeprefix("sha256:")
-    distribution = getattr(runtime, "distribution", None)
     dist_sha256 = getattr(distribution, "sha256", None)
     materializations = local_env.materialization_digests
     if materializations:
@@ -1937,6 +2047,8 @@ def _collect_instance_provider_refs(
     *,
     candidate_build_names: Collection[str] | None = None,
     candidate_lock_hashes: Collection[str] | None = None,
+    operator: Any = None,
+    deployments: Sequence[LocalProviderDeploymentV1] = (),
 ) -> _ProviderReferences | None:
     """Collect provider refs retained for materialization-only custody GC.
 
@@ -2064,9 +2176,73 @@ def _collect_instance_provider_refs(
                             wanted_locks,
                         )
                     )
+                    # Also retain accepted CAS-wheel builds whose verified deployment uses one
+                    # of wanted_locks (even when lock_sha256 was generated at activation time),
+                    # via O(|wanted_locks|) indexed deployment lookup and PK seeks on providers.
+                    wanted_lock_hexes = {h.removeprefix("sha256:") for h in wanted_locks}
+                    matching_cas_digests: set[str] = set()
+                    for dep in _cas_wheel_deployments_for_lock_hexes(
+                        operator=operator,
+                        deployments=deployments,
+                        lock_hexes=wanted_lock_hexes,
+                    ):
+                        dist_sha, _dep_lock_hex, _mat_dir = _cas_wheel_deployment_env_info(dep)
+                        if dist_sha:
+                            matching_cas_digests.add(dist_sha)
+                    if matching_cas_digests:
+                        from cruxible_core.providers.cas_code import (
+                            accepted_provider_paths_for_cas_digests,
+                        )
+
+                        cas_paths_map = accepted_provider_paths_for_cas_digests(
+                            instance, coord, matching_cas_digests
+                        )
+                        cand_cas_identities = tuple(
+                            sorted(
+                                {
+                                    f"Provider:{p.removeprefix('providers/').removesuffix('.json')}"
+                                    for ps in cas_paths_map.values()
+                                    for p in ps
+                                    if p.startswith("providers/") and p.endswith(".json")
+                                }
+                            )
+                        )
+                        if cand_cas_identities:
+                            id_marks = ",".join("?" for _ in cand_cas_identities)
+                            # Retain only if the CAS wheel build is a live head or pinned.
+                            paths.update(
+                                str(row[0])
+                                for row in connection.execute(
+                                    "SELECT p.path FROM main.providers p "
+                                    f"WHERE p.identity IN ({id_marks}) AND ("
+                                    " EXISTS (SELECT 1 FROM main.provider_heads h "
+                                    "  WHERE h.provider_name=p.provider_name "
+                                    "  AND h.identity=p.identity AND p.lifecycle='live') "
+                                    " OR EXISTS (SELECT 1 FROM main.provider_pinners pin "
+                                    "  WHERE pin.target_identity=p.identity)"
+                                    ")",
+                                    cand_cas_identities,
+                                )
+                            )
+                            amb_cas_names = [
+                                str(row[0])
+                                for row in connection.execute(
+                                    "SELECT DISTINCT p.provider_name FROM main.providers p "
+                                    "JOIN main.provider_heads h ON h.provider_name=p.provider_name "
+                                    f"WHERE p.identity IN ({id_marks}) AND h.ambiguous=1",
+                                    cand_cas_identities,
+                                )
+                            ]
+                            if amb_cas_names:
+                                paths.update(_ambiguous_head_paths(connection, amb_cas_names))
             blobs = {path: projection.typed.member_bytes(path) for path in sorted(paths)}
         for path, raw in blobs.items():
-            _record_provider_refs(parse_provider(raw, path=path), refs)
+            _record_provider_refs(
+                parse_provider(raw, path=path),
+                refs,
+                operator=operator,
+                deployments=deployments,
+            )
 
         coord_public = AcceptedCoordinate.from_internal(coord)
         proposal_provider_paths: dict[tuple[str, str], set[str]] = {}
@@ -2119,6 +2295,35 @@ def _collect_instance_provider_refs(
                                 wanted_locks,
                             ).fetchall()
                         )
+                        wanted_lock_hexes = {h.removeprefix("sha256:") for h in wanted_locks}
+                        matching_cas_digests_prop = tuple(
+                            sorted(
+                                {
+                                    dist_sha
+                                    for dep in _cas_wheel_deployments_for_lock_hexes(
+                                        operator=operator,
+                                        deployments=deployments,
+                                        lock_hexes=wanted_lock_hexes,
+                                    )
+                                    for dist_sha, _dep_lock_hex, _mat in (
+                                        _cas_wheel_deployment_env_info(dep),
+                                    )
+                                    if dist_sha
+                                }
+                            )
+                        )
+                        if matching_cas_digests_prop:
+                            cas_marks = ",".join("?" for _ in matching_cas_digests_prop)
+                            matched_rows.extend(
+                                pconn.execute(
+                                    "SELECT r.proposal_id, p.evaluated_tree_oid, r.provider_path "
+                                    "FROM proposal_provider_refs r "
+                                    "JOIN proposals p ON p.proposal_id=r.proposal_id "
+                                    f"WHERE r.ref_kind='cas' AND r.ref_key IN ({cas_marks}) "
+                                    "AND r.provider_path LIKE 'providers/%'",
+                                    matching_cas_digests_prop,
+                                ).fetchall()
+                            )
                 for proposal_id, evaluated_tree_oid, provider_member_path in matched_rows:
                     if evaluated_tree_oid is None:
                         return None
@@ -2135,7 +2340,12 @@ def _collect_instance_provider_refs(
                 raw_blob = proposal_blobs.get(path)
                 if raw_blob is None:
                     return None
-                _record_provider_refs(parse_provider(raw_blob, path=path), refs)
+                _record_provider_refs(
+                    parse_provider(raw_blob, path=path),
+                    refs,
+                    operator=operator,
+                    deployments=deployments,
+                )
     except Exception:
         return None
     return refs
@@ -2673,12 +2883,13 @@ def service_gc_provider_custody(
         )
     )
     if not bounded_call:
-        instance_refs = _collect_instance_provider_refs(instance)
+        instance_refs = _collect_instance_provider_refs(instance, operator=operator)
     elif mark_builds or mark_locks:
         instance_refs = _collect_instance_provider_refs(
             instance,
             candidate_build_names=mark_builds or None,
             candidate_lock_hashes=mark_locks or None,
+            operator=operator,
         )
     else:
         instance_refs = _ProviderReferences()
@@ -2703,6 +2914,7 @@ def service_gc_provider_custody(
             instance,
             candidate_build_names=tuple(entry_builds) if entry_builds else None,
             candidate_lock_hashes=entry_locks if entry_locks else None,
+            operator=operator,
         )
         if fresh_refs is None:
             return True
@@ -2770,7 +2982,9 @@ def service_gc_provider_custody(
         )
         if extra_locks:
             extra_refs = _collect_instance_provider_refs(
-                instance, candidate_lock_hashes=extra_locks
+                instance,
+                candidate_lock_hashes=extra_locks,
+                operator=operator,
             )
             if extra_refs is None:
                 return ProviderCustodyGcReport(
@@ -2785,9 +2999,13 @@ def service_gc_provider_custody(
         if sibling.root.resolve() == primary_root:
             continue
         sibling_refs = (
-            _collect_instance_provider_refs(sibling, candidate_lock_hashes=env_candidates)
+            _collect_instance_provider_refs(
+                sibling,
+                candidate_lock_hashes=env_candidates,
+                operator=operator,
+            )
             if env_candidates is not None
-            else _collect_instance_provider_refs(sibling)
+            else _collect_instance_provider_refs(sibling, operator=operator)
         )
         if sibling_refs is None:
             return ProviderCustodyGcReport(
@@ -2834,7 +3052,9 @@ def service_gc_provider_custody(
                     return False
                 for inst in ordered:
                     fresh_refs = _collect_instance_provider_refs(
-                        inst, candidate_lock_hashes=(lock_hex,)
+                        inst,
+                        candidate_lock_hashes=(lock_hex,),
+                        operator=operator,
                     )
                     if fresh_refs is None:
                         return False

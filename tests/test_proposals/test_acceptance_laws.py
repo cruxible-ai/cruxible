@@ -12,7 +12,8 @@ from cruxible_client.contracts.laws import (
     CLAIM_TYPE_LAW,
     DOCUMENT_LAW,
     LIGHT_PROCEDURE_LAW,
-    LINE_V6_ACCEPTANCE_LAW,
+    LINE_V9_ACCEPTANCE_LAW,
+    PROCEDURE_MANDATE_V4_ACCEPTANCE_LAW,
     PROCEDURE_RUNTIME_POLICY_LAW,
     PROVIDER_LAW_V2,
     _artifact_law_coordinate,
@@ -75,9 +76,21 @@ def test_p2_b1_provider_and_line_successor_laws_are_current() -> None:
     )
     with pytest.raises(ProposalIntegrityError, match="no acceptance law"):
         ACCEPTANCE_LAWS.resolve_member(artifact_tag="playbill-provider-interface-v1")
+    for orphaned in (
+        "playbill-line-v6",
+        "playbill-procedure-mandate-v1",
+        "playbill-procedure-mandate-v2",
+        "cruxible-procedure-mandate-v3",
+    ):
+        with pytest.raises(ProposalIntegrityError, match="no acceptance law"):
+            ACCEPTANCE_LAWS.resolve_member(artifact_tag=orphaned)
     assert (
-        ACCEPTANCE_LAWS.resolve_member(artifact_tag="playbill-line-v6").coordinate
-        == LINE_V6_ACCEPTANCE_LAW.coordinate
+        ACCEPTANCE_LAWS.resolve_member(artifact_tag="cruxible-line-v9").coordinate
+        == LINE_V9_ACCEPTANCE_LAW.coordinate
+    )
+    assert (
+        ACCEPTANCE_LAWS.resolve_member(artifact_tag="cruxible-procedure-mandate-v4").coordinate
+        == PROCEDURE_MANDATE_V4_ACCEPTANCE_LAW.coordinate
     )
 
 
@@ -144,6 +157,7 @@ def test_role_demotion_inventory_covers_every_candidate_member_family() -> None:
         "procedure-mandate",
         "capture-contract",
         "claim",
+        "claim-evidence",
         "claim-type",
         "subject",
         "document",

@@ -28,39 +28,32 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 from datetime import datetime
-from typing import TYPE_CHECKING, Annotated, Literal, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from cruxible_client.contracts._legacy.receipts import (
+    TerminalEgressReceiptAny,
+)
+from cruxible_client.contracts._legacy.receipts import (
+    TerminalEgressReceiptV3 as _TerminalEgressReceiptV3,
+)
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactPin
 from cruxible_client.contracts.canonical import (
-    CandidateDigest,
     ProposalDigest,
     Sha256Value,
-    canonical_bytes,
     normalize_canonical,
     typed_digest,
-)
-from cruxible_client.contracts.captures import (
-    CaptureContractAny as CaptureContract,
-)
-from cruxible_client.contracts.captures import (
-    CaptureObjectStoreProtocol,
-    CaptureRunCoordinate,
-    CaptureRunCoordinateV1,
-    build_cas_capture,
-    build_procedure_capture_v2,
-    capture_contract_digest,
-    contract_materialization_modes,
-    contract_source_kinds,
 )
 from cruxible_client.contracts.claim_evidence import (
     ClaimEvidenceReceipt,
     ClaimsDiagnostic,
     FindingKind,
 )
+from cruxible_client.contracts.claim_evidence_attachments import (
+    mandate_namespace_target_paths,
+)
 from cruxible_client.contracts.errors import FormatError, ProjectionIntegrityError
-from cruxible_client.contracts.mandate_scope import SettleScopeGap
 from cruxible_client.contracts.procedure_mandates import (
     ProcedureMandate,
     ProcedureMandateAny,
@@ -68,13 +61,33 @@ from cruxible_client.contracts.procedure_mandates import (
     evaluate_procedure_mandate,
     procedure_mandate_digest,
 )
+from cruxible_client.contracts.procedures.egress_receipts import (
+    EFFECTFUL_TERMINAL_KINDS,
+    TERMINAL_EGRESS_BOUND_KINDS,
+    TERMINAL_EGRESS_DISPOSITIONS,
+    TERMINAL_EGRESS_FALLBACK_DISPOSITIONS,
+    UNCHANGED_CHILD_RECEIPTS,
+    ActiveTerminalEgressReceipt,
+    ProposalChildReceiptAny,
+    StillCurrentChildReceiptAny,
+    TerminalEgressChildReceiptV1,
+    TerminalEgressChildReceiptV2,
+    TerminalEgressChildReceiptV3,
+    TerminalEgressChildReceiptV4,
+    TerminalEgressDispositionV1,
+    TerminalEgressKindV1,
+    TerminalEgressReceiptV1,
+    TerminalEgressReceiptV2,
+    TerminalEgressReceiptV4,
+    TerminalEgressStillCurrentReceiptV1,
+    TerminalEgressUnchangedReceiptV1,
+    UnchangedChildReceiptAny,
+)
 from cruxible_client.contracts.procedures.models import (
     TERMINAL_REQUIRED_RUNGS,
     authority_for_rung,
 )
-from cruxible_client.contracts.procedures.node_summary import ReobservationRefusalReason
 from cruxible_client.contracts.procedures.results import ServedAuthorityTerm
-from cruxible_client.contracts.proposal_models import SETTLE_OUTSIDE_MANDATE_SCOPE
 from cruxible_client.contracts.repairs import (
     HandEditInstruction,
     HandEditRepair,
@@ -98,16 +111,6 @@ if TYPE_CHECKING:
     from cruxible_core.indexes.sqlite import ProjectionHandle
     from cruxible_core.procedures.execution import ProcedureRunAdmission
     from cruxible_core.procedures.nested import ProcedureDelegation
-
-TerminalEgressKindV1 = Literal[
-    "emit_capture",
-    "post_inbox",
-    "claims",
-]
-#: Terminals that change accepted state under an exact Procedure mandate.
-EFFECTFUL_TERMINAL_KINDS: frozenset[str] = frozenset({"claims"})
-
-TerminalEgressDispositionV1 = Literal["emitted", "posted", "received", "settled"]
 
 MandateOperationV1 = Literal["compile_capture", "propose_change_set", "activate_change_set"]
 
@@ -172,31 +175,6 @@ RUNG_REQUIRED_OPERATIONS: dict[int, MandateOperationV1 | None] = {
     2: "propose_change_set",
     3: "activate_change_set",
 }
-
-#: Kind-keyed dispositions.  A sink reports the one its kind allows or none.
-TERMINAL_EGRESS_DISPOSITIONS: dict[TerminalEgressKindV1, TerminalEgressDispositionV1] = {
-    "emit_capture": "emitted",
-    "post_inbox": "posted",
-    "claims": "settled",
-}
-#: A settle terminal whose condition does not hold may fall back to an ordinary
-#: proposal; its receipt then reports the proposal's disposition, never settled.
-TERMINAL_EGRESS_FALLBACK_DISPOSITIONS: dict[str, TerminalEgressDispositionV1] = {
-    "claims": "received",
-}
-
-
-def _disposition_allowed(kind: str, disposition: str) -> bool:
-    return disposition in {
-        TERMINAL_EGRESS_DISPOSITIONS[kind],  # type: ignore[index]
-        TERMINAL_EGRESS_FALLBACK_DISPOSITIONS.get(kind),
-    }
-
-
-#: Terminal kinds whose egress traverses one exact pinned artifact: the
-#: CaptureContract an emission is written under.  The other kinds pin nothing
-#: of their own.
-TERMINAL_EGRESS_BOUND_KINDS: frozenset[TerminalEgressKindV1] = frozenset({"emit_capture"})
 
 #: How far material carrying one derived taint label may propagate.  Reading
 #: accepted state constrains nothing; a reduction over unpromoted exhaust, a
@@ -680,50 +658,6 @@ class TerminalEgressRequestV1(_StrictEgressModel):
         return self
 
 
-class TerminalEgressChildReceiptV1(_StrictEgressModel):
-    """One delivered child and the exact handle its sink produced for it."""
-
-    tag: Literal["playbill-terminal-egress-child-receipt-v1"] = (
-        "playbill-terminal-egress-child-receipt-v1"
-    )
-    child_index: int = Field(ge=0)
-    item_key: str
-    egress_digest: str
-
-    _egress = field_validator("egress_digest")(_tagged)
-
-
-class TerminalEgressReceiptV1(_StrictEgressModel):
-    """What a sink may report.  Its disposition is keyed to its kind, so a
-    proposal can never report itself activated or settled."""
-
-    tag: Literal["playbill-terminal-egress-receipt-v1"] = "playbill-terminal-egress-receipt-v1"
-    kind: TerminalEgressKindV1
-    run_id: str
-    node_id: str
-    disposition: TerminalEgressDispositionV1
-    bound_artifact_digest: str | None = None
-    children: tuple[TerminalEgressChildReceiptV1, ...]
-
-    @field_validator("bound_artifact_digest")
-    @classmethod
-    def _bound(cls, value: str | None) -> str | None:
-        return None if value is None else _tagged(value)
-
-    @model_validator(mode="after")
-    def _shape(self) -> "TerminalEgressReceiptV1":
-        expected = TERMINAL_EGRESS_DISPOSITIONS[self.kind]
-        if not _disposition_allowed(self.kind, self.disposition):
-            raise ValueError(f"a {self.kind} egress reports {expected!r}, nothing else")
-        if (self.bound_artifact_digest is not None) != (self.kind in TERMINAL_EGRESS_BOUND_KINDS):
-            raise ValueError(f"{self.kind} egress reports exactly the artifact it traversed")
-        if not self.children:
-            raise ValueError("terminal egress reports at least one delivered child")
-        if tuple(item.child_index for item in self.children) != tuple(range(len(self.children))):
-            raise ValueError("terminal egress children must be reported in fanout order")
-        return self
-
-
 class ProcedureProducerReceiptV1(_StrictEgressModel):
     """Pre-egress producer commitment that keeps the Capture graph acyclic."""
 
@@ -942,7 +876,7 @@ class TerminalAuthorityRefusal(TerminalEgressError):
 
 
 PROCEDURE_MANDATE_REPAIR = RepairOperation(
-    operation="cruxible.authoring.example",
+    operation="cruxible.write",
     arguments={"example": "procedure-mandate"},
 )
 PROCEDURE_ADMISSION_REPAIR = HandEditRepair(
@@ -1048,285 +982,6 @@ def build_terminal_egress_request_v2(
     wire["claims_evidence"] = request.claims_evidence
     wire["claims_changes"] = request.claims_changes
     return TerminalEgressRequestV2.model_validate(wire)
-
-
-class TerminalEgressReceiptV2(TerminalEgressReceiptV1):
-    tag: Literal["playbill-terminal-egress-receipt-v2"] = "playbill-terminal-egress-receipt-v2"  # type: ignore[assignment]
-    producer_receipt_digest: str | None = None
-    operation_key: str | None = None
-
-    @field_validator("producer_receipt_digest", "operation_key")
-    @classmethod
-    def _v2_digests(cls, value: str | None) -> str | None:
-        return None if value is None else _tagged(value)
-
-    @model_validator(mode="after")
-    def _shape(self) -> "TerminalEgressReceiptV2":
-        expected = TERMINAL_EGRESS_DISPOSITIONS[self.kind]
-        if not _disposition_allowed(self.kind, self.disposition):
-            raise ValueError(f"a {self.kind} egress reports {expected!r}, nothing else")
-        if (self.bound_artifact_digest is not None) != (self.kind in TERMINAL_EGRESS_BOUND_KINDS):
-            raise ValueError(f"{self.kind} egress reports exactly the artifact it traversed")
-        if (self.producer_receipt_digest is not None) != (self.kind == "emit_capture"):
-            raise ValueError("only Capture egress reports a producer receipt")
-        if (self.operation_key is not None) != (self.kind in EFFECTFUL_TERMINAL_KINDS):
-            raise ValueError("only effectful egress reports an operation key")
-        if not self.children:
-            raise ValueError("terminal egress reports at least one delivered child")
-        if tuple(item.child_index for item in self.children) != tuple(range(len(self.children))):
-            raise ValueError("terminal egress children must be reported in fanout order")
-        return self
-
-
-class TerminalEgressChildReceiptV2(TerminalEgressChildReceiptV1):
-    """A child receipt that also names the lowered artifact path it settled into."""
-
-    tag: Literal["playbill-terminal-egress-child-receipt-v2"] = (
-        "playbill-terminal-egress-child-receipt-v2"  # type: ignore[assignment]
-    )
-    path: str
-
-
-class TerminalEgressChildReceiptV3(TerminalEgressChildReceiptV2):
-    """A terminal item that changed nothing (identity-design-1009).
-
-    It restated a live Claim on content that Claim already cites, so it lowered
-    into no changed member: ``path`` is the existing Claim's path and
-    ``egress_digest`` its current artifact digest at the admitted base. The
-    re-observing Capture and when it observed the content ride along; the
-    re-observation is recorded on the evidence plane, never as a revision.
-    ``reobservation_refused`` names why delivery could not record it (omitted
-    when it was recorded): the item is still unchanged, but its Claim's
-    content was not observed again.
-    """
-
-    tag: Literal["playbill-terminal-egress-child-receipt-v3"] = (
-        "playbill-terminal-egress-child-receipt-v3"  # type: ignore[assignment]
-    )
-    disposition: Literal["unchanged"] = "unchanged"
-    reobserving_capture_digest: str
-    reobserved_at: datetime = Field(description="Reads ASSERTION TIME.")
-    reobservation_refused: ReobservationRefusalReason | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-
-    _reobserving = field_validator("reobserving_capture_digest")(_tagged)
-
-    @field_validator("reobserved_at")
-    @classmethod
-    def _reobserved_at(cls, value: datetime) -> datetime:
-        return ensure_utc(value)
-
-
-class TerminalEgressChildReceiptV4(TerminalEgressChildReceiptV2):
-    """A Subject item whose key a live Subject already holds (identity D1).
-
-    Creation by key resolves to that Subject, so the item lowered into no
-    changed member: ``path`` is the existing Subject's path and
-    ``egress_digest`` its artifact digest at the admitted base.
-    """
-
-    tag: Literal["playbill-terminal-egress-child-receipt-v4"] = (
-        "playbill-terminal-egress-child-receipt-v4"  # type: ignore[assignment]
-    )
-    disposition: Literal["reused"] = "reused"
-
-
-#: An item that lowered into no changed member: a restated Claim or a reused Subject.
-UnchangedChildReceiptAny = Annotated[
-    TerminalEgressChildReceiptV3 | TerminalEgressChildReceiptV4, Field(discriminator="tag")
-]
-UNCHANGED_CHILD_RECEIPTS = (TerminalEgressChildReceiptV3, TerminalEgressChildReceiptV4)
-
-#: A proposal child: the candidate member it lowered into, or an unchanged item.
-ProposalChildReceiptAny = Annotated[
-    TerminalEgressChildReceiptV2 | TerminalEgressChildReceiptV3 | TerminalEgressChildReceiptV4,
-    Field(discriminator="tag"),
-]
-
-
-class TerminalEgressUnchangedReceiptV1(TerminalEgressReceiptV1):
-    """A proposal or settle terminal whose every item changed nothing.
-
-    Every child restated a live Claim on content it already cites: there is
-    nothing to propose, so no proposal is made and no authority is exercised.
-    The terminal completes with every child reported unchanged.
-    """
-
-    tag: Literal["playbill-terminal-egress-unchanged-receipt-v1"] = (
-        "playbill-terminal-egress-unchanged-receipt-v1"  # type: ignore[assignment]
-    )
-    disposition: Literal["unchanged"] = "unchanged"  # type: ignore[assignment]
-    children: tuple[UnchangedChildReceiptAny, ...]
-
-    @model_validator(mode="after")
-    def _shape(self) -> "TerminalEgressUnchangedReceiptV1":
-        if self.kind not in {"claims"}:
-            raise ValueError("only proposal and settle egress report an unchanged terminal")
-        if self.bound_artifact_digest is not None:
-            raise ValueError("an unchanged terminal traversed no artifact")
-        if not self.children:
-            raise ValueError("terminal egress reports at least one delivered child")
-        if tuple(item.child_index for item in self.children) != tuple(range(len(self.children))):
-            raise ValueError("terminal egress children must be reported in fanout order")
-        return self
-
-
-#: A child of a terminal whose change is its Line's open proposal: an item that
-#: would have changed a member (``TerminalEgressChildReceiptV1``, its handle
-#: the item's own manifest digest, since nothing new was produced) or an
-#: unchanged one.
-StillCurrentChildReceiptAny = Annotated[
-    TerminalEgressChildReceiptV1 | TerminalEgressChildReceiptV3 | TerminalEgressChildReceiptV4,
-    Field(discriminator="tag"),
-]
-
-
-class TerminalEgressStillCurrentReceiptV1(TerminalEgressReceiptV1):
-    """A Line's proposal terminal whose change equals its Line's open proposal.
-
-    No change: the open proposal ``open_proposal_id`` is still current, so it
-    is kept untouched and nothing new is proposed or authorized. An unchanged
-    child still records its re-observation.
-    """
-
-    tag: Literal["playbill-terminal-egress-still-current-receipt-v1"] = (
-        "playbill-terminal-egress-still-current-receipt-v1"  # type: ignore[assignment]
-    )
-    disposition: Literal["still_current"] = "still_current"  # type: ignore[assignment]
-    open_proposal_id: str
-    children: tuple[StillCurrentChildReceiptAny, ...]
-
-    @field_validator("open_proposal_id")
-    @classmethod
-    def _open_proposal(cls, value: str) -> str:
-        ProposalDigest.from_tagged(value)
-        return value
-
-    @model_validator(mode="after")
-    def _shape(self) -> "TerminalEgressStillCurrentReceiptV1":
-        if self.kind != "claims":
-            raise ValueError("only a Line's proposal terminal keeps its open proposal")
-        if self.bound_artifact_digest is not None:
-            raise ValueError("a still-current terminal traversed no artifact")
-        if not self.children:
-            raise ValueError("terminal egress reports at least one delivered child")
-        if tuple(item.child_index for item in self.children) != tuple(range(len(self.children))):
-            raise ValueError("terminal egress children must be reported in fanout order")
-        return self
-
-
-class TerminalEgressReceiptV3(TerminalEgressReceiptV2):
-    """A proposal receipt that names the proposal and exact candidate it produced.
-
-    The handles are what a manager needs to retrieve, review, and activate the
-    candidate through the existing proposal doors; a receipt that carried only
-    per-child artifact digests could not be resolved back to either.
-    """
-
-    tag: Literal["playbill-terminal-egress-receipt-v3"] = "playbill-terminal-egress-receipt-v3"  # type: ignore[assignment]
-    proposal_id: str
-    candidate_digest: str
-    target_paths: tuple[str, ...]
-    #: A changed child settles into one of ``target_paths``; an unchanged one
-    #: names a live Claim (``TerminalEgressChildReceiptV3``) or Subject
-    #: (``TerminalEgressChildReceiptV4``) outside them.
-    children: tuple[ProposalChildReceiptAny, ...]
-    #: Recovery delivered to an admission under the operation's ref that this
-    #: operation's terminal did not submit (it names no such binding): the
-    #: items' reasons stay with the operation and are attached to no proposal.
-    item_reasons_unattributed: bool = Field(default=False, exclude_if=lambda value: value is False)
-    #: A Line run's proposal that withdrew its Line's earlier open proposal,
-    #: whose change differed, as superseded by this one. Omitted otherwise.
-    superseded_proposal_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
-
-    @field_validator("proposal_id")
-    @classmethod
-    def _proposal(cls, value: str) -> str:
-        ProposalDigest.from_tagged(value)
-        return value
-
-    @field_validator("superseded_proposal_id")
-    @classmethod
-    def _superseded(cls, value: str | None) -> str | None:
-        if value is not None:
-            ProposalDigest.from_tagged(value)
-        return value
-
-    @field_validator("candidate_digest")
-    @classmethod
-    def _candidate(cls, value: str) -> str:
-        CandidateDigest.from_tagged(value)
-        return value
-
-    @field_validator("target_paths")
-    @classmethod
-    def _targets(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        if not value or value != tuple(sorted(set(value), key=lambda item: item.encode("utf-8"))):
-            raise ValueError("proposal receipt target paths must be nonempty, sorted, and unique")
-        return value
-
-    @model_validator(mode="after")
-    def _proposal_shape(self) -> "TerminalEgressReceiptV3":
-        if self.kind not in {"claims"}:
-            raise ValueError("only proposal and settle egress report a proposal receipt")
-        if self.superseded_proposal_id is not None and (
-            self.kind != "claims" or self.superseded_proposal_id == self.proposal_id
-        ):
-            raise ValueError("only a Line's proposal supersedes another proposal")
-        if any(
-            (child.path in self.target_paths) == isinstance(child, UNCHANGED_CHILD_RECEIPTS)
-            for child in self.children
-        ):
-            raise ValueError(
-                "every changed proposal child settles into one of the receipt's targets, "
-                "and no unchanged child does"
-            )
-        return self
-
-
-class TerminalEgressReceiptV4(TerminalEgressReceiptV3):
-    """What a settle terminal did: settled under its mandate, or fell back to a proposal.
-
-    ``settled`` names the accepted generation the change landed in; ``proposed``
-    names only the ordinary proposal left open for review, so a fallback can
-    never read as a settlement.
-    """
-
-    tag: Literal["playbill-terminal-egress-receipt-v4"] = "playbill-terminal-egress-receipt-v4"  # type: ignore[assignment]
-    outcome: Literal["settled", "proposed"]
-    procedure_mandate_digest: str
-    accepted_git_oid: str | None = None
-    fallback_reason: str | None = None
-    #: The term that capped a settle at propose, from its request.
-    capped_by: ServedAuthorityTerm | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-    #: Why the settle grant's scope left the change out, for an
-    #: outside-mandate-scope fallback (its proposal's settle submission).
-    outside_scope: tuple[SettleScopeGap, ...] = Field(
-        default=(), exclude_if=lambda value: not value
-    )
-
-    @field_validator("procedure_mandate_digest")
-    @classmethod
-    def _mandate(cls, value: str) -> str:
-        return _tagged(value)
-
-    @model_validator(mode="after")
-    def _settle_shape(self) -> "TerminalEgressReceiptV4":
-        settled = self.outcome == "settled"
-        if settled != (self.disposition == "settled"):
-            raise ValueError("a settle receipt's disposition follows its outcome")
-        if settled != (self.accepted_git_oid is not None):
-            raise ValueError("only a settled outcome names its accepted generation")
-        if settled == (self.fallback_reason is not None):
-            raise ValueError("only a fallback proposal carries the reason it did not settle")
-        if settled and self.capped_by is not None:
-            raise ValueError("a capped settle never settles")
-        if (self.fallback_reason == SETTLE_OUTSIDE_MANDATE_SCOPE) != bool(self.outside_scope):
-            raise ValueError("exactly an outside-scope fallback names why it fell outside")
-        return self
 
 
 LINE_CHANGE_SIGNATURE_DOMAIN = "cruxible-line-change-signature-v1"
@@ -1480,6 +1135,8 @@ def require_procedure_mandate(
     *,
     admission: ProcedureRunAdmission,
     accepted_mandates: Mapping[str, ProcedureMandateAny],
+    current_tree: Mapping[str, bytes] | None = None,
+    candidate_tree: Mapping[str, bytes] | None = None,
     delegation: ProcedureDelegation | None = None,
 ) -> ProcedureMandateAny | None:
     """Resolve and evaluate authority before any effectful adapter is invoked.
@@ -1558,13 +1215,22 @@ def require_procedure_mandate(
             repair_kind="create_mandate",
             repair=PROCEDURE_MANDATE_REPAIR,
         )
+    namespace_targets = (
+        mandate_namespace_target_paths(
+            scope=request.target_paths,
+            current_tree=current_tree,
+            candidate_tree=candidate_tree,
+        )
+        if current_tree is not None and candidate_tree is not None
+        else request.target_paths
+    )
     evaluation = evaluate_procedure_mandate(
         mandate,
         ProcedureMandateInvocation(
             line_identity=line_identity,
             line_artifact_digest=line_digest,
             requested_rung=request.required_rung,  # type: ignore[arg-type]
-            target_paths=request.target_paths,
+            target_paths=namespace_targets,
             evaluation_time=request.prepared_at,
             accepted_mandate_digest=digest,
         ),
@@ -1585,6 +1251,8 @@ def require_procedure_mandate_at_head(
     *,
     admission: ProcedureRunAdmission,
     projection: ProjectionHandle,
+    current_tree: Mapping[str, bytes] | None = None,
+    candidate_tree: Mapping[str, bytes] | None = None,
     delegation: ProcedureDelegation | None = None,
 ) -> ProcedureMandateAny | None:
     """Re-establish the bound mandate against the accepted tree an effect is about to touch.
@@ -1629,7 +1297,12 @@ def require_procedure_mandate_at_head(
             repair=PROCEDURE_MANDATE_REPAIR,
         )
     return require_procedure_mandate(
-        request, admission=admission, accepted_mandates=mandates, delegation=delegation
+        request,
+        admission=admission,
+        accepted_mandates=mandates,
+        current_tree=current_tree,
+        candidate_tree=candidate_tree,
+        delegation=delegation,
     )
 
 
@@ -1689,12 +1362,12 @@ class TerminalEgressSinkProtocol(Protocol):
         self,
         *,
         request: TerminalEgressRequestV1,
-    ) -> TerminalEgressReceiptV1: ...
+    ) -> ActiveTerminalEgressReceipt: ...
 
 
 def verify_terminal_egress_receipt(
     request: TerminalEgressRequestV1,
-    receipt: TerminalEgressReceiptV1,
+    receipt: TerminalEgressReceiptAny,
 ) -> None:
     """Refuse any receipt that renames, drops, adds, or re-targets a child."""
 
@@ -1712,7 +1385,9 @@ def verify_terminal_egress_receipt(
     for item, child in zip(request.items, receipt.children, strict=True):
         if child.item_key != item.item_key:
             raise TerminalEgressError("terminal egress receipt renames a child item")
-    if isinstance(receipt, TerminalEgressReceiptV2):
+    if isinstance(
+        receipt, (TerminalEgressReceiptV2, _TerminalEgressReceiptV3, TerminalEgressReceiptV4)
+    ):
         if not isinstance(request, TerminalEgressRequestV2):
             raise TerminalEgressError("a v2 terminal receipt requires its exact v2 request")
         expected_producer = (
@@ -1724,7 +1399,7 @@ def verify_terminal_egress_receipt(
             raise TerminalEgressError("Capture egress did not bind its exact producer receipt")
         if receipt.operation_key != request.operation_key:
             raise TerminalEgressError("effectful egress did not reproduce its operation key")
-        if isinstance(receipt, TerminalEgressReceiptV3):
+        if isinstance(receipt, (_TerminalEgressReceiptV3, TerminalEgressReceiptV4)):
             if receipt.target_paths != request.target_paths:
                 raise TerminalEgressError("proposal egress did not settle the exact target paths")
         elif request.kind in {"claims"}:
@@ -1744,141 +1419,6 @@ def verify_terminal_egress_receipt(
         # A v1 claims request is only ever the prepared no-op of a terminal
         # that changed nothing; any change is proposed or settled under v2.
         raise TerminalEgressError("claims egress that changes state requires its v2 request")
-
-
-class CaptureTerminalEgressSink:
-    """Rung-0 egress: inert Capture emission through the accepted Capture machinery.
-
-    This sink deliberately serves ``emit_capture`` alone.  Inbox, proposal, and
-    settlement egress traverse governed surfaces the run plane does not own, and
-    a sink that quietly served them here would be a second authority.
-    """
-
-    def __init__(
-        self,
-        *,
-        store: CaptureObjectStoreProtocol,
-        contracts: Mapping[str, CaptureContract],
-        producer: ArtifactIdentity,
-        producer_binding_digest: str,
-    ) -> None:
-        self.store = store
-        self.contracts = dict(contracts)
-        self.producer = producer
-        self.producer_binding_digest = producer_binding_digest
-
-    def deliver_terminal_egress(
-        self,
-        *,
-        request: TerminalEgressRequestV1,
-    ) -> TerminalEgressReceiptV1:
-        if request.kind != "emit_capture":
-            raise TerminalEgressError(
-                f"the Capture egress sink serves emit_capture only, not {request.kind!r}"
-            )
-        pin = request.bound_artifact_pin
-        if pin is None:  # pragma: no cover - request law binds the contract
-            raise TerminalEgressError("emit_capture egress requires its pinned CaptureContract")
-        contract = self.contracts.get(pin.artifact_digest)
-        if contract is None or capture_contract_digest(contract).tagged != pin.artifact_digest:
-            raise TerminalEgressError("no accepted CaptureContract reproduces this egress pin")
-        if "cas" not in contract_source_kinds(
-            contract
-        ) or "cas" not in contract_materialization_modes(contract):
-            raise TerminalEgressError("emit_capture requires a CaptureContract permitting CAS")
-        if len(request.items) > contract.selection_budget.max_items or any(
-            len(canonical_bytes(item.value)) > contract.selection_budget.max_bytes
-            for item in request.items
-        ):
-            raise TerminalEgressError("emit_capture output exceeds its CaptureContract budget")
-        if contract.epistemic_grade == "derived":
-            raise TerminalEgressError(
-                "emit_capture cannot satisfy a derived CaptureContract without reducer "
-                "and input receipt-set proof"
-            )
-        request_v2 = request if isinstance(request, TerminalEgressRequestV2) else None
-        if request_v2 is not None and (
-            self.producer != request.procedure_identity
-            or self.producer_binding_digest != request.procedure_artifact_digest
-        ):
-            raise TerminalEgressError(
-                "Capture egress sink producer differs from the Procedure request"
-            )
-        run_coordinate = (
-            CaptureRunCoordinate(
-                run_kind="procedure",
-                run_id=request.run_id,
-                bound_generation=request.accepted_coordinate.generation_root,
-                executable_identity=self.producer,
-                executable_digest=self.producer_binding_digest,
-            )
-            if request_v2 is not None
-            else CaptureRunCoordinateV1(
-                run_kind="procedure",
-                run_id=request.run_id,
-                bound_generation=request.accepted_coordinate.generation_root,
-                executable_identity=self.producer,
-                executable_digest=self.producer_binding_digest,
-            )
-        )
-        children: list[TerminalEgressChildReceiptV1] = []
-        producer_receipt_digest = (
-            procedure_producer_receipt_digest(request_v2.producer_receipt)
-            if request_v2 is not None and request_v2.producer_receipt is not None
-            else None
-        )
-        capture_observed_at = (
-            request_v2.evaluation_time if request_v2 is not None else request.prepared_at
-        )
-        for item in request.items:
-            built = (
-                build_procedure_capture_v2(
-                    store=self.store,
-                    contract=contract,
-                    source_body=canonical_bytes(item.value),
-                    run_coordinate=cast(CaptureRunCoordinate, run_coordinate),
-                    producer_receipt_digest=producer_receipt_digest,
-                    producer=self.producer,
-                    producer_binding_digest=self.producer_binding_digest,
-                    observed_at=capture_observed_at,
-                )
-                if producer_receipt_digest is not None
-                else build_cas_capture(
-                    store=self.store,
-                    contract=contract,
-                    source_body=canonical_bytes(item.value),
-                    run_coordinate=cast(CaptureRunCoordinateV1, run_coordinate),
-                    run_receipt_digest=request.admission_binding_digest,
-                    producer=self.producer,
-                    producer_binding_digest=self.producer_binding_digest,
-                    observed_at=request.prepared_at,
-                )
-            )
-            children.append(
-                TerminalEgressChildReceiptV1(
-                    child_index=item.child_index,
-                    item_key=item.item_key,
-                    egress_digest=built.capture_digest,
-                )
-            )
-        if producer_receipt_digest is not None:
-            return TerminalEgressReceiptV2(
-                kind="emit_capture",
-                run_id=request.run_id,
-                node_id=request.node_id,
-                disposition="emitted",
-                bound_artifact_digest=pin.artifact_digest,
-                children=tuple(children),
-                producer_receipt_digest=producer_receipt_digest,
-            )
-        return TerminalEgressReceiptV1(
-            kind="emit_capture",
-            run_id=request.run_id,
-            node_id=request.node_id,
-            disposition="emitted",
-            bound_artifact_digest=pin.artifact_digest,
-            children=tuple(children),
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -1935,20 +1475,22 @@ __all__ = [
     "SETTLE_AUTHORITY_CAPPED",
     "TERMINAL_EGRESS_BOUND_KINDS",
     "TERMINAL_EGRESS_DISPOSITIONS",
-    "CaptureTerminalEgressSink",
+    "TERMINAL_EGRESS_FALLBACK_DISPOSITIONS",
+    "ActiveTerminalEgressReceipt",
     "EffectiveRungTermReadingV1",
     "EffectiveRungTermV1",
     "EffectiveRungV1",
     "InboxEgressSinkProtocol",
     "MandateOperationV1",
+    "ProposalChildReceiptAny",
     "TerminalEgressChildReceiptV1",
     "TerminalEgressDispositionV1",
     "TerminalEgressError",
     "TerminalEgressItemV1",
     "TerminalEgressKindV1",
+    "TerminalEgressReceiptAny",
     "TerminalEgressReceiptV1",
     "TerminalEgressReceiptV2",
-    "TerminalEgressReceiptV3",
     "TerminalEgressReceiptV4",
     "EFFECTFUL_TERMINAL_KINDS",
     "TerminalEgressChildReceiptV2",

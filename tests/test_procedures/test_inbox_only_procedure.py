@@ -29,7 +29,7 @@ def test_a_procedure_that_only_posts_to_the_inbox_returns_nothing_and_runs(
     tmp_path: Path,
 ) -> None:
     from cruxible_client.authoring.procedures import ProcedureLimits, Sequence, field
-    from cruxible_client.authoring.sdk import Cruxible
+    from cruxible_client.contracts.authoring.inputs import lower_authoring_input
     from cruxible_client.contracts.shapes import contract_path, render_contract
     from tests.core_support._light_capture_support import file_contract as capture_contract
     from tests.support.procedures import MAX_WALL_CLOCK
@@ -75,9 +75,7 @@ def test_a_procedure_that_only_posts_to_the_inbox_returns_nothing_and_runs(
     )
     preview = plan.preview()
     assert preview.ready_for_prepare, preview.errors
-    plan.build()
-
-    _accept_sdk_input(instance, owner, Cruxible.procedure(object(), definition=plan).payload)
+    _accept_sdk_input(instance, owner, lower_authoring_input(plan.build()))
     tree = instance.tree_at(instance.accepted_coordinate().git_oid)
     accepted = parse_procedure(
         tree[procedure_path("inbox-only")], path=procedure_path("inbox-only")

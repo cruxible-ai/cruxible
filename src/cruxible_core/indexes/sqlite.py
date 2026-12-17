@@ -782,6 +782,7 @@ class ProjectionHandle:
         self._connection = connection
         self.accepted = accepted
         self._closed = False
+        self._direct_ledger = False
         self._verification_identity: tuple[object, ...] | None = None
         # Set while the handle belongs to a request's ProjectionPool: closing it
         # then returns it to the pool instead of closing the connection.
@@ -851,7 +852,13 @@ class ProjectionHandle:
         Git/typed-row parity check once. Live citation envelopes remain outside
         this static boundary.
         """
-        if self._closed or self._verification_identity is None:
+        if self._closed:
+            raise ProjectionIntegrityError(
+                "source authentication requires a bound typed projection"
+            )
+        if self._direct_ledger:
+            return
+        if self._verification_identity is None:
             raise ProjectionIntegrityError(
                 "source authentication requires a bound typed projection"
             )
@@ -957,23 +964,6 @@ class ProjectionHandle:
             return None
         return subject_projection_view(
             envelope, self.typed.facts(identity=identity), coordinate=self.accepted
-        )
-
-    def subject_index(self) -> tuple[tuple[str, str, str, str], ...]:
-        """Every Subject's identity, kind, ID and lifecycle, straight from the index.
-
-        Listing Subjects with their facts compiles every Subject's projection;
-        a caller that only needs to know which Subjects exist reads this.
-        """
-
-        if self._closed:
-            raise ProjectionIntegrityError("projection handle is closed")
-        return tuple(
-            (str(identity), str(kind), str(subject_id), str(lifecycle))
-            for identity, kind, subject_id, lifecycle in self.typed.connection.execute(
-                "SELECT identity, subject_kind, subject_id, lifecycle FROM subjects "
-                "ORDER BY identity"
-            )
         )
 
     def claim(self, identity: str) -> ClaimProjectionView | None:

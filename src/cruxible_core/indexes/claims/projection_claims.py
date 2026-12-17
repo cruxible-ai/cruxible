@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -11,16 +11,8 @@ from cruxible_client.contracts.errors import ProjectionCoordinateError
 from cruxible_client.contracts.projection_extensions import (
     ProjectionFact,
 )
-from cruxible_core.compiler.projection_artifacts import (
-    ArtifactEnvelopeRow,
-    ParsedProjectionTree,
-    parse_projection_tree,
-)
-from cruxible_core.indexes.projection import (
-    AcceptedProjectionCoordinate,
-    ProvisionalProjectionCoordinate,
-    verify_provisional_tree,
-)
+from cruxible_core.compiler.projection_artifacts import ArtifactEnvelopeRow
+from cruxible_core.indexes.projection import AcceptedProjectionCoordinate
 
 
 class _StrictClaimProjectionModel(BaseModel):
@@ -46,8 +38,8 @@ class ProjectedClaimFact(_StrictClaimProjectionModel):
 
 class ClaimProjectionView(_StrictClaimProjectionModel):
     tag: Literal["playbill-claim-projection-v1"] = "playbill-claim-projection-v1"
-    coordinate_kind: Literal["canonical", "provisional"]
-    coordinate: AcceptedProjectionCoordinate | ProvisionalProjectionCoordinate
+    coordinate_kind: Literal["canonical"]
+    coordinate: AcceptedProjectionCoordinate
     envelope: ProjectedClaimEnvelope
     facts: tuple[ProjectedClaimFact, ...]
 
@@ -56,16 +48,12 @@ def claim_projection_view(
     envelope: ArtifactEnvelopeRow,
     facts: Iterable[ProjectionFact],
     *,
-    coordinate: AcceptedProjectionCoordinate | ProvisionalProjectionCoordinate,
+    coordinate: AcceptedProjectionCoordinate,
 ) -> ClaimProjectionView:
     if envelope.kind != "claim":
         raise ProjectionCoordinateError("Claim query received a non-Claim envelope")
     return ClaimProjectionView(
-        coordinate_kind=(
-            "provisional"
-            if isinstance(coordinate, ProvisionalProjectionCoordinate)
-            else "canonical"
-        ),
+        coordinate_kind="canonical",
         coordinate=coordinate,
         envelope=ProjectedClaimEnvelope(
             identity=envelope.identity,
@@ -88,60 +76,9 @@ def claim_projection_view(
     )
 
 
-class ProvisionalClaimProjection:
-    def __init__(
-        self,
-        *,
-        coordinate: ProvisionalProjectionCoordinate,
-        parsed: ParsedProjectionTree,
-    ) -> None:
-        self.coordinate = coordinate
-        self._parsed = parsed
-
-    def claim(self, identity: str) -> ClaimProjectionView | None:
-        envelope = next(
-            (
-                row
-                for row in self._parsed.envelopes
-                if row.kind == "claim" and row.identity == identity
-            ),
-            None,
-        )
-        if envelope is None:
-            return None
-        facts = tuple(
-            fact for fact in self._parsed.semantic_facts if fact.subject_identity == identity
-        )
-        return claim_projection_view(envelope, facts, coordinate=self.coordinate)
-
-    def list_claims(self) -> tuple[ClaimProjectionView, ...]:
-        return tuple(
-            view
-            for identity in sorted(
-                (row.identity for row in self._parsed.envelopes if row.kind == "claim"),
-                key=lambda value: value.encode("utf-8"),
-            )
-            if (view := self.claim(identity)) is not None
-        )
-
-
-def compile_provisional_claim_projection(
-    tree: Mapping[str, bytes],
-    *,
-    coordinate: ProvisionalProjectionCoordinate,
-) -> ProvisionalClaimProjection:
-    verify_provisional_tree(tree, coordinate=coordinate)
-    parsed = parse_projection_tree(
-        dict(tree),
-    )
-    return ProvisionalClaimProjection(coordinate=coordinate, parsed=parsed)
-
-
 __all__ = [
     "ClaimProjectionView",
     "ProjectedClaimEnvelope",
     "ProjectedClaimFact",
-    "ProvisionalClaimProjection",
     "claim_projection_view",
-    "compile_provisional_claim_projection",
 ]

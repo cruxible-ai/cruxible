@@ -525,14 +525,28 @@ def test_a_key_in_two_pages_writes_nothing_for_it(tmp_path: Path, absence: bool)
     assert any(item.kind == "duplicate_key" for item in state.findings)
 
 
-def test_a_list_extract_narrowed_before_claims_stays_refused(tmp_path: Path) -> None:
-    """a8: list extract -> filter -> claims keeps no per-record lineage; narrow in derive."""
+def test_a_list_extract_narrowed_before_claims_stays_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Filter TransformNode before claims refuses at authoring and at historical admission."""
+    from cruxible_client.contracts.authoring.inputs import AuthoringInputError
+    from cruxible_core.procedures import claims_typing
+    from tests.support.procedures import executor_only_steps
 
     instance = pages_world(tmp_path)
-    install(instance, list_spec(narrow=True), line="test.kev-pages-narrow-line")
+    spec = list_spec(narrow=True)
+    with pytest.raises(AuthoringInputError) as refused:
+        install(instance, spec, line="test.kev-pages-narrow-line")
+    assert refused.value.code == "cruxible.authoring.procedure_step_closed", refused.value
+
+    # Simulate a historical Procedure accepted before TransformNode retirement and prove
+    # admission still refuses it rather than running or inferring absence.
+    with executor_only_steps(), monkeypatch.context() as old_acceptance:
+        old_acceptance.setattr(claims_typing, "validate_claims_templates", lambda _d, _l: None)
+        install(instance, spec, line="test.kev-pages-narrow-line")
     state = run_pages(instance, Pages(split(catalog())), line="test.kev-pages-narrow-line")
-    assert state.status != "succeeded"
-    assert state.terminal.code == "proposal_item_evidence_ambiguous", state.terminal
+    assert state.status == "admission_refused"
+    assert state.terminal is not None and state.terminal.code == "unsupported_node", state.terminal
 
 
 @pytest.mark.parametrize("declared", ["header", "complete_when"])

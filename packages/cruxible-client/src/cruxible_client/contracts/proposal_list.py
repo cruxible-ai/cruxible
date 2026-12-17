@@ -33,6 +33,12 @@ class ProposalListEntry(BaseModel):
         Literal["missing_admission", "missing_evaluation", "missing_candidate"], ...
     ] = ()
     withdrawal_present: bool = False
+    #: Distinct Subjects of indexed Claim members on open and awaiting-readmit
+    #: proposals. Omitted where no active subject index is maintained.
+    affected_subject_count: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
+    affected_subject_kinds: tuple[str, ...] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     #: ``awaiting_readmit`` only: the paths changed since its base that it touches
     #: or is judged under, sorted.
     stale_paths: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)

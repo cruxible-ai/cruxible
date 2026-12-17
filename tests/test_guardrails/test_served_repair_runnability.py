@@ -293,9 +293,21 @@ def _resolution_disposition_refusal_repair(code: str) -> object:
 
 
 def _next_refusal_repair(code: str) -> object:
+    from cruxible_client.contracts.next_reads import WorkLeaseResult
     from cruxible_core.server.errors import error_to_response
     from cruxible_core.service.discovery.next import NextCursorMismatch
+    from cruxible_core.service.discovery.work_leases import WorkLeaseConflict, WorkLeaseTTLInvalid
 
+    if code == WorkLeaseConflict.code:
+        status, response = error_to_response(WorkLeaseConflict(WorkLeaseResult(item_id="item")))
+        assert status == 409
+        assert response.error_code == code
+        return response.repair
+    if code == WorkLeaseTTLInvalid.code:
+        status, response = error_to_response(WorkLeaseTTLInvalid("refused"))
+        assert status == 400
+        assert response.error_code == code
+        return response.repair
     assert code == NextCursorMismatch.code
     status, response = error_to_response(NextCursorMismatch("refused"))
     assert status == 400
@@ -306,7 +318,7 @@ def _next_refusal_repair(code: str) -> object:
 def test_every_runnable_repair_reaches_a_live_wire_response() -> None:
     """A declared runnable repair that never reaches a served payload is prose."""
 
-    from cruxible_core.service.discovery.next import _repair_command
+    from cruxible_client.contracts.repair_spelling import render_repair
 
     seen: dict[str, str] = {}
     for code, declared in RUNNABLE_REFUSAL_REPAIRS.items():
@@ -342,10 +354,10 @@ def test_every_runnable_repair_reaches_a_live_wire_response() -> None:
             seen[code] = "playbill_next_refusal"
         elif "playbill_next_reason" in owners:
             # The next lane carries its own structured repair; the catalog entry
-            # is honest only if that lane really composes a runnable command for
+            # is honest only if the repair renders to a served CLI command for
             # the same served operation.
-            command = _repair_command(declared.operation, arguments=declared.arguments)
-            assert command is not None and command.startswith("cruxible "), code
+            command = render_repair(declared, surface="cli")
+            assert command.startswith("cruxible "), code
             seen[code] = "playbill_next_reason"
         else:  # pragma: no cover - decisive guard
             raise AssertionError(f"{code} has no live served carrier")

@@ -99,7 +99,7 @@ def _workspace(tmp_path: Path) -> Path:
                 "tag": "playbill-coverage-workspace-config-v2",
                 "floor_output": {
                     "tag": "playbill-floor-output-v1",
-                    "format": "playbill-floor-export-v2",
+                    "format": "playbill-floor-export-v7",
                 },
             }
         ),
@@ -420,16 +420,15 @@ def test_floor_refresh_reuses_verified_files_and_repairs_local_edits(tmp_path: P
 
 
 @pytest.mark.parametrize(
-    "held_format",
+    "legacy_format",
     [
         "playbill-floor-export-v2",
         "playbill-floor-export-v5",
         "playbill-floor-export-v6",
-        "playbill-floor-export-v7",
     ],
 )
-def test_a_held_floor_profile_from_any_shipped_format_still_reads(
-    tmp_path: Path, held_format: str
+def test_legacy_floor_profiles_are_refused_with_rewrite_repair(
+    tmp_path: Path, legacy_format: str
 ) -> None:
     from cruxible_client.authoring.workspace import configured_floor_output
 
@@ -441,7 +440,30 @@ def test_a_held_floor_profile_from_any_shipped_format_still_reads(
             {
                 "tag": "playbill-coverage-workspace-config-v2",
                 "instance_id": "inst_floor",
-                "floor_output": {"tag": "playbill-floor-output-v1", "format": held_format},
+                "floor_output": {"tag": "playbill-floor-output-v1", "format": legacy_format},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(WorkspaceError, match="floor export --force"):
+        configured_floor_output(workspace)
+
+
+def test_current_v7_floor_profile_reads(tmp_path: Path) -> None:
+    from cruxible_client.authoring.workspace import configured_floor_output
+
+    workspace = tmp_path / "workspace"
+    config_path = workspace / ".cruxible" / "coverage.json"
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text(
+        json.dumps(
+            {
+                "tag": "playbill-coverage-workspace-config-v2",
+                "instance_id": "inst_floor",
+                "floor_output": {
+                    "tag": "playbill-floor-output-v1",
+                    "format": "playbill-floor-export-v7",
+                },
             }
         ),
         encoding="utf-8",
@@ -702,4 +724,66 @@ def test_write_workspace_floor_delta_recovers_interrupted_v7_commit_without_forc
             instance_id="inst_floor",
             workspace=workspace,
             force=False,
+        )
+
+
+def test_clean_floor_observation_avoids_root_contract_import_and_walk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    workspace = _workspace(tmp_path)
+    materialize_floor(workspace, export=_export())
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("a clean floor scan must not walk the inventory")
+
+    monkeypatch.setattr(os, "walk", unexpected)
+    # Resolve the lazy namespace as on a cold CLI invocation.
+    monkeypatch.delitem(vars(contracts), "FloorExportPart", raising=False)
+    original = contracts.__getattr__
+
+    def lookup(name: str) -> object:
+        assert name != "FloorExportPart"
+        return original(name)
+
+    monkeypatch.setattr(contracts, "__getattr__", lookup)
+    observation = observe_next_workspace(workspace)
+    assert observation["installed_coordinate"] == _coordinate().model_dump(mode="json")
+    (workspace / ".cruxible/floor/manifest.json").write_text("{")
+    assert observe_next_workspace(workspace)["floor_status"] == "invalid"
+
+
+def test_exported_vocabulary_fast_path_and_strict_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_client.authoring.vocabulary_file import vocabulary_file_observation
+    from cruxible_client.contracts import vocabulary_file
+
+    workspace = _workspace(tmp_path)
+    path = workspace / ".cruxible/vocabulary.yaml"
+    coord = _coordinate("a")
+    header = (
+        "# An exported vocabulary\nformat: cruxible-vocabulary-v1\ninstance: inst_demo\nbased_on:\n"
+        + "".join(f"  {k}: {v}\n" for k, v in coord.model_dump(exclude={"tag"}).items())
+        + f"  vocabulary_digest: {coord.semantic_root}\nkinds: {{}}\n"
+    )
+    path.write_text(header)
+    expected = vocabulary_file_observation(workspace)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            vocabulary_file,
+            "read_vocabulary_header",
+            lambda _: pytest.fail("loaded full vocabulary parser"),
+        )
+        assert observe_next_workspace(workspace)["vocabulary_file"] == expected
+    for altered in (
+        header.replace("inst_demo", "'inst_demo'"),
+        header.replace("git_oid:", "git_oid: invalid\n  git_oid:"),
+        header.replace(coord.git_oid, "1" * 40),
+        header.replace(coord.git_oid, "0b" + "1" * 38),
+    ):
+        path.write_text(altered)
+        assert observe_next_workspace(workspace)["vocabulary_file"] == vocabulary_file_observation(
+            workspace
         )

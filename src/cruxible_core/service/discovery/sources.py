@@ -46,6 +46,8 @@ from cruxible_client.contracts.operational_reads import (
     OrientSource,
     OrientSourceContract,
     OrientSourceLanding,
+    SourceCaptureLanding,
+    SourceCaptureLandings,
     capture_handle,
 )
 from cruxible_client.contracts.temporal import parse_datetime
@@ -64,6 +66,12 @@ from cruxible_core.service.evidence.body_access import (
     NO_RESTRICTED_ACCESS,
     CaptureKindAccess,
     capture_access_resolver,
+)
+from cruxible_core.service.list_pages import (
+    ListCursorMismatch,
+    ListCursorStale,
+    decode_list_cursor,
+    encode_list_cursor,
 )
 from cruxible_core.storage.capture_metadata import capture_envelope
 from cruxible_core.storage.cas import BodyAccessContext
@@ -183,6 +191,17 @@ def _latest(
     digest = payload.get("capture_digest") if isinstance(payload, Mapping) else None
     if isinstance(payload, UnavailablePayload) or not isinstance(digest, str):
         return OrientSourceLanding(**base, unavailable=True)
+    return _describe_landing(instance, digest, base, findings, withheld)
+
+
+def _describe_landing(
+    instance: PlaybillInstance,
+    digest: str,
+    base: dict[str, Any],
+    findings: Any,
+    withheld: Mapping[str, CaptureKindAccess],
+) -> OrientSourceLanding:
+    """One C14 gate for both latest and historical landing metadata."""
     base.update(capture=capture_handle(digest), ref=f"Capture:{digest}")
     withheld_kind = withheld.get(digest)
     if withheld_kind is not None:
@@ -209,4 +228,85 @@ def _latest(
     )
 
 
-__all__ = ["source_page"]
+@unpositioned_operation
+def source_capture_landings(
+    instance: PlaybillInstance,
+    *,
+    source_id: str,
+    limit: int,
+    cursor: str | None,
+    access: BodyAccessContext,
+) -> SourceCaptureLandings:
+    """Live source admissions. A cursor seeks below an event, independent of newer arrivals."""
+    from cruxible_core.consumers.next.evidence import evidence_findings_for
+
+    selection = {"source_id": source_id, "instance_id": instance.descriptor.instance_id}
+    name = "source_capture_landings"
+    continuation = None
+    before = None
+    if cursor is not None:
+        continuation = decode_list_cursor(cursor, list_name=name, selection=selection)
+        try:
+            instant, key = continuation.last_key
+            if not 0 < int(key) < 2**63:
+                raise ValueError
+            before = (instant, int(key))
+        except ValueError as exc:
+            raise ListCursorMismatch("Invalid landing cursor. Restart without a cursor.") from exc
+    journal = procedure_run_journal(instance)
+    if journal is None:
+        return SourceCaptureLandings(source_id=source_id, landings=())
+    identity, page = journal.index.source_capture_landings(
+        procedure_run_stream(instance),
+        bodies=instance.body_store(),
+        source_id=source_id,
+        limit=limit + 1,
+        before=before,
+    )
+    if continuation is not None and continuation.snapshot != identity:
+        raise ListCursorStale("The landing index was rebuilt. Restart without a cursor.")
+    rows = page[:limit]
+    withheld: dict[str, CaptureKindAccess] = {}
+    if rows and not access.can_read_restricted:
+        head = instance.accepted_coordinate()
+        with instance.bind_accepted_projection(head) as projection:
+            withheld, _ = capture_access_resolver(instance, head, projection=projection).withheld(
+                [row.capture_digest for row in rows], access
+            )
+
+    def findings_of(digest: str) -> Sequence[Any]:
+        return evidence_findings_for(instance, (digest,))
+
+    landings = []
+    for row in rows:
+        landing = _describe_landing(
+            instance,
+            row.capture_digest,
+            {"landed_at": parse_datetime(row.recorded_at), "run": row.run_id},
+            findings_of,
+            withheld,
+        )
+        landings.append(
+            SourceCaptureLanding(
+                **landing.model_dump(),
+                record_id=row.record_id,
+                logical_source=row.logical_source,
+                contract_digest=row.contract_digest,
+            )
+        )
+    next_cursor = None
+    if len(page) > limit:
+        last = rows[-1]
+        next_cursor = encode_list_cursor(
+            list_name=name,
+            selection=selection,
+            coordinate={},
+            snapshot=identity,
+            last_key=(last.recorded_at, str(last.record_id)),
+        )
+    return SourceCaptureLandings(
+        source_id=source_id, landings=tuple(landings), next_cursor=next_cursor
+    )
+
+
+__all__ = ["source_capture_landings", "source_page"]

@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from cruxible_client._error_base import printable
+from cruxible_client.contracts._repr import one_line_repr as one_line_repr
 from cruxible_client.contracts.claim_type_inputs import CLAIM_TYPE_LINT_TEXT
 from cruxible_client.contracts.get_display import get_value_display
 from cruxible_client.contracts.get_text import based_on_text, file_shown
@@ -52,17 +53,6 @@ def short_oid(git_oid: str) -> str:
     """A Git OID as text shows it: its first ``SHORT_OID`` hex digits."""
 
     return git_oid[:SHORT_OID]
-
-
-def one_line_repr(result: object) -> str:
-    """An SDK result's ``repr()``: the first line of the text the CLI prints for it.
-
-    Ruling S1: a REPL echo is one short line, never a model dump; ``print()``
-    shows the whole text and ``model_dump()`` (or the result's fields) the model.
-    """
-
-    first = str(result).split("\n", 1)[0].strip()
-    return first or type(result).__name__
 
 
 def short_provider_build(name: str) -> str:
@@ -914,6 +904,8 @@ def review_definition_lines(
             rows.append(("package", f"{detail.package} {detail.version}{source}"))
         if detail.build is not None:
             rows.append(("build", detail.build))
+        if detail.source_digest is not None:
+            rows.append(("source_digest", detail.source_digest))
         rows.append(("control", detail.control_domain))
         if detail.capture_contracts:
             rows.append(("captures", ", ".join(detail.capture_contracts)))
@@ -1028,7 +1020,15 @@ def render_review_summary(
         )
     if review.rationale is not None:
         lines.extend(_why_lines(review.rationale))
-    lines.append(f"Required tier: {review.required_tier}; activation: {review.activation_policy}")
+    tier_badge = " [ADMIN REQUIRED]" if review.requires_admin else ""
+    lines.append(
+        f"Required tier: {review.required_tier}{tier_badge}; activation: {review.activation_policy}"
+    )
+    if review.requires_admin:
+        lines.append(
+            "Admin gate: executable Provider code changes require ADMIN activation "
+            "(requires_admin=True)"
+        )
     for requirement in review.approval_requirements:
         lines.append(
             f"Approval: {requirement.role}, "
@@ -1144,6 +1144,24 @@ def render_review_summary(
                 lines.extend(review_definition_lines(definition, file_paths=file_paths))
         if review.definitions_next is not None:
             lines.append(f"More definitions: {run}--definitions-from {review.definitions_next}")
+    if review.code_diffs:
+        lines.append(f"Provider code changes ({len(review.code_diffs)}):")
+        for code_item in review.code_diffs:
+            header = f"  {code_item.provider} ({code_item.artifact_kind}, {code_item.action})"
+            if code_item.wheel_digest is not None:
+                header += f"  wheel_digest={code_item.wheel_digest}"
+            if code_item.predecessor_wheel_digest is not None:
+                header += f"  predecessor_wheel={code_item.predecessor_wheel_digest}"
+            if code_item.source_digest is not None:
+                header += f"  source_digest={code_item.source_digest}"
+            if code_item.predecessor_source_digest is not None:
+                header += f"  predecessor={code_item.predecessor_source_digest}"
+            lines.append(header)
+            if code_item.diff:
+                for diff_line in code_item.diff.splitlines():
+                    lines.append(f"    | {printable(diff_line)}")
+                if code_item.diff_truncated:
+                    lines.append("    | ... (truncated)")
     if review.item_reason_count:
         lines.append(f"Item reasons: {review.item_reason_count} (--detail to page them)")
     for group in review.groups:
@@ -1452,6 +1470,8 @@ def next_requirement_hint(
     needs = []
     if "tier" in requires.because:
         needs.append(f"the {requires.tier} tier")
+    if "allowlist" in requires.because:
+        needs.append(f"MCP tool {requires.tool} in CRUXIBLE_MCP_TOOLS")
     if "profile" in requires.because:
         needs.append(f"the {requires.profile} MCP tool profile")
     if "author" in requires.because:
@@ -1526,6 +1546,8 @@ def next_lines(
     brief: bool = False,
     total_items: int | None = None,
     next_cursor: str | None = None,
+    leased_count: int = 0,
+    include_claimed: bool = False,
 ) -> list[str]:
     """A ``next`` queue as ``cruxible next`` prints it.
 
@@ -1547,6 +1569,8 @@ def next_lines(
         about = next_claim_about(item)
         if about is not None:
             row += f"  ({about})"
+        if item.lease is not None:
+            row += f"  [leased by {item.lease.principal_id} until {item.lease.expires_at}]"
         if item.repair is None:
             author = item.detail.get("actor_id") if isinstance(item.detail, dict) else None
             needs = next_requirement_hint(
@@ -1590,6 +1614,12 @@ def next_lines(
     if delta_since is not None:
         for removed_id in removed_list:
             lines.append(f"removed  {removed_id}")
+    if leased_count > 0 and not brief:
+        noun = "item" if leased_count == 1 else "items"
+        visibility = (
+            "active in queue (included)." if include_claimed else "hidden by active leases."
+        )
+        lines.append(f"Leased: {leased_count} {noun} {visibility}")
     if unobserved and not brief:
         lines.append("Unobserved: " + "; ".join(unobserved))
     if next_cursor is not None:

@@ -40,7 +40,7 @@ from cruxible_client.contracts.procedures.line_specs import (
     parse_line_spec,
 )
 from cruxible_client.contracts.provider_installation import ProviderMoveRequest
-from cruxible_client.contracts.providers import ProviderV2
+from cruxible_client.contracts.providers import RuntimeProvider
 from cruxible_client.contracts.query.definitions import (
     query_definition_digest,
     query_definition_path,
@@ -397,12 +397,12 @@ def test_the_law_refuses_a_settle_grant_carried_over_a_line_that_changed_more(
 # --- per-slot non-widening, judged directly --------------------------------------
 
 
-def _lines(old_build: ProviderV2, new_build: ProviderV2) -> tuple[Any, Any, dict, dict]:
+def _lines(old_build: RuntimeProvider, new_build: RuntimeProvider) -> tuple[Any, Any, dict, dict]:
     from cruxible_client.contracts.provider_operations import LineBinding
     from cruxible_client.contracts.providers import provider_digest, provider_path, render_provider
     from tests.support.lines import line_spec
 
-    def pin(build: ProviderV2) -> ArtifactPin:
+    def pin(build: RuntimeProvider) -> ArtifactPin:
         return ArtifactPin(
             role="provider", target=build.identity, artifact_digest=provider_digest(build).tagged
         )

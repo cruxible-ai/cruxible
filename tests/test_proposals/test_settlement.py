@@ -9,10 +9,10 @@ from pydantic import ValidationError
 
 from cruxible_client.contracts.authoring_profiles import (
     CLAIM_TYPE_AUTHORING_PROFILES,
-    ClaimTypeProfileInput,
-    expand_claim_type_profile,
+    ClaimTypeExpansionEvidence,
 )
 from cruxible_client.contracts.candidates import CandidateRecord, candidate_digest
+from cruxible_client.contracts.canonical import Sha256Value, typed_digest
 from cruxible_client.contracts.claim_types import ClaimType, claim_type_digest, render_claim_type
 from cruxible_core.compiler.compiler import current_compiler_coordinate
 from cruxible_core.proposals.proposals import AuthenticatedActor, ProposalAdmissionRequest
@@ -172,27 +172,33 @@ def test_profile_law_evidence_reproduces_during_settlement(tmp_path: Path) -> No
         for item in CLAIM_TYPE_AUTHORING_PROFILES
         if item.profile_id == "ordinary-project-fact-v2"
     )
-    expansion = expand_claim_type_profile(
-        ClaimTypeProfileInput(
-            profile_id=profile.profile_id,
-            profile_digest=profile.profile_digest,
-            authoring_source_digest="sha256:" + "81" * 32,
-            compiler_digest=current_compiler_coordinate().rule_digest,
-            structure=direct.structure,
-        )
+    rendered = render_claim_type(direct)
+    evidence = ClaimTypeExpansionEvidence(
+        profile_id=profile.profile_id,
+        profile_digest=profile.profile_digest,
+        authoring_source_digest="sha256:" + "81" * 32,
+        compiler_digest=current_compiler_coordinate().rule_digest,
+        overrides={},
+        overrides_digest=typed_digest(
+            Sha256Value, "playbill-claim-type-profile-overrides-v1", {}
+        ).tagged,
+        expanded_output_digest=typed_digest(
+            Sha256Value,
+            "playbill-claim-type-profile-output-v1",
+            {"canonical_bytes_hex": rendered.hex()},
+        ).tagged,
+        expanded_artifact_digest=claim_type_digest(direct).tagged,
     )
-    # Candidate law checks the proposed bytes against the profile's exact
-    # output, so propose the expansion rather than the direct fixture shape.
     tree = {
         **instance.tree_at(base.git_oid),
-        CLAIM_TYPE_PATH: render_claim_type(expansion.claim_type),
+        CLAIM_TYPE_PATH: rendered,
     }
     proposal = instance.proposal_service().submit(
         actor=AuthenticatedActor(actor_id="owner"),
         request=ProposalAdmissionRequest(
             target_ref="refs/proposals/owner/profile-settlement",
             proposed_base_oid=base.git_oid,
-            claim_type_expansions=(expansion.evidence,),
+            claim_type_expansions=(evidence,),
         ),
         candidate_tree=tree,
         timestamp=TIMESTAMP,
@@ -222,5 +228,5 @@ def test_profile_law_evidence_reproduces_during_settlement(tmp_path: Path) -> No
 
     assert isinstance(bundle.record, ChangeSetRecord)
     assert bundle.record.law_evidence[0].result["authoring_expansion"] == (
-        expansion.evidence.model_dump(mode="json")
+        evidence.model_dump(mode="json")
     )

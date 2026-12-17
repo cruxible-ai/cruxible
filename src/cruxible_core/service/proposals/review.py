@@ -63,6 +63,7 @@ from cruxible_client.contracts.proposal_review_text import (
 from cruxible_client.contracts.proposal_summary import (
     REVIEW_CHANGES_PAGE,
     ProposalReviewSummary,
+    ReviewedProviderCodeDiff,
     ReviewGuidance,
 )
 from cruxible_client.contracts.refusal_receipts import (
@@ -221,6 +222,17 @@ class ProposalReview(_StrictReviewModel):
     withheld: BodyRestricted | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
+    )
+    authoring_origins: dict[
+        str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]
+    ] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+    )
+    requires_admin: bool = Field(default=False, exclude_if=lambda value: not value)
+    code_diffs: tuple[ReviewedProviderCodeDiff, ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
     )
 
 
@@ -442,6 +454,25 @@ def _projection_advisory(
     )
 
 
+def _verified_generation_sequence(
+    instance: PlaybillInstance,
+    coordinate: AcceptedCoordinate,
+) -> int | None:
+    """Resolve ``coordinate`` against replay-verified accepted history in O(1)."""
+
+    generation = instance._generation_for_oid(coordinate.git_oid)
+    if generation is None:
+        return None
+    if (
+        generation.oid != coordinate.git_oid
+        or generation.semantic_root.tagged != coordinate.semantic_root
+        or generation.generation_root.tagged != coordinate.generation_root
+        or generation.compiler.rule_digest != coordinate.compiler_digest
+    ):
+        return None
+    return generation.sequence
+
+
 def _assess_projection_evidence(
     instance: PlaybillInstance,
     *,
@@ -452,19 +483,11 @@ def _assess_projection_evidence(
     ProjectionEvidence | None,
     tuple[AcceptedCoordinate, ...],
 ]:
-    history = tuple(
-        AcceptedCoordinate.from_internal(instance.coordinate_for_oid(generation.oid))
-        for generation in instance.accepted_history()
-    )
-    try:
-        base_index = history.index(settlement_base)
-    except ValueError as exc:  # pragma: no cover - settlement base is replay-verified
-        raise ProposalIntegrityError(
-            "proposal settlement base is outside accepted history"
-        ) from exc
-    eligible = history[base_index:]
+    base_sequence = _verified_generation_sequence(instance, settlement_base)
+    if base_sequence is None:  # pragma: no cover - settlement base is replay-verified
+        raise ProposalIntegrityError("proposal settlement base is outside accepted history")
     if workspace_observation is None:
-        return None, None, eligible
+        return None, None, ()
     if not isinstance(workspace_observation, ReviewWorkspaceObservation):
         try:
             workspace_observation = ReviewWorkspaceObservation.model_validate(workspace_observation)
@@ -475,7 +498,7 @@ def _assess_projection_evidence(
                     status="rejected",
                     reason="observation_invalid",
                 ),
-                eligible,
+                (),
             )
     if workspace_observation.presentation_policy_notes:
         return (
@@ -484,17 +507,22 @@ def _assess_projection_evidence(
                 status="rejected",
                 reason="presentation_policy_invalid",
             ),
-            eligible,
+            (),
         )
     coverage = workspace_observation.projection_coverage
     if coverage is None:
         return (
             None,
             ProjectionEvidence(status="rejected", reason="coverage_missing"),
-            eligible,
+            (),
         )
     coordinate = coverage.coordinate
-    if coordinate not in history:
+    obs_sequence = (
+        base_sequence
+        if coordinate == settlement_base
+        else _verified_generation_sequence(instance, coordinate)
+    )
+    if obs_sequence is None:
         return (
             None,
             ProjectionEvidence(
@@ -502,9 +530,9 @@ def _assess_projection_evidence(
                 coordinate=coordinate,
                 reason="coordinate_not_accepted",
             ),
-            eligible,
+            (),
         )
-    if coordinate not in eligible:
+    if obs_sequence < base_sequence:
         return (
             None,
             ProjectionEvidence(
@@ -512,12 +540,12 @@ def _assess_projection_evidence(
                 coordinate=coordinate,
                 reason="coordinate_before_settlement_base",
             ),
-            eligible,
+            (),
         )
     return (
         workspace_observation,
         ProjectionEvidence(status="used", coordinate=coordinate),
-        eligible,
+        (coordinate,),
     )
 
 
@@ -535,6 +563,7 @@ def service_review_playbill_proposal(
     item_reasons_limit: int | None = None,
     include_body: bool | None = None,
     detail: bool = False,
+    evidence_only: bool = False,
     summary_after: str | None = None,
     summary_group: str | None = None,
     rows_after: str | None = None,
@@ -572,6 +601,7 @@ def service_review_playbill_proposal(
             instance,
             proposal_id=proposal_id,
             after=summary_after,
+            evidence_only=evidence_only,
             group=summary_group,
             rows_after=rows_after,
             limit=rows_limit,
@@ -637,7 +667,7 @@ def service_review_playbill_proposal(
         )
     )
     evidence_store = instance.proposal_evidence()
-    operation = evidence_store.item_reason_operation(proposal.admission)
+    operation = None if evidence_only else evidence_store.item_reason_operation(proposal.admission)
     item_reasons, item_reason_count, item_reasons_next_cursor = (
         ((), 0, None)
         if operation is None
@@ -662,6 +692,22 @@ def service_review_playbill_proposal(
             workspace_observation=workspace_observation,
         )
     )
+    from cruxible_core.providers.cas_code import build_reviewed_provider_code_diffs
+
+    provider_and_line_paths = tuple(
+        member.path
+        for member in candidate.members
+        if (member.path.startswith("providers/") or member.path.startswith("lines/"))
+        and member.path.endswith(".json")
+    )
+    requires_admin, code_diffs, _diff_by_path = build_reviewed_provider_code_diffs(
+        instance,
+        base=base,
+        member_paths=provider_and_line_paths,
+        base_blobs=base_tree,
+        candidate_blobs=candidate_tree,
+        can_read_body=access.can_read_body,
+    )
     return ProposalReview(
         proposal_id=proposal_id,
         candidate=candidate,
@@ -684,7 +730,7 @@ def service_review_playbill_proposal(
             "source_compilation_digest": proposal.admission.source_compilation_digest,
         },
         originating_line=proposal.admission.originating_line,
-        rationale=proposal.admission.rationale,
+        rationale=None if evidence_only else proposal.admission.rationale,
         item_reasons=item_reasons,
         item_reason_count=item_reason_count,
         item_reasons_next_cursor=item_reasons_next_cursor,
@@ -731,7 +777,36 @@ def service_review_playbill_proposal(
         prior_refusal_coverage=prior_refusal_coverage,
         rejection_reason_counts=instance.refusal_index().rejection_reason_counts(instance),
         compiler_upgrade=_compiler_upgrade_notice(candidate, candidate_tree),
+        authoring_origins=_review_authoring_origins(
+            instance,
+            proposal_id=proposal.admission.proposal_id,
+            candidate_digest=candidate.candidate_digest,
+            admission=proposal.admission,
+            members=reviewed_members,
+        ),
+        requires_admin=requires_admin,
+        code_diffs=code_diffs,
     )
+
+
+def _review_authoring_origins(
+    instance: PlaybillInstance,
+    *,
+    proposal_id: str,
+    candidate_digest: str,
+    admission: Any,
+    members: tuple[ReviewedMember, ...],
+) -> dict[str, dict[str, Literal["explicit", "defaulted", "inferred", "inherited"]]]:
+    """Return candidate-bound authoring origins restricted to this review's members."""
+    stored = instance.proposal_evidence().read_authoring_origins(
+        proposal_id,
+        candidate_digest,
+        admission=admission,
+    )
+    if not stored:
+        return {}
+    member_paths = {member.path for member in members}
+    return {path: dict(origins) for path, origins in stored.items() if path in member_paths}
 
 
 def _compiler_upgrade_notice(

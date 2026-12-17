@@ -22,11 +22,10 @@ from cruxible_core.mcp.wire_tags import (
 )
 
 
-@pytest.mark.parametrize("profile", ["default", "full"])
 def test_no_mcp_input_schema_exposes_a_format_tag(
-    monkeypatch: pytest.MonkeyPatch, profile: str
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("CRUXIBLE_MCP_PROFILE", profile)
+    monkeypatch.delenv("CRUXIBLE_MCP_PROFILE", raising=False)
     tools = asyncio.run(create_server().list_tools())
 
     exposed = {tool.name: exposed_wire_tags(tool.inputSchema) for tool in tools}
@@ -96,15 +95,14 @@ def _walk(node: object):  # type: ignore[no-untyped-def]
             yield from _walk(value)
 
 
-@pytest.mark.parametrize("profile", ["default", "full"])
 def test_advertised_schemas_are_valid_and_keep_no_tagless_one_of(
-    monkeypatch: pytest.MonkeyPatch, profile: str
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A oneOf over branches that lost a hidden tag would reject valid calls."""
 
     from jsonschema import Draft202012Validator
 
-    monkeypatch.setenv("CRUXIBLE_MCP_PROFILE", profile)
+    monkeypatch.delenv("CRUXIBLE_MCP_PROFILE", raising=False)
     server = create_server()
     manager = server._tool_manager
     for tool in asyncio.run(server.list_tools()):

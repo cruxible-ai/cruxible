@@ -118,13 +118,11 @@ def test_p1_run_evidence_withholds_whole_run_when_final_record_unavailable(
         outputs=_ReviewItem.emit(cx, role="normative"),
         fn=lambda feed: [],
     )
-    with cx.tx(because="Stage rev.run") as tx:
-        tx.stage(pipe)
-    pub = pipe.publish_provider(reducer, fn="reduce_feed", runtime_wheel=runtime)
-    with cx.tx(because="Bind rev.run line") as tx:
+    with cx.tx(because="Stage and bind rev.run pipeline and line") as tx:
         tx.stage(
             pipe,
-            provider=pub.install.build,
+            code=reducer,
+            fn_name="reduce_feed",
             mandate="settle",
             expires_at="2028-06-01T00:00:00Z",
             enable=True,
@@ -231,22 +229,20 @@ def test_p1_targeted_succession_enable_does_not_enable_disabled_sibling_line(
         outputs=_ReviewItem.emit(cx, role="normative"),
         fn=lambda feed: [],
     )
-    with cx.tx(because="Stage rev.sib v1") as tx:
-        tx.stage(pipe_v1)
-    pub1 = pipe_v1.publish_provider(red_v1, fn="run_sib", runtime_wheel=runtime)
-
-    # Bind two sibling Lines: line_a enabled, line_b deliberately disabled.
-    with cx.tx(because="Bind line_a and line_b") as tx:
+    # Stage v1 and bind two sibling Lines: line_a enabled, line_b deliberately disabled.
+    with cx.tx(because="Stage rev.sib v1 and bind line_a and line_b") as tx:
         tx.stage(
             pipe_v1,
-            provider=pub1.install.build,
+            code=red_v1,
+            fn_name="run_sib",
             line_name="rev.line_a",
             parameters={"path": "a.json"},
             enable=True,
         )
         tx.stage(
             pipe_v1,
-            provider=pub1.install.build,
+            code=red_v1,
+            fn_name="run_sib",
             line_name="rev.line_b",
             parameters={"path": "b.json"},
             enable=False,
@@ -266,7 +262,6 @@ def test_p1_targeted_succession_enable_does_not_enable_disabled_sibling_line(
         fn=lambda feed: [],
         description="v2 sibling carry",
     )
-    pub2 = pipe_v2.publish_provider(red_v2, fn="run_sib", runtime_wheel=runtime)
 
     # Ambiguous enable=True without line_name across 2 carried Lines must refuse client-side.
     with pytest.raises(PipelineError, match="ambiguous across multiple carried Lines"):
@@ -277,7 +272,8 @@ def test_p1_targeted_succession_enable_does_not_enable_disabled_sibling_line(
     with cx.tx(because="Targeted succession enabling only rev.line_a") as tx:
         tx.stage(
             pipe_v2,
-            provider=pub2.install.build,
+            code=red_v2,
+            fn_name="run_sib",
             carry_lines=True,
             line_name="rev.line_a",
             enable=True,
@@ -330,10 +326,6 @@ def test_p1_enable_line_failure_preserves_accepted_tx_receipt_and_reports_progre
         outputs=_ReviewItem.emit(cx, role="normative"),
         fn=lambda feed: [],
     )
-    with cx.tx(because="Stage rev.en") as tx:
-        tx.stage(pipe)
-    pub = pipe.publish_provider(red, fn="run_en", runtime_wheel=runtime)
-
     real_enable = client.enable_line
 
     def _fail_second(inst_id: str, lname: str, **kwargs: Any) -> Any:
@@ -349,14 +341,16 @@ def test_p1_enable_line_failure_preserves_accepted_tx_receipt_and_reports_progre
             tx_handle = tx
             tx.stage(
                 pipe,
-                provider=pub.install.build,
+                code=red,
+                fn_name="run_en",
                 line_name="rev.en_one",
                 parameters={"path": "f.json"},
                 enable=True,
             )
             tx.stage(
                 pipe,
-                provider=pub.install.build,
+                code=red,
+                fn_name="run_en",
                 line_name="rev.en_two",
                 parameters={"path": "f.json"},
                 enable=True,

@@ -98,6 +98,7 @@ def validate_procedure_pin_expectations(definition: ProcedureDefinition) -> None
                 f"{prefix} claim_type",
             )
             check(node.query, QUERY, f"{prefix} query")
+            check(node.capture_contract, CAPTURE_CONTRACT, f"{prefix} capture_contract")
         elif isinstance(node, CallNode):
             check(node.effect_policy, EFFECT_POLICY, f"{prefix} effect_policy")
             for field, capture in node.captures.items():

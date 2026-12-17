@@ -11,12 +11,10 @@ from typing import Annotated, Any, ClassVar, Literal, TypedDict
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client import Cruxible, Field, GateOutcome, Ref, Subject
-from cruxible_client.advanced import (
-    CaptureContractInput,
-    CaptureContractInputRecord,
-    PipelineError,
-)
+from cruxible_client import Cruxible, Field, Ref, Subject
+from cruxible_client.advanced import PipelineError
+from cruxible_client.contracts.authoring.inputs import CaptureContractInput
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.transport.http import CruxibleClient
 
 
@@ -269,10 +267,21 @@ def test_pipeline_fn_inference_type_checking_typeddict_and_param_validation(
     sys.modules[spec.name] = mod
     try:
         spec.loader.exec_module(mod)
+        # Return annotations alone NEVER infer or create pipeline targets.
+        with pytest.raises(PipelineError, match=r"explicit output=Emit"):
+            cx.pipeline(
+                "erg.triage_missing_emit",
+                fn=mod.triage,
+                inputs={"feed": feed, "waivers": waivers},
+            )
         pipe = cx.pipeline(
             "erg.triage",
             fn=mod.triage,
             inputs={"feed": feed, "waivers": waivers},
+            outputs={
+                "advisories": Advisory.emit(cx),
+                "ticks": Tick.emit(cx),
+            },
             refusals={"ambiguous_severity": "Unmapped severity."},
         )
         assert [name for name, _ in pipe.outputs] == ["advisories", "ticks"]
@@ -283,7 +292,8 @@ def test_pipeline_fn_inference_type_checking_typeddict_and_param_validation(
             feed={"tick": "t1", "items": [{"id": "a1", "summary": "XSS", "tags": ["web"]}]},
             waivers=[{"id": "a1", "active": True}],
         )
-        assert outcome == GateOutcome(status="settled", cause="settled")
+        assert outcome.status == "would_write"
+        assert outcome.settled is False
         assert doc is not None
         assert doc["advisories"][0]["status"] == "waived"
         assert doc["ticks"] == [{"id": "t1", "verdict": "clean"}]
@@ -296,7 +306,12 @@ def test_pipeline_fn_inference_type_checking_typeddict_and_param_validation(
         return []
 
     with pytest.raises(PipelineError, match=r"does not match any declared input"):
-        cx.pipeline("erg.bad", fn=bad_param, inputs=[feed, waivers])
+        cx.pipeline(
+            "erg.bad",
+            fn=bad_param,
+            inputs=[feed, waivers],
+            output=Advisory.emit(cx),
+        )
 
     # Reject async and generator reducers.
     async def async_fn(feed: Any) -> list[Advisory]:
@@ -311,7 +326,8 @@ def test_pipeline_fn_inference_type_checking_typeddict_and_param_validation(
     with pytest.raises(PipelineError, match=r"generator"):
         cx.pipeline("erg.gen", fn=gen_fn, inputs=[feed], outputs=Advisory.emit(cx))
 
-    # Partial *Row TypedDict infers only its declared emitted fields.
+    # Explicit field subset on output=Emit(...) binds only the declared emitted fields;
+    # a typed *Row return annotation alone cannot create a target when Emit is omitted.
     class AdvisoryRow(TypedDict):
         id: str
         status: Literal["open", "waived", "resolved"]
@@ -320,46 +336,33 @@ def test_pipeline_fn_inference_type_checking_typeddict_and_param_validation(
     def single_fn(feed: Any) -> list[AdvisoryRow]:
         return [{"id": x["id"], "status": "open", "summary": x["s"]} for x in feed]
 
-    single_pipe = cx.pipeline("erg.single", fn=single_fn, inputs=[feed])
+    with pytest.raises(PipelineError, match=r"explicit output=Emit"):
+        cx.pipeline("erg.single_no_emit", fn=single_fn, inputs=[feed])
+
+    single_pipe = cx.pipeline(
+        "erg.single",
+        fn=single_fn,
+        inputs=[feed],
+        output=Advisory.emit(cx, fields=("status", "summary")),
+    )
     assert [f.row_field for f in single_pipe.outputs[0][1].fields] == ["status", "summary"]
     rows, out = single_pipe.test(feed=[{"id": "a2", "s": "CSRF"}])
-    assert out.status == "settled"
+    assert out.status == "would_write"
+    assert out.settled is False
     assert rows == {"advisory": [{"id": "a2", "status": "open", "summary": "CSRF"}]}
 
     empty_rows, empty_out = single_pipe.test(feed=[])
-    assert empty_out == GateOutcome(status="no_changes", cause="no_changes")
+    assert empty_out.status == "no_changes"
+    assert empty_out.settled is False
     assert empty_rows == {"advisory": []}
 
-    # P2#8: reject positional-only param, bare Subject return, bare Row, tuple, and union list.
+    # Reject positional-only param on reducer signature.
     def pos_only(feed: Any, /) -> list[AdvisoryRow]:
         del feed
         return []
 
-    def bare_subject(feed: Any) -> list[Advisory]:
-        del feed
-        return []
-
-    def bare_row(feed: Any) -> AdvisoryRow:
-        del feed
-        return {"id": "a1", "status": "open", "summary": "x"}
-
-    def het_tuple(feed: Any) -> tuple[AdvisoryRow, AdvisoryRow]:
-        raise NotImplementedError
-
-    def union_list(feed: Any) -> list[AdvisoryRow | Tick]:
-        del feed
-        return []
-
     with pytest.raises(PipelineError, match=r"positional-only"):
-        cx.pipeline("erg.pos", fn=pos_only, inputs=[feed])
-    with pytest.raises(PipelineError, match=r"AdvisoryRow"):
-        cx.pipeline("erg.subj", fn=bare_subject, inputs=[feed])
-    with pytest.raises(PipelineError, match=r"list\[ModelRow\]"):
-        cx.pipeline("erg.barerow", fn=bare_row, inputs=[feed])
-    with pytest.raises(PipelineError, match=r"tuple return annotations.*not supported"):
-        cx.pipeline("erg.tup", fn=het_tuple, inputs=[feed])
-    with pytest.raises(PipelineError, match=r"multi-target union annotations"):
-        cx.pipeline("erg.uni", fn=union_list, inputs=[feed])
+        cx.pipeline("erg.pos", fn=pos_only, inputs=[feed], output=Advisory.emit(cx))
 
 
 def test_pipeline_test_catches_refusals_and_row_defects(
@@ -390,15 +393,13 @@ def test_pipeline_test_catches_refusals_and_row_defects(
 
     doc, outcome = pipe.test(refuses_declared, feed={})
     assert doc is None
-    assert outcome == GateOutcome(
-        status="review_required",
-        cause="declared_domain_refusal",
-        code="ambiguous_severity",
-        message="Unknown severity 'weird'",
-        affected_identities=("erg.advisory/a1",),
-        repair="Escalate to security reviewer.",
-        retryable=False,
-    )
+    assert outcome.status == "refused"
+    assert outcome.settled is False
+    assert outcome.refusal is not None
+    assert outcome.refusal.code == "ambiguous_severity"
+    assert outcome.refusal.message == "Unknown severity 'weird'"
+    assert outcome.refusal.affected_identities == ("erg.advisory/a1",)
+    assert outcome.refusal.repair == "Escalate to security reviewer."
 
     def refuses_undeclared(feed: Any) -> list[dict[str, Any]]:
         del feed
@@ -438,7 +439,8 @@ def test_pipeline_test_catches_refusals_and_row_defects(
         ],
         feed={},
     )
-    assert opt_out.status == "settled"
+    assert opt_out.status == "would_write"
+    assert opt_out.settled is False
     assert len(opt_rows["advisory"]) == 2
 
     with pytest.raises(PipelineError, match=r"failed key contract"):
@@ -555,7 +557,15 @@ def test_pipeline_inference_module_isolation_and_stub_name_collisions(
         rmod = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = rmod
         spec.loader.exec_module(rmod)
-        pipe = cx.pipeline("erg.alpha_only", fn=rmod.reduce, inputs=[feed])
+        # Explicit output=Emit(...) selects alpha_ticket; omitting Emit is refused.
+        with pytest.raises(PipelineError, match=r"explicit output=Emit"):
+            cx.pipeline("erg.alpha_missing_emit", fn=rmod.reduce, inputs=[feed])
+        pipe = cx.pipeline(
+            "erg.alpha_only",
+            fn=rmod.reduce,
+            inputs=[feed],
+            output=alpha_ticket.emit(cx),
+        )
         assert pipe.outputs[0][1].subject_kind == "alpha.ticket"
 
         mspec = importlib.util.spec_from_file_location("missing_reducer_mod", missing_path)
@@ -563,7 +573,7 @@ def test_pipeline_inference_module_isolation_and_stub_name_collisions(
         mmod = importlib.util.module_from_spec(mspec)
         sys.modules[mspec.name] = mmod
         mspec.loader.exec_module(mmod)
-        with pytest.raises(PipelineError, match=r"could not resolve type-only import"):
+        with pytest.raises(PipelineError, match=r"explicit output=Emit"):
             cx.pipeline("erg.missing", fn=mmod.reduce, inputs=[feed])
     finally:
         for mod_key in (
@@ -718,22 +728,29 @@ def test_pipeline_inference_shadowing_lazy_mod_forwardref_predicates_and_json_ro
         sys.modules[spec.name] = smod
         spec.loader.exec_module(smod)
 
-        # P1#3a: enclosing function TYPE_CHECKING import shadows module-level runtime import.
-        inner_pipe = cx.pipeline("r2.shadow_inner", fn=smod.make_inner(), inputs=[feed])
-        assert inner_pipe.outputs[0][1].subject_kind == "r2alpha.ticket"
-
-        # P1#3b: lazy module __getattr__ is never invoked during inference.
-        with pytest.raises(PipelineError, match="does not define 'MissingRow'"):
+        # Explicit output/outputs required; return annotations never create targets or invoke
+        # lazy module __getattr__.
+        with pytest.raises(PipelineError, match=r"explicit output=Emit"):
+            cx.pipeline("r2.shadow_inner", fn=smod.make_inner(), inputs=[feed])
+        with pytest.raises(PipelineError, match=r"explicit output=Emit"):
             cx.pipeline("r2.lazy_mod", fn=smod.make_lazy(), inputs=[feed])
         assert lazy_calls == []
 
-        # P2#4: module-level TypedDict with ForwardRef field annotation on Python 3.12.
-        multi_pipe = cx.pipeline("r2.multi_fwd", fn=smod.multi_reduce, inputs=[feed])
+        multi_pipe = cx.pipeline(
+            "r2.multi_fwd",
+            fn=smod.multi_reduce,
+            inputs=[feed],
+            outputs={"tickets": BetaTicket.emit(cx)},
+        )
         assert multi_pipe.outputs[0][0] == "tickets"
         assert multi_pipe.outputs[0][1].subject_kind == "r2beta.ticket"
 
-        # P2#5: type-only import from on-disk .cruxible/schema.py preserves Field(predicate=...).
-        work_pipe = cx.pipeline("r2.work_pred", fn=smod.work_reduce, inputs=[feed])
+        work_pipe = cx.pipeline(
+            "r2.work_pred",
+            fn=smod.work_reduce,
+            inputs=[feed],
+            output=WorkItem.emit(cx),
+        )
         by_rf = {f.row_field: f.predicate for f in work_pipe.outputs[0][1].fields}
         assert by_rf["details_summary"] == "r2.work.details.summary"
 
@@ -753,7 +770,8 @@ def test_pipeline_inference_shadowing_lazy_mod_forwardref_predicates_and_json_ro
         with pytest.raises(PipelineError, match="string keys"):
             work_pipe.test(lambda feed: [{1: "bad"}], feed={})
         ok_rows, ok_verdict = work_pipe.test(feed={})
-        assert ok_verdict.status == "settled"
+        assert ok_verdict.status == "would_write"
+        assert ok_verdict.settled is False
         assert ok_rows["work"][0]["details_summary"] == "ok"
     finally:
         for mod_key in ("r2_alpha_mod", "r2_beta_mod", "r2_lazy_mod", "r2_shadow_mod"):

@@ -47,7 +47,7 @@ from cruxible_client.contracts.discovery import (
     DiscoveryMatchBasisKind,
     reject_locator_or_secret,
 )
-from cruxible_client.contracts.providers import ProviderV1
+from cruxible_client.contracts.providers import ProviderAny
 from cruxible_client.contracts.query.grammar import byte_sorted
 from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_client.contracts.shapes import FieldType, render_type
@@ -676,7 +676,7 @@ def claim_predicate_verdicts(
     rows: Iterable[ClaimFactRowV1],
     *,
     evaluation_time: datetime,
-    providers: Mapping[str, ProviderV1] | None = None,
+    providers: Mapping[str, ProviderAny] | None = None,
 ) -> Mapping[str, tuple[str, str]]:
     """Adjudicate one Subject's Claims per predicate at one explicit instant.
 
@@ -705,7 +705,7 @@ def _predicate_verdict(
     rows: Sequence[ClaimFactRowV1],
     *,
     evaluation_time: datetime,
-    providers: Mapping[str, ProviderV1],
+    providers: Mapping[str, ProviderAny],
 ) -> tuple[str, str]:
     verdicts = {
         (result.verdict, result.currency)

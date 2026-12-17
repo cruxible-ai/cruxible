@@ -227,3 +227,103 @@ def test_the_default_renderer_key_is_stable_and_names_the_client_version() -> No
     key = schema_stub_renderer_key()
     assert key.startswith("sha256:") and len(key) == len("sha256:") + 64
     assert schema_stub_renderer_key() == key
+
+
+def test_bug_s1_01_cached_stub_pins_head_coordinate_and_verifies_companion_schema_types(
+    context_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BUG-S1-01 (7c): cached_schema_stub passes at=head.coordinate to render_schema_stub_for
+    and invalidates cache reuse when companion schema_types.py is missing or tampered with.
+    """
+    from cruxible_client.authoring import schema_stub as stub_mod
+    from cruxible_client.authoring.schema_stub import RenderedSchemaStub
+
+    client = _Client()
+    seen_ats: list[Any] = []
+    render_calls = 0
+
+    def _fake_render_for(
+        cl: Any, instance_id: str, *, workspace: Any = None, at: Any = None
+    ) -> RenderedSchemaStub:
+        nonlocal render_calls
+        render_calls += 1
+        seen_ats.append(at)
+        return RenderedSchemaStub(
+            _stub("1") + "from .schema_types import *  # noqa: F403\n",
+            types_text="class RowPatch: ...\n",
+        )
+
+    monkeypatch.setattr(stub_mod, "render_schema_stub_for", _fake_render_for)
+
+    first = cached_schema_stub(client, "inst_a", transport="unix:///s")  # type: ignore[arg-type]
+    assert first.status == "rendered"
+    assert render_calls == 1
+    assert seen_ats == [SimpleNamespace(git_oid=client.git_oid)]
+    types_path = first.path.parent / "schema_types.py"
+    assert types_path.is_file()
+    assert types_path.read_text(encoding="utf-8") == "class RowPatch: ...\n"
+
+    # Unchanged head + intact schema_types.py -> reused.
+    second = cached_schema_stub(client, "inst_a", transport="unix:///s")  # type: ignore[arg-type]
+    assert second.status == "reused"
+    assert render_calls == 1
+
+    # Missing companion schema_types.py MUST force re-render (never reuse broken stub!).
+    types_path.unlink()
+    repaired_missing = cached_schema_stub(client, "inst_a", transport="unix:///s")  # type: ignore[arg-type]
+    assert repaired_missing.status == "rendered"
+    assert render_calls == 2
+    assert types_path.is_file()
+
+    # Corrupted companion schema_types.py MUST also force re-render!
+    types_path.write_text("# corrupted\n", encoding="utf-8")
+    repaired_corrupt = cached_schema_stub(client, "inst_a", transport="unix:///s")  # type: ignore[arg-type]
+    assert repaired_corrupt.status == "rendered"
+    assert render_calls == 3
+    assert types_path.read_text(encoding="utf-8") == "class RowPatch: ...\n"
+
+    # Legacy state.json without has_types/types_digest still detects missing schema_types.py!
+    legacy_state = json.loads(_state_path(first.path).read_text(encoding="utf-8"))
+    legacy_state.pop("has_types", None)
+    legacy_state.pop("types_digest", None)
+    _state_path(first.path).write_text(json.dumps(legacy_state), encoding="utf-8")
+    types_path.unlink()
+    repaired_legacy = cached_schema_stub(client, "inst_a", transport="unix:///s")  # type: ignore[arg-type]
+    assert repaired_legacy.status == "rendered"
+    assert render_calls == 4
+    assert types_path.is_file()
+
+    # Astra R1 #9: legacy state.json (no has_types/types_digest) with schema_types.py PRESENT
+    # and a moved head MUST render once to record types_digest (never revalidate with
+    # has_types=True, types_digest=None and permanently disable corruption detection).
+    legacy_present = json.loads(_state_path(first.path).read_text(encoding="utf-8"))
+    legacy_present.pop("has_types", None)
+    legacy_present.pop("types_digest", None)
+    _state_path(first.path).write_text(json.dumps(legacy_present), encoding="utf-8")
+    client.git_oid = "b" * 40
+    upgraded_legacy = cached_schema_stub(client, "inst_a", transport="unix:///s")  # type: ignore[arg-type]
+    assert upgraded_legacy.status == "rendered"
+    assert render_calls == 5
+    recorded = json.loads(_state_path(first.path).read_text(encoding="utf-8"))
+    assert recorded["has_types"] is True
+    assert isinstance(recorded["types_digest"], str) and recorded["types_digest"].startswith(
+        "sha256:"
+    )
+
+    # Subsequent corruption of schema_types.py MUST be caught!
+    types_path.write_text("# tampered after legacy upgrade\n", encoding="utf-8")
+    repaired_after_upgrade = cached_schema_stub(client, "inst_a", transport="unix:///s")  # type: ignore[arg-type]
+    assert repaired_after_upgrade.status == "rendered"
+    assert render_calls == 6
+    assert types_path.read_text(encoding="utf-8") == "class RowPatch: ...\n"
+
+    # A state.json with has_types=True and types_digest=None MUST also force re-render!
+    null_digest_state = json.loads(_state_path(first.path).read_text(encoding="utf-8"))
+    null_digest_state["types_digest"] = None
+    _state_path(first.path).write_text(json.dumps(null_digest_state), encoding="utf-8")
+    repaired_null = cached_schema_stub(client, "inst_a", transport="unix:///s")  # type: ignore[arg-type]
+    assert repaired_null.status == "rendered"
+    assert render_calls == 7
+    recorded_null = json.loads(_state_path(first.path).read_text(encoding="utf-8"))
+    assert isinstance(recorded_null["types_digest"], str)

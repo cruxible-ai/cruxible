@@ -14,7 +14,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from cruxible_client.authoring.coverage_sdk import (
+        FileBundleCheckReport,
+        FileBundleProposalResult,
+    )
+    from cruxible_client.authoring.sdk import Cruxible
+    from cruxible_client.contracts.write import WriteAccept
 
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -788,15 +796,24 @@ def _ensure_catalog_entries(
 class WorkspaceCatalog:
     """The workspace's file catalog (``.cruxible/files.yaml``), from the SDK: ``cx.files``.
 
-    The same edits as ``cruxible files add`` and ``cruxible files remove``, through
-    the same code. A relative path is read from the workspace root. Writes only
-    the catalog file. Next: ``cx.file(path).section(...)`` cites the file.
+    Supports catalog edits (``add``, ``remove``) and high-level file bundle workflows
+    (``compile``, ``check``, ``propose``) sharing CLI catalog loading, root aliases,
+    and target resolution.
     """
 
-    __slots__ = ("_root",)
+    __slots__ = ("_cx", "_root")
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, _cx: Cruxible | None = None) -> None:
         self._root = root
+        self._cx = _cx
+
+    def _require_cx(self, method: str) -> Cruxible:
+        if self._cx is None:
+            raise RuntimeError(
+                f"WorkspaceCatalog.{method}() requires a live Cruxible connection "
+                f"(use cx.files.{method}(...))"
+            )
+        return self._cx
 
     def add(
         self,
@@ -850,6 +867,84 @@ class WorkspaceCatalog:
         """
 
         return remove_catalog_entry(self._root, name=name)
+
+    def compile(
+        self,
+        *,
+        portable_catalog: str | Path | None = None,
+        local_catalog: str | Path | None = None,
+        root_aliases: Mapping[str, str | Path] | Sequence[str] | None = None,
+        repository_root: str | Path | None = None,
+        documents: Sequence[str] | None = None,
+        output: str | Path | None = None,
+    ) -> FileCompilationBundle:
+        """Compile catalogued Documents against accepted head into a deterministic bundle."""
+        from cruxible_client.authoring.coverage_sdk import compile_file_bundle
+
+        return compile_file_bundle(
+            self._require_cx("compile"),
+            workspace_root=self._root,
+            portable_catalog=portable_catalog,
+            local_catalog=local_catalog,
+            root_aliases=root_aliases,
+            repository_root=repository_root,
+            documents=documents,
+            output=output,
+        )
+
+    def check(
+        self,
+        *,
+        bundle: FileCompilationBundle | str | Path | None = None,
+        portable_catalog: str | Path | None = None,
+        local_catalog: str | Path | None = None,
+        root_aliases: Mapping[str, str | Path] | Sequence[str] | None = None,
+        repository_root: str | Path | None = None,
+    ) -> FileBundleCheckReport:
+        """Compare catalogued Documents with accepted and pending state (writes nothing)."""
+        from cruxible_client.authoring.coverage_sdk import check_file_bundle
+
+        return check_file_bundle(
+            self._require_cx("check"),
+            workspace_root=self._root,
+            bundle=bundle,
+            portable_catalog=portable_catalog,
+            local_catalog=local_catalog,
+            root_aliases=root_aliases,
+            repository_root=repository_root,
+        )
+
+    def propose(
+        self,
+        file: str | Path,
+        *,
+        proposal_name: str,
+        bundle: FileCompilationBundle | str | Path | None = None,
+        accept: WriteAccept | bool = "if_allowed",
+        dry_run: bool | None = None,
+        at: AcceptedCoordinate | str | None = None,
+        portable_catalog: str | Path | None = None,
+        local_catalog: str | Path | None = None,
+        root_aliases: Mapping[str, str | Path] | Sequence[str] | None = None,
+        repository_root: str | Path | None = None,
+    ) -> FileBundleProposalResult:
+        """Propose one catalogued file (by source name or workspace path) as its Document."""
+        from cruxible_client.authoring.coverage_sdk import propose_file_bundle
+
+        return propose_file_bundle(
+            self._require_cx("propose"),
+            file,
+            proposal_name=proposal_name,
+            workspace_root=self._root,
+            bundle=bundle,
+            accept=accept,
+            dry_run=dry_run,
+            at=at,
+            portable_catalog=portable_catalog,
+            local_catalog=local_catalog,
+            root_aliases=root_aliases,
+            repository_root=repository_root,
+        )
 
 
 def catalog_step(

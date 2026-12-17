@@ -39,24 +39,89 @@ def test_a_complete_scan_reopens_only_the_negative_claim(live: dict[str, Any]) -
     def next_items() -> list[dict[str, Any]]:
         return json.loads(cli("next", "--json"))["items"]
 
+    from cruxible_client.authoring.examples import authoring_example
+    from cruxible_client.contracts.claim_type_inputs import (
+        ClaimTypeInputRecord,
+        lower_claim_type_input,
+    )
+
     cli("init")
     report, row, capture_contract, procedure, first_match = _recipe()
-    kind = json.loads(
-        cli("authoring", "example", "subject-kind").replace("project.work_item", "audit.check")
+    kind_example = json.loads(
+        json.dumps(authoring_example("subject-kind").model_dump(mode="json")).replace(
+            "project.work_item", "audit.check"
+        )
     )
-    cli("authoring", "submit", save("audit-kind.json", kind))
-    cli("authoring", "submit", save("scan-match.json", row))
-    cli("capture-contract", "propose", "--input", save("scope-scan.json", capture_contract))
-    cli("authoring", "submit", save("record-scan.json", procedure))
-    proposed = cli("claim-type", "propose", "--input", save("first-match.json", first_match))
-    assert "landed: accepted" in proposed, proposed
     cli(
-        "claim-type",
-        "propose",
-        "--input",
+        "write",
+        save(
+            "audit-kind.json",
+            {"because": "Declare audit.check SubjectKind.", "definitions": kind_example["members"]},
+        ),
+    )
+    row_defs = row["definitions"] if "definitions" in row else row["members"]
+    cli(
+        "write",
+        save(
+            "scan-match.json",
+            {"because": "Type the rows of a completed scope scan.", "definitions": row_defs},
+        ),
+    )
+    cc_def = (
+        capture_contract["definitions"][0]
+        if "definitions" in capture_contract
+        else {"kind": "capture_contract", **capture_contract}
+    )
+    cli(
+        "write",
+        save(
+            "scope-scan.json",
+            {"because": "Declare audit.scope-scan CaptureContract.", "definitions": [cc_def]},
+        ),
+    )
+    proc_defs = procedure["definitions"] if "definitions" in procedure else [procedure]
+    cli(
+        "write",
+        save(
+            "record-scan.json",
+            {"because": "Declare audit.record-scan Procedure.", "definitions": proc_defs},
+        ),
+    )
+    first_match_ct = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(first_match), tree={}
+    )
+    proposed = json.loads(
+        cli(
+            "write",
+            save(
+                "first-match.json",
+                {
+                    "because": "Declare audit.check.first_match ClaimType.",
+                    "definitions": [
+                        {"kind": "claim_type", "claim_type": first_match_ct.model_dump(mode="json")}
+                    ],
+                },
+            ),
+            "--json",
+        )
+    )
+    assert proposed["status"] == "accepted", proposed
+    ceiling_ct = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {"predicate": "audit.check.pool_ceiling", "cardinality": "one", "value": "int"}
+        ),
+        tree={},
+    )
+    cli(
+        "write",
         save(
             "ceiling.json",
-            {"predicate": "audit.check.pool_ceiling", "cardinality": "one", "value": "int"},
+            {
+                "because": "Declare audit.check.pool_ceiling ClaimType.",
+                "definitions": [
+                    {"kind": "claim_type", "claim_type": ceiling_ct.model_dump(mode="json")}
+                ],
+            },
         ),
     )
 

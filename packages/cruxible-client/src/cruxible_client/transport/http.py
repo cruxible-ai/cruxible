@@ -137,7 +137,7 @@ _READ_POST_ROUTE = re.compile(
     r"|floor/deliver-now|floor/export|floor/delta|captures/read|files/check"
     r"|predictions/query|claims/read-batch|claims/backings|backlinks|get|get-batch"
     r"|query|next|since|duplicates|audit|coverage/resolve"
-    r"|proposals/[^/]+/review|procedures/[^/]+/readings))$"
+    r"|proposals/[^/]+/review|procedures/[^/]+/readings|procedure-runs/[^/]+/replay))$"
 )
 
 
@@ -762,6 +762,18 @@ class CruxibleClient:
         )
         return SourceListResponse.model_validate(payload)
 
+    def source_capture_landings(
+        self, instance_id: str, source_id: str, *, limit: int = 50, cursor: str | None = None
+    ) -> contracts.SourceCaptureLandings:
+        params: dict[str, str | int] = {"limit": limit}
+        if cursor is not None:
+            params["cursor"] = cursor
+        response = self._client.get(
+            f"/api/v1/{instance_id}/sources/{quote(source_id, safe='')}/landings",
+            params=params,
+        )
+        return self._parse_model(response, contracts.SourceCaptureLandings)
+
     def admit_source_capture(
         self,
         instance_id: str,
@@ -1256,6 +1268,7 @@ class CruxibleClient:
         item_reasons_after: str | None = None,
         item_reasons_limit: int | None = None,
         detail: bool = False,
+        evidence_only: bool = False,
         summary_after: str | None = None,
         summary_group: str | None = None,
         rows_after: str | None = None,
@@ -1287,6 +1300,8 @@ class CruxibleClient:
             "item_reasons_after": item_reasons_after,
             "item_reasons_limit": item_reasons_limit,
         }
+        if evidence_only:
+            payload["evidence_only"] = True
         if changes_limit is not None:
             from cruxible_client.contracts.proposal_summary import REVIEW_CHANGES_PAGE
 
@@ -1565,93 +1580,6 @@ class CruxibleClient:
             return None
         return at.model_dump(mode="json") if isinstance(at, BaseModel) else dict(at)
 
-    def _proposal_payload(
-        self,
-        *,
-        proposal_name: str,
-        base: contracts.AcceptedCoordinate | Mapping[str, Any] | None,
-        **fields: Any,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"proposal_name": proposal_name, **fields}
-        base_payload = self._coordinate_body(base)
-        if base_payload is not None:
-            payload["base"] = base_payload
-        return payload
-
-    def propose_builtin_claim_type(
-        self,
-        instance_id: str,
-        *,
-        builtin: _t.BuiltinClaimTypeName,
-        proposal_name: str,
-        base: contracts.AcceptedCoordinate | Mapping[str, Any] | None = None,
-        dry_run: bool | None = None,
-        at: str | None = None,
-        accept: _t.AuthoringAccept = "if_allowed",
-    ) -> contracts.ClaimTypeInputProposalResult:
-        """Adopt a built-in this instance does not hold yet; lands when allowed."""
-        response = self._client.post(
-            f"/api/v1/{instance_id}/claim-types/proposals",
-            json={
-                "tag": "cruxible-builtin-claim-type-propose-request-v1",
-                "builtin": builtin,
-                "accept": accept,
-                **self._proposal_payload(proposal_name=proposal_name, base=base),
-                **_change_control(dry_run, at),
-            },
-        )
-        return self._parse_model(response, contracts.ClaimTypeInputProposalResult)
-
-    def propose_capture_contract_input(
-        self,
-        instance_id: str,
-        *,
-        input: Mapping[str, Any],
-        proposal_name: str,
-        base: contracts.AcceptedCoordinate | Mapping[str, Any] | None = None,
-        dry_run: bool | None = None,
-        at: str | None = None,
-        accept: _t.AuthoringAccept = "if_allowed",
-    ) -> contracts.ProposalInspection:
-        """Propose a CaptureContract input or merge patch; lands when allowed."""
-        response = self._client.post(
-            f"/api/v1/{instance_id}/capture-contracts/proposals",
-            json={
-                "input": dict(input),
-                "accept": accept,
-                **self._proposal_payload(proposal_name=proposal_name, base=base),
-                **_change_control(dry_run, at),
-            },
-        )
-        return self._parse_model(response, contracts.ProposalInspection)
-
-    def propose_claim_type_input(
-        self,
-        instance_id: str,
-        *,
-        input: Mapping[str, Any],
-        proposal_name: str,
-        base: contracts.AcceptedCoordinate | Mapping[str, Any] | None = None,
-        dry_run: bool | None = None,
-        at: str | None = None,
-        accept: _t.AuthoringAccept = "if_allowed",
-    ) -> contracts.ClaimTypeInputProposalResult:
-        """Propose one ClaimType (state what differs from the defaults); lands when allowed.
-
-        ``accept="never"`` keeps the proposal; ``proposal.outcome`` says which.
-        """
-        response = self._client.post(
-            f"/api/v1/{instance_id}/claim-types/proposals",
-            json={
-                "tag": "playbill-claim-type-input-propose-request-v1",
-                "input": dict(input),
-                "accept": accept,
-                **self._proposal_payload(proposal_name=proposal_name, base=base),
-                **_change_control(dry_run, at),
-            },
-        )
-        return self._parse_model(response, contracts.ClaimTypeInputProposalResult)
-
     def migrate_claim_type(
         self,
         instance_id: str,
@@ -1745,168 +1673,6 @@ class CruxibleClient:
         )
         return self._parse_model(response, contracts.ActionRunResult)
 
-    def get_authoring_intent(
-        self,
-        instance_id: str,
-        intent_id: str,
-    ) -> contracts.AuthoringIntentViewRecord:
-        response = self._client.get(f"/api/v1/{instance_id}/authoring/intents/{intent_id}")
-        return self._parse_model(response, contracts.AuthoringIntentViewRecord)
-
-    def list_pending_authoring_intents(
-        self,
-        instance_id: str,
-    ) -> contracts.AuthoringIntentListRecord:
-        response = self._client.get(f"/api/v1/{instance_id}/authoring/intents")
-        return self._parse_model(response, contracts.AuthoringIntentListRecord)
-
-    def compile_authoring(
-        self,
-        instance_id: str,
-        *,
-        payload: Mapping[str, Any],
-        intent_id: str | None = None,
-        reference_expectations: Sequence[Mapping[str, Any]] | None = None,
-        program_stamp: Mapping[str, Any] | None = None,
-    ) -> contracts.AuthoringPreflightResult:
-        from cruxible_client.contracts.authoring.models import AuthoringIntentCompileRequest
-
-        if (reference_expectations is None) != (program_stamp is None):
-            raise ValueError("reference_expectations and program_stamp travel together")
-        request = AuthoringIntentCompileRequest.model_validate(
-            {
-                "payload": dict(payload),
-                "intent_id": intent_id,
-                **(
-                    {}
-                    if reference_expectations is None
-                    else {"reference_expectations": [dict(item) for item in reference_expectations]}
-                ),
-                **({} if program_stamp is None else {"program_stamp": dict(program_stamp)}),
-            }
-        )
-        response = self._client.post(
-            f"/api/v1/{instance_id}/authoring/compile",
-            json=request.model_dump(mode="json"),
-        )
-        return self._parse_model(response, contracts.AuthoringPreflightResult)
-
-    def submit_authoring(
-        self,
-        instance_id: str,
-        *,
-        payload: Mapping[str, Any],
-        reference_expectations: Sequence[Mapping[str, Any]],
-        program_stamp: Mapping[str, Any],
-        intent_id: str | None = None,
-        accept: _t.AuthoringAccept = "if_allowed",
-    ) -> contracts.AuthoringSubmitResultRecord:
-        """Compile, preflight and land when allowed; accept="never" keeps the proposal."""
-        from cruxible_client.contracts.authoring.models import AuthoringCompileSubmitRequest
-
-        request = AuthoringCompileSubmitRequest.model_validate(
-            {
-                "payload": dict(payload),
-                "reference_expectations": [dict(item) for item in reference_expectations],
-                "program_stamp": dict(program_stamp),
-                "intent_id": intent_id,
-                "accept": accept,
-            }
-        )
-        response = self._client.post(
-            f"/api/v1/{instance_id}/authoring/submit",
-            json=request.model_dump(mode="json"),
-        )
-        return self._parse_model(response, contracts.AuthoringSubmitResultRecord)
-
-    def compile_authoring_input(
-        self,
-        instance_id: str,
-        *,
-        input: Mapping[str, Any],
-        intent_id: str | None = None,
-    ) -> contracts.AuthoringPreflightResult:
-        response = self._client.post(
-            f"/api/v1/{instance_id}/authoring/compile",
-            json={
-                "tag": "playbill-authoring-input-compile-request-v1",
-                "input": dict(input),
-                "intent_id": intent_id,
-            },
-        )
-        return self._parse_model(response, contracts.AuthoringPreflightResult)
-
-    def submit_authoring_input(
-        self,
-        instance_id: str,
-        *,
-        input: Mapping[str, Any],
-        intent_id: str | None = None,
-        accept: _t.AuthoringAccept = "if_allowed",
-    ) -> contracts.AuthoringSubmitResultRecord:
-        """Submit tagless input and land when allowed; accept="never" keeps the proposal."""
-
-        response = self._client.post(
-            f"/api/v1/{instance_id}/authoring/submit",
-            json={
-                "tag": "playbill-authoring-input-submit-request-v1",
-                "input": dict(input),
-                "intent_id": intent_id,
-                "accept": accept,
-            },
-        )
-        return self._parse_model(response, contracts.AuthoringSubmitResultRecord)
-
-    def preview_authoring_input(
-        self,
-        instance_id: str,
-        *,
-        input: Mapping[str, Any],
-    ) -> contracts.AuthoringPreflightResult:
-        """The preflight submitting this input would run, with no intent saved."""
-
-        response = self._client.post(
-            f"/api/v1/{instance_id}/authoring/submit",
-            json={
-                "tag": "playbill-authoring-input-submit-request-v1",
-                "input": dict(input),
-                "dry_run": True,
-            },
-        )
-        return self._parse_model(response, contracts.AuthoringPreflightResult)
-
-    def preflight_authoring_intent(
-        self,
-        instance_id: str,
-        intent_id: str,
-    ) -> contracts.AuthoringPreflightResult:
-        response = self._client.post(
-            f"/api/v1/{instance_id}/authoring/intents/{intent_id}/preflight",
-            json={"tag": "playbill-authoring-intent-preflight-request-v1"},
-        )
-        return self._parse_model(response, contracts.AuthoringPreflightResult)
-
-    def submit_authoring_intent(
-        self,
-        instance_id: str,
-        intent_id: str,
-        *,
-        accept: _t.AuthoringAccept = "if_allowed",
-    ) -> contracts.AuthoringSubmitResultRecord:
-        response = self._client.post(
-            f"/api/v1/{instance_id}/authoring/intents/{intent_id}/submit",
-            json={"tag": "playbill-authoring-intent-submit-request-v1", "accept": accept},
-        )
-        return self._parse_model(response, contracts.AuthoringSubmitResultRecord)
-
-    def authoring_intent_status(
-        self,
-        instance_id: str,
-        intent_id: str,
-    ) -> contracts.CandidateStatusRecord:
-        response = self._client.get(f"/api/v1/{instance_id}/authoring/intents/{intent_id}/status")
-        return self._parse_model(response, contracts.CandidateStatusRecord)
-
     def read_claim_batch(
         self,
         instance_id: str,
@@ -1971,33 +1737,13 @@ class CruxibleClient:
         )
         return self._parse_model(response, GetBatchResult)
 
-    def set(self, instance_id: str, *, request: _t.SetRequest) -> _t.WriteOutcome:
-        """Put one value in one field of one Subject; a refused write is an outcome."""
-        from cruxible_client.contracts.write import WriteOutcome
-
-        response = self._client.post(
-            f"/api/v1/{instance_id}/set",
-            json=request.model_dump(mode="json", exclude_none=True),
-        )
-        return self._parse_model(response, WriteOutcome)
-
-    def retire(self, instance_id: str, *, request: _t.RetireRequest) -> _t.WriteOutcome:
-        """End one live Claim, named by ID or by its Subject and field."""
-        from cruxible_client.contracts.write import WriteOutcome
-
-        response = self._client.post(
-            f"/api/v1/{instance_id}/retire",
-            json=request.model_dump(mode="json", exclude_none=True),
-        )
-        return self._parse_model(response, WriteOutcome)
-
     def write(self, instance_id: str, *, request: _t.WriteRequest) -> _t.WriteOutcome:
-        """Apply create, set, add and retire changes as one change set."""
+        """Apply definitions, document edits, and value changes as one atomic change set."""
         from cruxible_client.contracts.write import WriteOutcome
 
         response = self._client.post(
             f"/api/v1/{instance_id}/write",
-            json=request.model_dump(mode="json", exclude_none=True),
+            json=request.model_dump(mode="json", by_alias=True),
         )
         return self._parse_model(response, WriteOutcome)
 
@@ -2046,6 +1792,19 @@ class CruxibleClient:
             json=request.model_dump(mode="json", by_alias=True),
         )
         return self._parse_model(response, contracts.QueryResultRecord)
+
+    def sql(
+        self,
+        instance_id: str,
+        *,
+        request: contracts.SqlReadRequest,
+    ) -> contracts.SqlReadResponse:
+        """Run one bounded, CTE-safe read-only SQL query over logical projection views."""
+        response = self._client.post(
+            f"/api/v1/{instance_id}/sql",
+            json=request.model_dump(mode="json"),
+        )
+        return self._parse_model(response, contracts.SqlReadResponse)
 
     def procedure_readiness(
         self,
@@ -2119,6 +1878,25 @@ class CruxibleClient:
     ) -> contracts.ProcedureRunState:
         response = self._client.get(f"/api/v1/{instance_id}/procedure-runs/{run_id}")
         return self._parse_model(response, contracts.ProcedureRunState)
+
+    def procedure_run_replay(
+        self,
+        instance_id: str,
+        run_id: str,
+    ) -> contracts.ProcedureRunReplayResult:
+        response = self._client.post(
+            f"/api/v1/{instance_id}/procedure-runs/{run_id}/replay",
+            json=contracts.ProcedureRunReplayRequest().model_dump(mode="json"),
+        )
+        return self._parse_model(response, contracts.ProcedureRunReplayResult)
+
+    def procedure_run_replay_inputs(
+        self,
+        instance_id: str,
+        run_id: str,
+    ) -> contracts.ProcedureRunReplayInputs:
+        response = self._client.get(f"/api/v1/{instance_id}/procedure-runs/{run_id}/replay-inputs")
+        return self._parse_model(response, contracts.ProcedureRunReplayInputs)
 
     def measure_procedure(
         self,
@@ -2320,6 +2098,50 @@ class CruxibleClient:
         response = self._client.get(f"/api/v1/{instance_id}/runbooks/{runbook}/preview")
         return self._parse_model(response, RunbookPreview)
 
+    def next_claim(
+        self, instance_id: str, item_id: str, *, ttl_seconds: int | None = None
+    ) -> contracts.WorkLeaseResult:
+        response = self._client.post(
+            f"/api/v1/{instance_id}/next/claim",
+            json={"item_id": item_id, "ttl_seconds": ttl_seconds},
+        )
+        return self._parse_model(response, contracts.WorkLeaseResult)
+
+    def next_renew(
+        self,
+        instance_id: str,
+        item_id: str,
+        *,
+        ttl_seconds: int | None = None,
+        lease_token: str | None = None,
+    ) -> contracts.WorkLeaseResult:
+        response = self._client.post(
+            f"/api/v1/{instance_id}/next/renew",
+            json={"item_id": item_id, "ttl_seconds": ttl_seconds, "lease_token": lease_token},
+        )
+        return self._parse_model(response, contracts.WorkLeaseResult)
+
+    def next_release(
+        self, instance_id: str, item_id: str, *, lease_token: str | None = None, force: bool = False
+    ) -> contracts.WorkLeaseResult:
+        response = self._client.post(
+            f"/api/v1/{instance_id}/next/release",
+            json={"item_id": item_id, "lease_token": lease_token, "force": force},
+        )
+        return self._parse_model(response, contracts.WorkLeaseResult)
+
+    def get_work_lease_policy(self, instance_id: str) -> contracts.WorkLeasePolicy:
+        response = self._client.get(f"/api/v1/{instance_id}/next/lease-policy")
+        return self._parse_model(response, contracts.WorkLeasePolicy)
+
+    def set_work_lease_policy(
+        self, instance_id: str, policy: contracts.WorkLeasePolicy
+    ) -> contracts.WorkLeasePolicy:
+        response = self._client.post(
+            f"/api/v1/{instance_id}/next/lease-policy", json=policy.model_dump(mode="json")
+        )
+        return self._parse_model(response, contracts.WorkLeasePolicy)
+
     def next(
         self,
         instance_id: str,
@@ -2330,6 +2152,7 @@ class CruxibleClient:
         expiring_within: Mapping[str, Any] | None = None,
         workspace_observation: Mapping[str, Any] | None = None,
         since_result_digest: str | None = None,
+        include_claimed: bool = False,
         at_attestation_head_digest: str | None = None,
         limit: int | None = None,
         cursor: str | None = None,
@@ -2348,6 +2171,8 @@ class CruxibleClient:
         }
         if expiring_within is not None:
             payload["expiring_within"] = dict(expiring_within)
+        if include_claimed:
+            payload["include_claimed"] = True
         if since_result_digest is not None:
             payload["since_result_digest"] = since_result_digest
         if at_attestation_head_digest is not None:

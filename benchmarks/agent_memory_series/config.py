@@ -102,7 +102,7 @@ SetupStep = Annotated[SetupCommand | SetupAgent, Field(discriminator="kind")]
 class CruxibleSurfaces(Model):
     """Every Cruxible surface the B/C agent may choose from (broader than the plugin default).
 
-    `mcp_tools: null` registers the full MCP catalog (CRUXIBLE_MCP_PROFILE=full).
+    `mcp_tools: null` registers the full 16-tool MCP surface (no allowlist cap).
     A tuple is an explicit allowlist, the fallback if the pilot shows the host
     loads the full catalog eagerly and that would skew token counts.
     `bin_dir` is prepended to PATH: it holds the matching `cruxible` CLI and a

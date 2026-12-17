@@ -17,7 +17,7 @@ import tomllib
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
 import pytest
 from packaging.utils import canonicalize_name, parse_wheel_filename
@@ -27,8 +27,15 @@ from scripts.provision_provider_wheelhouse import (
     provision_wheelhouse,
 )
 
+from cruxible_client import Field, Subject
 from cruxible_client._error_base import CoreError
+from cruxible_client.contracts.authoring.inputs import (
+    CapabilityInput,
+    CaptureContractInput,
+    ContractInput,
+)
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
+from cruxible_client.contracts.procedures.line_specs import LineFindings
 from cruxible_client.contracts.provider_installation import ProviderInstallRequest
 from cruxible_client.transport.http import CruxibleClient
 from cruxible_core.cli.provider_publish import (
@@ -283,123 +290,131 @@ def test_publish_discovers_accepted_structured_row_contracts_and_partial_declare
     """Publish discovers structured row Contracts from accepted kinds and partial --declares."""
 
     from cruxible_client import Cruxible
-    from cruxible_client.advanced import (
-        CaptureContractInputRecord,
+    from cruxible_client.contracts._capture_decodings import (
         CaptureDecoding,
         CaptureDecodingLimits,
+    )
+    from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
+    from cruxible_client.contracts.get_reads import GetRequest
+    from cruxible_client.contracts.procedures.extract import (
         CaptureLayout,
         ExtractField,
         LayoutRecordSet,
     )
-    from cruxible_client.contracts.get_reads import GetRequest
 
     _http, client, instance_id, _reviewer, runtime = publisher
     cx = Cruxible._from_client(client, instance_id=instance_id, workspace=tmp_path)
 
     # Seed accepted nested detail Contracts, row Contracts, a CaptureContract with a structured
     # LayoutRecordSet.row, and the operation's in/out Contracts.
-    contracts_intent = (
-        cx.change_set(rationale="Seed row Contracts and nested detail Contracts.")
-        .contract(
-            "feed.row.detail",
-            version=1,
-            fields={"code": "string{min_len: 1, max_len: 32}"},
-            description="Nested detail pinned by feed.row.",
+    with cx.tx(because="Seed row Contracts and nested detail Contracts.") as contracts_tx:
+        contracts_tx.add_definitions(
+            ContractInput(
+                kind="contract",
+                name="feed.row.detail",
+                version=1,
+                fields={"code": "string{min_len: 1, max_len: 32}"},
+                description="Nested detail pinned by feed.row.",
+            ),
+            ContractInput(
+                kind="contract",
+                name="feed.row",
+                version=1,
+                fields={
+                    "item_id": "string{min_len: 1, max_len: 64}",
+                    "detail": "feed.row.detail@1",
+                },
+                description="Row Contract for feed.json.",
+            ),
+            ContractInput(
+                kind="contract",
+                name="partial.struct.detail",
+                version=1,
+                fields={"code": "string{min_len: 1, max_len: 32}"},
+                description="Nested detail pinned by partial.struct.row.",
+            ),
+            ContractInput(
+                kind="contract",
+                name="partial.struct.row",
+                version=1,
+                fields={
+                    "item_id": "string{min_len: 1, max_len: 64}",
+                    "detail": "partial.struct.detail@1",
+                },
+                description="Row Contract reached via structured row ref in partial --declares.",
+            ),
+            ContractInput(
+                kind="contract",
+                name="partial.str.detail",
+                version=1,
+                fields={"note": "string{min_len: 1, max_len: 64}"},
+                description="Nested detail pinned by partial.str.row.",
+            ),
+            ContractInput(
+                kind="contract",
+                name="partial.str.row",
+                version=1,
+                fields={
+                    "item_id": "string{min_len: 1, max_len: 64}",
+                    "detail": "partial.str.detail@1",
+                },
+                description="Row Contract reached via string row ref in partial --declares.",
+            ),
         )
-        .contract(
-            "feed.row",
-            version=1,
-            fields={
-                "item_id": "string{min_len: 1, max_len: 64}",
-                "detail": "feed.row.detail@1",
-            },
-            description="Row Contract for feed.json.",
-        )
-        .contract(
-            "partial.struct.detail",
-            version=1,
-            fields={"code": "string{min_len: 1, max_len: 32}"},
-            description="Nested detail pinned by partial.struct.row.",
-        )
-        .contract(
-            "partial.struct.row",
-            version=1,
-            fields={
-                "item_id": "string{min_len: 1, max_len: 64}",
-                "detail": "partial.struct.detail@1",
-            },
-            description="Row Contract reached via structured row ref in partial --declares.",
-        )
-        .contract(
-            "partial.str.detail",
-            version=1,
-            fields={"note": "string{min_len: 1, max_len: 64}"},
-            description="Nested detail pinned by partial.str.row.",
-        )
-        .contract(
-            "partial.str.row",
-            version=1,
-            fields={
-                "item_id": "string{min_len: 1, max_len: 64}",
-                "detail": "partial.str.detail@1",
-            },
-            description="Row Contract reached via string row ref in partial --declares.",
-        )
-        .submit()
-    )
-    assert contracts_intent.outcome is not None and contracts_intent.outcome.status == "landed", (
-        contracts_intent.diagnostics
+    assert contracts_tx.receipt is not None and contracts_tx.receipt.status == "accepted", (
+        contracts_tx.receipt
     )
 
-    accepted_kind_intent = (
-        cx.change_set(rationale="Accept CaptureContract with structured row Contract.")
-        .capture_contract(
-            CaptureContractInputRecord(
-                name="feed.json",
-                shape="foreign_span",
-                decoding=CaptureDecoding(
-                    format="json",
-                    limits=CaptureDecodingLimits(decoded_bytes=65536, depth=16, records=100),
+    with cx.tx(because="Accept CaptureContract with structured row Contract.") as kind_tx:
+        kind_tx.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="feed.json",
+                    shape="foreign_span",
+                    decoding=CaptureDecoding(
+                        format="json",
+                        limits=CaptureDecodingLimits(decoded_bytes=65536, depth=16, records=100),
+                    ),
+                    layout=CaptureLayout(
+                        records={
+                            "rows": LayoutRecordSet(
+                                at="/rows/*",
+                                row="feed.row@1",
+                                fields={
+                                    "item_id": ExtractField(at="/item_id"),
+                                    "detail": ExtractField(at="/detail", type="feed.row.detail@1"),
+                                },
+                            )
+                        }
+                    ),
                 ),
-                layout=CaptureLayout(
-                    records={
-                        "rows": LayoutRecordSet(
-                            at="/rows/*",
-                            row="feed.row@1",
-                            fields={
-                                "item_id": ExtractField(at="/item_id"),
-                                "detail": ExtractField(at="/detail", type="feed.row.detail@1"),
-                            },
-                        )
-                    }
-                ),
-            )
+            ),
+            ContractInput(
+                kind="contract",
+                name="feed.consume.in",
+                version=1,
+                fields={"doc": "capture<feed.json>"},
+                description="Input referencing accepted CaptureKind feed.json.",
+            ),
+            ContractInput(
+                kind="contract",
+                name="feed.consume.out",
+                version=1,
+                fields={"count": "int{min: 0}"},
+                description="Output count.",
+            ),
+            CapabilityInput(
+                kind="capability",
+                name="feed.consume",
+                version=1,
+                description="Consume feed.json captures.",
+                effect="pure",
+                in_="feed.consume.in@1",
+                out="feed.consume.out@1",
+            ),
         )
-        .contract(
-            "feed.consume.in",
-            version=1,
-            fields={"doc": "capture<feed.json>"},
-            description="Input referencing accepted CaptureKind feed.json.",
-        )
-        .contract(
-            "feed.consume.out",
-            version=1,
-            fields={"count": "int{min: 0}"},
-            description="Output count.",
-        )
-        .capability(
-            "feed.consume",
-            version=1,
-            description="Consume feed.json captures.",
-            effect="pure",
-            in_="feed.consume.in@1",
-            out="feed.consume.out@1",
-        )
-        .submit()
-    )
-    assert (
-        accepted_kind_intent.outcome is not None and accepted_kind_intent.outcome.status == "landed"
-    ), accepted_kind_intent.diagnostics
+    assert kind_tx.receipt is not None and kind_tx.receipt.status == "accepted", kind_tx.receipt
 
     # Verify the accepted CaptureContract proof envelope serializes row as a structured dict.
     proof = client.get(
@@ -1205,11 +1220,10 @@ def bound_triage_pipeline(
 ):
     """An accepted v1 reducer, Line and settle Mandate, after the first run."""
 
-    import hashlib
     from datetime import UTC, datetime
 
     from cruxible_client import Cruxible
-    from cruxible_client.advanced import CaptureContractInputRecord
+    from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
     from cruxible_core.runtime import host_api
     from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
 
@@ -1253,47 +1267,47 @@ def bound_triage_pipeline(
             _approve_and_activate(http, instance_id, reviewer, pending.proposal_id)
 
     # 1. Seed world vocabulary.
-    vocab = cx.change_set(rationale="seed advisory world")
-    vocab.capture_contract(
-        CaptureContractInputRecord(
-            name="sec.raw_feed",
-            shape="http_response",
-            grade="observed",
+    class TriageAdvisory(Subject):
+        """Advisory under pipeline triage."""
+
+        kind = "sec.advisory"
+        slug: Annotated[str, Field(key=True, max_len=32)]
+        status: Annotated[
+            Literal["affected", "not_affected"],
+            Field(role="observation", contracts=("sec.raw_feed",)),
+        ]
+
+    with cx.tx(because="seed advisory world", accept="never") as vocab_tx:
+        vocab_tx.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="sec.raw_feed",
+                    shape="http_response",
+                    grade="observed",
+                ),
+            )
         )
-    )
-    vocab.field("sec.advisory", "slug", "string{max_len: 32}", key=True)
-    vocab.field(
-        "sec.advisory",
-        "status",
-        "enum[affected, not_affected]",
-        default_role="observation",
-        evidence=("sec.raw_feed",),
-    )
-    vocab.subject_kind(name="sec.advisory", description="Advisory under pipeline triage.")
-    vocab_intent = vocab.submit(accept="never")
-    assert vocab_intent.proposal_id is not None
-    _approve_and_activate(http, instance_id, reviewer, vocab_intent.proposal_id)
+        vocab_tx.schema(TriageAdvisory)
+    assert vocab_tx.receipt is not None and vocab_tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, vocab_tx.receipt.proposal_id)
+    cx.refresh()
 
     # 2. Author declarative pipeline via cx.pipeline(...) + cx.target("sec.advisory", ...).
-    pipe = cx.pipeline(
-        "sec.triage",
-        inputs=cx.file_input(
-            "source",
-            capture_contract="sec.raw_feed",
-            logical_source="advisory.feed",
-            path="feeds/advisories.json",
-        ),
-        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
-        description="Reduce raw advisory feed into advisory status claims.",
-        rationale="Author declarative sec.triage pipeline.",
-    )
-    assert pipe.preview().ready
-    pipe_intent = pipe.submit(accept="never")
-    assert pipe_intent.proposal_id is not None
-    _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
-    plan_before = pipe.plan()
+    def _build_triage_pipe() -> Any:
+        return cx.pipeline(
+            "sec.triage",
+            inputs=cx.file_input(
+                "source",
+                capture_contract="sec.raw_feed",
+                logical_source="advisory.feed",
+                path="feeds/advisories.json",
+            ),
+            outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
+            description="Reduce raw advisory feed into advisory status claims.",
+            rationale="Author declarative sec.triage pipeline.",
+        )
 
-    # 3. Publish a plain Python reducer (ZERO @derive, ZERO runtime imports!) via --pipeline.
     reducer = tmp_path / "triage_reducer.py"
     v1_text = (
         "def reduce(source):\n"
@@ -1307,30 +1321,37 @@ def bound_triage_pipeline(
         "    ]\n"
     )
     reducer.write_text(v1_text, encoding="utf-8")
-    v1_digest = "sha256:" + hashlib.sha256(v1_text.encode("utf-8")).hexdigest()
 
-    pub1 = pipe.publish_provider(reducer, runtime_wheel=runtime)
-    assert pub1.package.pipeline == "sec.triage"
-    assert pub1.package.source_digest == v1_digest
-    assert pub1.package.operations == ("sec.triage.reduce",)
-    assert pub1.install.status == "awaiting_approval", pub1.install
-    _approve_and_activate(http, instance_id, reviewer, pub1.install.proposal_id)
-
-    # Repeat publish unchanged -> exact same version and build key (idempotent).
-    pub1_repeat = pipe.publish_provider(reducer, runtime_wheel=runtime)
-    assert pub1_repeat.package.version == pub1.package.version
-    assert pub1_repeat.install.build == pub1.install.build
-    assert pub1_repeat.install.status == "ready"
-
-    # 4. Bind Line + settle Mandate via pipe.bind_line(...), independently approve, and run.
-    line_intent = pipe.bind_line(
-        max_authority="settle",
-        mandate="settle",
-        allow_create=True,
-        expires="P30D",
-    ).submit(accept="never")
-    assert line_intent.proposal_id is not None
-    _approve_and_activate(http, instance_id, reviewer, line_intent.proposal_id)
+    pipe = _build_triage_pipe()
+    with cx.tx(because="Preview sec.triage pipeline.", dry_run=True) as prev_tx:
+        prev_tx.stage(
+            pipe,
+            code=reducer,
+            fn_name="reduce",
+            mandate="settle",
+            allow_create=True,
+            expires="P30D",
+        )
+    assert prev_tx.receipt is not None and prev_tx.receipt.status in (
+        "would_accept",
+        "would_await_approval",
+    )
+    # Stage Procedure + CAS reducer code + Line + settle Mandate in ONE proposal.
+    with cx.tx(
+        because="Stage declarative sec.triage pipeline and Line.", accept="never"
+    ) as pipe_tx:
+        pipe_tx.stage(
+            pipe,
+            code=reducer,
+            fn_name="reduce",
+            mandate="settle",
+            allow_create=True,
+            expires="P30D",
+        )
+    assert pipe_tx.receipt is not None and pipe_tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, pipe_tx.receipt.proposal_id)
+    cx.refresh()
+    plan_before = _build_triage_pipe().plan()
 
     run1 = cx.line("sec.triage").run()
     assert run1.succeeded, run1
@@ -1340,7 +1361,7 @@ def bound_triage_pipeline(
     assert adv1_claims[0].verdict == "supported"
     assert [c.value for c in adv2_claims] == ["not_affected"]
 
-    return cx, pipe, plan_before, reducer, pub1
+    return cx, _build_triage_pipe(), plan_before, reducer
 
 
 @pytest.mark.parametrize("installer_http", [True], indirect=True)
@@ -1348,13 +1369,12 @@ def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
     publisher,
     bound_triage_pipeline,
 ) -> None:
-    import hashlib
-
     from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
 
-    http, client, instance_id, reviewer, runtime = publisher
-    cx, pipe, plan_before, reducer, pub1 = bound_triage_pipeline
-    # 5. Edit plain reducer logic and republish --move: distinct build, unchanged schemas!
+    http, client, instance_id, reviewer, _runtime = publisher
+    cx, _pipe, plan_before, reducer = bound_triage_pipeline
+    v1_line_proof = cx._get("Line:sec.triage", "proof", None, None).proof["envelope"]
+    # 5. Edit plain reducer logic and stage successor: distinct code digest, unchanged schemas!
     v2_text = (
         "def reduce(source):\n"
         "    data = source.json()\n"
@@ -1367,14 +1387,25 @@ def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
         "    ]\n"
     )
     reducer.write_text(v2_text, encoding="utf-8")
-    v2_digest = "sha256:" + hashlib.sha256(v2_text.encode("utf-8")).hexdigest()
 
-    pub2 = pipe.publish_provider(reducer, runtime_wheel=runtime, move=True)
-    assert pub2.package.version != pub1.package.version
-    assert pub2.install.build != pub1.install.build
-    assert pub2.package.source_digest == v2_digest
-    assert pub2.install.status == "awaiting_approval", pub2.install
-    _approve_and_activate(http, instance_id, reviewer, pub2.install.proposal_id)
+    pipe_v2 = cx.pipeline(
+        "sec.triage",
+        inputs=cx.file_input(
+            "source",
+            capture_contract="sec.raw_feed",
+            logical_source="advisory.feed",
+            path="feeds/advisories.json",
+        ),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
+        description="Reduce raw advisory feed into advisory status claims.",
+    )
+    with cx.tx(because="Stage v2 reducer code and carry Line.", accept="never") as upd_tx:
+        upd_tx.stage(pipe_v2, code=reducer, fn_name="reduce", carry_lines=True)
+    assert upd_tx.receipt is not None and upd_tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, upd_tx.receipt.proposal_id)
+    cx.refresh()
+    v2_line_proof = cx._get("Line:sec.triage", "proof", None, None).proof["envelope"]
+    assert v2_line_proof["bindings"]["reduce"] != v1_line_proof["bindings"]["reduce"]
 
     # Underlying schema identities did not change at all.
     pipe_recheck = cx.pipeline(
@@ -1395,12 +1426,11 @@ def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
     assert plan_after.capability_ref == plan_before.capability_ref
     assert plan_after.created_artifacts == ()
 
-    # Run 2 uses the new reducer build! Notice that because the Line moved to a new build
+    # Run 2 uses the new reducer code! Notice that because the Line moved to new code
     # with subject_creation, governance C3 demoted the carried Mandate from settle -> propose
     # (until renewed via F5.3 renew_mandate), so Run 2 submits a proposal with the new values.
     run2 = cx.line("sec.triage").run()
     assert run2.succeeded, run2
-    # If settled directly, read back immediately; if demoted to propose, approve the run proposal.
     if [c.value for c in cx.get("sec.advisory/ADV-1").claims("sec.advisory.status")] != [
         "not_affected"
     ]:
@@ -1418,56 +1448,16 @@ def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
         "affected"
     ]
 
-    # Both live builds fit either Capability. Move the Procedure slot to an
-    # equivalent new version, then stage the original pipeline from the head;
-    # the Line must keep build 2 in both directions without any explicit binding.
-    cap = (
-        cx.change_set(rationale="Add an equivalent reducer Capability")
-        .capability(
-            plan_after.capability_name,
-            version=2,
-            effect="pure",
-            description="Equivalent reducer contract.",
-            in_=plan_after.input_contract,
-            out=plan_after.output_contract,
-        )
-        .submit(accept="never")
-    )
-    _approve_and_activate(http, instance_id, reviewer, cap.proposal_id)
-    from cruxible_client.contracts.procedures.authored import ProcedureSpec
-
-    spec = (
-        pipe_recheck._synthesize().procedure_sequence.spec().model_dump(mode="json", by_alias=True)
-    )
-    spec["slots"]["reduce"]["capability"] = f"{plan_after.capability_name}@2"
-    change = cx.automation("sec.triage").succeed(procedure=ProcedureSpec.model_validate(spec))
-    _approve_and_activate(http, instance_id, reviewer, change.submit(accept="never").proposal_id)
-    new_pipe = cx.pipeline(
-        "sec.triage",
-        inputs=pipe.inputs,
-        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
-    )
-    with cx.tx(because="Carry the Line back to the original Capability", accept="never") as tx:
-        tx.stage(new_pipe, carry_lines=True)
-    _approve_and_activate(http, instance_id, reviewer, tx.receipt.proposal_id)
-    pin = cx._get("Line:sec.triage", "proof", None, None).proof["envelope"]["bindings"]["reduce"]
-    assert pin["build"]["target"]["name"] == pub2.install.build
-    assert pin["operation"] == "sec.triage.reduce"
-
 
 @pytest.mark.parametrize("installer_http", [True], indirect=True)
 def test_in_place_pipeline_provider_upgrade_and_settle_renewal(
     publisher,
     bound_triage_pipeline,
-    offline_wheelhouse,
 ) -> None:
-    from cruxible_client.authoring.sdk import Intent
-    from cruxible_core.cli.provider_publish import _resolve_pipeline_binding
     from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
 
-    http, client, instance_id, reviewer, _runtime = publisher
-    cx, _, v1, reducer, pub1 = bound_triage_pipeline
-    wheelhouse = offline_wheelhouse.runtime_wheel.parent.parent
+    http, _client, instance_id, reviewer, _runtime = publisher
+    cx, _, v1, reducer = bound_triage_pipeline
 
     def successor():
         return cx.pipeline(
@@ -1496,6 +1486,7 @@ def test_in_place_pipeline_provider_upgrade_and_settle_renewal(
     def accept(pid):
         assert pid
         _approve_and_activate(http, instance_id, reviewer, pid)
+        cx.refresh()
 
     original_line = proof("Line:sec.triage")["envelope"]
     original_cap = proof(f"Capability:{v1.capability_ref}")
@@ -1509,16 +1500,20 @@ def test_in_place_pipeline_provider_upgrade_and_settle_renewal(
     )
     draft = successor()
     assert draft.plan().capability_version == v1.capability_version + 1
-    preview = draft.publish_provider(
-        reducer, wheelhouse=wheelhouse, dry_run=True, at=draft.coordinate.git_oid
-    )
-    assert isinstance(preview, Intent) and not preview.refused and preview.proposal_id is None
+
+    # Dry-run leaves Procedure and Line untouched.
+    with cx.tx(because="Preview successor upgrade", dry_run=True) as prev_tx:
+        prev_tx.stage(draft, code=reducer, fn_name="reduce", carry_lines=True)
+    assert prev_tx.receipt is not None
+    assert prev_tx.receipt.status in ("would_accept", "would_await_approval")
+    assert prev_tx.receipt.proposal_id is None
     assert proof("Procedure:sec.triage")["artifact_digest"] == original_proc["artifact_digest"]
-    definitions = draft.publish_provider(reducer, wheelhouse=wheelhouse)
-    assert isinstance(definitions, Intent)
-    accept(definitions.proposal_id)
-    assert proof("Procedure:sec.triage")["artifact_digest"] == original_proc["artifact_digest"]
-    assert proof("Line:sec.triage")["envelope"] == original_line
+
+    # Stage additive Contracts + Capability + Procedure + CAS code + carried Line in ONE proposal!
+    with cx.tx(because="Succeed the Procedure and carry the active Line", accept="never") as tx:
+        tx.stage(successor(), code=reducer, fn_name="reduce", carry_lines=True)
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None
+    accept(tx.receipt.proposal_id)
     assert (
         proof(f"Capability:{v1.capability_ref}")["artifact_digest"]
         == original_cap["artifact_digest"]
@@ -1527,33 +1522,16 @@ def test_in_place_pipeline_provider_upgrade_and_settle_renewal(
         proof(f"Contract:{v1.input_contract}")["artifact_digest"]
         == original_contract["artifact_digest"]
     )
-
-    candidate = successor()
-    binding = _resolve_pipeline_binding(
-        client, instance_id, candidate.name, capability=candidate.plan().capability_ref
-    )
-    assert binding.input_contract == candidate.plan().input_contract
-    with pytest.raises(ConfigError, match="must select a version"):
-        _resolve_pipeline_binding(
-            client, instance_id, candidate.name, capability="unrelated.reduce@2"
-        )
-    pub2 = candidate.publish_provider(reducer, wheelhouse=wheelhouse)
-    assert pub2.install.build != pub1.install.build
-    accept(pub2.install.proposal_id)
-
-    with cx.tx(because="Succeed the Procedure and carry the active Line", accept="never") as tx:
-        tx.stage(successor(), carry_lines=True, provider=pub2.install.build)
-    accept(tx.receipt.proposal_id)
     line = proof("Line:sec.triage")["envelope"]
-    assert line["bindings"]["reduce"]["build"]["target"]["name"] == pub2.install.build
+    assert line["bindings"]["reduce"] != original_line["bindings"]["reduce"]
     mandate = proof("ProcedureMandate:sec.triage.mandate")["envelope"]
     assert mandate["grants"] == "propose"
 
     # Renew propose on this same Line before explicitly restoring settle.
-    keep = cx.line("sec.triage").renew_mandate(
-        "Mandate:sec.triage.mandate", grants="propose", expires="P2D"
-    )
-    accept(keep.submit(accept="never").proposal_id)
+    with cx.tx(at="head", because="Renew propose on same Line.", accept="never") as keep:
+        keep.renew_mandate("sec.triage.mandate", grants="propose", expires="P2D")
+    assert keep.receipt is not None
+    accept(keep.receipt.proposal_id)
     with cx.tx(
         at="head", because="Authorize this build to settle in the previous scope", accept="never"
     ) as renew:
@@ -1571,7 +1549,6 @@ def test_in_place_pipeline_provider_upgrade_and_settle_renewal(
 
 def test_publish_auto_accepts_additive_definitions_before_install(
     offline_installer_http,
-    offline_wheelhouse,
     tmp_path: Path,
 ) -> None:
     from tests.test_server.test_pipeline_f51 import _connect, _seed_advisory_world
@@ -1579,25 +1556,26 @@ def test_publish_auto_accepts_additive_definitions_before_install(
     http, instance_id, _ = offline_installer_http
     cx = _connect(http, instance_id, tmp_path)
     _seed_advisory_world(cx)
-    feed = cx.file_input("feed", capture_contract="sec.raw_source", logical_source="feed")
+    feed = cx.file_input(
+        "feed", capture_contract="sec.raw_source", logical_source="feed", path="feed.json"
+    )
+    reducer = tmp_path / "triage.py"
+    reducer.write_text("def reduce(feed):\n    return []\n")
     first = cx.pipeline(
         "sec.triage", inputs=feed, outputs=cx.target("sec.advisory", fields=("status",))
     )
-    assert first.submit().outcome.status == "landed"
+    with cx.tx(because="Stage initial sec.triage pipeline.") as first_tx:
+        first_tx.stage(first, code=reducer, fn_name="reduce")
+    assert first_tx.receipt is not None and first_tx.receipt.status == "accepted"
+    cx.refresh()
     old_proc = cx._get("Procedure:sec.triage", "proof", None, None).proof["artifact_digest"]
     newer = cx.pipeline(
         "sec.triage", inputs=feed, outputs=cx.target("sec.advisory", fields=("status", "summary"))
     )
-    reducer = tmp_path / "triage.py"
-    reducer.write_text("def reduce(feed):\n    return []\n")
-    wheelhouse = tmp_path / "flat-wheels"
-    wheelhouse.mkdir()
-    for wheel in offline_wheelhouse.all_wheels:
-        (wheelhouse / wheel.name).symlink_to(wheel)
-    result = newer.publish_provider(reducer, wheelhouse=wheelhouse, at=newer.coordinate.git_oid)
-    assert result.install.status == "ready"
-    assert newer.plan().output_contract in result.package.carries
-    assert cx._get("Procedure:sec.triage", "proof", None, None).proof["artifact_digest"] == old_proc
+    with cx.tx(because="Stage additive successor with CAS code.") as next_tx:
+        next_tx.stage(newer, code=reducer, fn_name="reduce")
+    assert next_tx.receipt is not None and next_tx.receipt.status == "accepted"
+    assert cx._get("Procedure:sec.triage", "proof", None, None).proof["artifact_digest"] != old_proc
 
 
 @pytest.mark.parametrize("installer_http", [True], indirect=True)
@@ -1638,53 +1616,59 @@ def test_pipeline_state_only_plain_reducer_runs_end_to_end(
             _approve_and_activate(http, instance_id, reviewer, entry.proposal_id)
 
     # 1. Seed vocabulary + row_contract + QueryDefinition + two baseline Subjects.
-    vocab = cx.change_set(rationale="Seed state-only advisory vocabulary and typed query.")
-    vocab.field("sec.advisory", "slug", "string{max_len: 32}", key=True)
-    vocab.field("sec.advisory", "raw_status", "string{max_len: 32}", default_role="normative")
-    vocab.field(
-        "sec.advisory",
-        "status",
-        "enum[affected, not_affected]",
-        default_role="normative",
-    )
-    vocab.subject_kind(name="sec.advisory", description="Advisory evaluated from state.")
-    vocab.contract(
-        "sec.raw_adv_row",
-        version=1,
-        fields={
-            "slug": "string{max_len: 32}",
-            "raw_status": "string{max_len: 32}",
-        },
-        description="Typed row contract for sec.raw_advisories query.",
-    )
-    vocab.query_definition(
-        QueryDefinitionInput(
-            kind="query_definition",
-            query_definition=QueryDefinitionSpec(
-                identity=ArtifactIdentity(kind="QueryDefinition", name="sec.raw_advisories"),
-                entry=QueryEntry(binding="a", subject_kinds=("sec.advisory",)),
-                result_binding="a",
-                projection=QueryProjection(
-                    fields=(
-                        QueryProjectionField(
-                            name="raw_status",
-                            value=QueryClaimValueRef(
-                                binding="a", predicate="sec.advisory.raw_status"
+    class StateOnlyAdvisory(Subject):
+        """Advisory evaluated from state."""
+
+        kind = "sec.advisory"
+        slug: Annotated[str, Field(key=True, max_len=32)]
+        raw_status: Annotated[str, Field(max_len=32, role="normative")]
+        status: Annotated[Literal["affected", "not_affected"], Field(role="normative")]
+
+    with cx.tx(
+        because="Seed state-only advisory vocabulary and typed query.",
+        accept="never",
+    ) as vocab_tx:
+        vocab_tx.schema(StateOnlyAdvisory)
+        vocab_tx.add_definitions(
+            ContractInput(
+                kind="contract",
+                name="sec.raw_adv_row",
+                version=1,
+                fields={
+                    "slug": "string{max_len: 32}",
+                    "raw_status": "string{max_len: 32}",
+                },
+                description="Typed row contract for sec.raw_advisories query.",
+            ),
+            QueryDefinitionInput(
+                kind="query_definition",
+                query_definition=QueryDefinitionSpec(
+                    identity=ArtifactIdentity(kind="QueryDefinition", name="sec.raw_advisories"),
+                    entry=QueryEntry(binding="a", subject_kinds=("sec.advisory",)),
+                    result_binding="a",
+                    projection=QueryProjection(
+                        fields=(
+                            QueryProjectionField(
+                                name="raw_status",
+                                value=QueryClaimValueRef(
+                                    binding="a", predicate="sec.advisory.raw_status"
+                                ),
                             ),
-                        ),
-                        QueryProjectionField(
-                            name="slug",
-                            value=QueryClaimValueRef(binding="a", predicate="sec.advisory.slug"),
-                        ),
-                    )
+                            QueryProjectionField(
+                                name="slug",
+                                value=QueryClaimValueRef(
+                                    binding="a", predicate="sec.advisory.slug"
+                                ),
+                            ),
+                        )
+                    ),
+                    row_contract="sec.raw_adv_row@1",
                 ),
-                row_contract="sec.raw_adv_row@1",
             ),
         )
-    )
-    vocab_intent = vocab.submit(accept="never")
-    assert vocab_intent.proposal_id is not None, vocab_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, vocab_intent.proposal_id)
+    assert vocab_tx.receipt is not None and vocab_tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, vocab_tx.receipt.proposal_id)
+    cx.refresh()
 
     with cx.tx(because="Seed two baseline advisories.", accept="never") as seed_tx:
         seed_tx.put_raw("sec.advisory", "ADV-1", raw_status="bad")
@@ -1693,22 +1677,18 @@ def test_pipeline_state_only_plain_reducer_runs_end_to_end(
     seed_write = seed_tx.receipt.outcome
     assert seed_write.proposal is not None
     _approve_and_activate(http, instance_id, reviewer, seed_write.proposal.proposal_id)
+    cx.refresh()
 
     # 2. Author state-only pipeline (ZERO capture inputs!).
-    pipe = cx.pipeline(
-        "sec.state_triage",
-        inputs=cx.state_input("baseline", query="sec.raw_advisories"),
-        outputs=cx.target("sec.advisory", role="normative", fields=("status",), create="never"),
-        description="Derive advisory status from accepted raw_status state rows.",
-        rationale="Author state-only sec.state_triage pipeline.",
-    )
-    preview = pipe.preview()
-    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
-    pipe_intent = pipe.submit(accept="never")
-    assert pipe_intent.proposal_id is not None
-    _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
+    def _build_state_pipe() -> Any:
+        return cx.pipeline(
+            "sec.state_triage",
+            inputs=cx.state_input("baseline", query="sec.raw_advisories"),
+            outputs=cx.target("sec.advisory", role="normative", fields=("status",), create="never"),
+            description="Derive advisory status from accepted raw_status state rows.",
+            rationale="Author state-only sec.state_triage pipeline.",
+        )
 
-    # 3. Publish plain Python reducer (no @derive, no Capture inputs!).
     reducer = tmp_path / "state_triage.py"
     reducer.write_text(
         "def reduce(baseline):\n"
@@ -1721,18 +1701,20 @@ def test_pipeline_state_only_plain_reducer_runs_end_to_end(
         "    ]\n",
         encoding="utf-8",
     )
-    pub = pipe.publish_provider(reducer, runtime_wheel=runtime)
-    assert pub.install.status == "awaiting_approval", pub.install
-    _approve_and_activate(http, instance_id, reviewer, pub.install.proposal_id)
-
-    # 4. Bind Line + settle Mandate, independently approve, and run state-only pipeline!
-    line_intent = pipe.bind_line(
-        max_authority="settle",
-        mandate="settle",
-        expires="P30D",
-    ).submit(accept="never")
-    assert line_intent.proposal_id is not None, line_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, line_intent.proposal_id)
+    pipe = _build_state_pipe()
+    with cx.tx(because="Preview state-only sec.state_triage.", dry_run=True) as prev_tx:
+        prev_tx.stage(pipe, code=reducer, fn_name="reduce", mandate="settle", expires="P30D")
+    assert prev_tx.receipt is not None and prev_tx.receipt.status in (
+        "would_accept",
+        "would_await_approval",
+    )
+    with cx.tx(
+        because="Stage state-only sec.state_triage pipeline and Line.", accept="never"
+    ) as pipe_tx:
+        pipe_tx.stage(pipe, code=reducer, fn_name="reduce", mandate="settle", expires="P30D")
+    assert pipe_tx.receipt is not None and pipe_tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, pipe_tx.receipt.proposal_id)
+    cx.refresh()
 
     run = cx.line("sec.state_triage").run()
     assert run.succeeded, (run.status, run.outcome.terminal)
@@ -1756,10 +1738,6 @@ def test_pipeline_claim_only_plain_reducer_uses_canonical_evaluation_time(
     from datetime import UTC, datetime
 
     from cruxible_client import Cruxible
-    from cruxible_core.cli.provider_publish import (
-        _resolve_pipeline_binding,
-        _stage_pipeline_source,
-    )
     from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
 
     http, client, instance_id, reviewer, runtime = publisher
@@ -1777,19 +1755,19 @@ def test_pipeline_claim_only_plain_reducer_uses_canonical_evaluation_time(
         if entry.accepted_generation is None:
             _approve_and_activate(http, instance_id, reviewer, entry.proposal_id)
 
-    vocab = cx.change_set(rationale="Seed Claim-only advisory vocabulary.")
-    vocab.field("sec.advisory", "slug", "string{max_len: 32}", key=True)
-    vocab.field("sec.advisory", "raw_status", "string{max_len: 32}", default_role="normative")
-    vocab.field(
-        "sec.advisory",
-        "status",
-        "enum[affected, not_affected]",
-        default_role="normative",
-    )
-    vocab.subject_kind(name="sec.advisory", description="Advisory evaluated from single Claim.")
-    vocab_intent = vocab.submit(accept="never")
-    assert vocab_intent.proposal_id is not None, vocab_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, vocab_intent.proposal_id)
+    class ClaimOnlyAdvisory(Subject):
+        """Advisory evaluated from single Claim."""
+
+        kind = "sec.advisory"
+        slug: Annotated[str, Field(key=True, max_len=32)]
+        raw_status: Annotated[str, Field(max_len=32, role="normative")]
+        status: Annotated[Literal["affected", "not_affected"], Field(role="normative")]
+
+    with cx.tx(because="Seed Claim-only advisory vocabulary.", accept="never") as vocab_tx:
+        vocab_tx.schema(ClaimOnlyAdvisory)
+    assert vocab_tx.receipt is not None and vocab_tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, vocab_tx.receipt.proposal_id)
+    cx.refresh()
 
     with cx.tx(because="Seed one advisory raw_status Claim.", accept="never") as seed_tx:
         seed_tx.put_raw("sec.advisory", "adv-1", raw_status="bad")
@@ -1797,27 +1775,21 @@ def test_pipeline_claim_only_plain_reducer_uses_canonical_evaluation_time(
     seed_write = seed_tx.receipt.outcome
     assert seed_write.proposal is not None
     _approve_and_activate(http, instance_id, reviewer, seed_write.proposal.proposal_id)
+    cx.refresh()
 
-    pipe = cx.pipeline(
-        "sec.claim_triage",
-        inputs=cx.state_input(
-            "raw_claim",
-            claim_type="sec.advisory.raw_status",
-            subject="adv-1",
-            subject_kind="sec.advisory",
-        ),
-        outputs=cx.target("sec.advisory", role="normative", fields=("status",), create="never"),
-        description="Derive advisory status from one accepted Claim read.",
-        rationale="Author Claim-only sec.claim_triage pipeline.",
-    )
-    preview = pipe.preview()
-    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
-    pipe_intent = pipe.submit(accept="never")
-    assert pipe_intent.proposal_id is not None
-    _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
-
-    binding = _resolve_pipeline_binding(client, instance_id, "sec.claim_triage")
-    assert binding.observed_at_field == "cruxible_observed_at"
+    def _build_claim_pipe() -> Any:
+        return cx.pipeline(
+            "sec.claim_triage",
+            inputs=cx.state_input(
+                "raw_claim",
+                claim_type="sec.advisory.raw_status",
+                subject="adv-1",
+                subject_kind="sec.advisory",
+            ),
+            outputs=cx.target("sec.advisory", role="normative", fields=("status",), create="never"),
+            description="Derive advisory status from one accepted Claim read.",
+            rationale="Author Claim-only sec.claim_triage pipeline.",
+        )
 
     reducer = tmp_path / "claim_triage.py"
     reducer.write_text(
@@ -1830,27 +1802,20 @@ def test_pipeline_claim_only_plain_reducer_uses_canonical_evaluation_time(
         "    ]\n",
         encoding="utf-8",
     )
-    # Verify staged module refuses source-free derivation when no timestamp is supplied
-    # (zero 1970-01-01 epoch fallback).
-    staged_bytes, _ = _stage_pipeline_source(
-        reducer.read_bytes(), file=reducer, fn=None, binding=binding
+    pipe = _build_claim_pipe()
+    with cx.tx(because="Preview sec.claim_triage.", dry_run=True) as prev_tx:
+        prev_tx.stage(pipe, code=reducer, fn_name="reduce", mandate="settle", expires="P30D")
+    assert prev_tx.receipt is not None and prev_tx.receipt.status in (
+        "would_accept",
+        "would_await_approval",
     )
-    staged_ns: dict[str, Any] = {"__name__": "test_claim_triage_staged"}
-    exec(compile(staged_bytes, str(reducer), "exec"), staged_ns)
-    with pytest.raises(ValueError, match="canonical observation timestamp"):
-        staged_ns["__cruxible_pipeline_op__"].run({"raw_claim": {"value": "bad"}})
-
-    pub = pipe.publish_provider(reducer, runtime_wheel=runtime)
-    assert pub.install.status == "awaiting_approval", pub.install
-    _approve_and_activate(http, instance_id, reviewer, pub.install.proposal_id)
-
-    line_intent = pipe.bind_line(
-        max_authority="settle",
-        mandate="settle",
-        expires="P30D",
-    ).submit(accept="never")
-    assert line_intent.proposal_id is not None, line_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, line_intent.proposal_id)
+    with cx.tx(
+        because="Stage Claim-only sec.claim_triage pipeline and Line.", accept="never"
+    ) as pipe_tx:
+        pipe_tx.stage(pipe, code=reducer, fn_name="reduce", mandate="settle", expires="P30D")
+    assert pipe_tx.receipt is not None and pipe_tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, pipe_tx.receipt.proposal_id)
+    cx.refresh()
 
     run = cx.line("sec.claim_triage").run()
     assert run.succeeded, (run.status, run.outcome.terminal)
@@ -1886,7 +1851,7 @@ def test_pipeline_multi_output_plain_reducer_settles_two_targets_atomically(
     from datetime import UTC, datetime
 
     from cruxible_client import Cruxible
-    from cruxible_client.advanced import CaptureContractInputRecord
+    from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
     from cruxible_core.runtime import host_api
     from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
 
@@ -1927,80 +1892,61 @@ def test_pipeline_multi_output_plain_reducer_settles_two_targets_atomically(
             _approve_and_activate(http, instance_id, reviewer, entry.proposal_id)
 
     # Seed two SubjectKinds (sec.advisory and sec.tick) plus raw feed CaptureContract.
-    vocab = cx.change_set(rationale="Define two target SubjectKinds and feed CaptureContract.")
-    vocab.capture_contract(
-        CaptureContractInputRecord(
-            name="sec.batch_feed",
-            shape="http_response",
-            grade="observed",
+    class MultiAdvisory(Subject):
+        """Security advisory."""
+
+        kind = "sec.advisory"
+        slug: Annotated[str, Field(key=True, max_len=64)]
+        status: Annotated[Literal["affected", "not_affected"], Field(role="normative")]
+
+    class MultiTick(Subject):
+        """Assessment tick."""
+
+        kind = "sec.tick"
+        tick_id: Annotated[str, Field(key=True, max_len=64)]
+        verdict: Annotated[Literal["clear", "escalate"], Field(role="normative")]
+
+    with cx.tx(
+        because="Define two target SubjectKinds and feed CaptureContract.",
+        accept="never",
+    ) as vocab_tx:
+        vocab_tx.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="sec.batch_feed",
+                    shape="http_response",
+                    grade="observed",
+                ),
+            )
         )
-    )
-    vocab.field("sec.advisory", "slug", "string{max_len: 64}", key=True)
-    vocab.field(
-        "sec.advisory",
-        "status",
-        "enum[affected, not_affected]",
-        default_role="normative",
-    )
-    vocab.subject_kind(name="sec.advisory", description="Security advisory.")
-    vocab.field("sec.tick", "tick_id", "string{max_len: 64}", key=True)
-    vocab.field(
-        "sec.tick",
-        "verdict",
-        "enum[clear, escalate]",
-        default_role="normative",
-    )
-    vocab.subject_kind(name="sec.tick", description="Assessment tick.")
-    vocab_intent = vocab.submit(accept="never")
-    assert vocab_intent.proposal_id is not None, vocab_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, vocab_intent.proposal_id)
+        vocab_tx.schema(MultiAdvisory, MultiTick)
+    assert vocab_tx.receipt is not None and vocab_tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, vocab_tx.receipt.proposal_id)
+    cx.refresh()
 
-    pipe = cx.pipeline(
-        "sec.multi_triage",
-        inputs=cx.file_input(
-            "feed",
-            capture_contract="sec.batch_feed",
-            logical_source="sec.batch",
-            path="feeds/batch.json",
-        ),
-        outputs={
-            "advisories": cx.target(
-                "sec.advisory", role="normative", fields=("status",), create="if_absent"
+    def _build_multi_pipe() -> Any:
+        return cx.pipeline(
+            "sec.multi_triage",
+            inputs=cx.file_input(
+                "feed",
+                capture_contract="sec.batch_feed",
+                logical_source="sec.batch",
+                path="feeds/batch.json",
             ),
-            "ticks": cx.target(
-                "sec.tick", role="normative", fields=("verdict",), create="if_absent"
+            outputs={
+                "advisories": cx.target(
+                    "sec.advisory", role="normative", fields=("status",), create="if_absent"
+                ),
+                "ticks": cx.target(
+                    "sec.tick", role="normative", fields=("verdict",), create="if_absent"
+                ),
+            },
+            description=(
+                "Atomically emit advisory statuses and tick verdict in one grouped terminal."
             ),
-        },
-        description="Atomically emit advisory statuses and tick verdict in one grouped terminal.",
-        rationale="Author multi-output sec.multi_triage pipeline.",
-    )
-    preview = pipe.preview()
-    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
-    assert preview.local_diagnostics == ()
-    assert [name for name, _ in preview.plan.record_sets] == ["advisories", "ticks"]
-
-    pipe_intent = pipe.submit(accept="never")
-    assert pipe_intent.proposal_id is not None, pipe_intent.diagnostics
-
-    # Proposal review exposes BOTH emitted targets cleanly!
-    from cruxible_client.contracts.proposal_summary import ReviewProcedureDefinition
-
-    reviewed = pipe_intent.review()
-    proc_defs = [
-        d
-        for d in reviewed.summary.definitions
-        if d.kind == "Procedure" and d.name == "sec.multi_triage"
-    ]
-    assert len(proc_defs) == 1
-    proc_detail = proc_defs[0].detail
-    assert isinstance(proc_detail, ReviewProcedureDefinition)
-    assert {e.subject_kind for e in proc_detail.emissions} == {"sec.advisory", "sec.tick"}
-
-    _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
-
-    # Confirm accepted Procedure uses graph_format=9.
-    readiness = client.procedure_readiness(instance_id, "sec.multi_triage")
-    assert readiness.artifact.definition.graph_format == 9
+            rationale="Author multi-output sec.multi_triage pipeline.",
+        )
 
     # Plain reducer returns a dict keyed by both record set names (zero @derive boilerplate).
     reducer = tmp_path / "multi_triage.py"
@@ -2024,18 +1970,56 @@ def test_pipeline_multi_output_plain_reducer_settles_two_targets_atomically(
         "    return {'advisories': advs, 'ticks': ticks}\n",
         encoding="utf-8",
     )
-    pub = pipe.publish_provider(reducer, runtime_wheel=runtime)
-    assert pub.install.status == "awaiting_approval", pub.install
-    _approve_and_activate(http, instance_id, reviewer, pub.install.proposal_id)
 
-    line_intent = pipe.bind_line(
-        max_authority="settle",
-        mandate="settle",
-        allow_create=True,
-        expires="P30D",
-    ).submit(accept="never")
-    assert line_intent.proposal_id is not None, line_intent.diagnostics
-    _approve_and_activate(http, instance_id, reviewer, line_intent.proposal_id)
+    pipe = _build_multi_pipe()
+    assert [name for name, _ in pipe.plan().record_sets] == ["advisories", "ticks"]
+    with cx.tx(because="Preview multi-output sec.multi_triage.", dry_run=True) as prev_tx:
+        prev_tx.stage(
+            pipe,
+            code=reducer,
+            fn_name="reduce",
+            mandate="settle",
+            allow_create=True,
+            expires="P30D",
+        )
+    assert prev_tx.receipt is not None and prev_tx.receipt.status in (
+        "would_accept",
+        "would_await_approval",
+    )
+
+    with cx.tx(
+        because="Stage multi-output sec.multi_triage pipeline and Line.", accept="never"
+    ) as pipe_tx:
+        pipe_tx.stage(
+            pipe,
+            code=reducer,
+            fn_name="reduce",
+            mandate="settle",
+            allow_create=True,
+            expires="P30D",
+        )
+    assert pipe_tx.receipt is not None and pipe_tx.receipt.proposal_id is not None
+
+    # Proposal review exposes BOTH emitted targets cleanly!
+    from cruxible_client.contracts.proposal_summary import ReviewProcedureDefinition
+
+    reviewed = cx.proposal(pipe_tx.receipt.proposal_id).review()
+    proc_defs = [
+        d
+        for d in reviewed.summary.definitions
+        if d.kind == "Procedure" and d.name == "sec.multi_triage"
+    ]
+    assert len(proc_defs) == 1
+    proc_detail = proc_defs[0].detail
+    assert isinstance(proc_detail, ReviewProcedureDefinition)
+    assert {e.subject_kind for e in proc_detail.emissions} == {"sec.advisory", "sec.tick"}
+
+    _approve_and_activate(http, instance_id, reviewer, pipe_tx.receipt.proposal_id)
+    cx.refresh()
+
+    # Confirm accepted Procedure uses graph_format=9.
+    readiness = client.procedure_readiness(instance_id, "sec.multi_triage")
+    assert readiness.artifact.definition.graph_format == 9
 
     head_before = client.head(instance_id).coordinate
     assert head_before is not None
@@ -2079,37 +2063,45 @@ def test_pipeline_workspace_glob_and_optional_file_on_a_line(
     cx = Cruxible._from_client(client, instance_id=instance_id, workspace=workspace)
     for pending in client.list_proposals(instance_id, status="open").entries:
         _approve_and_activate(http, instance_id, reviewer, pending.proposal_id)
-    vocab = cx.change_set(rationale="Track a file list")
-    vocab.field("scan.report", "slug", "string", key=True)
-    from cruxible_client.advanced import CaptureContractInputRecord
+    from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 
-    vocab.capture_contract(
-        CaptureContractInputRecord(name="scan.config", shape="http_response", grade="observed")
-    )
-    vocab.field(
-        "scan.report", "files", "string", default_role="observation", evidence=("scan.config",)
-    )
-    vocab.subject_kind(name="scan.report")
-    proposal = vocab.submit(accept="never").proposal_id
-    assert proposal
-    _approve_and_activate(http, instance_id, reviewer, proposal)
-    pipe = cx.pipeline(
-        "scan.collect",
-        inputs=[
-            cx.files_input("files", glob="*.txt"),
-            cx.file_input(
-                "config",
-                capture_contract="scan.config",
-                logical_source="scan.config",
-                path="config[1].json",
-                optional=True,
-            ),
-        ],
-        outputs=cx.target("scan.report", fields=["files"]),
-    )
-    proposal = pipe.submit(accept="never").proposal_id
-    assert proposal
-    _approve_and_activate(http, instance_id, reviewer, proposal)
+    class ScanReport(Subject):
+        """Scanned workspace file report."""
+
+        kind = "scan.report"
+        slug: Annotated[str, Field(key=True)]
+        files: Annotated[str, Field(role="observation", contracts=("scan.config",))]
+
+    with cx.tx(because="Track a file list", accept="never") as vocab_tx:
+        vocab_tx.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="scan.config", shape="http_response", grade="observed"
+                ),
+            )
+        )
+        vocab_tx.schema(ScanReport)
+    assert vocab_tx.receipt is not None and vocab_tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, vocab_tx.receipt.proposal_id)
+    cx.refresh()
+
+    def _build_collect_pipe() -> Any:
+        return cx.pipeline(
+            "scan.collect",
+            inputs=[
+                cx.files_input("files", glob="*.txt"),
+                cx.file_input(
+                    "config",
+                    capture_contract="scan.config",
+                    logical_source="scan.config",
+                    path="config[1].json",
+                    optional=True,
+                ),
+            ],
+            outputs=cx.target("scan.report", fields=["files"]),
+        )
+
     reducer = tmp_path / "collect.py"
     reducer.write_text(
         "def collect(files, config):\n"
@@ -2121,16 +2113,27 @@ def test_pipeline_workspace_glob_and_optional_file_on_a_line(
         "        rows.append({'slug': 'extra', 'files': value})\n"
         "    return {'holds': holds, 'report': rows}\n"
     )
-    installation = pipe.publish_provider(reducer, runtime_wheel=runtime).install
-    assert installation.proposal_id
-    _approve_and_activate(http, instance_id, reviewer, installation.proposal_id)
-    proposal = (
-        pipe.bind_line(max_authority="settle", mandate="settle", allow_create=True)
-        .submit(accept="never")
-        .proposal_id
-    )
-    assert proposal
-    _approve_and_activate(http, instance_id, reviewer, proposal)
+    with cx.tx(because="Stage scan.collect pipeline and Lines.", accept="never") as line_tx:
+        collect_pipe = _build_collect_pipe()
+        line_tx.stage(
+            collect_pipe,
+            code=reducer,
+            fn_name="collect",
+            mandate="settle",
+            allow_create=True,
+        )
+        line_tx.stage(
+            collect_pipe,
+            code=reducer,
+            fn_name="collect",
+            line_name="scan.restricted",
+            mandate="settle",
+            allow_create=False,
+            expires="P30D",
+        )
+    assert line_tx.receipt is not None and line_tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, line_tx.receipt.proposal_id)
+    cx.refresh()
 
     def check(expected: str, held: int = 0) -> None:
         run = cx.line("scan.collect").run()
@@ -2159,10 +2162,6 @@ def test_pipeline_workspace_glob_and_optional_file_on_a_line(
     assert not cx.inbox().list(status="unread").rows
 
     # A held item cannot authorize a partial settlement outside the Line's mandate.
-    restricted = pipe.bind_line("scan.restricted", max_authority="settle", mandate="settle")
-    proposal = restricted.submit(accept="never").proposal_id
-    assert proposal
-    _approve_and_activate(http, instance_id, reviewer, proposal)
     (workspace / "config[1].json").write_text("create")
     gate = cx.line("scan.restricted").run().gate_outcome
     assert gate and gate.status == "review_required"
@@ -2180,7 +2179,7 @@ def test_pipeline_deduplicated_holds_settle_cleanly_while_new_and_unrouted_holds
 ) -> None:
     """End-to-end 0.7.2 regression: routed ongoing holds settle after dedup; new/unrouted wake."""
     from cruxible_client import Cruxible
-    from cruxible_client.advanced import CaptureContractInputRecord, LineFindings
+    from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
     from cruxible_core.runtime import host_api
     from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
 
@@ -2198,39 +2197,41 @@ def test_pipeline_deduplicated_holds_settle_cleanly_while_new_and_unrouted_holds
     for pending in client.list_proposals(instance_id, status="open").entries:
         _approve_and_activate(http, instance_id, reviewer, pending.proposal_id)
 
-    vocab = cx.change_set(rationale="Track routine ticks and holds")
-    vocab.field("scan.tick", "slug", "string", key=True)
-    vocab.capture_contract(
-        CaptureContractInputRecord(name="scan.tick_state", shape="http_response", grade="observed")
-    )
-    vocab.field(
-        "scan.tick",
-        "digest",
-        "string",
-        default_role="observation",
-        evidence=("scan.tick_state",),
-    )
-    vocab.subject_kind(name="scan.tick")
-    proposal = vocab.submit(accept="never").proposal_id
-    assert proposal
-    _approve_and_activate(http, instance_id, reviewer, proposal)
+    class ScanTick(Subject):
+        """Routine scan tick."""
 
-    pipe = cx.pipeline(
-        "scan.routine",
-        inputs=[
-            cx.files_input("holds", glob="hold-*.txt"),
-            cx.file_input(
-                "state",
-                capture_contract="scan.tick_state",
-                logical_source="scan.tick_state",
-                path="state.txt",
-            ),
-        ],
-        outputs=cx.target("scan.tick", fields=["digest"]),
-    )
-    proposal = pipe.submit(accept="never").proposal_id
-    assert proposal
-    _approve_and_activate(http, instance_id, reviewer, proposal)
+        kind = "scan.tick"
+        slug: Annotated[str, Field(key=True)]
+        digest: Annotated[str, Field(role="observation", contracts=("scan.tick_state",))]
+
+    with cx.tx(because="Track routine ticks and holds", accept="never") as vocab_tx:
+        vocab_tx.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="scan.tick_state", shape="http_response", grade="observed"
+                ),
+            )
+        )
+        vocab_tx.schema(ScanTick)
+    assert vocab_tx.receipt is not None and vocab_tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, vocab_tx.receipt.proposal_id)
+    cx.refresh()
+
+    def _build_routine_pipe() -> Any:
+        return cx.pipeline(
+            "scan.routine",
+            inputs=[
+                cx.files_input("holds", glob="hold-*.txt"),
+                cx.file_input(
+                    "state",
+                    capture_contract="scan.tick_state",
+                    logical_source="scan.tick_state",
+                    path="state.txt",
+                ),
+            ],
+            outputs=cx.target("scan.tick", fields=["digest"]),
+        )
 
     reducer = tmp_path / "routine.py"
     reducer.write_text(
@@ -2242,8 +2243,8 @@ def test_pipeline_deduplicated_holds_settle_cleanly_while_new_and_unrouted_holds
         "    rows = [{'slug': 'current', 'digest': state.text.strip()}]\n"
         "    return {'holds': hold_rows, 'tick': rows}\n"
     )
-    # Local pipe.test dry-run always returns review_required when holds are present.
-    _, test_gate = pipe.test(
+    # Local pipe.test dry-run always returns held when holds are present.
+    _, test_gate = _build_routine_pipe().test(
         lambda holds, state: {
             "holds": [{"target": "hold-1.txt", "reason": "expired"}],
             "tick": [{"slug": "current", "digest": "t1"}],
@@ -2251,20 +2252,31 @@ def test_pipeline_deduplicated_holds_settle_cleanly_while_new_and_unrouted_holds
         holds=[],
         state="t1",
     )
-    assert (test_gate.status, test_gate.cause) == ("review_required", "attention_required")
+    assert test_gate.status == "held" and test_gate.settled is False
 
-    installation = pipe.publish_provider(reducer, runtime_wheel=runtime).install
-    assert installation.proposal_id
-    _approve_and_activate(http, instance_id, reviewer, installation.proposal_id)
-
-    # Default pipeline Line routes item_held to the Line inbox.
-    proposal = (
-        pipe.bind_line(max_authority="settle", mandate="settle", allow_create=True)
-        .submit(accept="never")
-        .proposal_id
-    )
-    assert proposal
-    _approve_and_activate(http, instance_id, reviewer, proposal)
+    # Default pipeline Line routes item_held to inbox; unrouted Line fails closed on holds.
+    with cx.tx(because="Stage scan.routine pipeline and Lines.", accept="never") as line_tx:
+        routine_pipe = _build_routine_pipe()
+        line_tx.stage(
+            routine_pipe,
+            code=reducer,
+            fn_name="routine",
+            mandate="settle",
+            allow_create=True,
+        )
+        line_tx.stage(
+            routine_pipe,
+            code=reducer,
+            fn_name="routine",
+            line_name="scan.routine_unrouted",
+            findings=LineFindings(inbox=()),
+            mandate="settle",
+            allow_create=True,
+            expires="P30D",
+        )
+    assert line_tx.receipt is not None and line_tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, line_tx.receipt.proposal_id)
+    cx.refresh()
 
     # Run 1: first sighting of hold-1 -> inbox_new == 1, needs_attention == True.
     (workspace / "hold-1.txt").write_text("expired")
@@ -2330,19 +2342,6 @@ def test_pipeline_deduplicated_holds_settle_cleanly_while_new_and_unrouted_holds
     assert cx.inbox_ack(entry2.item_id).recorded
 
     # Unrouted Line: explicit LineFindings(inbox=()) must fail closed on holds.
-    unrouted_proposal = (
-        pipe.bind_line(
-            "scan.routine_unrouted",
-            max_authority="settle",
-            mandate="settle",
-            allow_create=True,
-            findings=LineFindings(inbox=()),
-        )
-        .submit(accept="never")
-        .proposal_id
-    )
-    assert unrouted_proposal
-    _approve_and_activate(http, instance_id, reviewer, unrouted_proposal)
     (workspace / "state.txt").write_text("tick-4")
     run_unrouted = cx.line("scan.routine_unrouted").run()
     assert run_unrouted.succeeded, str(run_unrouted.outcome.terminal)

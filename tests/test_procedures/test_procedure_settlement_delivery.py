@@ -1832,9 +1832,9 @@ def test_next_names_a_line_that_settles_what_was_refused_before(tmp_path: Path) 
     assert row.related_identities == (f"ProcedureRun:{second.run_id}",)
     assert row.detail["settled_items_matching_refusals"] == 1
     assert row.detail["settled_runs"] == 1
-    assert row.repair.operation == "cruxible.authoring.submit"
-    assert row.repair.command.startswith("cruxible authoring submit - <<< ")
-    assert row.repair.arguments["payload"]["max_authority"] == "propose"
+    assert row.repair.operation == "cruxible.write"
+    assert row.repair.command.startswith("cruxible write --because '<TEXT>' - <<< ")
+    assert row.repair.arguments["definitions"][0]["max_authority"] == "propose"
 
 
 def test_the_line_row_reads_a_maintained_count_not_the_runs(
@@ -1899,19 +1899,20 @@ def submit_line_repair(instance: Any, row: Any) -> Any:
     from cruxible_client.contracts.authoring.inputs import AuthoringInput
     from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
     from cruxible_core.proposals.proposals import AuthenticatedActor
-    from cruxible_core.service.authoring.landing import service_land_authoring_submit
+    from cruxible_core.service.authoring.landing import land_proposal
 
-    payload = TypeAdapter(AuthoringInput).validate_python(row.repair.arguments["payload"])
+    payload = TypeAdapter(AuthoringInput).validate_python(row.repair.arguments["definitions"][0])
     coordinator = AuthoringIntentCoordinator.for_instance(instance)
     actor = AuthenticatedActor(actor_id="owner")
     submitted = coordinator.submit_input(
         actor=actor, input=payload, canonical_timestamp="2026-09-12T12:30:00.000000Z"
     )
-    landed = service_land_authoring_submit(
-        coordinator, actor=actor, submitted=submitted, accept="if_allowed", may_activate=True
+    assert submitted.status.proposal_id is not None, submitted
+    _receipt, outcome = land_proposal(
+        instance, proposal_id=submitted.status.proposal_id, actor_id=actor.actor_id
     )
-    assert isinstance(landed.outcome, contracts.AuthoringLanded), landed
-    return landed
+    assert isinstance(outcome, contracts.AuthoringLanded), outcome
+    return outcome
 
 
 def test_demoting_the_line_closes_its_row(tmp_path: Path) -> None:

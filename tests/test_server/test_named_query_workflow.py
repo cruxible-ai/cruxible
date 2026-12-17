@@ -15,7 +15,6 @@ from cruxible_client.authoring.examples import (
 from cruxible_client.authoring.sdk import Cruxible, Proposal
 from cruxible_client.authoring.signing import LocalEd25519ApprovalSigner
 from cruxible_client.contracts.authoring.inputs import (
-    ChangeSetInput,
     ClaimTypeInput,
     QueryDefinitionInput,
 )
@@ -60,65 +59,59 @@ def test_named_query_complete_workflow(playbill_http, tmp_path, monkeypatch, sur
     pb = Cruxible._from_client(client, instance_id=instance_id, workspace=workspace)
     definition = example()
     ordinary = example in (query_claims_by_type_example, query_authored_example)
-    input = (
-        ChangeSetInput(
-            kind="change_set",
-            members=(
-                ClaimTypeInput(
-                    kind="claim_type", claim_type=_predicate_type("project.work_item.status")
-                ),
-                definition,
+    definitions = (
+        (
+            ClaimTypeInput(
+                kind="claim_type", claim_type=_predicate_type("project.work_item.status")
             ),
+            definition,
         )
         if ordinary
-        else definition
+        else (definition,)
     )
     monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: client)
     monkeypatch.setattr(handlers, "_get_client", lambda: client)
 
     def invoke(*args):
-        extra = () if args[:1] == ("authoring",) else ("--json",)
         result = CliRunner().invoke(
-            cli, ["--server-url", "http://cruxible", "--instance-id", instance_id, *args, *extra]
+            cli,
+            ["--server-url", "http://cruxible", "--instance-id", instance_id, *args, "--json"],
         )
         assert result.exit_code == 0, result.output
         return json.loads(result.stdout)
 
     if surface == "sdk":
-        if ordinary:
-            change = pb.changes()
-            ref = change.claim_type(_predicate_type("project.work_item.status"))
-            change.query_definition(
-                definition, vocabulary=() if example is query_authored_example else (ref,)
-            )
-            intent = change.prepare()
-        else:
-            intent = pb.query_definition(definition=definition).prepare()
-        assert not intent.refused, intent.diagnostics
-        proposal = intent.submit(accept="never").proposal
-        assert proposal is not None
+        with pb.tx(because="Author named query.", accept="never") as tx:
+            tx.add_definitions(*definitions)
+        assert tx.receipt is not None and tx.receipt.proposal_id is not None
+        proposal = Proposal(pb, tx.receipt.proposal_id)
+    elif surface == "cli":
+        payload_file = tmp_path / "query.json"
+        payload_file.write_text(
+            json.dumps(
+                {
+                    "because": "Author named query.",
+                    "definitions": [item.model_dump(mode="json") for item in definitions],
+                }
+            ),
+            encoding="utf-8",
+        )
+        preview = invoke("write", str(payload_file), "--dry-run")
+        assert preview["status"] in {"would_accept", "would_await_approval"}, preview
+        submitted = invoke("write", str(payload_file), "--no-accept")
+        assert submitted["proposal"] is not None, submitted
+        proposal = Proposal(pb, submitted["proposal"]["proposal_id"])
     else:
-        if surface == "cli":
-            payload_file = tmp_path / "query.json"
-            payload_file.write_text(input.model_dump_json())
-            compiled = invoke("authoring", "compile", str(payload_file))
-            assert compiled["verdict"] == "passed", compiled
-            submitted = invoke(
-                "authoring",
-                "submit",
-                "--no-accept",
-                "--intent-id",
-                compiled["certificate"]["intent_id"],
-            )
-        else:
-            compiled = handlers.handle_playbill_authoring_compile(
-                instance_id, input.model_dump(mode="json"), intent_id=None
-            )
-            assert compiled.verdict == "passed", compiled
-            submitted = handlers.handle_playbill_authoring_submit(
-                instance_id, intent_id=compiled.certificate.intent_id, accept="never"
-            ).model_dump(mode="json")
-        proposal = Proposal(pb, submitted["status"]["proposal_id"])
+        raw_defs = [item.model_dump(mode="json") for item in definitions]
+        preview = handlers.handle_playbill_write(
+            instance_id, because="Author named query.", definitions=raw_defs, dry_run=True
+        )
+        assert preview.status in {"would_accept", "would_await_approval"}, preview
+        submitted = handlers.handle_playbill_write(
+            instance_id, because="Author named query.", definitions=raw_defs, accept="never"
+        )
+        assert submitted.proposal is not None, submitted
+        proposal = Proposal(pb, submitted.proposal.proposal_id)
     key = load_ssh_private_key(private_key.read_bytes(), password=None)
     signer = LocalEd25519ApprovalSigner(
         signer_id="reviewer",

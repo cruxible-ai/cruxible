@@ -817,6 +817,21 @@ def semantic_diff(
     )
 
 
+def validate_sha256_tagged(value: str) -> str:
+    """Validate and return one canonical ``sha256:<64 hex>`` string."""
+
+    Sha256Value.from_tagged(value)
+    return value
+
+
+def validate_optional_sha256_tagged(value: str | None) -> str | None:
+    """Validate and return one optional canonical ``sha256:<64 hex>`` string."""
+
+    if value is not None:
+        Sha256Value.from_tagged(value)
+    return value
+
+
 __all__ = [
     "CARD_NAMESPACE",
     "ArtifactDigest",
@@ -855,4 +870,6 @@ __all__ = [
     "semantic_diff_from_members",
     "semantic_projection",
     "typed_digest",
+    "validate_optional_sha256_tagged",
+    "validate_sha256_tagged",
 ]

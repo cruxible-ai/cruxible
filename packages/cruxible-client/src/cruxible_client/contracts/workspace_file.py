@@ -29,6 +29,7 @@ from cruxible_client.contracts.canonical import (
     canonical_bytes,
     normalize_canonical,
     typed_digest,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.projection import AcceptedCoordinate
 
@@ -296,11 +297,7 @@ class WorkspaceFileSourceRequest(_StrictWorkspaceFileModel):
 
     _canonical = field_validator("coordinate", "selector", mode="before")(normalize_canonical)
 
-    @field_validator("workspace_binding_digest")
-    @classmethod
-    def _binding_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _binding_digest = field_validator("workspace_binding_digest")(validate_sha256_tagged)
 
     @field_validator("logical_source", "coordinate_type", "selector_type")
     @classmethod
@@ -1020,17 +1017,13 @@ class SourceReadReceipt(_StrictWorkspaceFileModel):
     provider_input_digest: str
     read_at: datetime = Field(description="Reads EVALUATION INSTANT.")
 
-    @field_validator(
+    _digest = field_validator(
         "admission_binding_digest",
         "workspace_binding_digest",
         "bytes_digest",
         "derived_request_digest",
         "provider_input_digest",
-    )
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    )(validate_sha256_tagged)
 
     @field_validator("read_at")
     @classmethod
@@ -1078,11 +1071,7 @@ class SourceReadManifestEntry(_StrictWorkspaceFileModel):
     bytes_digest: str
     byte_length: int = Field(ge=0)
 
-    @field_validator("bytes_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("bytes_digest")(validate_sha256_tagged)
 
     @field_validator("relative_path")
     @classmethod
@@ -1161,17 +1150,13 @@ class SourceReadManifest(_StrictWorkspaceFileModel):
     provider_input_digest: str
     read_at: datetime = Field(description="Reads EVALUATION INSTANT.")
 
-    @field_validator(
+    _digest = field_validator(
         "admission_binding_digest",
         "workspace_binding_digest",
         "entries_digest",
         "derived_request_digest",
         "provider_input_digest",
-    )
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    )(validate_sha256_tagged)
 
     @field_validator("read_at")
     @classmethod

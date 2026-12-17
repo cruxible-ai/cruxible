@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from cruxible_client.contracts.canonical import Sha256Value
+from cruxible_client.contracts.canonical import Sha256Value, validate_sha256_tagged
 from cruxible_client.contracts.codes import CurrentCode
 from cruxible_client.contracts.principals import AuthoringRefusal
 from cruxible_client.contracts.projection import AcceptedCoordinate
@@ -113,14 +113,12 @@ NextSeverity: TypeAlias = Literal["blocking", "repair", "warning", "setup"]
 #: placeholder to replace: ``because`` (TEXT), ``file`` (FILE#ANCHOR),
 #: ``capture`` (CAP), ``value`` (VALUE).
 NextRepairOperand: TypeAlias = Literal["because", "file", "capture", "value"]
-#: Why a repair is withheld from this caller: its permission ``tier``, its MCP
-#: tool ``profile``, a caller that cannot author here at all (``authoring``),
+#: Why a repair is withheld from this caller: its permission ``tier``, an MCP
+#: tool ``allowlist`` (``CRUXIBLE_MCP_TOOLS``) that omits it, a legacy MCP
+#: ``profile``, a caller that cannot author here at all (``authoring``),
 #: or a repair only its ``author`` may run (a stale proposal's readmit).
-NextRepairGate: TypeAlias = Literal["tier", "profile", "authoring", "author"]
+NextRepairGate: TypeAlias = Literal["tier", "allowlist", "profile", "authoring", "author"]
 NextRepairOperation: TypeAlias = Literal[
-    "cruxible.authoring.example",
-    "cruxible.authoring.submit",
-    "cruxible.authoring.bind",
     "cruxible.claim.retire",
     "cruxible.rebind",
     "cruxible.get",
@@ -150,7 +148,11 @@ NextRepairOperation: TypeAlias = Literal[
 # The next queue's own refusals that carry a declared repair. A page cursor
 # names the whole queue it continues; once that queue moves, re-reading page
 # one is the repair.
-NextRefusalCode: TypeAlias = Literal["cruxible.next.cursor_mismatch"]
+NextRefusalCode: TypeAlias = Literal[
+    "cruxible.next.cursor_mismatch",
+    "cruxible.next.lease_conflict",
+    "cruxible.next.lease_ttl_invalid",
+]
 
 
 class NextRepair(BaseModel):
@@ -219,11 +221,30 @@ class NextFinding(BaseModel):
     repair_requires: NextRepairRequirement | None = None
 
 
+class WorkLease(BaseModel):
+    """Active work reservation as shown by next. The holder's token stays private."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    principal_id: str
+    acquired_at: str
+    expires_at: str
+
+
+class WorkLeaseResult(BaseModel):
+    """A claim or renewal returns the acquisition token. Release returns just the item."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    item_id: str
+    lease: WorkLease | None = Field(default=None, exclude_if=lambda value: value is None)
+    lease_token: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class NextItem(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-next-item-v1"] = "playbill-next-item-v1"
     item_id: str
+    lease: WorkLease | None = Field(default=None, exclude_if=lambda value: value is None)
     severity: NextSeverity
     reason: NextReason
     subject_identity: str
@@ -244,11 +265,7 @@ class NextItem(BaseModel):
     #: carries a kept row whose ``since`` moved, under the same ``item_id``.
     since: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
-    @field_validator("item_id")
-    @classmethod
-    def _item_id(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _item_id = field_validator("item_id")(validate_sha256_tagged)
 
 
 class NextHealth(BaseModel):
@@ -330,6 +347,7 @@ class NextResult(BaseModel):
     # Every row the whole answer carries -- the queue, or on a delta its
     # changed rows -- of which `items` is one page. `result_digest` names the
     # whole queue on every page; `next_cursor` continues this answer.
+    leased_count: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
     total_items: int = Field(ge=0)
     next_cursor: str | None = None
     result_digest: str
@@ -351,11 +369,7 @@ class NextResult(BaseModel):
             raise ValueError("removed next item IDs must be ASCII byte-sorted and unique")
         return value
 
-    @field_validator("attestation_head_digest")
-    @classmethod
-    def _attestation_head(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _attestation_head = field_validator("attestation_head_digest")(validate_sha256_tagged)
 
     @model_validator(mode="after")
     def _page_shape(self) -> NextResult:
@@ -384,6 +398,8 @@ __all__ = [
     "NextRepairOperation",
     "NextRepairRequirement",
     "NextResult",
+    "WorkLease",
+    "WorkLeaseResult",
     "NextSeverity",
     "NextStatus",
     "PriorRefusalCoverage",

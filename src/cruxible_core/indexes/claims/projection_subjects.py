@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -11,16 +11,8 @@ from cruxible_client.contracts.errors import ProjectionCoordinateError
 from cruxible_client.contracts.projection_extensions import (
     ProjectionFact,
 )
-from cruxible_core.compiler.projection_artifacts import (
-    ArtifactEnvelopeRow,
-    ParsedProjectionTree,
-    parse_projection_tree,
-)
-from cruxible_core.indexes.projection import (
-    AcceptedProjectionCoordinate,
-    ProvisionalProjectionCoordinate,
-    verify_provisional_tree,
-)
+from cruxible_core.compiler.projection_artifacts import ArtifactEnvelopeRow
+from cruxible_core.indexes.projection import AcceptedProjectionCoordinate
 
 
 class _StrictSubjectProjectionModel(BaseModel):
@@ -46,8 +38,8 @@ class ProjectedSubjectFact(_StrictSubjectProjectionModel):
 
 class SubjectProjectionView(_StrictSubjectProjectionModel):
     tag: Literal["playbill-subject-projection-v1"] = "playbill-subject-projection-v1"
-    coordinate_kind: Literal["canonical", "provisional"]
-    coordinate: AcceptedProjectionCoordinate | ProvisionalProjectionCoordinate
+    coordinate_kind: Literal["canonical"]
+    coordinate: AcceptedProjectionCoordinate
     envelope: ProjectedSubjectEnvelope
     facts: tuple[ProjectedSubjectFact, ...]
 
@@ -56,16 +48,12 @@ def subject_projection_view(
     envelope: ArtifactEnvelopeRow,
     facts: Iterable[ProjectionFact],
     *,
-    coordinate: AcceptedProjectionCoordinate | ProvisionalProjectionCoordinate,
+    coordinate: AcceptedProjectionCoordinate,
 ) -> SubjectProjectionView:
     if envelope.kind != "subject":
         raise ProjectionCoordinateError("Subject query received a non-Subject envelope")
     return SubjectProjectionView(
-        coordinate_kind=(
-            "provisional"
-            if isinstance(coordinate, ProvisionalProjectionCoordinate)
-            else "canonical"
-        ),
+        coordinate_kind="canonical",
         coordinate=coordinate,
         envelope=ProjectedSubjectEnvelope(
             identity=envelope.identity,
@@ -88,60 +76,9 @@ def subject_projection_view(
     )
 
 
-class ProvisionalSubjectProjection:
-    def __init__(
-        self,
-        *,
-        coordinate: ProvisionalProjectionCoordinate,
-        parsed: ParsedProjectionTree,
-    ) -> None:
-        self.coordinate = coordinate
-        self._parsed = parsed
-
-    def subject(self, identity: str) -> SubjectProjectionView | None:
-        envelope = next(
-            (
-                row
-                for row in self._parsed.envelopes
-                if row.kind == "subject" and row.identity == identity
-            ),
-            None,
-        )
-        if envelope is None:
-            return None
-        facts = tuple(
-            fact for fact in self._parsed.semantic_facts if fact.subject_identity == identity
-        )
-        return subject_projection_view(envelope, facts, coordinate=self.coordinate)
-
-    def list_subjects(self) -> tuple[SubjectProjectionView, ...]:
-        return tuple(
-            view
-            for identity in sorted(
-                (row.identity for row in self._parsed.envelopes if row.kind == "subject"),
-                key=lambda value: value.encode("utf-8"),
-            )
-            if (view := self.subject(identity)) is not None
-        )
-
-
-def compile_provisional_subject_projection(
-    tree: Mapping[str, bytes],
-    *,
-    coordinate: ProvisionalProjectionCoordinate,
-) -> ProvisionalSubjectProjection:
-    verify_provisional_tree(tree, coordinate=coordinate)
-    parsed = parse_projection_tree(
-        dict(tree),
-    )
-    return ProvisionalSubjectProjection(coordinate=coordinate, parsed=parsed)
-
-
 __all__ = [
     "ProjectedSubjectEnvelope",
     "ProjectedSubjectFact",
-    "ProvisionalSubjectProjection",
     "SubjectProjectionView",
-    "compile_provisional_subject_projection",
     "subject_projection_view",
 ]

@@ -62,7 +62,11 @@ from cruxible_client.contracts.provider_operations import (
     binding_pin,
 )
 from cruxible_client.contracts.provider_registration import DeclaredOperation
-from cruxible_client.contracts.providers import ProviderV2
+from cruxible_client.contracts.providers import (
+    AcceptedProvider,
+    RuntimeProvider,
+    is_runtime_provider,
+)
 from cruxible_client.contracts.repairs import HandEditInstruction, HandEditRepair
 from cruxible_core.errors import RequestRefusedError
 
@@ -78,7 +82,7 @@ def operation_index_rows(provider: Any) -> tuple[tuple[str, str, str, str], ...]
     """The index rows one accepted build contributes: one per (operation, capability
     name it serves), none unless the build is live."""
 
-    if not isinstance(provider, ProviderV2) or provider.lifecycle.state != "live":
+    if not is_runtime_provider(provider) or provider.lifecycle.state != "live":
         return ()
     return tuple(
         (provider.identity.qualified, operation.name, capability, operation.effect)
@@ -151,17 +155,17 @@ def serving_operations(
 # -- reading builds and the capability side -----------------------------------------------
 
 #: ``(build identity, build digest) -> build``: a live build's accepted artifact.
-BuildReader = Callable[[str, str], ProviderV2 | None]
+BuildReader = Callable[[str, str], RuntimeProvider | None]
 
 #: Each build by digest: a build is immutable, so it is parsed once per process.
-_BUILDS: ValueMemo[ProviderV2 | None] = ValueMemo(capacity=512)
+_BUILDS: ValueMemo[RuntimeProvider | None] = ValueMemo(capacity=512)
 
 
-def _memoized_build(digest: str, read: Callable[[], Any]) -> ProviderV2 | None:
-    def load() -> ProviderV2 | None:
+def _memoized_build(digest: str, read: Callable[[], Any]) -> RuntimeProvider | None:
+    def load() -> RuntimeProvider | None:
         BINDING_WORK["builds"] += 1
         found = read()
-        return found if isinstance(found, ProviderV2) else None
+        return found if is_runtime_provider(found) else None
 
     return _BUILDS.derive(digest, load)
 
@@ -177,7 +181,7 @@ def tree_build_reader(tree: Mapping[str, bytes]) -> BuildReader:
 
     from cruxible_client.contracts.providers import parse_provider, provider_path
 
-    def read(identity: str, digest: str) -> ProviderV2 | None:
+    def read(identity: str, digest: str) -> RuntimeProvider | None:
         def parse() -> Any:
             path = provider_path(identity.removeprefix("Provider:"))
             content = tree.get(path)
@@ -375,7 +379,7 @@ def memoized_slot_fitter(capability_side: CapabilitySide) -> SlotFitter:
     def fit(
         slot: str,
         need: SlotNeed,
-        provider: ProviderV2,
+        provider: RuntimeProvider,
         build_digest: str,
         operation: DeclaredOperation,
     ) -> BindingFit:
@@ -436,7 +440,7 @@ def _refuse(code: str, message: str, required_change: str) -> RequestRefusedErro
 
 
 #: ``(spelling, binding, build, operation)``: one operation offered for a slot.
-_Candidate = tuple[str, LineBinding, ProviderV2 | None, DeclaredOperation | None]
+_Candidate = tuple[str, LineBinding, RuntimeProvider | None, DeclaredOperation | None]
 
 
 def _build_spelling(binding: LineBinding) -> str:
@@ -518,16 +522,30 @@ def _bind_unnamed(
     fitter: SlotFitter,
     builds: BuildReader,
     previous: LineBinding | None = None,
+    staged_providers: Sequence[AcceptedProvider] = (),
 ) -> tuple[LineBinding, DeclaredOperation]:
     """Fit a slot across every live build: seek the capability's name, keep equal effects
     and fitting operations; exactly one must remain."""
 
-    if previous is not None:
+    staged_provider_names = {
+        item.provider.provider_name
+        for item in staged_providers
+        if is_runtime_provider(item.provider) and item.provider.lifecycle.state == "live"
+    }
+    if previous is not None and previous.build.target.name.partition("/")[0] not in (
+        staged_provider_names
+    ):
         # A carried slot usually still fits. Seek its exact build before looking
         # at siblings, just as if the caller had named the operation explicitly.
         try:
             binding, bound_op = _bind_named(
-                connection, slot, need, _build_spelling(previous), fitter=fitter, builds=builds
+                connection,
+                slot,
+                need,
+                _build_spelling(previous),
+                fitter=fitter,
+                builds=builds,
+                staged_providers=staged_providers,
             )
         except RequestRefusedError:
             pass  # Its previous operation is unavailable or unfit for the new slot.
@@ -536,7 +554,36 @@ def _bind_unnamed(
                 return binding, bound_op
     candidates: list[_Candidate] = []
     unfit: list[tuple[str, BindingUnfitReason]] = []
+    seen_candidates: set[tuple[str, str]] = set()
+    for staged in staged_providers:
+        staged_provider = staged.provider
+        if not is_runtime_provider(staged_provider) or staged_provider.lifecycle.state != "live":
+            continue
+        for op in staged_provider.operations:
+            if need.pin.name not in op.serves:
+                continue
+            spelling = _spelling(staged_provider.identity.qualified, op.name)
+            if not need.builtin and op.effect != need.capability.effect:
+                unfit.append(
+                    (
+                        spelling,
+                        EffectUnequal(
+                            capability=need.capability.effect,
+                            operation=op.effect,
+                        ),
+                    )
+                )
+                continue
+            pin = binding_pin(staged_provider.identity, staged.artifact_digest)
+            candidates.append(
+                (spelling, LineBinding(build=pin, operation=op.name), staged_provider, op)
+            )
+            seen_candidates.add((staged_provider.identity.qualified, op.name))
     for row in serving_operations(connection, need.pin.name):
+        if (row.build, row.operation) in seen_candidates:
+            continue
+        if row.build.removeprefix("Provider:").partition("/")[0] in staged_provider_names:
+            continue
         if not need.builtin and row.effect != need.capability.effect:
             unfit.append(
                 (
@@ -566,6 +613,7 @@ def _bind_named(
     *,
     fitter: SlotFitter,
     builds: BuildReader,
+    staged_providers: Sequence[AcceptedProvider] = (),
 ) -> tuple[LineBinding, DeclaredOperation]:
     """A slot bound as the author names it: ``provider[/build][#operation]``.
 
@@ -577,13 +625,33 @@ def _bind_named(
     from cruxible_core.providers.builds import indexed_exact_provider, indexed_newest_provider
 
     name, operation_name = parse_binding_reference(reference)
-    row = (
-        indexed_exact_provider(connection, "Provider:" + name)
-        if "/" in name
-        else indexed_newest_provider(connection, name)
-    )
-    provider = None if row is None or not row.live else builds(row.identity, row.artifact_digest)
-    if row is None or provider is None:
+    staged_match: AcceptedProvider | None = None
+    for item in staged_providers:
+        if not is_runtime_provider(item.provider) or item.provider.lifecycle.state != "live":
+            continue
+        if "/" in name:
+            if item.provider.identity.name == name:
+                staged_match = item
+                break
+        elif item.provider.provider_name == name:
+            staged_match = item
+            break
+    if staged_match is not None and is_runtime_provider(staged_match.provider):
+        provider: RuntimeProvider | None = staged_match.provider
+        identity_qualified = staged_match.provider.identity.qualified
+        artifact_digest = staged_match.artifact_digest
+    else:
+        row = (
+            indexed_exact_provider(connection, "Provider:" + name)
+            if "/" in name
+            else indexed_newest_provider(connection, name)
+        )
+        provider = (
+            None if row is None or not row.live else builds(row.identity, row.artifact_digest)
+        )
+        identity_qualified = "" if row is None else row.identity
+        artifact_digest = "" if row is None else row.artifact_digest
+    if provider is None:
         named_capability = name in (need.pin.name, need.spelling)
         raise _refuse(
             "cruxible.line.binding_unavailable",
@@ -596,8 +664,8 @@ def _bind_named(
             f"Bind `{slot}` to an installed provider by name (`cruxible provider list` "
             f"shows them), or leave `{slot}` out of the bindings to bind it by capability.",
         )
-    build_name = row.identity.removeprefix("Provider:")
-    pin = binding_pin(provider.identity, row.artifact_digest)
+    build_name = identity_qualified.removeprefix("Provider:")
+    pin = binding_pin(provider.identity, artifact_digest)
     if operation_name is not None:
         offered = [item for item in provider.operations if item.name == operation_name]
         if not offered:
@@ -614,9 +682,9 @@ def _bind_named(
             offered = list(provider.operations[:1])
     if len(offered) == 1:
         (operation,) = offered
-        spelling = _spelling(row.identity, operation.name)
+        spelling = _spelling(identity_qualified, operation.name)
         verdict = judge_slot_binding(
-            slot, need, provider, row.artifact_digest, operation, spelling=spelling, fitter=fitter
+            slot, need, provider, artifact_digest, operation, spelling=spelling, fitter=fitter
         )
         if verdict.problem is not None:
             code, message = verdict.problem
@@ -627,9 +695,9 @@ def _bind_named(
             slot,
             need,
             provider,
-            row.artifact_digest,
+            artifact_digest,
             operation,
-            spelling=_spelling(row.identity, operation.name),
+            spelling=_spelling(identity_qualified, operation.name),
             fitter=lambda *_args: Fits(fit="identical"),
         ).problem
         if problem is not None:
@@ -640,7 +708,7 @@ def _bind_named(
         need,
         [
             (
-                _spelling(row.identity, item.name),
+                _spelling(identity_qualified, item.name),
                 LineBinding(build=pin, operation=item.name),
                 provider,
                 item,
@@ -668,6 +736,7 @@ def resolve_slot_bindings(
     builds: BuildReader,
     previous: Mapping[str, LineBinding] | None = None,
     requested_secrets: Mapping[str, Mapping[str, LineSecretRef]] | None = None,
+    staged_providers: Sequence[AcceptedProvider] = (),
 ) -> dict[str, LineBinding]:
     """Every slot's exact ``{build, operation, secrets}``: as named, or fitted (note §2.4).
 
@@ -706,9 +775,18 @@ def resolve_slot_bindings(
                 fitter=fitter,
                 builds=builds,
                 previous=None if previous is None else previous.get(key),
+                staged_providers=staged_providers,
             )
             if reference is None
-            else _bind_named(connection, key, need, reference, fitter=fitter, builds=builds)
+            else _bind_named(
+                connection,
+                key,
+                need,
+                reference,
+                fitter=fitter,
+                builds=builds,
+                staged_providers=staged_providers,
+            )
         )
         slot_secrets = (requested_secrets or {}).get(key)
         if slot_secrets:

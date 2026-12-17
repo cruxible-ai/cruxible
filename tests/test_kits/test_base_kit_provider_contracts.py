@@ -9,25 +9,21 @@ Contract is changed by publishing a new version, never by editing one a provider
 already carries.
 
 Runs against the checkout ``CRUXIBLE_PROVIDERS_CHECKOUT`` names (the CI commit),
-and skips without one, as the other provider tests do.
+and skips only when the checkout is optional and unset.
 """
 
 from __future__ import annotations
 
 import json
 
-import pytest
-
 from cruxible_client.contracts.provider_registration import PackageRegistration
 from cruxible_client.contracts.shapes import Contract, contract_digest, contract_path
 from cruxible_core.kits.base_kit import base_kit_directory
-from tests.support.provider_checkout import provider_checkout_path
+from tests.support.provider_checkout import require_provider_checkout
 
 
 def test_every_contract_a_provider_carries_matches_the_base_kit_at_its_path() -> None:
-    checkout = provider_checkout_path()
-    if checkout is None:
-        pytest.skip("set CRUXIBLE_PROVIDERS_CHECKOUT to compare its Contracts with the base kit")
+    checkout = require_provider_checkout()
     artifacts = base_kit_directory() / "artifacts"
     shared = 0
     mismatched: list[str] = []

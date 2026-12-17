@@ -21,6 +21,10 @@ from pydantic import (
 )
 from pydantic_core import PydanticCustomError
 
+from cruxible_client.contracts._provider_shared import (
+    PipelineCasBindingMeta,
+    ProviderCasWheelDependencyPin,
+)
 from cruxible_client.contracts.approval_policy import ApprovalPolicy
 from cruxible_client.contracts.authoring.models import (
     MANDATE_VALIDITY_DESCRIPTION,
@@ -48,6 +52,7 @@ from cruxible_client.contracts.authoring.models import (
     ProcedureAuthoringPayload,
     ProcedureMandateAuthoringPayload,
     ProcedureRuntimePolicyAuthoringPayload,
+    ProviderCodeAuthoringPayload,
     QueryDefinitionAuthoringPayload,
     RunbookAuthoringPayload,
     RunbookStepAuthoring,
@@ -223,7 +228,7 @@ class ClaimInput(_StrictInputModel):
     predicate: str
     qualifier: str | None = None
     object: AuthoringObjectInput
-    role: Literal["normative", "observation", "environment_binding", "derivation"]
+    role: Literal["normative", "observation", "derivation"]
     effective_from: datetime | None = None
     effective_until: datetime | None = None
     rationale: str
@@ -732,6 +737,33 @@ class CaptureContractInput(_StrictInputModel):
         return value
 
 
+class ProviderCodeInput(_StrictInputModel):
+    """Stage pipeline-private executable Provider code (CAS ``.py`` or ``.whl``) atomically."""
+
+    kind: Literal["provider_code"] = "provider_code"
+    provider_name: str
+    control_domain: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    artifact_kind: Literal["cas_python", "cas_wheel"]
+    source_digest: str
+    filename: str
+    version: str = "0.1.0"
+    pipeline_binding: PipelineCasBindingMeta | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    lock_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    dependency_wheels: tuple[ProviderCasWheelDependencyPin, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+    offline: bool = Field(default=False, exclude_if=lambda value: not value)
+    extras: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    source_sha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    inline_content_base64: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    inline_lock_base64: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    inline_dependency_base64: dict[str, str] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
+
+
 AuthoringChangeSetMemberInput: TypeAlias = Annotated[
     ClaimInput
     | ClaimTypeInput
@@ -751,6 +783,7 @@ AuthoringChangeSetMemberInput: TypeAlias = Annotated[
     | SubjectKindInput
     | ContractInput
     | CapabilityInput
+    | ProviderCodeInput
     | ProcedureInput,
     Field(discriminator="kind"),
     BeforeValidator(_authored_procedure_input_shape),
@@ -789,6 +822,7 @@ AuthoringInput: TypeAlias = Annotated[
     | SubjectKindInput
     | ContractInput
     | CapabilityInput
+    | ProviderCodeInput
     | ChangeSetInput,
     Field(discriminator="kind"),
     BeforeValidator(_authored_procedure_input_shape),
@@ -908,8 +942,9 @@ def _claim_payload(value: ClaimInput) -> ClaimAuthoringPayload:
         raise AuthoringInputError(
             "cruxible.authoring.working_selection_requires_bind",
             "input.source",
-            "compile and submit cannot observe local working-source bytes.",
-            "Run cruxible authoring bind with this input and the selected local file.",
+            "Server-side definition lowering cannot observe local working-source bytes.",
+            "Observe the local file client-side through `cruxible write` (or `cx.tx(...)` "
+            "file/section evidence) and pass the resulting evidence or existing_capture digest.",
         )
     if isinstance(value.source, ExistingCaptureInput):
         if value.citation_role is None:
@@ -975,8 +1010,8 @@ def lower_bound_claim_input(
         raise AuthoringInputError(
             "cruxible.authoring.bind_requires_working_selection",
             "input.source",
-            "authoring bind accepts only a working_selection source.",
-            "Use create or compile for self_source input.",
+            "lower_bound_claim_input accepts only a working_selection source.",
+            "Submit self_source inputs directly through `cruxible write` or `cx.tx(...)`.",
         )
     if observation.source_id != value.source.source_id:
         raise AuthoringInputError(
@@ -1185,6 +1220,21 @@ def _capability_payload(value: CapabilityInput) -> CapabilityAuthoringPayload:
         ) from exc
 
 
+def _provider_code_payload(value: ProviderCodeInput) -> ProviderCodeAuthoringPayload:
+    try:
+        return ProviderCodeAuthoringPayload.model_validate(
+            value.model_dump(mode="python", exclude={"kind"})
+        )
+    except ValueError as exc:
+        raise AuthoringInputError(
+            "cruxible.provider.code_staging_invalid",
+            "input",
+            str(exc),
+            "Provide a valid provider_name, source_digest, filename (.py or .whl), and matching "
+            "binding or wheel staging metadata.",
+        ) from exc
+
+
 def _change_set_member(member: AuthoringChangeSetMemberInput) -> AuthoringChangeSetMember:
     if isinstance(member, ClaimInput):
         return _claim_payload(member)
@@ -1243,6 +1293,8 @@ def _change_set_member(member: AuthoringChangeSetMemberInput) -> AuthoringChange
         return _contract_payload(member)
     if isinstance(member, CapabilityInput):
         return _capability_payload(member)
+    if isinstance(member, ProviderCodeInput):
+        return _provider_code_payload(member)
     return _mandate_payload(member)
 
 
@@ -1312,6 +1364,8 @@ def _lower_authoring_input(value: AuthoringInput) -> AuthoringPayload:
         return _contract_payload(value)
     if isinstance(value, CapabilityInput):
         return _capability_payload(value)
+    if isinstance(value, ProviderCodeInput):
+        return _provider_code_payload(value)
     if not isinstance(value, ChangeSetInput):
         # Every single-member *Input wrapper matched above; what is left
         # falls through assuming a change set (`.members`). A bare spec type
@@ -1379,6 +1433,7 @@ __all__ = [
     "SourceInput",
     "LiteralObjectInput",
     "ProcedureInput",
+    "ProviderCodeInput",
     "lowered_procedure_payload",
     "ProcedureMandateInput",
     "QueryDefinitionInput",

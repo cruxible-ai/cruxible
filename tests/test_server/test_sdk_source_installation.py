@@ -6,8 +6,14 @@ from typing import Any
 import pytest
 
 from cruxible_client import Cruxible
-from cruxible_client.authoring.procedures import Handle, ProcedureLimits, Sequence, eq
-from cruxible_client.contracts.authoring.inputs import ProcedureMandateInput
+from cruxible_client.authoring.procedures import Handle, ProcedureLimits, Sequence
+from cruxible_client.contracts.authoring.inputs import (
+    CaptureContractInput,
+    ClaimTypeInput,
+    LineInput,
+    ProcedureMandateInput,
+    SubjectInput,
+)
 from cruxible_client.contracts.policies import (
     ClaimEvidenceAdmissionPolicy,
     ClaimEvidenceAdmissionRule,
@@ -23,10 +29,8 @@ from cruxible_client.contracts.shapes import Contract, contract_path, render_con
 from tests.core_support._light_capture_support import (
     JSON_DECODING,
     http_contract,
-    procedure_contract,
 )
 from tests.core_support._subject_kind_support import declare_by_slug
-from tests.support.procedures import emit, guard, halt, invoke
 from tests.test_procedures.test_procedure_proposal_delivery import (
     SUBJECT_ID,
     SUBJECT_KIND,
@@ -94,20 +98,19 @@ def test_installed_fetch_parent_proposal_and_accepted_derivation(
     fetch = f"{installed.build}#web.fetch"
     pb = Cruxible._from_client(client, instance_id=instance_id, workspace=tmp_path)
 
-    def accept(draft):
-        prepared = draft.prepare()
-        assert not prepared.refused, prepared.diagnostics
-        prepared.submit(accept="never")
-        _approve_and_activate(http, instance_id, reviewer, prepared.proposal.proposal_id)
+    def accept_defs(because: str, *definitions: Any) -> None:
+        with pb.tx(because=because, accept="never") as tx:
+            tx.add_definitions(*definitions)
+        assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+        _approve_and_activate(http, instance_id, reviewer, tx.receipt.proposal_id)
+        pb.refresh()
 
     # The fetched body is the origin's JSON: an extract reads it by the
     # Contract's decoding.
     contract = http_contract(name="test.web", decoding=JSON_DECODING)
-    output_contract = procedure_contract(name="test.web-output", max_bytes=1_048_576)
-    accept(
-        pb.changes(rationale="Observe a typed HTTP response.")
-        .capture_contract(contract)
-        .capture_contract(output_contract)
+    accept_defs(
+        "Observe a typed HTTP response.",
+        CaptureContractInput(kind="capture_contract", capture_contract=contract),
     )
 
     # The accepted Contract an extract reads the fetched document's one record as.
@@ -172,34 +175,6 @@ def test_installed_fetch_parent_proposal_and_accepted_derivation(
             hard_caps=limits,
         )
 
-    # Claims cite an extract of their parent's acquiring Call. The nested child
-    # still exercises typed invocation and capture emission, without presenting
-    # its opaque terminal Capture as the parent's extraction evidence.
-    observer = Sequence(
-        "observe-web",
-        input=result,
-        output=result,
-        hard_caps=limits,
-    )
-    emit(
-        observer,
-        "test.web-output",
-        input=observer.input.whole,
-        result={
-            "unit": observer.input["unit"],
-            "station": observer.input["station"],
-        },
-    )
-    authored = observer.build()
-    assert "sha256:" not in authored.model_dump_json()
-    preview = observer.preview()
-    assert preview.ready_for_prepare, preview.errors
-    accept(pb.procedure(definition=authored))
-
-    knowledge = pb.changes(rationale="Describe the advisory observation.")
-    # Core assigns a new Subject's id from its declared kind's key (identity D1).
-    declare_by_slug(knowledge, SUBJECT_KIND)
-    knowledge.subject(pb.new_subject(SUBJECT_KIND, key=SUBJECT_ID))
     definition = _claim_type(contract.identity.name)
     observed_rule = ClaimEvidenceAdmissionRule.model_validate(
         definition.evidence_admission_policy.rules[0].model_dump(exclude={"tag"})
@@ -226,14 +201,16 @@ def test_installed_fetch_parent_proposal_and_accepted_derivation(
             ),
         }
     )
-    knowledge.claim_type(definition)
-    accept(knowledge)
-
-    def observed_result(observed: Handle) -> dict[str, Any]:
-        return {
-            "unit": observed.ref("value", "unit"),
-            "station": observed.ref("value", "station"),
-        }
+    with pb.tx(because="Describe the advisory observation.", accept="never") as knowledge_tx:
+        # Core assigns a new Subject's id from its declared kind's key (identity D1).
+        declare_by_slug(knowledge_tx, SUBJECT_KIND)
+        knowledge_tx.add_definitions(
+            SubjectInput(kind="subject", subject_kind=SUBJECT_KIND, key=SUBJECT_ID),
+            ClaimTypeInput(kind="claim_type", claim_type=definition),
+        )
+    assert knowledge_tx.receipt is not None and knowledge_tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, knowledge_tx.receipt.proposal_id)
+    pb.refresh()
 
     def observed_result_from(document: Handle) -> dict[str, Any]:
         return {
@@ -253,15 +230,7 @@ def test_installed_fetch_parent_proposal_and_accepted_derivation(
             capture=observation["capture"],
             records="document",
         )
-        guard(
-            parent,
-            eq(document.ref("rows", "0", "unit"), "metres"),
-            else_=halt("Observation failed"),
-        )
-        observed = invoke(
-            parent, "observe-web", input=observed_result_from(document), as_="observed"
-        )
-        parent.returns(ReturnFields(fields=observed_result(observed)))
+        parent.returns(ReturnFields(fields=observed_result_from(document)))
         return document
 
     subject = ClaimsSubjectSpec(kind=SUBJECT_KIND, key={"slug": SUBJECT_ID}, create="never")
@@ -279,38 +248,36 @@ def test_installed_fetch_parent_proposal_and_accepted_derivation(
         for_each=document["records"],
         subject=subject,
     )
-    accept(pb.procedure(definition=parent))
-    accepted_parent = pb.accepted_procedure("observe-parent")
-    refused = accepted_parent.run(parameters=accepted_parent.params(url=URL))
-    assert refused.status == "admission_refused"
-    # The child's terminal needs the Line lane: admission refuses before the
-    # parent's acquiring Call, so nothing ran and nothing was fetched.
-    assert refused.run_id is None and not refused.outcome.children
-    assert _fetches(refused) == 0
+    accept_defs("Author observe-parent Procedure.", parent.build())
     now = datetime.now(timezone.utc)
-    # Only the root is granted a mandate. The child inherits the same ceiling.
-    accept(
-        pb.changes(rationale="Run the exact parent under a governed Line.").line(
+    accept_defs(
+        "Run the exact parent under a governed Line.",
+        LineInput(
+            kind="line",
             name="source-line",
-            procedure="observe-parent",
+            procedure_name="observe-parent",
             bindings={"fetch": fetch},
-            acquisition={"observation.capture": _policy().model_dump(mode="json")},
+            acquisition={"observation.capture": _policy()},
             max_authority="propose",
             parameters={"url": URL},
-        )
+        ),
     )
-    accept(
-        pb.changes(rationale="Authorize the accepted source Line.").procedure_mandate(
-            ProcedureMandateInput(
-                kind="procedure_mandate",
-                name="source-authority",
-                line_name="source-line",
-                grants="propose",
-                namespace=("claims",),
-                valid_from=now - timedelta(days=1),
-                expires_at=now + timedelta(days=1),
-            )
-        )
+    refused = pb.line("source-line").run()
+    assert refused.status == "admission_refused"
+    # Without a Mandate, admission refuses before the acquiring Call, so nothing ran or fetched.
+    assert refused.run_id is None and not refused.outcome.children
+    assert _fetches(refused) == 0
+    accept_defs(
+        "Authorize the accepted source Line.",
+        ProcedureMandateInput(
+            kind="procedure_mandate",
+            name="source-authority",
+            line_name="source-line",
+            grants="propose",
+            namespace=("claims",),
+            valid_from=now - timedelta(days=1),
+            expires_at=now + timedelta(days=1),
+        ),
     )
     pb.refresh()
     before_run = pb.coordinate
@@ -319,15 +286,9 @@ def test_installed_fetch_parent_proposal_and_accepted_derivation(
     assert run.result.unit == "metres"
     assert run.result.station == "newlyn"
     assert _fetches(run) == 1
-    (child,) = run.children
-    assert child.succeeded
-    assert child.result.station == run.result.station
-    assert _fetches(child) == 0
-    assert child.outcome.source_observations == []
+    assert not run.children
     (observation,) = run.outcome.source_observations
     assert observation.capture_digest
-    capture = child.outcome.terminal_egress[0].children[0].egress_digest
-    assert capture
     assert pb.coordinate == before_run  # A proposal is not an accepted state mutation.
     (proposal,) = run.outcome.terminal_egress
     assert proposal.kind == "claims" and proposal.verdict == "delivered"
@@ -365,57 +326,48 @@ def test_installed_fetch_parent_proposal_and_accepted_derivation(
         "read",
         "call",
         "extract",
-        "guard",
-        "invoke",
         "project",
         "claims",
-        "halt",
     ]
-    accept(pb.procedure(definition=verify_parent))
-    accept(
-        pb.changes(rationale="Verify the same baseline with an exact child.").line(
+    accept_defs("Author verify-parent Procedure.", verify_parent.build())
+    accept_defs(
+        "Verify the same baseline with an exact child.",
+        LineInput(
+            kind="line",
             name="verify-line",
-            procedure="verify-parent",
+            procedure_name="verify-parent",
             bindings={"fetch": fetch},
-            acquisition={"observation.capture": _policy().model_dump(mode="json")},
+            acquisition={"observation.capture": _policy()},
             max_authority="propose",
             parameters={"url": URL},
-        )
+        ),
     )
-    pb.refresh()
     denied = pb.line("verify-line").run()
     assert denied.status == "admission_refused"
     assert denied.run_id is None and not denied.outcome.children
     assert _fetches(denied) == 0
-    accept(
-        pb.changes(
-            rationale="Authorize the exact derivation Procedure separately from its ClaimType."
-        ).procedure_mandate(
-            ProcedureMandateInput(
-                kind="procedure_mandate",
-                name="verify-authority",
-                line_name="verify-line",
-                grants="propose",
-                namespace=("claims",),
-                valid_from=now - timedelta(days=1),
-                expires_at=now + timedelta(days=1),
-            )
-        )
+    accept_defs(
+        "Authorize the exact derivation Procedure separately from its ClaimType.",
+        ProcedureMandateInput(
+            kind="procedure_mandate",
+            name="verify-authority",
+            line_name="verify-line",
+            grants="propose",
+            namespace=("claims",),
+            valid_from=now - timedelta(days=1),
+            expires_at=now + timedelta(days=1),
+        ),
     )
     pb.refresh()
     verified = pb.line("verify-line").run()
     assert verified.succeeded, verified.outcome.model_dump_json(indent=2)
     assert verified.result.station == "newlyn"
     assert _fetches(verified) == 1
-    (rechecked,) = verified.children
-    assert rechecked.succeeded
-    assert rechecked.result.station == verified.result.station
-    assert _fetches(rechecked) == 0
-    assert rechecked.outcome.source_observations == []
+    assert not verified.children
     (fresh,) = verified.outcome.source_observations
     assert fresh.capture_digest
     # A fresh call, not a reuse of the first run's: its own run and invocation receipt.
-    assert rechecked.run_id != child.run_id
+    assert verified.run_id != run.run_id
     assert fresh.invocation_receipt_digest != observation.invocation_receipt_digest
     (derived,) = verified.outcome.terminal_egress
     assert derived.kind == "claims" and derived.verdict == "delivered" and derived.proposal_id

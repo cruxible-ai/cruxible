@@ -1179,7 +1179,17 @@ class ClaimReobservationStore:
             and claim.backing.procedure_evidence is not None
             and claim.backing.procedure_evidence.absence is not None
         )
-        if capture_digest in claim.backing.capture_digests and not reconfirming:
+        all_cited_captures: set[str] = set(claim.backing.capture_digests)
+        with self.instance.bind_accepted_projection(coordinate) as projection:
+            all_cited_captures.update(
+                str(row[0])
+                for row in projection.typed.connection.execute(
+                    "SELECT DISTINCT capture_digest FROM citation_uses "
+                    "WHERE owner_kind='Claim' AND owner_key=?",
+                    (claim.identity.qualified,),
+                )
+            )
+        if capture_digest in all_cited_captures and not reconfirming:
             raise ClaimReobservationRefused(
                 f"Claim {claim_id} already cites Capture {capture_digest}: "
                 "nothing new was observed",
@@ -1228,7 +1238,7 @@ class ClaimReobservationStore:
             if same_extraction
             and original is not None
             and (original.value.basis == "extracted" or original.value.basis == "capture")
-            else claim.backing.capture_digests
+            else tuple(sorted(all_cited_captures))
         )
         for cited in cited_captures:
             try:
@@ -1384,80 +1394,39 @@ class ClaimReobservationStore:
         (``dry_run``): a preview observes nothing durable.
         """
 
+        request = ReobservationRequest(
+            claim_id=claim_id,
+            capture_digest=capture_digest,
+            extraction=extraction,
+            extracted_value=extracted_value,
+            call=call,
+        )
         if is_previewing():
-            envelope, _cited, _version = self._admissible(
-                claim_id=claim_id,
-                capture_digest=capture_digest,
+            self._preview_request(
+                request,
                 coordinate=self.instance.accepted_coordinate(),
-                extraction=extraction,
-                extracted_value=extracted_value,
+                now=None,
                 cited_envelopes=cited_envelopes,
                 verified_witnesses=verified_witnesses,
-                repeat=call is not None,
-            )
-            self._at(
-                claim_id=claim_id,
-                capture_digest=capture_digest,
-                envelope=envelope,
-                now=self.instance.recording_clock(),
             )
             return None
         # Accepted main is held still from the admission check through the
         # durable append, under the locks every acceptance takes in the order
         # it takes them (instance state, ledger activation), then this store's.
         with self.instance.holding_accepted_head() as main, self._locked(create=True) as conn:
-            # The version live at the verified coordinate (whatever main says).
-            live = self._version_at(claim_id, self.instance.accepted_coordinate().git_oid)
-            known = self._known(conn, claim_id, live, capture_digest, call) if live else None
-            if known is not None:
-                return ReobservationRecord(
-                    claim_id=claim_id,
-                    capture_digest=capture_digest,
-                    contract_digest=str(known[0]),
-                    observed_content_digest=str(known[1]),
-                    observed_at=_instant(known[2]),
-                    recorded_at=_instant(known[3]),
-                )
             accepted = self.instance.accepted_coordinate()
-            if accepted.git_oid != main:
-                raise ClaimReobservationRefused(
-                    "accepted state moved past this instance's verified head; "
-                    "the re-observation is judged again at the new head",
-                    reason="head_moved",
-                )
-            # Admission's immutable work first: verify the Capture, the live Claim
-            # and its citations at the held head, then recover any reserved
-            # material and the journal head and activate the writer.
-            envelope, cited_content, version = self._admissible(
-                claim_id=claim_id,
-                capture_digest=capture_digest,
-                coordinate=accepted,
-                extraction=extraction,
-                extracted_value=extracted_value,
+            known_or_admitted = self._admit_request(
+                conn,
+                request,
+                accepted=accepted,
+                main=main,
                 cited_envelopes=cited_envelopes,
                 verified_witnesses=verified_witnesses,
-                repeat=call is not None,
             )
-            journal = self._journal(create=True)
-            assert journal is not None
-            from cruxible_core.storage.material_reservations import (
-                ProcedureMaterialReservationStore,
-            )
-
-            bodies = self.instance.body_store()
-            ProcedureMaterialReservationStore(bodies.reservation_root).recover_run_material(
-                lambda reservation: journal.select_records(
-                    self.stream,
-                    event_kind="claim_reobservation",
-                    payload_digest=reservation.body_digest,
-                ),
-                bodies=bodies,
-                intended_event_kinds=frozenset({"claim_reobservation"}),
-            )
-            head = journal.read_head(self.stream, _PARTITION)
-            journal.activate_writer(
-                self.stream, _PARTITION, fencing_token=_FENCE, expected_head=head
-            )
+            if isinstance(known_or_admitted, ReobservationRecord):
+                return known_or_admitted
+            envelope, cited_content, version = known_or_admitted
+            journal, bodies, head = self._writer_head()
             # Then the clock, at the append boundary: the observation is judged
             # against the instant it actually reads (as a preview judges it),
             # and only the durable stamp is raised to the last record's, so the
@@ -1469,57 +1438,25 @@ class ClaimReobservationStore:
                 envelope=envelope,
                 now=self.instance.recording_clock(),
             )
-            capture_content = record.observed_content_digest
-            record = replace(record, observed_content_digest=cited_content)
-            if call is not None:
-                # This run's call observed it (a reused Capture's envelope says
-                # when its bytes were first observed).
-                record = replace(
-                    record,
-                    observed_at=max(
-                        record.observed_at, min(call[0].astimezone(UTC), record.recorded_at)
-                    ),
-                )
-            last = conn.execute("SELECT recorded_us FROM progress WHERE singleton=1").fetchone()
-            if last is not None and _micros(record.recorded_at) < int(last[0]):
-                record = replace(record, recorded_at=_from_micros(last[0]))
-            now = record.recorded_at
+            stamp = self._durable_stamp(conn, record.recorded_at)
+            cited_record = replace(record, observed_content_digest=cited_content)
+            observed_at = self._resolved_observed_at(cited_record, call)
+            shared = self._shared_fields(
+                cited_record,
+                call=call,
+                stamp=stamp,
+                capture_content_digest=record.observed_content_digest,
+                extraction=extraction,
+                extracted_value=extracted_value,
+            )
             payload: dict[str, Any] = {
                 "tag": _EVENT_TAG,
                 "claim_id": record.claim_id,
-                "capture_digest": record.capture_digest,
-                "contract_digest": record.contract_digest,
-                "observed_content_digest": record.observed_content_digest,
-                "capture_content_digest": capture_content,
-                "observed_at": format_datetime(record.observed_at),
+                **shared,
                 "claim_artifact_digest": version,
-                "latest": format_datetime(
-                    now
-                    if call is None
-                    else max(record.observed_at, min(call[1].astimezone(UTC), now))
-                ),
             }
-            if extraction is not None:
-                payload["extraction"] = extraction.model_dump(mode="json")
-                payload["extracted_value"] = extracted_value
-            stored = ProcedureExhaustWriter(
-                journal=journal, bodies=bodies, fencing_token=_FENCE
-            ).append(
-                stream=self.stream,
-                partition_id=_PARTITION,
-                event_kind="claim_reobservation",
-                accepted_coordinate=AcceptedCoordinate.from_internal(accepted),
-                definition_digest=self.stream.identity_digest,
-                actor_context=GovernedActorContext(
-                    actor_type="service_account",
-                    actor_id=actor_id,
-                    org_id=self.instance.descriptor.instance_id,
-                    operation_id=new_id("op", length=16, separator="_"),
-                    timestamp=now,
-                ),
-                recorded_at=now,
-                payload=payload,
-                expected_head=head,
+            stored = self._append(
+                journal, bodies, head, payload, accepted=accepted, actor_id=actor_id, now=stamp
             )
             # The append is the record: from here a reader's catch-up and the
             # verdict-input fingerprint (``reobservation_journal_signature``)
@@ -1527,7 +1464,11 @@ class ClaimReobservationStore:
             self._apply(conn, payload, stored.record.sequence, stored.record.recorded_at)
             self._mark_applied(conn, stored)
             conn.commit()
-        return record
+        return replace(
+            cited_record,
+            observed_at=observed_at,
+            recorded_at=stamp,
+        )
 
     def record_many(
         self,
@@ -1556,21 +1497,12 @@ class ClaimReobservationStore:
             coordinate = self.instance.accepted_coordinate()
             for index, request in enumerate(requests):
                 try:
-                    envelope, _cited, _version = self._admissible(
-                        claim_id=request.claim_id,
-                        capture_digest=request.capture_digest,
+                    self._preview_request(
+                        request,
                         coordinate=coordinate,
-                        extraction=request.extraction,
-                        extracted_value=request.extracted_value,
+                        now=now,
                         cited_envelopes=cited_envelopes,
                         verified_witnesses=verified_witnesses,
-                        repeat=request.call is not None,
-                    )
-                    self._at(
-                        claim_id=request.claim_id,
-                        capture_digest=request.capture_digest,
-                        envelope=envelope,
-                        now=now,
                     )
                 except ClaimReobservationRefused as exc:
                     refused[index] = exc
@@ -1579,41 +1511,27 @@ class ClaimReobservationStore:
             accepted = self.instance.accepted_coordinate()
             admitted: list[tuple[int, ReobservationRequest, CaptureEnvelopeAny, str, str]] = []
             for index, request in enumerate(requests):
-                live = self._version_at(request.claim_id, accepted.git_oid)
-                if live and self._known(
-                    conn, request.claim_id, live, request.capture_digest, request.call
-                ):
-                    continue
-                if accepted.git_oid != main:
-                    refused[index] = ClaimReobservationRefused(
-                        "accepted state moved past this instance's verified head; "
-                        "the re-observation is judged again at the new head",
-                        reason="head_moved",
-                    )
-                    continue
                 try:
-                    envelope, cited_content, version = self._admissible(
-                        claim_id=request.claim_id,
-                        capture_digest=request.capture_digest,
-                        coordinate=accepted,
-                        extraction=request.extraction,
-                        extracted_value=request.extracted_value,
+                    result = self._admit_request(
+                        conn,
+                        request,
+                        accepted=accepted,
+                        main=main,
                         cited_envelopes=cited_envelopes,
                         verified_witnesses=verified_witnesses,
-                        repeat=request.call is not None,
                     )
                 except ClaimReobservationRefused as exc:
                     refused[index] = exc
                     continue
+                if isinstance(result, ReobservationRecord):
+                    continue
+                envelope, cited_content, version = result
                 admitted.append((index, request, envelope, cited_content, version))
             if not admitted:
                 return refused
             journal, bodies, head = self._writer_head()
             now = self.instance.recording_clock()
-            last = conn.execute("SELECT recorded_us FROM progress WHERE singleton=1").fetchone()
-            stamp = (
-                _from_micros(last[0]) if last is not None and _micros(now) < int(last[0]) else now
-            )
+            stamp = self._durable_stamp(conn, now)
             groups: dict[bytes, dict[str, Any]] = {}
             for index, request, envelope, cited_content, version in admitted:
                 try:
@@ -1630,11 +1548,10 @@ class ClaimReobservationStore:
                     replace(record, observed_content_digest=cited_content),
                     call=request.call,
                     stamp=stamp,
+                    capture_content_digest=record.observed_content_digest,
+                    extraction=request.extraction,
+                    extracted_value=request.extracted_value,
                 )
-                shared["capture_content_digest"] = record.observed_content_digest
-                if request.extraction is not None:
-                    shared["extraction"] = request.extraction.model_dump(mode="json")
-                    shared["extracted_value"] = request.extracted_value
                 group = groups.setdefault(canonical_bytes(shared), {**shared, "claims": []})
                 group["claims"].append([request.claim_id, version])
             if not groups:
@@ -1650,6 +1567,79 @@ class ClaimReobservationStore:
             self._mark_applied(conn, stored)
             conn.commit()
         return refused
+
+    def _preview_request(
+        self,
+        request: ReobservationRequest,
+        *,
+        coordinate: Any,
+        now: datetime | None,
+        cited_envelopes: dict[str, CaptureEnvelopeAny] | None,
+        verified_witnesses: dict[object, None] | None,
+    ) -> None:
+        envelope, _cited, _version = self._admissible(
+            claim_id=request.claim_id,
+            capture_digest=request.capture_digest,
+            coordinate=coordinate,
+            extraction=request.extraction,
+            extracted_value=request.extracted_value,
+            cited_envelopes=cited_envelopes,
+            verified_witnesses=verified_witnesses,
+            repeat=request.call is not None,
+        )
+        self._at(
+            claim_id=request.claim_id,
+            capture_digest=request.capture_digest,
+            envelope=envelope,
+            now=self.instance.recording_clock() if now is None else now,
+        )
+
+    def _admit_request(
+        self,
+        conn: sqlite3.Connection,
+        request: ReobservationRequest,
+        *,
+        accepted: Any,
+        main: str,
+        cited_envelopes: dict[str, CaptureEnvelopeAny] | None,
+        verified_witnesses: dict[object, None] | None,
+    ) -> ReobservationRecord | tuple[CaptureEnvelopeAny, str, str]:
+        live = self._version_at(request.claim_id, accepted.git_oid)
+        known = (
+            self._known(conn, request.claim_id, live, request.capture_digest, request.call)
+            if live
+            else None
+        )
+        if known is not None:
+            return ReobservationRecord(
+                claim_id=request.claim_id,
+                capture_digest=request.capture_digest,
+                contract_digest=str(known[0]),
+                observed_content_digest=str(known[1]),
+                observed_at=_instant(known[2]),
+                recorded_at=_instant(known[3]),
+            )
+        if accepted.git_oid != main:
+            raise ClaimReobservationRefused(
+                "accepted state moved past this instance's verified head; "
+                "the re-observation is judged again at the new head",
+                reason="head_moved",
+            )
+        return self._admissible(
+            claim_id=request.claim_id,
+            capture_digest=request.capture_digest,
+            coordinate=accepted,
+            extraction=request.extraction,
+            extracted_value=request.extracted_value,
+            cited_envelopes=cited_envelopes,
+            verified_witnesses=verified_witnesses,
+            repeat=request.call is not None,
+        )
+
+    @staticmethod
+    def _durable_stamp(conn: sqlite3.Connection, now: datetime) -> datetime:
+        last = conn.execute("SELECT recorded_us FROM progress WHERE singleton=1").fetchone()
+        return _from_micros(last[0]) if last is not None and _micros(now) < int(last[0]) else now
 
     @staticmethod
     def _known(
@@ -1722,8 +1712,23 @@ class ClaimReobservationStore:
         return journal, bodies, head
 
     @staticmethod
+    def _resolved_observed_at(
+        record: ReobservationRecord, call: tuple[datetime, datetime] | None
+    ) -> datetime:
+        if call is None:
+            return record.observed_at
+        return max(record.observed_at, min(call[0].astimezone(UTC), record.recorded_at))
+
+    @classmethod
     def _shared_fields(
-        record: ReobservationRecord, *, call: tuple[datetime, datetime] | None, stamp: datetime
+        cls,
+        record: ReobservationRecord,
+        *,
+        call: tuple[datetime, datetime] | None,
+        stamp: datetime,
+        capture_content_digest: str | None = None,
+        extraction: ClaimEvidenceReceipt | None = None,
+        extracted_value: object = None,
     ) -> dict[str, Any]:
         """A record's observation fields; ``record.recorded_at`` is the clock's actual read.
 
@@ -1732,10 +1737,8 @@ class ClaimReobservationStore:
         durable ``stamp``); otherwise it ends at ``stamp``.
         """
 
-        observed_at = record.observed_at
-        if call is not None:
-            observed_at = max(observed_at, min(call[0].astimezone(UTC), record.recorded_at))
-        return {
+        observed_at = cls._resolved_observed_at(record, call)
+        fields: dict[str, Any] = {
             "capture_digest": record.capture_digest,
             "contract_digest": record.contract_digest,
             "observed_content_digest": record.observed_content_digest,
@@ -1744,6 +1747,12 @@ class ClaimReobservationStore:
                 stamp if call is None else max(observed_at, min(call[1].astimezone(UTC), stamp))
             ),
         }
+        if capture_content_digest is not None:
+            fields["capture_content_digest"] = capture_content_digest
+        if extraction is not None:
+            fields["extraction"] = extraction.model_dump(mode="json")
+            fields["extracted_value"] = extracted_value
+        return fields
 
     def _append(
         self,

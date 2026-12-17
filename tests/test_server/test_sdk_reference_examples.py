@@ -43,7 +43,8 @@ def test_the_vocabulary_example_defines_a_keyed_kind_and_admits_own_words(
 
     exec(compile(_example("### Defining a vocabulary"), "README.md", "exec"), namespace)  # noqa: S102
 
-    assert namespace["intent"].outcome.status == "landed", namespace["intent"]
+    assert namespace["tx"].receipt is not None
+    assert namespace["tx"].receipt.status == "accepted", namespace["tx"].receipt
     outcome = namespace["outcome"]
     assert outcome.status == "accepted", outcome
     assert {change.verdict for change in outcome.changes} == {"supported"}, outcome

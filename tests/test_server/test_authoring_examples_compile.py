@@ -26,7 +26,11 @@ from cruxible_client.authoring.examples import (
     trigger_example,
 )
 from cruxible_client.contracts.artifacts import ArtifactIdentity
-from cruxible_client.contracts.authoring.inputs import ChangeSetInput, ClaimTypeInput
+from cruxible_client.contracts.authoring.inputs import (
+    CaptureContractInput,
+    ChangeSetInput,
+    ClaimTypeInput,
+)
 from cruxible_client.contracts.claim_types import ClaimType
 from cruxible_client.contracts.errors import CoreError
 from cruxible_client.contracts.policies import (
@@ -36,6 +40,7 @@ from cruxible_client.contracts.policies import (
     ClaimResolutionPolicy,
 )
 from cruxible_client.contracts.shapes import StringType
+from cruxible_client.contracts.write import WriteOutcome, WriteRequest
 from cruxible_client.transport.http import CruxibleClient
 
 #: What each template refuses on a fresh instance: the prerequisites it names.
@@ -43,12 +48,30 @@ FRESH_PREREQUISITES: dict[str, frozenset[str]] = {
     "claim-existing-capture": frozenset({"cruxible.authoring.claim_type_not_found"}),
     "claim-self-source": frozenset({"cruxible.authoring.claim_type_not_found"}),
     "claim-subject-relation": frozenset({"cruxible.authoring.claim_type_not_found"}),
-    "claim-revision": frozenset({"cruxible.authoring.claim_type_not_found"}),
-    "claim-adjudicate-contradicting-evidence": frozenset(
-        {"cruxible.authoring.claim_type_not_found"}
+    "claim-revision": frozenset(
+        {
+            "cruxible.authoring.claim_type_not_found",
+            "cruxible.authoring.reference_absent_at_minted_coordinate",
+        }
     ),
-    "claim-cite-supporting-evidence": frozenset({"cruxible.authoring.claim_type_not_found"}),
-    "claim-adjudicate-unreviewed-evidence": frozenset({"cruxible.authoring.claim_type_not_found"}),
+    "claim-adjudicate-contradicting-evidence": frozenset(
+        {
+            "cruxible.authoring.claim_type_not_found",
+            "cruxible.authoring.reference_absent_at_minted_coordinate",
+        }
+    ),
+    "claim-cite-supporting-evidence": frozenset(
+        {
+            "cruxible.authoring.claim_type_not_found",
+            "cruxible.authoring.reference_absent_at_minted_coordinate",
+        }
+    ),
+    "claim-adjudicate-unreviewed-evidence": frozenset(
+        {
+            "cruxible.authoring.claim_type_not_found",
+            "cruxible.authoring.reference_absent_at_minted_coordinate",
+        }
+    ),
     # The CaptureKind it reads: its layout declares the records the extract names.
     "procedure": frozenset({"cruxible.authoring.artifact_reference_unresolved"}),
     "query-definition": frozenset({"cruxible.query.unknown_kind"}),
@@ -65,8 +88,18 @@ FRESH_PREREQUISITES: dict[str, frozenset[str]] = {
     "capability": frozenset({"cruxible.capability.pin_unresolved"}),
     "line": frozenset({"cruxible.authoring.line_procedure_missing"}),
     "trigger": frozenset({"cruxible.authoring.trigger_line_missing"}),
-    "change-set": frozenset({"cruxible.authoring.claim_type_not_found"}),
-    "claim-type-succession": frozenset({"cruxible.authoring.claim_type_succession_invalid"}),
+    "change-set": frozenset(
+        {
+            "cruxible.authoring.claim_type_not_found",
+            "cruxible.authoring.reference_absent_at_minted_coordinate",
+        }
+    ),
+    "claim-type-succession": frozenset(
+        {
+            "cruxible.authoring.claim_type_succession_invalid",
+            "cruxible.authoring.reference_absent_at_minted_coordinate",
+        }
+    ),
 }
 #: Observes local bytes, so it goes through `authoring bind`, never compile.
 BIND_ONLY = {"claim-flow-a": "cruxible.authoring.working_selection_requires_bind"}
@@ -126,6 +159,27 @@ def _example(name: str) -> Any:
     return authoring_example(name)  # type: ignore[arg-type]
 
 
+def _defs(payload: Any) -> tuple[Any, ...]:
+    if isinstance(payload, ChangeSetInput):
+        return payload.members
+    if isinstance(payload, dict) and payload.get("kind") == "change_set":
+        return tuple(payload["members"])
+    return (payload,)
+
+
+def _dry_run(transport: CruxibleClient, instance_id: str, payload: Any) -> WriteOutcome:
+    return transport.write(
+        instance_id,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Compile authoring example.",
+                "definitions": list(_defs(payload)),
+                "dry_run": True,
+            }
+        ),
+    )
+
+
 def test_every_example_compiles_on_a_fresh_instance(
     playbill_http: tuple[TestClient, str, Path],
 ) -> None:
@@ -136,16 +190,18 @@ def test_every_example_compiles_on_a_fresh_instance(
         payload = _example(name).model_dump(mode="json")
         if name in BIND_ONLY:
             try:
-                transport.compile_authoring_input(instance_id, input=payload)
+                result = _dry_run(transport, instance_id, payload)
             except CoreError as exc:
                 assert exc.error_code == BIND_ONLY[name], (name, str(exc))
-            else:  # pragma: no cover - decisive guard
-                raise AssertionError(f"{name} compiled without authoring bind")
+            else:
+                assert result.refused and result.refusal is not None, (name, result)
+                assert BIND_ONLY[name] in result.refusal.message, (name, result.refusal)
             continue
-        result = transport.compile_authoring_input(instance_id, input=payload)
-        codes = _diagnostic_codes(result.model_dump(mode="json"))
+        result = _dry_run(transport, instance_id, payload)
+        frontier_dict = result.frontier.model_dump(mode="json") if result.frontier else {}
+        codes = _diagnostic_codes(frontier_dict)
         assert codes == FRESH_PREREQUISITES[name], (name, codes)
-        assert (result.verdict == "passed") == (not codes), (name, result.verdict)
+        assert (not result.refused) == (not codes), (name, result.status)
 
 
 def _status_claim_type() -> ClaimType:
@@ -180,8 +236,16 @@ def _status_claim_type() -> ClaimType:
 
 
 def _landed(transport: CruxibleClient, instance_id: str, payload: dict[str, Any]) -> None:
-    submitted = transport.submit_authoring_input(instance_id, input=payload)
-    assert submitted.model_dump(mode="json")["outcome"]["status"] == "landed", submitted
+    outcome = transport.write(
+        instance_id,
+        request=WriteRequest.model_validate(
+            {
+                "because": payload.get("rationale") or "Land authoring example.",
+                "definitions": list(_defs(payload)),
+            }
+        ),
+    )
+    assert outcome.status == "accepted", outcome
 
 
 def test_the_procedure_line_trigger_and_mandate_examples_are_accepted_together(
@@ -201,11 +265,10 @@ def test_the_procedure_line_trigger_and_mandate_examples_are_accepted_together(
         ),
         rationale="The example Procedure, its Line, Trigger and mandate.",
     )
-    result = transport.compile_authoring_input(
-        instance_id, input=automation.model_dump(mode="json")
-    )
-    assert _diagnostic_codes(result.model_dump(mode="json")) == set()
-    assert result.verdict == "passed"
+    result = _dry_run(transport, instance_id, automation.model_dump(mode="json"))
+    frontier_dict = result.frontier.model_dump(mode="json") if result.frontier else {}
+    assert _diagnostic_codes(frontier_dict) == set()
+    assert result.status == "would_accept"
 
 
 def test_revising_a_procedure_a_line_runs_names_the_line_to_include(
@@ -228,10 +291,11 @@ def test_revising_a_procedure_a_line_runs_names_the_line_to_include(
     revised = procedure_example().model_dump(mode="json")
     revised["spec"]["description"] = "Read the work-item file and state its statuses, again."
 
-    alone = transport.compile_authoring_input(instance_id, input=revised)
-    dumped = alone.model_dump(mode="json")
-    assert _diagnostic_codes(dumped) == {"cruxible.change_set.incomplete_closure"}
-    diagnostic = _first_diagnostic(dumped, "cruxible.change_set.incomplete_closure")
+    alone = _dry_run(transport, instance_id, revised)
+    assert alone.frontier is not None
+    alone_frontier = alone.frontier.model_dump(mode="json")
+    assert _diagnostic_codes(alone_frontier) == {"cruxible.change_set.incomplete_closure"}
+    diagnostic = _first_diagnostic(alone_frontier, "cruxible.change_set.incomplete_closure")
     message = diagnostic["message"]
     assert message.startswith("1 live definition(s) outside this change set pin")
     assert "Line replace-me pins Procedure replace-me" in message
@@ -241,9 +305,10 @@ def test_revising_a_procedure_a_line_runs_names_the_line_to_include(
     assert repair["kind"] == "include_dependents"
     assert repair["replacement"] == {"dependents": ["lines/replace-me.json"]}
 
-    together = transport.compile_authoring_input(
+    together = _dry_run(
+        transport,
         instance_id,
-        input=ChangeSetInput.model_validate(
+        ChangeSetInput.model_validate(
             {
                 "kind": "change_set",
                 "rationale": "Revise the Procedure and carry its Line.",
@@ -251,7 +316,9 @@ def test_revising_a_procedure_a_line_runs_names_the_line_to_include(
             }
         ).model_dump(mode="json"),
     )
-    assert _diagnostic_codes(together.model_dump(mode="json")) == set()
+    assert not together.refused
+    together_frontier = together.frontier.model_dump(mode="json") if together.frontier else {}
+    assert _diagnostic_codes(together_frontier) == set()
 
 
 def _land_procedure_prerequisites(transport: CruxibleClient, instance_id: str) -> None:
@@ -278,30 +345,36 @@ def _land_procedure_prerequisites(transport: CruxibleClient, instance_id: str) -
             }
         ).model_dump(mode="json"),
     )
-    kind = transport.propose_capture_contract_input(
+    _landed(
+        transport,
         instance_id,
-        input={
-            "name": "project.work-items",
-            "shape": "http_response",
-            "decoding": {
-                "format": "json",
-                "limits": {"decoded_bytes": 1048576, "depth": 8, "records": 1000},
-            },
-            "layout": {
-                "records": {
-                    "items": {
-                        "at": "/items/*",
-                        "key": {"slug": {"at": "slug", "type": "key_part<project.work_item:slug>"}},
-                        "row": "project.work-item@1",
-                        "fields": {"status": {"at": "status"}},
+        CaptureContractInput.model_validate(
+            {
+                "kind": "capture_contract",
+                "name": "project.work-items",
+                "shape": "http_response",
+                "decoding": {
+                    "format": "json",
+                    "limits": {"decoded_bytes": 1048576, "depth": 8, "records": 1000},
+                },
+                "layout": {
+                    "records": {
+                        "items": {
+                            "at": "/items/*",
+                            "key": {
+                                "slug": {
+                                    "at": "slug",
+                                    "type": "key_part<project.work_item:slug>",
+                                }
+                            },
+                            "row": "project.work-item@1",
+                            "fields": {"status": {"at": "status"}},
+                        }
                     }
-                }
-            },
-        },
-        proposal_name="work-items-kind",
+                },
+            }
+        ).model_dump(mode="json"),
     )
-    assert kind.outcome is not None, kind
-    assert kind.outcome.model_dump(mode="json")["status"] == "landed", kind.outcome
     _landed(
         transport,
         instance_id,

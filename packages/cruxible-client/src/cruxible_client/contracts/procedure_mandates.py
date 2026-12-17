@@ -31,6 +31,7 @@ from cruxible_client.contracts.canonical import (
     normalize_ledger_path,
     pretty_canonical_bytes,
     typed_digest,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
 from cruxible_client.contracts.errors import (
@@ -432,11 +433,9 @@ class ProcedureMandateInvocation(_StrictProcedureMandateModel):
     evaluation_time: datetime
     accepted_mandate_digest: str
 
-    @field_validator("line_artifact_digest", "accepted_mandate_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("line_artifact_digest", "accepted_mandate_digest")(
+        validate_sha256_tagged
+    )
 
     @field_validator("target_paths")
     @classmethod

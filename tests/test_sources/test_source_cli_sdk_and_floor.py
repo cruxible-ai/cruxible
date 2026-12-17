@@ -22,14 +22,10 @@ from tests.core_support._write_support import (
 from tests.support.claim_types import claim_type as build_claim_type
 from tests.test_server.test_playbill_sdk_write import _sdk
 
-from cruxible_client.advanced import (
-    FileEvidence,
-    SectionEvidence,
-    SnapshotEvidence,
-    SourceFileError,
-    WorkspaceSourceSpec,
-)
+from cruxible_client import SnapshotEvidence
+from cruxible_client.advanced import FileEvidence
 from cruxible_client.authoring.sdk_types import Duration
+from cruxible_client.authoring.source_file import SourceFileError
 from cruxible_client.authoring.workspace import (
     _ensure_workspace_config_ignored,
     write_projection_index,
@@ -41,6 +37,8 @@ from cruxible_client.contracts.policies import (
     ClaimEvidenceAdmissionPolicy,
     ClaimEvidenceAdmissionRule,
 )
+from cruxible_client.contracts.sources import WorkspaceSourceSpec
+from cruxible_client.contracts.write import SectionEvidence
 from cruxible_core.cli.main import cli
 from cruxible_core.runtime.playbill_manager import get_playbill_manager
 

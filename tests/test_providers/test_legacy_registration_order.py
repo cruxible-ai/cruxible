@@ -21,9 +21,11 @@ from tests.test_scale.test_provider_build_install import package as package
 def test_legacy_metadata_order_matches_cold_rebuild(tmp_path, monkeypatch, package, genesis):  # noqa: F811
     _document, build = package
     legacy = build(1)
-    from cruxible_client.contracts.providers import (
+    from cruxible_client.contracts._legacy.providers import (
         ProviderRuntimeArtifactPayloadV1,
         ProviderV2,
+    )
+    from cruxible_client.contracts.providers import (
         provider_expected_implementation_records,
     )
 

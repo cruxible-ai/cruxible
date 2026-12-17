@@ -74,9 +74,38 @@ PERMISSION_MODE_NAMES: tuple[str, ...] = tuple(_MODE_NAMES)
 # ---------------------------------------------------------------------------
 
 TOOL_PERMISSIONS: dict[str, PermissionMode] = {
+    "cruxible_orient": PermissionMode.READ_ONLY,
+    "cruxible_query": PermissionMode.READ_ONLY,
+    "cruxible_sql": PermissionMode.READ_ONLY,
+    "cruxible_get": PermissionMode.READ_ONLY,
+    "cruxible_backlinks": PermissionMode.READ_ONLY,
+    "cruxible_next_claim": PermissionMode.GOVERNED_WRITE,
+    "cruxible_next_renew": PermissionMode.GOVERNED_WRITE,
+    "cruxible_next_release": PermissionMode.GOVERNED_WRITE,
+    "cruxible_source_capture_landings": PermissionMode.READ_ONLY,
+    "cruxible_next": PermissionMode.READ_ONLY,
+    # The write verb proposes at GOVERNED_WRITE; it activates in the same call
+    # only when the caller's tier also admits cruxible_proposal_activate.
+    "cruxible_write": PermissionMode.GOVERNED_WRITE,
+    "cruxible_proposal_list": PermissionMode.READ_ONLY,
+    "cruxible_proposal_review": PermissionMode.READ_ONLY,
+    "cruxible_proposal_approve": PermissionMode.GRAPH_WRITE,
+    "cruxible_proposal_withdraw": PermissionMode.GOVERNED_WRITE,
+    "cruxible_proposal_activate": PermissionMode.GRAPH_WRITE,
+    # Line inbox dispositions are governed writes.
+    "cruxible_inbox_ack": PermissionMode.GOVERNED_WRITE,
+    "cruxible_inbox_dismiss": PermissionMode.GOVERNED_WRITE,
+    "cruxible_whoami": PermissionMode.READ_ONLY,
+    "cruxible_server_info": PermissionMode.READ_ONLY,
+}
+
+# HTTP/CLI operations that share the same runtime boundary without being MCP tools.
+RUNTIME_OPERATION_PERMISSIONS: dict[str, PermissionMode] = {
     # Capture and Document bodies are read at the instance's read tier (C14); a
     # restricted CaptureKind's bytes additionally need cruxible_body_read_restricted,
     # re-checked per Capture in the service once its kind resolves.
+    "cruxible_next_force_release": PermissionMode.ADMIN,
+    "cruxible_work_lease_policy": PermissionMode.ADMIN,
     "cruxible_capture_read": PermissionMode.READ_ONLY,
     # Erasing a retained body cannot be undone: the reviewing tier, never a
     # propose-only agent (the contract's own erasure rule is the authority).
@@ -90,19 +119,14 @@ TOOL_PERMISSIONS: dict[str, PermissionMode] = {
     "cruxible_kit_status": PermissionMode.READ_ONLY,
     "cruxible_kit_add": PermissionMode.GOVERNED_WRITE,
     "cruxible_kit_remove": PermissionMode.GOVERNED_WRITE,
-    "cruxible_server_info": PermissionMode.READ_ONLY,
-    "cruxible_proposal_review": PermissionMode.READ_ONLY,
     "cruxible_proposal_approve_prepare": PermissionMode.READ_ONLY,
     "cruxible_files_check": PermissionMode.READ_ONLY,
-    "cruxible_get": PermissionMode.READ_ONLY,
-    "cruxible_backlinks": PermissionMode.READ_ONLY,
-    "cruxible_query": PermissionMode.READ_ONLY,
     "cruxible_query_spec": PermissionMode.READ_ONLY,
     "cruxible_procedure_run": PermissionMode.READ_ONLY,
     "cruxible_procedure_readings": PermissionMode.READ_ONLY,
     "cruxible_line_enable": PermissionMode.GOVERNED_WRITE,
     "cruxible_line_disable": PermissionMode.GOVERNED_WRITE,
-    # Its tool tier is a read (dry run); enqueueing re-checks governed write.
+    # Its tier is a read (dry run); enqueueing re-checks governed write.
     "cruxible_line_evaluate": PermissionMode.READ_ONLY,
     # Runs that can propose or settle additionally require GOVERNED_WRITE,
     # decided per target at the served boundary and in the service.
@@ -111,14 +135,10 @@ TOOL_PERMISSIONS: dict[str, PermissionMode] = {
     # A Runbook run gates each step as its own Line run or action fire does.
     "cruxible_runbook_run": PermissionMode.READ_ONLY,
     "cruxible_runbook_preview": PermissionMode.READ_ONLY,
-    # The Line inbox: reading is open; an agent's dispositions are governed writes.
     "cruxible_inbox_list": PermissionMode.READ_ONLY,
     "cruxible_inbox_get": PermissionMode.READ_ONLY,
-    "cruxible_inbox_ack": PermissionMode.GOVERNED_WRITE,
-    "cruxible_inbox_dismiss": PermissionMode.GOVERNED_WRITE,
     "cruxible_inbox_link": PermissionMode.GOVERNED_WRITE,
     "cruxible_since": PermissionMode.READ_ONLY,
-    "cruxible_next": PermissionMode.READ_ONLY,
     "cruxible_duplicates": PermissionMode.READ_ONLY,
     "cruxible_audit": PermissionMode.READ_ONLY,
     "cruxible_floor_export": PermissionMode.READ_ONLY,
@@ -129,32 +149,14 @@ TOOL_PERMISSIONS: dict[str, PermissionMode] = {
     "cruxible_vocabulary_apply": PermissionMode.GOVERNED_WRITE,
     "cruxible_coverage_resolve": PermissionMode.READ_ONLY,
     "cruxible_files_compile": PermissionMode.READ_ONLY,
-    "cruxible_whoami": PermissionMode.READ_ONLY,
     # Serves only the console's read routes, forwarded to the daemon.
     "cruxible_console": PermissionMode.READ_ONLY,
-    "cruxible_orient": PermissionMode.READ_ONLY,
-    "cruxible_proposal_list": PermissionMode.READ_ONLY,
-    "cruxible_authoring_get": PermissionMode.READ_ONLY,
-    "cruxible_authoring_list": PermissionMode.READ_ONLY,
-    "cruxible_authoring_status": PermissionMode.READ_ONLY,
-    "cruxible_authoring_example": PermissionMode.READ_ONLY,
     "cruxible_body_store": PermissionMode.GOVERNED_WRITE,
     "cruxible_document_propose": PermissionMode.GOVERNED_WRITE,
     "cruxible_files_propose": PermissionMode.GOVERNED_WRITE,
-    "cruxible_claim_type_propose": PermissionMode.GOVERNED_WRITE,
-    "cruxible_capture_contract_propose": PermissionMode.GOVERNED_WRITE,
-    "cruxible_authoring_compile": PermissionMode.GOVERNED_WRITE,
-    "cruxible_authoring_bind": PermissionMode.GOVERNED_WRITE,
-    "cruxible_authoring_preflight": PermissionMode.GOVERNED_WRITE,
-    "cruxible_authoring_submit": PermissionMode.GOVERNED_WRITE,
-    "cruxible_authoring_submit_file": PermissionMode.GOVERNED_WRITE,
-    # Also the daemon's init operation: one tier for the tool and the route.
     "cruxible_init": PermissionMode.ADMIN,
-    # The write verbs propose at GOVERNED_WRITE; each activates in the same call
-    # only when the caller's tier also admits cruxible_proposal_activate.
     "cruxible_set": PermissionMode.GOVERNED_WRITE,
     "cruxible_retire": PermissionMode.GOVERNED_WRITE,
-    "cruxible_write": PermissionMode.GOVERNED_WRITE,
     "cruxible_link": PermissionMode.GOVERNED_WRITE,
     "cruxible_prediction_list": PermissionMode.READ_ONLY,
     "cruxible_prediction_propose": PermissionMode.GOVERNED_WRITE,
@@ -168,17 +170,10 @@ TOOL_PERMISSIONS: dict[str, PermissionMode] = {
     "cruxible_claim_type_migrate": PermissionMode.GOVERNED_WRITE,
     "cruxible_claim_attest": PermissionMode.GOVERNED_WRITE,
     "cruxible_proposal_readmit": PermissionMode.GOVERNED_WRITE,
-    "cruxible_proposal_withdraw": PermissionMode.GOVERNED_WRITE,
     "cruxible_proposal_reject": PermissionMode.GRAPH_WRITE,
     "cruxible_proposal_approve_submit": PermissionMode.GRAPH_WRITE,
-    "cruxible_proposal_approve": PermissionMode.GRAPH_WRITE,
-    "cruxible_proposal_activate": PermissionMode.GRAPH_WRITE,
     "cruxible_compiler_upgrade": PermissionMode.ADMIN,
     "cruxible_principal_propose": PermissionMode.ADMIN,
-}
-
-# HTTP/CLI operations that share the same runtime boundary without being MCP tools.
-RUNTIME_OPERATION_PERMISSIONS: dict[str, PermissionMode] = {
     # Reading a restricted CaptureKind's bytes and body-derived metadata (C14).
     # Not a tool: every body-reading surface consults it per Capture.
     "cruxible_body_read_restricted": PermissionMode.GOVERNED_WRITE,

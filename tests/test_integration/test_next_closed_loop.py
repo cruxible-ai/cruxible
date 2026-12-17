@@ -169,9 +169,9 @@ EXPECTED_OPERATIONS = {
     # Read what changed first to judge/revise the dependent; retire stays secondary.
     "claim_dependency_stale": "cruxible.get",
     "claim_attestation_threshold_met": "cruxible.set",
-    "claim_contradicting_evidence_available": "cruxible.authoring.example",
-    "claim_new_evidence_supporting": "cruxible.authoring.example",
-    "claim_new_evidence_unreviewed": "cruxible.authoring.example",
+    "claim_contradicting_evidence_available": "cruxible.write",
+    "claim_new_evidence_supporting": "cruxible.write",
+    "claim_new_evidence_unreviewed": "cruxible.write",
     "document_modified": "cruxible.files.propose",
     # Restoring a bound file, or fixing its catalog locator, is a workspace edit.
     "workspace_binding_missing": "hand_edit",
@@ -179,7 +179,7 @@ EXPECTED_OPERATIONS = {
     "proposal_stale": "cruxible.proposal.readmit",
     "proposal_awaiting_approval": "cruxible.proposal.approve",
     "proposal_awaiting_activation": "cruxible.proposal.activate",
-    "mandate_expiring": "cruxible.authoring.example",
+    "mandate_expiring": "cruxible.write",
     # A stopped enablement is resumed by enabling again under authority that holds.
     "consumer_stalled": "cruxible.line.enable",
     # A carried Line resumes only after the operator enables its upgraded version.
@@ -197,8 +197,8 @@ EXPECTED_OPERATIONS = {
     ),
     # Work matched before a restart waits for an explicit dispatch.
     "line_work_pending": "cruxible.line.dispatch",
-    # Demoting the Line is a Line successor the row carries in full, ready to submit.
-    "line_settled_prior_refusals": "cruxible.authoring.submit",
+    # Demoting the Line is a Line successor the row carries in full, ready to write.
+    "line_settled_prior_refusals": "cruxible.write",
     # A Line's unread inbox items: the list shows them; judging each clears the row.
     "line_inbox_unread": "cruxible.inbox.list",
     # Placing a file in the workspace is a hand edit; the row names the path.
@@ -212,7 +212,7 @@ EXPECTED_OPERATIONS = {
     # Restoring an anchor's material is off the served verbs, like a Capture's.
     "prediction_window_unbindable": "hand_edit",
     # A kind with Subjects and no SubjectKind: authoring one lets it create again.
-    "subject_kind_undeclared": "cruxible.authoring.example",
+    "subject_kind_undeclared": "cruxible.write",
     # A recorded kit add resume whose head moved out from under it: run kit
     # add again, resolving the refusal that recorded the resume.
     "kit_resume_blocked": "cruxible.kit.add",
@@ -547,7 +547,9 @@ def _claim_uncovered(root: Path, _monkeypatch: pytest.MonkeyPatch) -> None:
     _assert_gone(instance, "claim_uncovered", _request(instance))
 
 
-def _freshness_world(root: Path, *, stale_after: int = 10_000_000):  # type: ignore[no-untyped-def]
+def _freshness_world(
+    root: Path, *, stale_after: int = 10_000_000, revision_evidence: str | None = None
+):  # type: ignore[no-untyped-def]
     instance, owner = initialize_local(root)
     source_id = "fixture.freshness"
     _seed_claim_surface(
@@ -583,6 +585,7 @@ def _freshness_world(root: Path, *, stale_after: int = 10_000_000):  # type: ign
     successor = ClaimType.model_validate(
         {
             **predecessor.model_dump(mode="json"),
+            **({"revision_evidence": revision_evidence} if revision_evidence is not None else {}),
             "evidence_freshness": ClaimEvidenceFreshness(
                 stale_after=ClaimFreshnessDuration(microseconds=stale_after)
             ).model_dump(mode="json"),
@@ -651,21 +654,36 @@ def _refresh_claim(instance, owner, *, timestamp: str) -> None:  # type: ignore[
     assert submitted.status.state == "accepted"
 
 
-def _revise_claim(instance, owner, *, timestamp: str) -> None:  # type: ignore[no-untyped-def]
-    """Restate the statement on newly observed bytes: a revision that moves accepted state."""
+def _revise_claim(instance, owner, *, timestamp: str, value: str | None = None) -> None:  # type: ignore[no-untyped-def]
+    """Restate or revise on newly observed bytes: a revision that moves accepted state."""
 
     current = _current_claim(instance)
-    body = instance.body_store().store(b"status: ready\n")
+    if value is None:
+        statement = current.statement
+        raw = b"status: ready\n"
+        span = ContentSpan(
+            content_digest=instance.body_store().store(raw).digest, start_byte=8, end_byte=14
+        )
+    else:
+        from cruxible_client.contracts.claims import LiteralClaimObject
+
+        statement = current.statement.model_copy(update={"object": LiteralClaimObject(value=value)})
+        raw = f"status: {value}\n".encode()
+        span = ContentSpan(
+            content_digest=instance.body_store().store(raw).digest,
+            start_byte=8,
+            end_byte=8 + len(value),
+        )
     proposed = service_propose_playbill_claim(
         instance,
         authoring=DirectClaimAuthoringV1(
-            statement=current.statement,
+            statement=statement,
             rationale="Recapture the still-standing statement from new bytes.",
             claim_id=current.identity.name,
             predecessor_artifact_digest=claim_artifact_digest(current).tagged,
             source_selection=DirectForeignSourceSelection(
                 logical_source_identity="fixture.freshness",
-                span=ContentSpan(content_digest=body.digest, start_byte=8, end_byte=14),
+                span=span,
             ),
         ),
         actor_id="owner",
@@ -810,8 +828,11 @@ def _citation_drifted_changed(root: Path, _monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def _foreign_citation(instance):  # type: ignore[no-untyped-def]
+    from cruxible_core.service.evidence.attachments import claim_with_active_attachments
+
     current = _current_claim(instance)
-    for citation in claim_citation_references(current):
+    effective = claim_with_active_attachments(instance, instance.accepted_coordinate(), current)
+    for citation in claim_citation_references(effective):
         envelope = parse_capture_envelope(
             instance.body_store().read(
                 citation.capture_digest,
@@ -1749,7 +1770,7 @@ def _mandate_expiring(root: Path, _monkeypatch: pytest.MonkeyPatch) -> None:
     row = _row(instance, "mandate_expiring", _request(instance))
     assert row.subject_identity == "ProcedureMandate:triage"
     assert row.repair.operation == EXPECTED_OPERATIONS["mandate_expiring"]
-    assert row.repair.command == "cruxible authoring example procedure-mandate"
+    assert row.repair.command == "cruxible write --example"
     assert datetime.fromisoformat(row.detail["expires_at"]) == lapsing.expires_at
     hidden = NextRequest(
         at=AcceptedCoordinate.from_internal(instance.accepted_coordinate()),
@@ -1820,7 +1841,7 @@ def _subject_kind_undeclared(root: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     row = _row(instance, "subject_kind_undeclared", _request(instance))
     assert row.subject_identity == "Subject:dev.legacy/old"
     assert row.repair.operation == EXPECTED_OPERATIONS["subject_kind_undeclared"]
-    assert row.repair.command == "cruxible authoring example subject-kind"
+    assert row.repair.command == "cruxible write --example"
 
     submitted = AuthoringIntentCoordinator.for_instance(instance).compile_and_submit(
         actor=AuthenticatedActor(actor_id="owner"),
@@ -1847,22 +1868,25 @@ def _line_settled_prior_refusals(root: Path, _monkeypatch: pytest.MonkeyPatch) -
     assert row.subject_identity == line.identity.qualified
     assert row.related_identities == (f"ProcedureRun:{second.run_id}",)
     assert row.repair.operation == EXPECTED_OPERATIONS["line_settled_prior_refusals"]
-    payload = row.repair.arguments["payload"]
+    definitions = row.repair.arguments["definitions"]
+    (payload,) = definitions
     assert (payload["kind"], payload["name"], payload["max_authority"]) == (
         "line",
         line.identity.name,
         "propose",
     )
-    # The command carries the whole payload: the here-string is the payload.
+    # The command carries the whole definition: the here-string is the write payload.
     head, here = row.repair.command.split(" <<< ", 1)
-    assert head == "cruxible authoring submit -"
-    assert json.loads(shlex.split(here)[0]) == payload
+    assert head == "cruxible write --because '<TEXT>' -"
+    assert json.loads(shlex.split(here)[0]) == {"definitions": definitions}
     mcp = _row(
         instance,
         "line_settled_prior_refusals",
         _request(instance).model_copy(update={"caller_surface": "mcp"}),
     )
-    assert mcp.repair.command == f"cruxible_authoring_submit(payload={json.dumps(payload)})"
+    assert mcp.repair.command == (
+        f'cruxible_write(definitions={json.dumps(definitions)}, because="<TEXT>")'
+    )
 
     # The repair, run as emitted: the successor's count starts empty.
     settle.submit_line_repair(instance, row)
@@ -2012,24 +2036,29 @@ def _line_disabled_by_upgrade(root: Path, monkeypatch: pytest.MonkeyPatch) -> No
         first = _package(root / "before", checkout, name="kit-call", increment=1)
         _install(world, first)
         _author(world)
-        intent = (
-            world.pb.changes(rationale="Exercise the upgrade repair for an enabled Line.")
-            .line(
-                name="user.upgrade",
-                procedure=PROCEDURE,
-                parameters={"n": 2},
-                max_authority="observe",
+        from cruxible_client.contracts.authoring.inputs import LineInput, TriggerInput
+
+        with world.pb.tx(
+            because="Exercise the upgrade repair for an enabled Line.",
+            accept="never",
+        ) as tx:
+            tx.add_definitions(
+                LineInput(
+                    kind="line",
+                    name="user.upgrade",
+                    procedure_name=PROCEDURE,
+                    parameters={"n": 2},
+                    max_authority="observe",
+                ),
+                TriggerInput(
+                    kind="trigger",
+                    name="user.upgrade-clock",
+                    line_name="user.upgrade",
+                    schedule=CadenceSchedule(interval_seconds=3600),
+                ),
             )
-            .trigger(
-                name="user.upgrade-clock",
-                line="user.upgrade",
-                schedule=CadenceSchedule(interval_seconds=3600),
-            )
-            .prepare()
-        )
-        assert not intent.refused, intent.diagnostics
-        submitted = intent.submit(accept="never")
-        world.approve(submitted._candidate_status.proposal_id)
+        assert tx.receipt is not None and tx.receipt.proposal_id is not None, tx.receipt
+        world.approve(tx.receipt.proposal_id)
         client = _client(world.http)
         original = client.enable_line(world.instance_id, "user.upgrade")
         assert original.state == "enabled"
@@ -2776,20 +2805,23 @@ def test_next_withholds_the_settle_repair_from_a_caller_who_cannot_settle(tmp_pa
     mcp = request.model_copy(
         update={
             "caller_surface": "mcp",
-            "caller_tools": ("cruxible_next", "cruxible_prediction_settle"),
+            "caller_tools": ("cruxible_next",),
         }
     )
+    # Prediction settlement is CLI/SDK-only (retired from MCP): at GOVERNED_WRITE it
+    # renders an explicit CLI fallback instead of claiming a retired `full` profile.
     (mcp_row,) = settle_rows(service_playbill_next(instance, request=mcp, caller_rung=1))
+    assert mcp_row.repair is not None and mcp_row.repair_requires is None
     assert mcp_row.repair.command == (
-        f'cruxible_prediction_settle(prediction_id="{bound}", observation="<CLAIM_ID>")'
+        f"cruxible prediction settle {bound} --observation '<CLAIM_ID>'  "
+        "(on the CLI; the MCP has no form for cruxible.prediction.settle)"
     )
 
-    default_profile = mcp.model_copy(update={"caller_tools": ("cruxible_next",)})
-    profiled = service_playbill_next(instance, request=default_profile, caller_rung=1)
-    (kept,) = settle_rows(profiled)
-    assert kept.repair is None and kept.repair_requires.because == ("profile",)
-    assert kept.repair_requires.profile == "full"
-    assert profiled.total_items == governed.total_items
+    mcp_read_only = service_playbill_next(instance, request=mcp, caller_rung=0)
+    (kept,) = settle_rows(mcp_read_only)
+    assert kept.repair is None and kept.repair_requires.because == ("tier",)
+    assert kept.repair_requires.profile is None
+    assert mcp_read_only.total_items == governed.total_items
 
 
 def test_next_applies_prediction_window_time_at_read_without_a_worker_tick(tmp_path: Path) -> None:

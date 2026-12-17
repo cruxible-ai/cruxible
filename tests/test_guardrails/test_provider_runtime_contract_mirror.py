@@ -187,11 +187,9 @@ def test_registration_documents_validate_under_cores_model() -> None:
     model (typed Contracts and layouts) and judges it with the registration law.
     """
 
-    from tests.support.provider_checkout import provider_checkout_path
+    from tests.support.provider_checkout import require_provider_checkout
 
-    checkout = provider_checkout_path()
-    if checkout is None:
-        pytest.skip("set CRUXIBLE_PROVIDERS_CHECKOUT to validate its registrations")
+    checkout = require_provider_checkout()
     read = 0
     for path in sorted(checkout.glob("packages/*/src/*/registration.json")):
         document = json.loads(path.read_text(encoding="utf-8"))

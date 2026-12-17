@@ -49,8 +49,6 @@ EXPECTED_MUTATING_COMMAND_TARGETS = {
     ("ledger", "set-mirror"): "active",
     ("ledger", "publish"): "active",
     ("document", "propose"): "active",
-    ("claim-type", "propose"): "active",
-    ("capture-contract", "propose"): "active",
     ("claim-type", "migrate"): "active",
     ("claim-type", "retire"): "active",
     ("block", "depublish"): "active",
@@ -63,13 +61,10 @@ EXPECTED_MUTATING_COMMAND_TARGETS = {
     ("claim", "attest"): "active",
     ("prediction", "propose"): "active",
     ("prediction", "settle"): "active",
-    ("authoring", "bind"): "active",
-    ("authoring", "compile"): "active",
-    ("authoring", "preflight"): "active",
-    ("authoring", "submit"): "active",
     ("procedure", "run"): "active",
     ("procedure", "measure"): "active",
     ("procedure", "dispose"): "active",
+    ("pipeline", "stage"): "active",
     ("line", "run"): "active",
     ("runbook", "run"): "active",
     ("line", "enable"): "active",
@@ -84,6 +79,10 @@ EXPECTED_MUTATING_COMMAND_TARGETS = {
     ("proposal", "readmit"): "active",
     ("proposal", "withdraw"): "active",
     ("proposal", "reject"): "active",
+    ("lease", "claim"): "active",
+    ("lease", "renew"): "active",
+    ("lease", "release"): "active",
+    ("lease", "policy"): "active",
     ("files", "propose"): "active",
     ("compiler", "upgrade"): "active",
     ("principal", "add"): "active",
@@ -112,9 +111,11 @@ def test_mutating_command_inventory_is_exact_and_registered() -> None:
         assert _command_at_path(path).callback is not None, path
 
 
+@pytest.mark.parametrize("mode", ["text", "json", "quiet"])
 def test_explicit_playbill_write_names_instance_transport_and_source(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    mode: str,
 ) -> None:
     body = tmp_path / "body.md"
     body.write_text("# governed\n")
@@ -137,6 +138,7 @@ def test_explicit_playbill_write_names_instance_transport_and_source(
     result = CliRunner().invoke(
         cli,
         [
+            *(["--quiet"] if mode == "quiet" else []),
             "--server-url",
             "https://explicit.example.test",
             "--instance-id",
@@ -144,12 +146,14 @@ def test_explicit_playbill_write_names_instance_transport_and_source(
             "body",
             "store",
             str(body),
-            "--json",
+            *(["--json"] if mode == "json" else []),
         ],
     )
 
     assert result.exit_code == 0, result.output
-    assert result.stderr == ("target: inst_explicit @ https://explicit.example.test (explicit)\n")
+    target = "target: inst_explicit @ https://explicit.example.test (explicit)\n"
+    assert result.stderr == (target if mode == "text" else "")
+    assert "sha256:" + "1" * 64 in result.stdout
 
 
 def test_remembered_playbill_write_marks_remembered_target(
@@ -193,7 +197,7 @@ def test_remembered_playbill_write_marks_remembered_target(
     )
     result = CliRunner().invoke(
         cli,
-        ["proposal", "activate", "proposal-1", "--json"],
+        ["proposal", "activate", "proposal-1"],
     )
 
     assert result.exit_code == 0, result.output
@@ -256,7 +260,7 @@ def test_two_attached_workspaces_route_the_same_write_to_their_own_instance(
         monkeypatch.chdir(workspace)
         result = CliRunner().invoke(
             cli,
-            ["body", "store", str(body), "--json"],
+            ["body", "store", str(body)],
         )
         assert result.exit_code == 0, result.output
         assert result.stderr == (
@@ -266,9 +270,11 @@ def test_two_attached_workspaces_route_the_same_write_to_their_own_instance(
     assert calls == ["inst_first", "inst_second"]
 
 
+@pytest.mark.parametrize("as_json", [False, True])
 def test_host_creation_names_explicit_requested_id(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    as_json: bool,
 ) -> None:
     monkeypatch.setenv("CRUXIBLE_CLI_CONTEXT_PATH", str(tmp_path / "context.json"))
     monkeypatch.chdir(tmp_path)
@@ -298,14 +304,13 @@ def test_host_creation_names_explicit_requested_id(
             "create",
             "--instance-id",
             "inst_requested",
-            "--json",
+            *(["--json"] if as_json else []),
         ],
     )
 
     assert result.exit_code == 0, result.output
-    assert result.stderr == (
-        "target: inst_requested @ https://host.example.test (transport=explicit)\n"
-    )
+    target = "target: inst_requested @ https://host.example.test (transport=explicit)\n"
+    assert result.stderr == ("" if as_json else target)
 
 
 def test_explicit_transport_does_not_inherit_another_daemons_remembered_instance(
@@ -515,34 +520,6 @@ def test_host_show_is_a_silent_read_and_cli_adds_transport(
     assert payload["transport"] == f"unix socket {socket}"
 
 
-def test_claim_type_template_does_not_announce_a_write_target(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "cruxible_core.cli.commands._common._get_client",
-        lambda: (_ for _ in ()).throw(AssertionError("template must stay local")),
-    )
-
-    result = CliRunner().invoke(
-        cli,
-        [
-            "--server-url",
-            "https://example.test",
-            "--instance-id",
-            "inst_template",
-            "claim-type",
-            "propose",
-            "--template",
-        ],
-    )
-
-    from cruxible_core.cli.commands.playbill import _CLAIM_TYPE_INVERSE_HINT
-
-    assert result.exit_code == 0, result.output
-    # Only the template's optional-field hint, never a write target line.
-    assert result.stderr == _CLAIM_TYPE_INVERSE_HINT + "\n"
-
-
 def test_workspace_attach_writes_config_only_after_exact_daemon_registration(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -597,7 +574,7 @@ def test_workspace_attach_writes_config_only_after_exact_daemon_registration(
     assert payload["instance_id"] == "inst_attached"
     assert payload["workspace_root"] == str(workspace.resolve())
     assert payload["transport"] == str(socket.resolve())
-    assert result.stderr == f"target: inst_attached @ unix://{socket.resolve()} (explicit)\n"
+    assert result.stderr == ""
     config = json.loads((workspace / ".cruxible" / "coverage.json").read_text())
     assert config["instance_id"] == "inst_attached"
     assert config["server_socket"] == str(socket.resolve())
@@ -651,7 +628,7 @@ def test_workspace_attach_marks_a_remembered_target_as_remembered(
             return self.host_workspace_registration(instance_id)
 
     monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: StubClient())
-    result = CliRunner().invoke(cli, ["workspace", "attach", "--json"])
+    result = CliRunner().invoke(cli, ["workspace", "attach"])
 
     assert result.exit_code == 0, result.output
     assert result.stderr == (f"target: inst_remembered @ unix://{socket.resolve()} (remembered)\n")
@@ -740,7 +717,6 @@ def test_instance_decommission_names_the_instance_it_is_about_to_end(
             "--commit",
             "--at",
             "0" * 12,
-            "--json",
         ],
     )
 

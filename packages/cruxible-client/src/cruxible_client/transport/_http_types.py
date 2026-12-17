@@ -29,9 +29,6 @@ if TYPE_CHECKING:
     from cruxible_client.contracts.backlinks import (
         BacklinksResult as BacklinksResult,
     )
-    from cruxible_client.contracts.builtin_claim_types import (
-        BuiltinClaimTypeName as BuiltinClaimTypeName,
-    )
     from cruxible_client.contracts.capture_erasure import (
         CaptureEraseRequest as CaptureEraseRequest,
     )
@@ -115,9 +112,6 @@ if TYPE_CHECKING:
     from cruxible_client.contracts.runtime_credentials import (
         AnyRuntimeCredentialPrincipalProof as AnyRuntimeCredentialPrincipalProof,
     )
-    from cruxible_client.contracts.runtime_credentials import (
-        RuntimeCredentialPrincipalProof as RuntimeCredentialPrincipalProof,
-    )
     from cruxible_client.contracts.types import (
         CompilerCoordinate as CompilerCoordinate,
     )
@@ -130,8 +124,6 @@ if TYPE_CHECKING:
     from cruxible_client.contracts.uploads import (
         CaptureUploadSession as CaptureUploadSession,
     )
-    from cruxible_client.contracts.write import RetireRequest as RetireRequest
-    from cruxible_client.contracts.write import SetRequest as SetRequest
     from cruxible_client.contracts.write import WriteOutcome as WriteOutcome
     from cruxible_client.contracts.write import WriteRequest as WriteRequest
 
@@ -141,10 +133,6 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "AuthoringAccept": ("cruxible_client.contracts.authoring_landing", "AuthoringAccept"),
     "BacklinksRequest": ("cruxible_client.contracts.backlinks", "BacklinksRequest"),
     "BacklinksResult": ("cruxible_client.contracts.backlinks", "BacklinksResult"),
-    "BuiltinClaimTypeName": (
-        "cruxible_client.contracts.builtin_claim_types",
-        "BuiltinClaimTypeName",
-    ),
     "CaptureEraseRequest": ("cruxible_client.contracts.capture_erasure", "CaptureEraseRequest"),
     "CaptureEraseResult": ("cruxible_client.contracts.capture_erasure", "CaptureEraseResult"),
     "CaptureRead": ("cruxible_client.contracts.capture_reads", "CaptureRead"),
@@ -225,18 +213,12 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "RepinOutcome": ("cruxible_client.contracts.repin", "RepinOutcome"),
     "RepinRequest": ("cruxible_client.contracts.repin", "RepinRequest"),
-    "RetireRequest": ("cruxible_client.contracts.write", "RetireRequest"),
     "RunbookPreview": ("cruxible_client.contracts.runbooks", "RunbookPreview"),
     "RunbookRunResult": ("cruxible_client.contracts.runbooks", "RunbookRunResult"),
     "AnyRuntimeCredentialPrincipalProof": (
         "cruxible_client.contracts.runtime_credentials",
         "AnyRuntimeCredentialPrincipalProof",
     ),
-    "RuntimeCredentialPrincipalProof": (
-        "cruxible_client.contracts.runtime_credentials",
-        "RuntimeCredentialPrincipalProof",
-    ),
-    "SetRequest": ("cruxible_client.contracts.write", "SetRequest"),
     "WriteOutcome": ("cruxible_client.contracts.write", "WriteOutcome"),
     "WriteRequest": ("cruxible_client.contracts.write", "WriteRequest"),
 }

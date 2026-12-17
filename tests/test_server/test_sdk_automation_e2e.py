@@ -5,45 +5,88 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from typing import Annotated, Literal
 
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client import Cruxible, CruxibleClient, cite
-from cruxible_client.advanced import (
-    CaptureContractInputRecord,
+from cruxible_client import (
+    Cruxible,
+    CruxibleClient,
+    Field,
+    LocalEd25519ClaimAttestationSigner,
+    Subject,
+    cite,
+)
+from cruxible_client.advanced import LocalEd25519ApprovalSigner
+from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
+from cruxible_client.contracts._capture_decodings import (
     CaptureDecoding,
     CaptureDecodingLimits,
-    CaptureLandingByNameSchedule,
-    CaptureLayout,
+)
+from cruxible_client.contracts.authoring.inputs import (
+    CapabilityInput,
+    CaptureContractInput,
+    ContractFieldInput,
+    ContractInput,
+    LineInput,
+    ProcedureMandateInput,
+    TriggerInput,
+)
+from cruxible_client.contracts.authoring.models import CaptureLandingByNameSchedule
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
+from cruxible_client.contracts.procedures.acquisition_rules import LineAcquisitionRule
+from cruxible_client.contracts.procedures.authored import (
     ClaimsSubjectSpec,
     ClaimTemplateSpec,
-    ContractFieldInput,
+    ProcedureLimits,
+)
+from cruxible_client.contracts.procedures.extract import (
+    CaptureLayout,
     ExtractField,
     LayoutRecordSet,
-    LineAcquisitionRule,
-    LineFindings,
-    LocalEd25519ApprovalSigner,
-    LocalEd25519ClaimAttestationSigner,
-    ProcedureLimits,
-    ProcedureMandateInput,
-    ProcedureSequence,
-    item_ref,
 )
+from cruxible_client.contracts.procedures.line_specs import LineFindings
+from cruxible_client.contracts.refs import item_ref
+
+
+class E2EAdvisory(Subject):
+    """Tracked security advisory."""
+
+    kind = "sec.advisory"
+    slug: Annotated[str, Field(key=True, min_len=1, max_len=64, description="Advisory identifier.")]
+    triage_note: Annotated[
+        str, Field(min_len=1, max_len=200, description="Normative triage summary.")
+    ]
+
+
+class E2EAdvisoryWithSeverity(Subject):
+    """Tracked security advisory with observed severity."""
+
+    kind = "sec.advisory"
+    slug: Annotated[str, Field(key=True, min_len=1, max_len=64, description="Advisory identifier.")]
+    severity: Annotated[
+        Literal["low", "medium", "high"],
+        Field(
+            role="observation",
+            contracts=("sec.advisory-doc",),
+            description="Observed severity.",
+        ),
+    ]
 
 
 def _land(
     cx: Cruxible,
-    intent,
+    tx_receipt,
     reviewer_signer: LocalEd25519ApprovalSigner,
 ) -> None:
-    """Approve and activate a submitted intent when independent review is required."""
-    outcome = intent.outcome
-    if outcome is not None and outcome.status == "landed":
+    """Approve and activate a tx receipt when independent review is required."""
+    assert tx_receipt is not None
+    if tx_receipt.status == "accepted":
         cx.refresh()
         return
-    proposal = intent.proposal
-    assert proposal is not None, (intent, intent.diagnostics)
+    assert tx_receipt.proposal_id is not None, tx_receipt
+    proposal = cx.proposal(tx_receipt.proposal_id)
     reviewed = proposal.review()
     proposal.approve(signer=reviewer_signer, reviewed=reviewed)
     cx.refresh()
@@ -147,29 +190,14 @@ def test_end_to_end_python_automation_from_top_level_cruxible_client(
             transport._client = http  # type: ignore[assignment]
             cx = Cruxible._from_client(transport, instance_id=instance_id, workspace=workspace)
 
-            # Scope cut guard: no runbook or provider packager builder on ChangeSetDraft.
-            draft_check = cx.change_set()
-            assert not hasattr(draft_check, "runbook")
-            assert not hasattr(draft_check, "publish")
-            assert not hasattr(draft_check, "package")
+            # Scope cut guard: legacy ChangeSetDraft / cx.change_set is retired.
+            assert not hasattr(cx, "change_set")
+            assert not hasattr(cx, "changes")
 
-            # Step 0: Seed vocabulary (SubjectKind + slug & triage_note fields) via cx.change_set().
-            vocab = cx.change_set(rationale="Define sec.advisory vocabulary.")
-            vocab.field(
-                "sec.advisory",
-                "slug",
-                "string{min_len: 1, max_len: 64}",
-                description="Advisory identifier.",
-                key=True,
-            )
-            vocab.field(
-                "sec.advisory",
-                "triage_note",
-                "string{min_len: 1, max_len: 200}",
-                description="Normative triage summary.",
-            )
-            vocab.subject_kind(name="sec.advisory", description="Tracked security advisory.")
-            _land(cx, vocab.submit(), reviewer_signer)
+            # Step 0: Seed vocabulary (SubjectKind + slug & triage_note fields) via cx.tx().
+            with cx.tx(because="Define sec.advisory vocabulary.") as vocab_tx:
+                vocab_tx.schema(E2EAdvisory)
+            _land(cx, vocab_tx.receipt, reviewer_signer)
 
             # Step 1: Create a Subject and linked Note in one atomic cx.tx(...).
             with cx.tx(because="Create advisory and linked note together.") as tx:
@@ -195,43 +223,46 @@ def test_end_to_end_python_automation_from_top_level_cruxible_client(
             cx.refresh()
             assert any(link.relation == "about" for link in cx.backlinks(str(adv)).links)
 
-            # Step 2: Define Contracts and a pure Capability via cx.change_set().
-            contract_intent = (
-                cx.change_set(rationale="Define advisory row and pure scoring capability.")
-                .contract(
-                    "sec.advisory-row",
-                    version=1,
-                    description="One extracted advisory row.",
-                    fields={
-                        "severity": ContractFieldInput(
-                            type="enum[low, medium, high]",
-                            description="Observed advisory severity.",
-                        ),
-                    },
+            # Step 2: Define Contracts and a pure Capability via cx.tx().
+            with cx.tx(because="Define advisory row and pure scoring capability.") as contract_tx:
+                contract_tx.add_definitions(
+                    ContractInput(
+                        kind="contract",
+                        name="sec.advisory-row",
+                        version=1,
+                        description="One extracted advisory row.",
+                        fields={
+                            "severity": ContractFieldInput(
+                                type="enum[low, medium, high]",
+                                description="Observed advisory severity.",
+                            ),
+                        },
+                    ),
+                    ContractInput(
+                        kind="contract",
+                        name="sec.score-request",
+                        version=1,
+                        description="Scoring input.",
+                        fields={"severity": "enum[low, medium, high]"},
+                    ),
+                    ContractInput(
+                        kind="contract",
+                        name="sec.score-result",
+                        version=1,
+                        description="Scoring output.",
+                        fields={"score": "int{0..100}"},
+                    ),
+                    CapabilityInput(
+                        kind="capability",
+                        name="sec.score-severity",
+                        version=1,
+                        description="Return a numeric risk score for a severity.",
+                        effect="pure",
+                        in_="sec.score-request@1",
+                        out="sec.score-result@1",
+                    ),
                 )
-                .contract(
-                    "sec.score-request",
-                    version=1,
-                    description="Scoring input.",
-                    fields={"severity": "enum[low, medium, high]"},
-                )
-                .contract(
-                    "sec.score-result",
-                    version=1,
-                    description="Scoring output.",
-                    fields={"score": "int{0..100}"},
-                )
-                .capability(
-                    "sec.score-severity",
-                    version=1,
-                    description="Return a numeric risk score for a severity.",
-                    effect="pure",
-                    in_="sec.score-request@1",
-                    out="sec.score-result@1",
-                )
-                .submit()
-            )
-            _land(cx, contract_intent, reviewer_signer)
+            _land(cx, contract_tx.receipt, reviewer_signer)
             assert cx.get("Contract:sec.advisory-row@1").value is not None
             assert cx.get("Capability:sec.score-severity@1").value is not None
 
@@ -299,38 +330,37 @@ def test_end_to_end_python_automation_from_top_level_cruxible_client(
                 scope="observations",
                 subject_creation=("sec.advisory",),
             )
-            automation = cx.change_set(rationale="Author advisory ingestion automation.")
-            automation.capture_contract(capture_contract)
-            automation.field(
-                "sec.advisory",
-                "severity",
-                "enum[low, medium, high]",
-                description="Observed severity.",
-                default_role="observation",
-                evidence=["sec.advisory-doc"],
-            )
-            automation_intent = (
-                automation.procedure(definition=seq)
-                .line(
-                    name="advisory-ingest",
-                    procedure="ingest-advisories",
-                    findings=LineFindings(),
-                    acquisition={
-                        "read_file.capture": LineAcquisitionRule.model_validate(
-                            {"max_age": "PT1H"}
-                        ).model_dump(mode="json")
-                    },
-                    max_authority="settle",
+            with cx.tx(because="Author advisory ingestion automation.") as auto_tx:
+                auto_tx.add_definitions(
+                    CaptureContractInput(
+                        kind="capture_contract",
+                        capture_contract=capture_contract,
+                    ),
                 )
-                .procedure_mandate(mandate)
-                .trigger(
-                    name="advisory-on-landing",
-                    line="advisory-ingest",
-                    schedule=CaptureLandingByNameSchedule(capture_contract="sec.advisory-doc"),
+                auto_tx.schema(E2EAdvisoryWithSeverity)
+                auto_tx.add_definitions(
+                    seq.build(),
+                    LineInput(
+                        kind="line",
+                        name="advisory-ingest",
+                        procedure_name="ingest-advisories",
+                        findings=LineFindings(),
+                        acquisition={
+                            "read_file.capture": LineAcquisitionRule.model_validate(
+                                {"max_age": "PT1H"}
+                            )
+                        },
+                        max_authority="settle",
+                    ),
+                    mandate,
+                    TriggerInput(
+                        kind="trigger",
+                        name="advisory-on-landing",
+                        line_name="advisory-ingest",
+                        schedule=CaptureLandingByNameSchedule(capture_contract="sec.advisory-doc"),
+                    ),
                 )
-                .submit()
-            )
-            _land(cx, automation_intent, reviewer_signer)
+            _land(cx, auto_tx.receipt, reviewer_signer)
 
             # Step 4: Run the resulting automation and exercise cx.attest & cx.rebind.
             run = cx.line("advisory-ingest").run()
@@ -372,7 +402,7 @@ def test_end_to_end_python_automation_from_top_level_cruxible_client(
             # Verify discoverability across Cruxible and schema.py stub.
             stub_text = cx.stub()
             cx_doc = Cruxible.__doc__ or ""
-            for marker in ("cx.tx(", "cx.change_set", "cx.attest", "cx.rebind"):
+            for marker in ("cx.tx(", "cx.pipeline", "cx.attest", "cx.rebind"):
                 assert marker in cx_doc, f"{marker} missing from Cruxible.__doc__"
             assert "class Advisory(Subject):" in stub_text
             assert "cruxible-schema-v1" in stub_text

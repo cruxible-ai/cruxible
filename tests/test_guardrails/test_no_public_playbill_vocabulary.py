@@ -100,13 +100,12 @@ def test_cli_commands_and_help_never_say_playbill() -> None:
     assert offenders == []
 
 
-@pytest.mark.parametrize("profile", ["default", "full"])
 def test_mcp_tools_schemas_and_instructions_never_say_playbill(
-    monkeypatch: pytest.MonkeyPatch, profile: str
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from cruxible_core.mcp.server import create_server
 
-    monkeypatch.setenv("CRUXIBLE_MCP_PROFILE", profile)
+    monkeypatch.delenv("CRUXIBLE_MCP_PROFILE", raising=False)
     server = create_server()
     tools = asyncio.run(server.list_tools())
     offenders = [

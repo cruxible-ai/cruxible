@@ -431,7 +431,6 @@ def test_scoped_coverage_rows_scales_linearly_across_many_digests_on_one_source(
             reader,
             bodies=None,  # type: ignore[arg-type]
             at=at,
-            version=2,
             access=access,
             only_logical_sources=(LogicalSourceIdentity(plane="external", identity="src.hot"),),
         )
@@ -544,7 +543,6 @@ def test_scoped_coverage_omission_probe_does_not_scan_attestation_only_captures(
             reader,
             bodies=None,  # type: ignore[arg-type]
             at=at,
-            version=2,
             access=access,
             only_logical_sources=(LogicalSourceIdentity(plane="external", identity="src.obs"),),
         )
@@ -691,7 +689,6 @@ def test_scoped_coverage_ignores_attestation_only_captures_on_observed_source() 
             reader,
             bodies=None,  # type: ignore[arg-type]
             at=at,
-            version=2,
             access=access,
             only_logical_sources=(LogicalSourceIdentity(plane="external", identity=obs_source),),
             only_content_digests=(obs_commitment,),
@@ -777,7 +774,6 @@ def test_mvcc_head_views_skip_retired_rows_for_scoped_coverage_and_retained_lock
             reader,
             bodies=None,  # type: ignore[arg-type]
             at=at,
-            version=2,
             access=access,
             only_logical_sources=(LogicalSourceIdentity(plane="external", identity=obs_source),),
             only_content_digests=(obs_commitment,),
@@ -890,7 +886,6 @@ def test_source_claim_uses_retired_windows_ignore_attestation_only_captures_on_m
             reader,
             bodies=None,  # type: ignore[arg-type]
             at=at,
-            version=2,
             access=access,
             only_logical_sources=(LogicalSourceIdentity(plane="external", identity=obs_source),),
         )

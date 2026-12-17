@@ -1,4 +1,4 @@
-"""Thin read CLI commands (``orient``, ``query``, ``get``, ``next``, ``since``, ``backlinks``).
+"""Thin read CLI commands (orient, query, sql, get, next, since, backlinks).
 
 Kept separate from ``playbill.py`` so common read invocations avoid loading
 authoring, signing, block-detach, kit, and procedure command modules.
@@ -7,6 +7,7 @@ authoring, signing, block-detach, kit, and procedure command modules.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -32,6 +33,8 @@ from cruxible_client.contracts._read_limits import (
 from cruxible_core.cli.commands._common import (
     _dispatch_cli,
     _emit_json,
+    _emit_json_refusal,
+    _emit_json_refusal_error,
     _require_instance_id,
     _root_ctx_obj,
     brief_option,
@@ -50,6 +53,7 @@ from cruxible_core.cli.payloads import PayloadFile
 from cruxible_core.cli.payloads import model_field_errors as _model_field_errors
 from cruxible_core.cli.payloads import read_mapping as _read_mapping
 from cruxible_core.cli.payloads import read_model as _read_model
+from cruxible_core.cli.payloads import read_payload_text as _read_payload_text
 
 if TYPE_CHECKING:
     from pydantic import ValidationError
@@ -1549,6 +1553,18 @@ def _parse_next_delta(ctx: click.Context, param: click.Parameter, value: str | N
 )
 @click.option("--cursor", default=None, help="Continue a previous page of the same queue.")
 @click.option(
+    "--include-claimed",
+    is_flag=True,
+    default=False,
+    help="Include work items currently held by active leases.",
+)
+@click.option(
+    "--skip-workspace-scan",
+    is_flag=True,
+    default=False,
+    help="Skip local floor and source observations (for fast follow-up polls).",
+)
+@click.option(
     "--verbose",
     is_flag=True,
     default=False,
@@ -1567,6 +1583,8 @@ def next_work(
     since_result_digest: str | None,
     limit: int,
     cursor: str | None,
+    include_claimed: bool,
+    skip_workspace_scan: bool,
     verbose: bool,
     output_brief: bool,
     output_json: bool,
@@ -1590,22 +1608,25 @@ def next_work(
     def _next_at_scanned_coordinate(
         client: CruxibleClient, instance_id: str
     ) -> contracts.NextResult:
-        workspace_observation = None
-        if "observe_next_workspace" in globals():
-            from cruxible_client.authoring.workspace import (
-                observe_next_workspace as _default_observe_next_workspace,
-            )
+        if skip_workspace_scan:
+            observed, coordinate = None, None
+        else:
+            workspace_observation = None
+            if "observe_next_workspace" in globals():
+                from cruxible_client.authoring.workspace import (
+                    observe_next_workspace as _default_observe_next_workspace,
+                )
 
-            observe_fn = globals()["observe_next_workspace"]
-            if observe_fn is not _default_observe_next_workspace:
-                workspace_observation = observe_fn(Path(workspace_root))
-        observed, coordinate = _observe_next_workspace_with_coverage_fn()(
-            client,
-            instance_id,
-            Path(workspace_root),
-            observation=workspace_observation,
-            access_profile=profile,
-        )
+                observe_fn = globals()["observe_next_workspace"]
+                if observe_fn is not _default_observe_next_workspace:
+                    workspace_observation = observe_fn(Path(workspace_root))
+            observed, coordinate = _observe_next_workspace_with_coverage_fn()(
+                client,
+                instance_id,
+                Path(workspace_root),
+                observation=workspace_observation,
+                access_profile=profile,
+            )
         return client.next(
             instance_id,
             evaluation_time=stamped_evaluation_time,
@@ -1614,6 +1635,7 @@ def next_work(
             expiring_within={"microseconds": expiring_within},
             workspace_observation=observed,
             since_result_digest=since_result_digest,
+            include_claimed=include_claimed,
             limit=limit,
             cursor=cursor,
             full_ids=full_ids_requested(),
@@ -1649,10 +1671,16 @@ def next_work(
             items=result.items,
             delta_since=result.delta_since,
             removed_item_ids=result.removed_item_ids,
-            unobserved=next_unobserved_reasons(result.unobserved_domains, Path(workspace_root)),
+            unobserved=(
+                tuple(result.unobserved_domains)
+                if skip_workspace_scan
+                else next_unobserved_reasons(result.unobserved_domains, Path(workspace_root))
+            ),
             brief=output_brief,
             total_items=result.total_items,
             next_cursor=result.next_cursor,
+            leased_count=result.leased_count,
+            include_claimed=include_claimed,
         )
     )
     # A proposal row names its proposal, and its repair command, by the 12-character
@@ -2092,11 +2120,537 @@ def backlinks(
         click.echo(f"next: cruxible backlinks ... --cursor {result.next_cursor}")
 
 
+# -- sql ----------------------------------------------------------------------
+
+_SQL_CELL_WIDTH = 60
+_SQL_MAX_PAD_WIDTH = 48
+_SQLITE_INT64_MIN = -(1 << 63)
+_SQLITE_INT64_MAX = (1 << 63) - 1
+_SQL_INT64_REPAIR = (
+    "Pass an integer within [-9223372036854775808, 9223372036854775807], "
+    "or quote it as a string (for example `--param '\"9223372036854775808\"'`)."
+)
+_SQL_WHOLE_COLUMNS = frozenset(
+    {
+        "subject_id",
+        "subject_kind",
+        "ref",
+        "identity",
+        "claim_identity",
+        "predicate",
+        "object_ref",
+        "path",
+        "artifact_digest",
+        "capture_digest",
+    }
+)
+
+
+def _is_json_int_literal(text: str) -> bool:
+    """Return True when ``text`` matches RFC 8259 JSON integer syntax."""
+    if not text:
+        return False
+    digits = text[1:] if text[0] == "-" else text
+    if not digits or not digits.isascii() or not digits.isdigit():
+        return False
+    return digits == "0" or digits[0] != "0"
+
+
+def _sql_param_value(raw: str) -> str | int | float | bool | None:
+    """Parse one CLI ``--param`` scalar value for read-only SQL binding.
+
+    JSON scalar literals (integers within SQLite's signed 64-bit range, finite
+    floats, booleans, null, or double-quoted strings) decode to typed SQLite
+    bindings; any other text binds verbatim as a string (e.g.
+    ``--param waiver.status`` -> ``"waiver.status"``). Pass a JSON-quoted
+    string like ``--param '"true"'`` or ``--param '"42"'`` to force a string
+    binding when the text would otherwise parse as a boolean, number, or null.
+    """
+    stripped = raw.strip()
+    if _is_json_int_literal(stripped):
+        digits = stripped[1:] if stripped[0] == "-" else stripped
+        if len(digits) > 19:
+            preview = f"{stripped[:24]}... ({len(digits)} digits)" if len(stripped) > 32 else raw
+            raise ValueError(
+                f"--param {preview!r} is outside SQLite's signed 64-bit integer range "
+                f"[{_SQLITE_INT64_MIN}, {_SQLITE_INT64_MAX}]."
+            )
+    try:
+        decoded = json.loads(raw)
+    except ValueError:
+        return raw
+    if isinstance(decoded, int) and not isinstance(decoded, bool):
+        if not (_SQLITE_INT64_MIN <= decoded <= _SQLITE_INT64_MAX):
+            raise ValueError(
+                f"--param {raw!r} is outside SQLite's signed 64-bit integer range "
+                f"[{_SQLITE_INT64_MIN}, {_SQLITE_INT64_MAX}]."
+            )
+        return decoded
+    if decoded is None or isinstance(decoded, str | bool):
+        return decoded
+    if isinstance(decoded, float) and math.isfinite(decoded):
+        return decoded
+    return raw
+
+
+def _sql_cell_text(
+    value: object,
+    *,
+    max_width: int | None,
+    sanitize: Callable[[str], str],
+) -> str:
+    if value is None:
+        text = "null"
+    elif isinstance(value, bool):
+        text = "true" if value else "false"
+    elif isinstance(value, int | float):
+        text = str(value)
+    else:
+        collapsed = " ".join(str(value).replace("\r", " ").replace("\n", " ").split("\t"))
+        text = sanitize(collapsed)
+    if max_width is not None and len(text) > max_width:
+        return text[: max_width - 3] + "..."
+    return text
+
+
+def _render_sql_table(result: contracts.SqlReadResponse, *, truncate: bool = True) -> str:
+    """Render a ``SqlReadResponse`` as an aligned plain-text table plus summary."""
+    from cruxible_client._error_base import printable
+
+    columns = list(result.columns)
+    rows = list(result.rows)
+    lines: list[str] = []
+    if columns:
+        cells = [
+            [
+                _sql_cell_text(
+                    row.get(col),
+                    max_width=(
+                        None if not truncate or col in _SQL_WHOLE_COLUMNS else _SQL_CELL_WIDTH
+                    ),
+                    sanitize=printable,
+                )
+                for col in columns
+            ]
+            for row in rows
+        ]
+        # Cap alignment padding width independently of content truncation (for
+        # both headers and cells) so one wide column alias or untruncated value
+        # never multiplies whitespace across all other rows.
+        widths = [
+            min(_SQL_MAX_PAD_WIDTH, max([len(col), *(len(line[idx]) for line in cells)]))
+            for idx, col in enumerate(columns)
+        ]
+        last_col = len(columns) - 1
+        lines.append(
+            "  ".join(
+                col if i == last_col else col.ljust(widths[i]) for i, col in enumerate(columns)
+            ).rstrip()
+        )
+        lines.extend(
+            "  ".join(
+                val if i == last_col else val.ljust(widths[i]) for i, val in enumerate(line)
+            ).rstrip()
+            for line in cells
+        )
+    if not rows:
+        lines.append("(no rows)")
+    coord = result.coordinate.git_oid
+    shown_coord = coord if full_ids_requested() else coord[:12]
+    plural = "" if result.row_count == 1 else "s"
+    trunc = " (truncated; pass --limit N or narrow with WHERE)" if result.truncated else ""
+    lines.append(f"{result.row_count} row{plural} at {shown_coord}{trunc}")
+    for notice in result.notices:
+        lines.append(f"note: {printable(notice)}")
+    return "\n".join(lines)
+
+
+@click.command("sql")
+@click.argument("query", required=False, default=None)
+@click.option(
+    "-f",
+    "--file",
+    "query_file",
+    type=PayloadFile(),
+    default=None,
+    help="Read SQL from FILE (or - for stdin) instead of positional QUERY.",
+)
+@click.option(
+    "--param",
+    "raw_params",
+    multiple=True,
+    help=(
+        "Positional parameter bound to '?' (repeatable). JSON scalar literals "
+        "(signed 64-bit integers, finite numbers, true, false, null, or quoted "
+        "strings) bind as typed values; other text binds as strings. Quote a "
+        "value as JSON to force string binding (for example --param '\"true\"' "
+        "or --param '\"42\"')."
+    ),
+)
+@click.option(
+    "--limit",
+    type=int,
+    default=contracts.SQL_DEFAULT_LIMIT,
+    show_default=True,
+    help=f"Maximum rows to return (1..{contracts.SQL_MAX_LIMIT}).",
+)
+@click.option(
+    "--at",
+    "at_oid",
+    default=None,
+    help=(
+        "Read at this accepted git oid (or a unique 12+ hex prefix), or a generation "
+        "number (all digits, 11 or fewer, is always a generation)."
+    ),
+)
+@click.option(
+    "--timeout-ms",
+    "timeout_ms",
+    type=int,
+    default=contracts.SQL_DEFAULT_TIMEOUT_MS,
+    show_default=True,
+    help=f"Maximum query execution time in milliseconds (50..{contracts.SQL_MAX_TIMEOUT_MS}).",
+)
+@click.option(
+    "--no-truncate",
+    "no_truncate",
+    is_flag=True,
+    help="Show every cell whole in text output.",
+)
+@full_ids_option
+@json_option
+@handle_errors
+def sql(
+    query: str | None,
+    query_file: str | None,
+    raw_params: tuple[str, ...],
+    limit: int,
+    at_oid: str | None,
+    timeout_ms: int,
+    no_truncate: bool,
+    output_json: bool,
+) -> None:
+    """Run one bounded read-only SQL query over logical ledger views.
+
+    Exploratory inspection over raw logical views (``claims``, ``subjects``,
+    ``claim_types``, ``subject_kinds``, ``pins``, ``sources``,
+    ``capture_contracts``, ``citations``, and per-kind ``v_<kind>`` views).
+    Shares the exact CTE-safe read-only authorizer, row/byte bounds, and
+    historical ``--at`` resolution of SDK ``cx.sql(...)`` and MCP
+    ``cruxible_sql``. Pass ``-`` as QUERY or ``--file PATH`` to read SQL from
+    stdin or a file.
+    """
+    from pydantic import ValidationError
+
+    from cruxible_client.contracts.sql_read import SqlReadRequest
+    from cruxible_client.errors import CoreError as ClientCoreError
+
+    if query is not None and query_file is not None:
+        if output_json:
+            _emit_json_refusal(
+                code="cruxible.sql.invalid",
+                message="pass QUERY or --file, not both.",
+                repair=(
+                    "Pass either a positional SQL string or --file PATH "
+                    '(example: cruxible sql "SELECT 1").'
+                ),
+            )
+        raise click.UsageError("pass QUERY or --file, not both")
+    if query is None and query_file is None:
+        if output_json:
+            _emit_json_refusal(
+                code="cruxible.sql.invalid",
+                message="a SQL QUERY argument or --file PATH is required.",
+                repair=(
+                    "Pass a single read-only SELECT query "
+                    '(example: cruxible sql "SELECT * FROM subjects LIMIT 10").'
+                ),
+            )
+        raise click.UsageError(
+            "provide a SQL QUERY argument or --file PATH "
+            '(example: cruxible sql "SELECT * FROM subjects LIMIT 10")'
+        )
+    try:
+        if query_file is not None:
+            sql_text = _read_payload_text(query_file)
+        elif query == "-":
+            sql_text = _read_payload_text("-")
+        else:
+            assert query is not None
+            sql_text = query
+    except click.ClickException as exc:
+        if output_json:
+            _emit_json_refusal(
+                code="cruxible.sql.invalid",
+                message=exc.format_message(),
+                repair="Pass a readable UTF-8 SQL file or inline query string.",
+            )
+        raise
+
+    try:
+        params = tuple(_sql_param_value(raw) for raw in raw_params)
+    except ValueError as exc:
+        message = str(exc)
+        if output_json:
+            _emit_json_refusal(
+                code="cruxible.sql.invalid",
+                message=message,
+                repair=_SQL_INT64_REPAIR,
+            )
+        click.echo(f"Error: cruxible.sql.invalid: {message}", err=True)
+        click.echo(f"Repair: {_SQL_INT64_REPAIR}", err=True)
+        raise SystemExit(1) from None
+
+    try:
+        if not sql_text.strip():
+            raise ValueError("sql: SQL query must be a non-empty single SELECT statement")
+        request = SqlReadRequest(
+            sql=sql_text,
+            params=params,
+            limit=limit,
+            at=at_oid,
+            timeout_ms=timeout_ms,
+        )
+    except (ValidationError, ValueError) as exc:
+        errors = _model_field_errors(exc) if isinstance(exc, ValidationError) else [str(exc)]
+        summary = "; ".join(errors)
+        repair = (
+            f"Pass a single SELECT statement (1..{contracts.SQL_MAX_QUERY_CHARS} chars), "
+            f"at most {contracts.SQL_MAX_PARAMS} --param values, "
+            f"--limit 1..{contracts.SQL_MAX_LIMIT}, and "
+            f"--timeout-ms 50..{contracts.SQL_MAX_TIMEOUT_MS}."
+        )
+        if output_json:
+            _emit_json_refusal(
+                code="cruxible.sql.invalid",
+                message=summary,
+                repair=repair,
+                errors=errors,
+            )
+        raise click.UsageError(f"{summary}\nRepair: {repair}") from None
+
+    try:
+        result = _server_call(
+            lambda client, instance_id: client.sql(instance_id, request=request),
+            command_name="cruxible sql",
+        )
+    except ClientCoreError as exc:
+        if output_json:
+            _emit_json_refusal_error(exc, default_code="cruxible.sql.refused")
+        raise
+
+    if output_json:
+        _emit_json(result.model_dump(mode="json"), category="sql", slug="sql")
+        return
+    click.echo(_render_sql_table(result, truncate=not no_truncate))
+
+
+@click.group("lease")
+def lease_group() -> None:
+    """Reserve, renew, release, or configure work-queue leases for ``cruxible next``."""
+
+
+@lease_group.command("claim")
+@click.argument("item_id")
+@click.option(
+    "--ttl",
+    "ttl_seconds",
+    type=int,
+    default=None,
+    help="Lease duration in seconds (bounded by instance work-lease policy).",
+)
+@json_option
+@handle_errors
+def lease_claim(
+    item_id: str,
+    ttl_seconds: int | None,
+    output_json: bool,
+) -> None:
+    """Claim one ``next`` work item for this principal with a server-time TTL."""
+
+    result = _server_call(
+        lambda client, instance_id: client.next_claim(
+            instance_id,
+            item_id,
+            ttl_seconds=ttl_seconds,
+        ),
+        command_name="cruxible lease claim",
+    )
+    if output_json:
+        _emit_json(result.model_dump(mode="json"))
+        return
+    lease = result.lease
+    if lease is not None:
+        token_part = f" (token: {result.lease_token})" if result.lease_token else ""
+        click.echo(
+            f"Claimed {result.item_id} as {lease.principal_id} until {lease.expires_at}{token_part}"
+        )
+    else:
+        click.echo(f"Claimed {result.item_id}")
+
+
+@lease_group.command("renew")
+@click.argument("item_id")
+@click.option(
+    "--ttl",
+    "ttl_seconds",
+    type=int,
+    default=None,
+    help="Extended lease duration in seconds.",
+)
+@click.option(
+    "--token",
+    "lease_token",
+    default=None,
+    help="Opaque lease token returned when claiming this item.",
+)
+@json_option
+@handle_errors
+def lease_renew(
+    item_id: str,
+    ttl_seconds: int | None,
+    lease_token: str | None,
+    output_json: bool,
+) -> None:
+    """Extend an active ``next`` work lease held by this principal."""
+
+    result = _server_call(
+        lambda client, instance_id: client.next_renew(
+            instance_id,
+            item_id,
+            ttl_seconds=ttl_seconds,
+            lease_token=lease_token,
+        ),
+        command_name="cruxible lease renew",
+    )
+    if output_json:
+        _emit_json(result.model_dump(mode="json"))
+        return
+    lease = result.lease
+    if lease is not None:
+        click.echo(f"Renewed {result.item_id} as {lease.principal_id} until {lease.expires_at}")
+    else:
+        click.echo(f"Renewed {result.item_id}")
+
+
+@lease_group.command("release")
+@click.argument("item_id")
+@click.option(
+    "--token",
+    "lease_token",
+    default=None,
+    help="Opaque lease token returned when claiming this item.",
+)
+@click.option(
+    "--force",
+    is_flag=True,
+    default=False,
+    help="Force-release another principal's lease (requires ADMIN).",
+)
+@json_option
+@handle_errors
+def lease_release(
+    item_id: str,
+    lease_token: str | None,
+    force: bool,
+    output_json: bool,
+) -> None:
+    """Release an active ``next`` work lease."""
+
+    result = _server_call(
+        lambda client, instance_id: client.next_release(
+            instance_id,
+            item_id,
+            lease_token=lease_token,
+            force=force,
+        ),
+        command_name="cruxible lease release",
+    )
+    if output_json:
+        _emit_json(result.model_dump(mode="json"))
+        return
+    click.echo(f"Released {result.item_id}")
+
+
+@lease_group.command("policy")
+@click.option(
+    "--default-ttl",
+    "default_ttl_seconds",
+    type=int,
+    default=None,
+    help="Set default lease TTL in seconds (requires ADMIN).",
+)
+@click.option(
+    "--max-ttl",
+    "max_ttl_seconds",
+    type=int,
+    default=None,
+    help="Set maximum lease TTL in seconds (requires ADMIN).",
+)
+@json_option
+@handle_errors
+def lease_policy(
+    default_ttl_seconds: int | None,
+    max_ttl_seconds: int | None,
+    output_json: bool,
+) -> None:
+    """Read or update this instance's server-time work-lease TTL policy (requires ADMIN)."""
+
+    if default_ttl_seconds is None and max_ttl_seconds is None:
+        policy = _server_call(
+            lambda client, instance_id: client.get_work_lease_policy(instance_id),
+            command_name="cruxible lease policy",
+        )
+    else:
+        from pydantic import ValidationError
+
+        from cruxible_client.contracts.types import WorkLeasePolicy
+
+        def _update_policy(client: CruxibleClient, instance_id: str) -> WorkLeasePolicy:
+            if default_ttl_seconds is None or max_ttl_seconds is None:
+                current = client.get_work_lease_policy(instance_id)
+                resolved_default = (
+                    current.default_ttl_seconds
+                    if default_ttl_seconds is None
+                    else default_ttl_seconds
+                )
+                resolved_max = (
+                    current.max_ttl_seconds if max_ttl_seconds is None else max_ttl_seconds
+                )
+            else:
+                resolved_default = default_ttl_seconds
+                resolved_max = max_ttl_seconds
+            try:
+                desired = WorkLeasePolicy(
+                    default_ttl_seconds=resolved_default,
+                    max_ttl_seconds=resolved_max,
+                )
+            except ValidationError as exc:
+                raise click.UsageError("; ".join(_model_field_errors(exc))) from None
+            return client.set_work_lease_policy(instance_id, desired)
+
+        policy = _server_call(_update_policy, command_name="cruxible lease policy")
+
+    if output_json:
+        _emit_json(policy.model_dump(mode="json"))
+        return
+    click.echo(
+        f"Work lease policy: default_ttl={policy.default_ttl_seconds}s, "
+        f"max_ttl={policy.max_ttl_seconds}s"
+    )
+
+
 __all__ = [
     "backlinks",
     "get_by_ref",
+    "lease_claim",
+    "lease_group",
+    "lease_policy",
+    "lease_release",
+    "lease_renew",
     "next_work",
     "orient",
     "query_group",
     "since",
+    "sql",
 ]

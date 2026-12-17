@@ -328,14 +328,20 @@ def bare_slug_claim_type(kind: str) -> object:
     )
 
 
-def declare_by_slug(draft: object, *kinds: str) -> None:
-    """Add, to an SDK change set, each kind's slug key ClaimType and its keyed SubjectKind."""
+def declare_by_slug(tx: object, *kinds: str) -> None:
+    """Add, to an SDK transaction, each kind's slug key ClaimType and its keyed SubjectKind."""
 
+    from cruxible_client.contracts.authoring.inputs import ClaimTypeInput, SubjectKindInput
+
+    definitions: list[object] = []
     for kind in kinds:
-        draft.claim_type(bare_slug_claim_type(kind))  # type: ignore[attr-defined]
-        draft.subject_kind(  # type: ignore[attr-defined]
-            name=kind, keys=(f"{kind}.slug",), uniqueness="unique"
+        definitions.append(ClaimTypeInput(kind="claim_type", claim_type=bare_slug_claim_type(kind)))
+        definitions.append(
+            SubjectKindInput(
+                kind="subject_kind", name=kind, keys=(f"{kind}.slug",), uniqueness="unique"
+            )
         )
+    tx.add_definitions(*definitions)  # type: ignore[attr-defined]
 
 
 def create_by_slug_input(kind: str, slug: str, *, declare: bool = False) -> object:

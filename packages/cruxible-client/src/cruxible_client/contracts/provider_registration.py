@@ -38,7 +38,8 @@ from cruxible_client.contracts.capabilities import (
     is_reserved_capability_name,
     validate_capability_name,
 )
-from cruxible_client.contracts.capture_layouts import (
+from cruxible_client.contracts.law_problems import LawProblem
+from cruxible_client.contracts.procedures.extract import (
     LAYOUT_REF_UNRESOLVED,
     LAYOUT_ROW_UNRESOLVED,
     DeclaredCaptureKind,
@@ -46,7 +47,6 @@ from cruxible_client.contracts.capture_layouts import (
     evaluate_layout_law,
     layout_rule_types,
 )
-from cruxible_client.contracts.law_problems import LawProblem
 from cruxible_client.contracts.provider_operations import (
     ContractLookup,
     OperationEffect,

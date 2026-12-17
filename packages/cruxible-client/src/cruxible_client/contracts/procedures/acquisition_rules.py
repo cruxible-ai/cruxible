@@ -124,8 +124,9 @@ CORE_DEFAULT_ACQUISITION_RULE: LineAcquisitionRule = LineAcquisitionRule(
     origins=None,
 )
 
-#: Who declared an admitted rule: the run's Line, or the core default.
-AcquisitionRuleOrigin = Literal["line", "core_default"]
+#: Who declared an admitted rule: the run's Line, a Procedure-native Source read,
+#: or the core default.
+AcquisitionRuleOrigin = Literal["line", "procedure_source", "core_default"]
 
 
 def validate_acquisition_keys(
@@ -155,8 +156,9 @@ def child_acquisition(
 class AcquisitionRule(_Strict):
     """The rule one run admits for one capture output (``input_name`` is ``<alias>.<field>``).
 
-    ``declared_by`` records whether the run's Line declared it or the capture
-    output ran under :data:`CORE_DEFAULT_ACQUISITION_RULE`.
+    ``declared_by`` records whether the run's Line declared it, the Procedure's
+    native Source read declared it, or the capture output ran under
+    :data:`CORE_DEFAULT_ACQUISITION_RULE`.
     """
 
     input_name: str

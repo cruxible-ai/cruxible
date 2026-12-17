@@ -38,6 +38,7 @@ from pydantic_core import PydanticUndefined
 
 from cruxible_client.contracts.canonical import normalize_canonical
 from cruxible_client.contracts.captures import CanonicalDuration
+from cruxible_client.contracts.procedures.acquisition_rules import LineAcquisitionRule
 from cruxible_client.contracts.procedures.authored_base import (
     Name,
     NodeId,
@@ -60,6 +61,7 @@ from cruxible_client.contracts.shapes import (
     AllOf,
     AnyOf,
     BoolType,
+    CaptureType,
     Contract,
     ContractField,
     ContractRef,
@@ -156,10 +158,13 @@ def _record_predicate(value: Any) -> Any:
 
 
 class ReadStep(StepOptions):
-    """A read of accepted state: a named ``query`` with ``params``, or one ClaimType.
+    """A read of accepted state (``query`` or ``claim_type``) or a governed Source (``source_id``).
 
+    A Query read names ``query`` and optional ``params``.
     A Claim read names ``claim_type`` and its ``subject`` (and optionally its
     ``subject_kind``); ``all: N`` reads at most N Claims instead of one.
+    A Source read names ``source_id`` and ``capture_contract`` (and optionally
+    ``source_class``, ``logical_source``, and ``acquisition``).
     """
 
     read: StepId
@@ -169,6 +174,11 @@ class ReadStep(StepOptions):
     subject: Template = None
     subject_kind: str | None = None
     all: Annotated[int, Field(strict=True, ge=1)] | None = None
+    source_id: str | None = None
+    source_class: Literal["workspace", "snapshot", "remote"] | None = None
+    capture_contract: str | None = None
+    logical_source: str | None = None
+    acquisition: LineAcquisitionRule | None = None
 
 
 class CallStep(StepOptions):
@@ -441,10 +451,8 @@ class ClaimTemplateSpec(_Model):
     effective_from: Template = None
     effective_until: Template = None
     when: Predicate | None = None
-    role: Literal["normative", "observation", "environment_binding", "derivation"] | None = None
-    replaces: (
-        tuple[Literal["normative", "observation", "environment_binding", "derivation"], ...] | None
-    ) = None
+    role: Literal["normative", "observation", "derivation"] | None = None
+    replaces: tuple[Literal["normative", "observation", "derivation"], ...] | None = None
     inputs: tuple[Ref, ...] = ()
     rationale: str = "Claim from declared Procedure template."
     when_absent: Literal["keep", "surface", "mirror", "inverse"] = Field(
@@ -953,14 +961,12 @@ class ProcedureSpecError(ValueError):
         super().__init__(f"{self.code} at {path}: {message}")
 
 
-#: The Procedure template (D-R37): ``read -> fetch -> derive* -> extract -> claims``,
-#: with filter/dedupe narrowing and inbox egress. Computation lives in provider
-#: code, never in Procedure syntax, so authoring refuses every other step kind
-#: for every Procedure (template-slice h1). Each closed kind names where its
-#: work goes instead. The executor keeps its handlers until they are deleted
-#: post-v1 (h3); only authoring is closed.
+#: The 4-primitive Procedure core (D-R37): ``read -> fetch -> derive* -> extract -> claims``
+#: (plus inbox egress). Computation lives in provider derive code (or ``claims.where`` /
+#: ``when``), never in Procedure syntax, so authoring refuses every other step kind
+#: for every Procedure. Each closed kind names where its work goes instead.
 CLOSED_STEP_KINDS: dict[str, str] = {
-    "guard": "a branch on run values: decide it in a derive, or narrow records with filter",
+    "guard": "a branch on run values: decide it in a derive, or filter rows in claims.where",
     "halt": "an early end: a derive returns the empty result; a claims step over none "
     "writes nothing",
     "select": "a choice between sources: a derive chooses",
@@ -971,14 +977,17 @@ CLOSED_STEP_KINDS: dict[str, str] = {
     "project": "an intermediate record: a derive computes it; the run's own value is "
     "'returns: {fields: ...}'",
     "transform.shape": "a reshaped record: a derive computes it",
+    "transform.filter": "a row filter: a derive filters records, or claims.where / when filters "
+    "on the terminal",
+    "transform.dedupe": "a deduplication: a derive deduplicates its input records",
     "transform.join": "a join: a derive joins this run's Captures and read rows",
     "transform.aggregate": "an aggregate: a derive computes it",
     "transform.union": "a union: a derive combines its inputs",
     "transform.derive": "a computed field: a provider derive (a call to a pure operation) "
     "computes it",
 }
-#: The transforms the template keeps: narrowing between extract and claims.
-OPEN_TRANSFORM_KINDS = frozenset({"filter", "dedupe"})
+#: All transform kinds are closed; narrowing belongs in a derive or ``claims.where``.
+OPEN_TRANSFORM_KINDS: frozenset[str] = frozenset()
 _CLOSED_STEP_TYPES: dict[type[BaseModel], str] = {
     GuardStep: "guard",
     HaltStep: "halt",
@@ -999,10 +1008,9 @@ def closed_step_kind(step: BaseModel) -> str | None:
 
 
 def refuse_closed_steps(spec: ProcedureSpec) -> None:
-    """Refuse the first authored step outside the Procedure template, typed (h1).
+    """Refuse the first authored step outside the 4-primitive Procedure core.
 
-    Allowed: read, call (fetch and derive), extract, claims, the filter and
-    dedupe transforms, and inbox egress.
+    Allowed: read, call (fetch and derive), extract, claims, and inbox egress.
     """
 
     for index, step in enumerate(spec.steps):
@@ -1013,9 +1021,8 @@ def refuse_closed_steps(spec: ProcedureSpec) -> None:
             "procedure_step_closed",
             f"$.steps[{index}]",
             f"The {kind.replace('.', ' ')} step is closed: a Procedure is read, call "
-            "(fetch, then derive), extract and claims, with filter/dedupe narrowing and "
-            "inbox egress. Computation lives in a provider derive, not in Procedure "
-            f"syntax; this step is {CLOSED_STEP_KINDS[kind]}.",
+            "(fetch and derive), extract, claims and inbox egress. Computation lives in "
+            f"a provider derive, not in Procedure syntax; this step is {CLOSED_STEP_KINDS[kind]}.",
             repair="Move this step's computation into a derive: a call to a pure provider "
             "operation over this run's Captures and read rows, whose output is a derived "
             "Capture that extract reads.",
@@ -1509,12 +1516,62 @@ def lower_procedure_spec(spec: ProcedureSpec, *, resolve: Resolver | None = None
                     ContractRef.model_validate(details["row"]), spec.hard_caps.items or 5000
                 )
             alias = step.extract
-        elif isinstance(step, ReadStep) and step.query is not None:
-            if step.claim_type is not None or step.subject is not None or step.all is not None:
+        elif isinstance(step, ReadStep) and step.source_id is not None:
+            if (
+                step.query is not None
+                or step.claim_type is not None
+                or step.params
+                or step.subject is not None
+                or step.subject_kind is not None
+                or step.all is not None
+            ):
                 raise ProcedureSpecError(
                     "procedure_step_invalid",
                     path,
-                    "A read names exactly one of query and claim_type",
+                    "A read names exactly one of query, claim_type and source_id",
+                )
+            if step.capture_contract is None:
+                raise ProcedureSpecError(
+                    "procedure_step_invalid",
+                    path + ".capture_contract",
+                    "A Source read names its capture_contract",
+                )
+            details = {} if resolve is None else resolve("source", step)
+            resolved_cc = details.get("capture_contract") if isinstance(details, dict) else None
+            clean_cc: str = (
+                resolved_cc
+                if isinstance(resolved_cc, str)
+                else step.capture_contract.removeprefix("CaptureContract:")
+            )
+            node.update(
+                kind="read",
+                source_id=step.source_id,
+                capture_contract=_ref("CaptureContract", clean_cc),
+            )
+            if step.source_class is not None:
+                node["source_class"] = step.source_class
+            if step.logical_source is not None:
+                node["logical_source"] = step.logical_source
+            if step.acquisition is not None:
+                node["acquisition"] = step.acquisition.model_dump(mode="json")
+            capture_field = ContractField(type=CaptureType(capture_kind=clean_cc))
+            output = {"capture": capture_field}
+            output_shape = {"capture": capture_field}
+            alias = step.read
+        elif isinstance(step, ReadStep) and step.query is not None:
+            if (
+                step.claim_type is not None
+                or step.subject is not None
+                or step.all is not None
+                or step.source_class is not None
+                or step.capture_contract is not None
+                or step.logical_source is not None
+                or step.acquisition is not None
+            ):
+                raise ProcedureSpecError(
+                    "procedure_step_invalid",
+                    path,
+                    "A read names exactly one of query, claim_type and source_id",
                 )
             query = None if resolve is None else resolve("query", step)
             node.update(
@@ -1536,11 +1593,19 @@ def lower_procedure_spec(spec: ProcedureSpec, *, resolve: Resolver | None = None
                 output = {**output, **view(output_shape)}
             alias = step.read
         elif isinstance(step, ReadStep):
-            if step.claim_type is None or step.subject is None:
+            if (
+                step.claim_type is None
+                or step.subject is None
+                or step.source_class is not None
+                or step.capture_contract is not None
+                or step.logical_source is not None
+                or step.acquisition is not None
+            ):
                 raise ProcedureSpecError(
                     "procedure_step_invalid",
                     path,
-                    "A read names a query, or a claim_type and its subject",
+                    "A read names a query, a claim_type and its subject, or a source_id and "
+                    "capture_contract",
                 )
             details = {} if resolve is None else resolve("claim", step)
             output = details.get("output")

@@ -77,7 +77,11 @@ def _assert_none_landed(outcome: WriteOutcome, *, status: str = "accepted") -> N
     assert change.after is not None and change.after.object == {"none": None}  # type: ignore[union-attr]
 
 
-def test_the_transport_set_carries_the_none(world: tuple[CruxibleClient, str, Path]) -> None:
+def test_the_transport_set_request_carries_the_none(
+    world: tuple[CruxibleClient, str, Path],
+) -> None:
+    from cruxible_client.contracts.write import as_write_request
+
     transport, instance_id, workspace = world
     request = SetRequest(
         subject=WI1,
@@ -89,14 +93,17 @@ def test_the_transport_set_carries_the_none(world: tuple[CruxibleClient, str, Pa
     # The body the transport sends keeps the member that is the whole value.
     assert request.model_dump(mode="json", exclude_none=True)["value"] == {"none": None}
     _assert_none_landed(
-        transport.set(instance_id, request=request.model_copy(update={"dry_run": True})),
+        transport.write(
+            instance_id,
+            request=as_write_request(request.model_copy(update={"dry_run": True})),
+        ),
         status="would_accept",
     )
-    _assert_none_landed(transport.set(instance_id, request=request))
-    refused = transport.set(
+    _assert_none_landed(transport.write(instance_id, request=as_write_request(request)))
+    refused = transport.write(
         instance_id,
-        request=SetRequest(
-            subject=WI1, field=NO_INVERSE, value=NoneValue(none=None), because="Closed."
+        request=as_write_request(
+            SetRequest(subject=WI1, field=NO_INVERSE, value=NoneValue(none=None), because="Closed.")
         ),
     )
     assert refused.refused and refused.refusal is not None
@@ -211,23 +218,30 @@ changes:
         _assert_none_landed(WriteOutcome.model_validate(json.loads(result.stdout)), status=status)
 
 
-def test_the_mcp_set_carries_the_none(
+def test_the_mcp_write_carries_the_none(
     world: tuple[CruxibleClient, str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     transport, instance_id, workspace = world
     monkeypatch.setattr(handlers, "_get_client", lambda: transport)
     monkeypatch.setenv("CRUXIBLE_MCP_WORKSPACE_ROOT", str(workspace))
-    refused = handlers.handle_playbill_set(
-        instance_id, subject=WI1, field=NO_INVERSE, value={"none": None}, because="Closed."
+    refused = handlers.handle_playbill_write(
+        instance_id,
+        changes=[{"op": "set", "subject": WI1, "field": NO_INVERSE, "value": {"none": None}}],
+        because="Closed.",
     )
     assert refused.refusal is not None and refused.refusal.code == UNDECLARED
     report_evidence(workspace, "closed")
-    landed = handlers.handle_playbill_set(
+    landed = handlers.handle_playbill_write(
         instance_id,
-        subject=WI1,
-        field=INVERSE,
-        value={"none": None},
+        changes=[
+            {
+                "op": "set",
+                "subject": WI1,
+                "field": INVERSE,
+                "value": {"none": None},
+                "evidence": {"kind": "file", "file": "reports.md#closed"},
+            }
+        ],
         because="The report says it is closed.",
-        evidence={"kind": "file", "file": "reports.md#closed"},
     )
     _assert_none_landed(landed)

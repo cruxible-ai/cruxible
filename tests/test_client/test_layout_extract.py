@@ -7,8 +7,12 @@ from typing import Any, get_args
 import pytest
 from pydantic import ValidationError
 
-from cruxible_client.contracts.capture_layouts import CaptureLayout
-from cruxible_client.contracts.procedures.extract import CompleteWhen, ExtractField, ExtractNode
+from cruxible_client.contracts.procedures.extract import (
+    CaptureLayout,
+    CompleteWhen,
+    ExtractField,
+    ExtractNode,
+)
 from cruxible_client.contracts.procedures.layout_extract import (
     KeyTypeOverride,
     LayoutExtractNode,

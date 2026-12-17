@@ -589,10 +589,19 @@ class ReviewOperationalStore:
         path = self.root / _TOUCH_LOG
         if path.is_symlink():
             raise ReviewOperationalStoreError("operational touch log is not trustworthy")
+        payload = f"{family}\t{directory.name}\n".encode("ascii")
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(path, flags, 0o600)
         try:
-            os.write(descriptor, f"{family}\t{directory.name}\n".encode("ascii"))
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                step = os.write(descriptor, view[written:])
+                if step <= 0:
+                    raise ReviewOperationalStoreError(
+                        "operational touch log write made no progress"
+                    )
+                written += step
         finally:
             os.close(descriptor)
 
@@ -646,10 +655,28 @@ class ReviewOperationalStore:
                 added = stream.read(size - replay.log_offset)
             # Only whole lines: a writer holds the lock, so none is partial.
             size = replay.log_offset + added.rfind(b"\n") + 1
+            malformed = False
             for line in added[: size - replay.log_offset].splitlines():
-                family, _separator, name = line.decode("ascii").partition("\t")
-                if family in _FAMILIES and name:
-                    replay.touched(family, name)
+                if not line:
+                    continue
+                try:
+                    decoded = line.decode("ascii")
+                except UnicodeDecodeError:
+                    malformed = True
+                    break
+                family, separator, name = decoded.partition("\t")
+                if (
+                    separator != "\t"
+                    or family not in _FAMILIES
+                    or not name
+                    or "\t" in name
+                    or name.startswith(".")
+                ):
+                    malformed = True
+                    break
+                replay.touched(family, name)
+            if malformed:
+                self._list_partitions(replay)
         replay.log_identity = identity
         replay.log_offset = size
         if compact and size > _TOUCH_LOG_COMPACT_BYTES and not is_previewing():
@@ -887,43 +914,6 @@ class ReviewOperationalStore:
                 payload_digest=payload_digest,
                 payload_bytes=payload_bytes,
             )
-
-    def check_append(
-        self,
-        *,
-        family: ReviewOperationalFamily,
-        partition_id: str,
-        event_id: str,
-        payload: BaseModel | dict[str, object],
-        expected_latest_event_digest: str | None | object = _UNCHECKED_PARTITION_HEAD,
-    ) -> None:
-        """Everything `append` checks before it writes, writing nothing (R12).
-
-        The same event-identity and partition-head checks, read without
-        initializing the store or creating the partition.
-        """
-
-        value = payload.model_dump(mode="json") if isinstance(payload, BaseModel) else payload
-        payload_digest = _payload_digest(value)
-        with self._locked():
-            held: _PartitionReplay | None = None
-            if self.root.exists():
-                replay = self._sync()
-                self._manifest(replay)
-                held = self._target(replay, family, partition_id)
-            if held is not None and event_id in held.event_ids:
-                event = held.events[held.event_ids[event_id]][0]
-                if event.payload_digest != payload_digest:
-                    raise ReviewOperationalStoreError(
-                        "operational event identity has conflicting payload bytes"
-                    )
-                return
-            latest = held.events[-1][0].event_digest if held is not None and held.events else None
-            if (
-                expected_latest_event_digest is not _UNCHECKED_PARTITION_HEAD
-                and expected_latest_event_digest != latest
-            ):
-                raise ReviewOperationalConcurrentChangeError
 
     def ensure_first(
         self,

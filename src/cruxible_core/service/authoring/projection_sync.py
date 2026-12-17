@@ -321,6 +321,9 @@ def _claim_backing_state(
     )
 
 
+_UNSET_REGISTRATIONS: object = object()
+
+
 class ProjectionCheckContext:
     """Request-scoped reads at one revision and instant, shared across every block."""
 
@@ -335,6 +338,7 @@ class ProjectionCheckContext:
         verdicts_by_identity: MutableMapping[str, ClaimVerdictResult] | None = None,
         resolution_statuses: Mapping[str, str] | None = None,
         backed_states: Mapping[str, tuple[str, bool] | None] | None = None,
+        registered_blocks: frozenset[tuple[str, str]] | None | object = _UNSET_REGISTRATIONS,
     ) -> None:
         """``backed_states`` are maintained answers for the live backed Claims, by
         qualified identity: (resolution status, visible under the projection
@@ -356,6 +360,7 @@ class ProjectionCheckContext:
         # its referenced predicates' facts, exactly as the served query does.
         self._shared_facts = facts_reader is not None
         self.verdicts = verdicts_by_identity
+        self._registered_blocks = registered_blocks
         self.queries: dict[bytes, ProjectionQueryBacking | CruxibleError | ValueError] = {}
         self.statuses: Mapping[str, str] | None = resolution_statuses
         self.visible_claim_ids: frozenset[str] | None = None
@@ -641,10 +646,20 @@ class ProjectionCheckContext:
         finally:
             _NODES.reset(nodes)
             _LINEAGES.reset(token)
-        # Detach strips a block the instance no longer publishes; one stat per read.
-        registered = projection_block_registered(
-            self.instance, source_id=request.stamp.source_id, block_id=request.stamp.block_id
-        )
+        # Detach strips a block the instance no longer publishes; reuse the caller's
+        # scoped registration set when provided (fail-closed None never reports unregistered).
+        if self._registered_blocks is _UNSET_REGISTRATIONS:
+            registered = projection_block_registered(
+                self.instance, source_id=request.stamp.source_id, block_id=request.stamp.block_id
+            )
+        elif self._registered_blocks is None:
+            registered = True
+        else:
+            assert isinstance(self._registered_blocks, frozenset)
+            registered = (
+                request.stamp.source_id,
+                request.stamp.block_id,
+            ) in self._registered_blocks
         return result.model_copy(update={"registered": registered})
 
     def _read(self, request: BlockSyncReadRequest) -> BlockSyncReadResult:

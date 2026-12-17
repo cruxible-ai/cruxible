@@ -727,12 +727,24 @@ def _require_refs(
             )
     if not wanted:
         return list(checked)
-    from cruxible_core.indexes.subject_identity import tree_key_reader
+    from cruxible_core.indexes.subject_identity import KeyReader, KeyTuple, tree_key_reader
 
-    key_reader = tree_key_reader(instance.immutable_tree_at(coordinate.git_oid))
     rewritten: dict[tuple[int, str], str] = {}
     with instance.bind_accepted_projection(coordinate) as projection:
         connection = projection.typed.connection
+        cached_key_reader: list[KeyReader] = []
+
+        def key_reader(kind: str, text: str) -> KeyTuple | None:
+            if not cached_key_reader:
+                direct_sources = getattr(projection, "_direct_ledger_sources", None)
+                if isinstance(direct_sources, Mapping):
+                    cached_key_reader.append(tree_key_reader(direct_sources))
+                else:
+                    cached_key_reader.append(
+                        tree_key_reader(instance.immutable_tree_at(coordinate.git_oid))
+                    )
+            return cached_key_reader[0](kind, text)
+
         for value, kinds, form, index in wanted:
             subject_id = value.split("/", 1)[1] if form == "ref" else value
             found: list[str] = []
@@ -1809,7 +1821,7 @@ _ARTIFACT_FIELD_COLUMNS: dict[str, dict[str, str]] = {
 }
 #: Definition filters whose values are true or false.
 _ARTIFACT_BOOLEAN_FIELDS = frozenset({"captured_required"})
-_ROLES = ("derivation", "environment_binding", "normative", "observation")
+_ROLES = ("derivation", "normative", "observation")
 _ARTIFACT_COLUMNS: dict[str, tuple[QueryColumn, ...]] = {
     "ClaimType": (
         QueryColumn(name="predicate", type="string"),
@@ -1850,7 +1862,7 @@ def _claim_type_detail(claim_type: ClaimType, owners: Mapping[str, str]) -> dict
     freshness = claim_type.evidence_freshness
     cells: dict[str, Any] = {
         "role": implied_role(claim_type),
-        "roles": list(claim_type.permitted_roles),
+        "roles": [role for role in claim_type.permitted_roles if role != "environment_binding"],
         "stale_after": (
             None if freshness is None else render_duration(freshness.stale_after.microseconds)
         ),
@@ -2700,7 +2712,44 @@ def _bare_kind_names_query(instance: PlaybillInstance, request: QueryRequest) ->
         or request.status != _LIVE_ONLY
     ):
         return False
+    from cruxible_core.runtime.direct_ledger import needs_historical_rebuild
+
     coordinate = resolve_read_coordinate(instance, request.at)
+    if needs_historical_rebuild(instance, coordinate):
+        if instance.blob_at(coordinate.git_oid, query_definition_path(kind)) is None:
+            return False
+        if instance._ledger.list_tree_with_sizes(
+            coordinate.git_oid, paths=(f"subject-kinds/{kind}.json", f"subjects/{kind}")
+        ):
+            return False
+        from cruxible_core.runtime.direct_ledger import (
+            _BASE_VOCABULARY_PREFIXES,
+            DirectLedgerReadScope,
+            run_with_direct_ledger_fallback,
+        )
+
+        def _check_query_def() -> bool:
+            with instance.bind_accepted_projection(coordinate) as projection:
+                if projection.typed.envelope(f"QueryDefinition:{kind}") is None:
+                    return False
+            return kind not in load_query_vocabulary(instance, coordinate).kinds
+
+        from cruxible_core.service.evidence.body_access import active_body_access
+
+        matched, _notices = run_with_direct_ledger_fallback(
+            instance,
+            coordinate,
+            scope_factory=lambda: DirectLedgerReadScope(
+                tree_prefixes=(*_BASE_VOCABULARY_PREFIXES, "query-definitions"),
+                include_citations=False,
+                include_backlinks=False,
+                exact_lookup=True,
+                label="bare_kind_query_def_check",
+            ),
+            operation=_check_query_def,
+            access=active_body_access(),
+        )
+        return matched
     with instance.bind_accepted_projection(coordinate) as projection:
         if projection.typed.envelope(f"QueryDefinition:{kind}") is None:
             return False
@@ -2721,6 +2770,11 @@ def service_playbill_query(
     ``served_claims`` receives the path of every Claim the page's rows served
     (whether or not the answer names Claims), for consumption receipts.
     """
+
+    from cruxible_core.runtime.direct_ledger import (
+        run_with_direct_ledger_fallback,
+        scope_for_query,
+    )
 
     mode = _mode(request)
     if mode == "inline" and _bare_kind_names_query(instance, request):
@@ -2771,6 +2825,46 @@ def service_playbill_query(
             field_path="evaluation_time",
         )
     coordinate = resolve_read_coordinate(instance, at)
+    eval_time = evaluation_time
+
+    def _run_query() -> QueryResultRecord:
+        return _execute_playbill_query_at_coordinate(
+            instance,
+            coordinate=coordinate,
+            mode=mode,
+            request=request,
+            selection=selection,
+            continuation=continuation,
+            evaluation_time=eval_time,
+            served_claims=served_claims,
+        )
+
+    from cruxible_core.service.evidence.body_access import active_body_access
+
+    result, notices = run_with_direct_ledger_fallback(
+        instance,
+        coordinate,
+        scope_factory=lambda: scope_for_query(request),
+        operation=_run_query,
+        access=active_body_access(),
+    )
+    if notices:
+        merged_notes = tuple(dict.fromkeys((*result.notes, *notices)))
+        result = result.model_copy(update={"notes": merged_notes})
+    return result
+
+
+def _execute_playbill_query_at_coordinate(
+    instance: PlaybillInstance,
+    *,
+    coordinate: AcceptedProjectionCoordinate,
+    mode: QueryMode,
+    request: QueryRequest,
+    selection: str,
+    continuation: _QueryCursor | None,
+    evaluation_time: datetime,
+    served_claims: set[str] | None,
+) -> QueryResultRecord:
     vocabulary = load_query_vocabulary(instance, coordinate)
     if mode == "named":
         answer = _named_answer(instance, coordinate, vocabulary, request, evaluation_time)

@@ -116,6 +116,12 @@ class PlaybillProposalListEntryV1(_StrictOperationalReadModel):
     terminal_reason: ProposalTerminalReason | None = None
     incomplete_reasons: tuple[ProposalIncompleteReason, ...] = ()
     withdrawal_present: bool = False
+    #: Distinct Subjects of indexed Claim members on open and awaiting-readmit
+    #: proposals. Omitted where no active subject index is maintained.
+    affected_subject_count: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
+    affected_subject_kinds: tuple[str, ...] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     #: ``awaiting_readmit`` only: the paths changed since its base that its change
     #: set touches or is judged under, sorted.
     stale_paths: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
@@ -326,7 +332,7 @@ def service_list_playbill_proposals(
         coordinate=coordinate,
         status_filter=status,
         # Closing details for this page's rows only, after the cursor's digest.
-        entries=_with_closing_details(instance, tuple(page)),
+        entries=_with_closing_details(instance, _with_subject_counts(instance, tuple(page))),
         truncated=truncated,
         next_cursor=(
             encode_list_cursor(
@@ -387,7 +393,7 @@ def service_playbill_proposal_status(
             evidence.read_candidate(evaluation.candidate_digest)
     if entry.withdrawal_present:
         evidence.read_withdrawal(resolved)
-    (entry,) = _with_closing_details(instance, (entry,))
+    (entry,) = _with_closing_details(instance, _with_subject_counts(instance, (entry,)))
     return entry
 
 
@@ -415,14 +421,18 @@ def open_proposal_at_target(
     """
 
     coordinate = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
-    return next(
+    entry = next(
         (
-            entry
-            for entry in _proposal_entries(instance, coordinate, target_ref=target_ref)
-            if entry.status == "open"
+            candidate
+            for candidate in _proposal_entries(instance, coordinate, target_ref=target_ref)
+            if candidate.status == "open"
         ),
         None,
     )
+    if entry is None:
+        return None
+    (entry,) = _with_closing_details(instance, _with_subject_counts(instance, (entry,)))
+    return entry
 
 
 def proposal_is_open(instance: PlaybillInstance, proposal_id: str) -> bool:
@@ -573,6 +583,70 @@ def _proposal_entries(
             )
         )
     return tuple(entries)
+
+
+def _with_subject_counts(
+    instance: PlaybillInstance,
+    entries: tuple[PlaybillProposalListEntryV1, ...],
+) -> tuple[PlaybillProposalListEntryV1, ...]:
+    """Seek only this page's open Claim slots, after pagination and cursor hashing.
+
+    The index drops these slots on settlement. A closed card must not claim
+    zero affected Subjects. For a proposal that was open at an earlier pinned
+    coordinate and settled/closed since, recover its exact Claim slots from its
+    retained or settled candidate rather than reporting zero.
+    """
+    from cruxible_core.indexes.proposals.proposal_index import _claim_slots
+    from cruxible_core.indexes.subject_identity import subject_kind_of
+
+    pending = [entry.proposal_id for entry in entries if entry.status in _UNSETTLED_STATUSES]
+    if not pending:
+        return entries
+    evidence = instance.proposal_evidence()
+    assert evidence.index is not None
+    kinds: dict[str, set[str]] = {key: set() for key in pending}
+    counts: dict[str, int] = defaultdict(int)
+    closed_since_pin: list[tuple[str, str | None, str | None]] = []
+    with evidence.index.read(evidence) as connection:
+        for start in range(0, len(pending), 500):
+            keys = pending[start : start + 500]
+            marks = ",".join("?" for _ in keys)
+            for proposal, path in connection.execute(
+                "SELECT DISTINCT proposal_id,subject_path FROM proposal_subjects "
+                f"INDEXED BY proposal_subjects_by_proposal WHERE proposal_id IN ({marks})",
+                keys,
+            ):
+                kinds[proposal].add(subject_kind_of(path)[0])
+                counts[proposal] += 1
+            for proposal, candidate_digest, tree_oid in connection.execute(
+                "SELECT proposal_id,candidate_digest,evaluated_tree_oid FROM proposals "
+                f"WHERE proposal_id IN ({marks}) "
+                "AND (accepted_sequence IS NOT NULL OR withdrawal_path IS NOT NULL "
+                "OR EXISTS(SELECT 1 FROM proposal_readmissions r "
+                "WHERE r.source_proposal_id=proposals.proposal_id))",
+                keys,
+            ):
+                closed_since_pin.append((proposal, candidate_digest, tree_oid))
+    for proposal, candidate_digest, tree_oid in closed_since_pin:
+        try:
+            slots = _claim_slots(evidence, candidate_digest, tree_oid)
+        except CoreError:
+            kinds.pop(proposal, None)
+            continue
+        subjects = {subject for subject, _predicate in slots}
+        kinds[proposal] = {subject_kind_of(path)[0] for path in subjects}
+        counts[proposal] = len(subjects)
+    return tuple(
+        entry.model_copy(
+            update={
+                "affected_subject_count": counts[entry.proposal_id],
+                "affected_subject_kinds": tuple(sorted(kinds[entry.proposal_id])),
+            }
+        )
+        if entry.proposal_id in kinds
+        else entry
+        for entry in entries
+    )
 
 
 def _with_closing_details(
@@ -786,40 +860,51 @@ class _LinkedReadmission:
 
 
 def _readmissions_by_source(
-    instance: PlaybillInstance, connection: sqlite3.Connection, actor_id: str
+    instance: PlaybillInstance,
+    connection: sqlite3.Connection,
+    source_proposal_ids: Sequence[str],
 ) -> dict[str, tuple[_LinkedReadmission, ...]]:
-    """The author's readmissions, keyed by the stale proposal each re-admits.
+    """Readmissions linked to ``source_proposal_ids``, keyed by each stale source.
 
-    The readmission ref is only where to look. What links a readmission to
-    its source is the ``readmits`` record on its own immutable admission,
-    which only the readmit service writes and which is bound to the
-    admission's identity through ``source_compilation_digest``. A proposal
-    that merely spells a readmission ref links nothing, and the link does not
-    depend on the head its evaluation happened to read.
+    Seeks ``proposal_readmissions`` keyed by ``(source_proposal_id, proposal_id)``
+    joined with ``proposals`` so cost is ``O(len(source_proposal_ids) + matches)``
+    instead of opening every historical readmission authored by an actor. What
+    links a readmission to its source remains the immutable ``readmits`` record
+    on its admission (bound through ``source_compilation_digest``), which is
+    still verified for every matched row.
     """
 
-    prefix = _READMISSION_REF.format(actor_id=actor_id)
-    rows = connection.execute(
-        "SELECT proposal_id,evaluation_status,withdrawal_path,accepted_sequence FROM proposals "
-        "WHERE target_ref>=? AND target_ref<? AND actor_id=? AND admission_path IS NOT NULL "
-        "ORDER BY admitted_at_us,proposal_id",
-        (prefix, prefix + "\uffff", actor_id),
-    ).fetchall()
+    unique_sources = tuple(dict.fromkeys(source_proposal_ids))
+    if not unique_sources:
+        return {}
     evidence = instance.proposal_evidence()
     found: dict[str, list[_LinkedReadmission]] = {}
-    for row in rows:
-        link = evidence.read_admission(row["proposal_id"]).readmits
-        if link is None:
-            continue
-        found.setdefault(link.source_proposal_id, []).append(
-            _LinkedReadmission(
-                proposal_id=row["proposal_id"],
-                link=link,
-                evaluation_status=row["evaluation_status"],
-                withdrawn=row["withdrawal_path"] is not None,
-                accepted_sequence=row["accepted_sequence"],
+    chunk_size = 500
+    for start in range(0, len(unique_sources), chunk_size):
+        chunk = unique_sources[start : start + chunk_size]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = connection.execute(
+            "SELECT r.source_proposal_id,p.proposal_id,p.evaluation_status,"
+            "p.withdrawal_path,p.accepted_sequence "
+            "FROM proposal_readmissions r "
+            "JOIN proposals p ON p.proposal_id=r.proposal_id "
+            f"WHERE r.source_proposal_id IN ({placeholders}) AND p.admission_path IS NOT NULL "
+            "ORDER BY p.admitted_at_us,p.proposal_id",
+            chunk,
+        ).fetchall()
+        for row in rows:
+            link = evidence.read_admission(row["proposal_id"]).readmits
+            if link is None or link.source_proposal_id != row["source_proposal_id"]:
+                continue
+            found.setdefault(link.source_proposal_id, []).append(
+                _LinkedReadmission(
+                    proposal_id=row["proposal_id"],
+                    link=link,
+                    evaluation_status=row["evaluation_status"],
+                    withdrawn=row["withdrawal_path"] is not None,
+                    accepted_sequence=row["accepted_sequence"],
+                )
             )
-        )
     return {source: tuple(items) for source, items in found.items()}
 
 
@@ -848,12 +933,12 @@ def proposal_readmission(
 ) -> ProposalReadmission | None:
     """The readmission carrying `proposal_id`'s change at `coordinate`, if any."""
 
-    actor_id = instance.proposal_evidence().read_admission(proposal_id).actor_id
+    instance.proposal_evidence().read_admission(proposal_id)
     with _bound_inventory(instance, coordinate) as bound:
         if bound is None:
             return None
         connection, sequence = bound
-        linked = _readmissions_by_source(instance, connection, actor_id)
+        linked = _readmissions_by_source(instance, connection, (proposal_id,))
         return _carrying_readmission(linked.get(proposal_id, ()), sequence)
 
 
@@ -898,13 +983,11 @@ def stale_unreadmitted_proposals(
             parameters=parameters,
         )
         stale = []
-        linked_by_actor: dict[str, dict[str, tuple[_LinkedReadmission, ...]]] = {}
+        linked_by_source = _readmissions_by_source(
+            instance, connection, [row["proposal_id"] for row in rows]
+        )
         for row in rows:
-            if row["actor_id"] not in linked_by_actor:
-                linked_by_actor[row["actor_id"]] = _readmissions_by_source(
-                    instance, connection, row["actor_id"]
-                )
-            linked = linked_by_actor[row["actor_id"]].get(row["proposal_id"], ())
+            linked = linked_by_source.get(row["proposal_id"], ())
             here = readmission_operation_digest(row["proposal_id"], coordinate)
             # Readmitted at this coordinate (whatever its verdict: readmit
             # answers that one again), or carried by a readmission elsewhere.
@@ -1194,6 +1277,223 @@ def proposals_awaiting_activation(
             )
         )
     return tuple(ready)
+
+
+@dataclass(frozen=True)
+class CallerProposalWork:
+    """One caller's proposal-queue slices at one coordinate, computed in one pass."""
+
+    stale_authored: tuple[StaleProposal, ...] = ()
+    awaiting_approval: tuple[ProposalAwaitingApproval, ...] = ()
+    stale_awaiting_approval: tuple[tuple[StaleProposal, int, int], ...] = ()
+    awaiting_activation: tuple[ProposalAwaitingActivation, ...] = ()
+
+
+def _approval_awaited_from_loaded(
+    candidate: CandidateRecord,
+    signers: set[str],
+    *,
+    actor_id: str,
+    principal_id: str,
+    ordinary_principal_ids: frozenset[str],
+    include_self_approval_policy: bool = False,
+) -> tuple[int, int] | None:
+    if principal_id in signers:
+        return None
+    if candidate.approval_requirements:
+        if actor_id == principal_id:
+            return None
+        eligible = len((signers - {actor_id}) & ordinary_principal_ids)
+        minimum = candidate.approval_requirements[0].minimum_distinct_signers
+        return None if eligible >= minimum else (eligible, minimum)
+    if _signature_required_unsigned(candidate, signers, ordinary_principal_ids):
+        return 0, 1
+    if (
+        not include_self_approval_policy
+        or _is_principal_lifecycle_only(candidate)
+        or actor_id == principal_id
+    ):
+        return None
+    eligible = len((signers - {actor_id}) & ordinary_principal_ids)
+    return None if eligible >= 1 else (eligible, 1)
+
+
+def caller_proposal_work(
+    instance: PlaybillInstance,
+    coordinate: AcceptedCoordinate,
+    *,
+    principal_id: str,
+    ordinary_principal_ids: frozenset[str],
+) -> CallerProposalWork:
+    """Compute stale, approval, stale-approval, and activation slices in one shared pass.
+
+    Shares one ``_bound_inventory`` read, one ``_readmissions_by_source`` probe,
+    one ``overlap_check`` context (at most one check per moved candidate), and
+    per-call candidate/approval memoization across all four ``next`` proposal
+    builders. Output matches calling ``stale_unreadmitted_proposals``,
+    ``proposals_awaiting_approval``, ``stale_proposals_awaiting_approval``, and
+    ``proposals_awaiting_activation`` independently.
+    """
+
+    is_ordinary = principal_id in ordinary_principal_ids
+    columns = (
+        "proposal_id,actor_id,target_ref,admitted_at_us,"
+        "candidate_parent_semantic_root,candidate_digest"
+    )
+    extra_where = "" if is_ordinary else " AND actor_id=?"
+    extra_params: tuple[str, ...] = () if is_ordinary else (principal_id,)
+    unreadmitted_ids: set[str] = set()
+    with _bound_inventory(instance, coordinate) as bound:
+        if bound is None:
+            return CallerProposalWork()
+        connection, sequence = bound
+        here_rows = _open_candidates(
+            connection,
+            sequence,
+            columns=columns,
+            where="candidate_parent_semantic_root=?" + extra_where,
+            parameters=(coordinate.semantic_root, *extra_params),
+        )
+        moved_rows = _open_candidates(
+            connection,
+            sequence,
+            columns=columns,
+            where="candidate_parent_semantic_root IS NOT NULL "
+            "AND candidate_parent_semantic_root!=?" + extra_where,
+            parameters=(coordinate.semantic_root, *extra_params),
+        )
+        if moved_rows:
+            linked_by_source = _readmissions_by_source(
+                instance, connection, [row["proposal_id"] for row in moved_rows]
+            )
+            for row in moved_rows:
+                pid = row["proposal_id"]
+                linked = linked_by_source.get(pid, ())
+                here_digest = readmission_operation_digest(pid, coordinate)
+                if any(item.link.operation_digest == here_digest for item in linked):
+                    continue
+                if _carrying_readmission(linked, sequence):
+                    continue
+                unreadmitted_ids.add(pid)
+
+    stale_paths_by_id: dict[str, tuple[str, ...]] = {}
+    if moved_rows:
+        from cruxible_core.service.proposals.staleness import overlap_check
+
+        with overlap_check(instance, coordinate) as check:
+            stale_paths_by_id = {
+                row["proposal_id"]: check(
+                    proposal_id=row["proposal_id"],
+                    candidate_digest=row["candidate_digest"],
+                    parent_semantic_root=row["candidate_parent_semantic_root"],
+                )
+                for row in moved_rows
+            }
+
+    open_rows = sorted(
+        [*here_rows, *(row for row in moved_rows if not stale_paths_by_id[row["proposal_id"]])],
+        key=lambda row: (row["admitted_at_us"], row["proposal_id"]),
+    )
+    stale_all = [
+        StaleProposal(
+            proposal_id=row["proposal_id"],
+            actor_id=row["actor_id"],
+            target_ref=row["target_ref"],
+            admitted_at=timestamp(row["admitted_at_us"]),
+            candidate_parent_semantic_root=row["candidate_parent_semantic_root"],
+            candidate_digest=row["candidate_digest"],
+            stale_paths=paths,
+        )
+        for row in moved_rows
+        if row["proposal_id"] in unreadmitted_ids
+        and (paths := stale_paths_by_id[row["proposal_id"]])
+    ]
+    stale_authored = tuple(p for p in stale_all if p.actor_id == principal_id)
+
+    evidence = instance.proposal_evidence()
+    candidate_cache: dict[str, CandidateRecord] = {}
+    signers_cache: dict[str, set[str]] = {}
+
+    def loaded(candidate_digest: str) -> tuple[CandidateRecord, set[str]]:
+        if candidate_digest not in candidate_cache:
+            candidate_cache[candidate_digest] = evidence.read_candidate(candidate_digest)
+            signers_cache[candidate_digest] = {
+                submission.attestation.signer_id
+                for submission in evidence.read_approvals(candidate_digest)
+            }
+        return candidate_cache[candidate_digest], signers_cache[candidate_digest]
+
+    awaiting_approval: list[ProposalAwaitingApproval] = []
+    stale_awaiting_approval: list[tuple[StaleProposal, int, int]] = []
+    if is_ordinary:
+        for row in open_rows:
+            candidate, signers = loaded(row["candidate_digest"])
+            counts = _approval_awaited_from_loaded(
+                candidate,
+                signers,
+                actor_id=row["actor_id"],
+                principal_id=principal_id,
+                ordinary_principal_ids=ordinary_principal_ids,
+                include_self_approval_policy=True,
+            )
+            if counts is not None:
+                eligible, minimum = counts
+                awaiting_approval.append(
+                    ProposalAwaitingApproval(
+                        proposal_id=row["proposal_id"],
+                        actor_id=row["actor_id"],
+                        target_ref=row["target_ref"],
+                        admitted_at=timestamp(row["admitted_at_us"]),
+                        candidate_digest=row["candidate_digest"],
+                        minimum_distinct_signers=minimum,
+                        eligible_approvals=eligible,
+                    )
+                )
+        for proposal in stale_all:
+            candidate, signers = loaded(proposal.candidate_digest)
+            counts = _approval_awaited_from_loaded(
+                candidate,
+                signers,
+                actor_id=proposal.actor_id,
+                principal_id=principal_id,
+                ordinary_principal_ids=ordinary_principal_ids,
+            )
+            if counts is not None:
+                stale_awaiting_approval.append((proposal, *counts))
+
+    awaiting_activation: list[ProposalAwaitingActivation] = []
+    for row in open_rows:
+        if row["actor_id"] != principal_id:
+            continue
+        candidate, signers = loaded(row["candidate_digest"])
+        if _is_principal_lifecycle_only(candidate):
+            continue
+        eligible = len((signers - {row["actor_id"]}) & ordinary_principal_ids)
+        if candidate.approval_requirements:
+            if eligible < candidate.approval_requirements[0].minimum_distinct_signers:
+                continue
+        elif _is_compiler_upgrade(candidate):
+            if _signature_required_unsigned(candidate, signers, ordinary_principal_ids):
+                continue
+        elif eligible < 1 and ordinary_principal_ids - {row["actor_id"]}:
+            continue
+        awaiting_activation.append(
+            ProposalAwaitingActivation(
+                proposal_id=row["proposal_id"],
+                target_ref=row["target_ref"],
+                admitted_at=timestamp(row["admitted_at_us"]),
+                candidate_digest=row["candidate_digest"],
+                approvals=eligible,
+                approval_required=bool(candidate.approval_requirements),
+            )
+        )
+
+    return CallerProposalWork(
+        stale_authored=stale_authored,
+        awaiting_approval=tuple(awaiting_approval),
+        stale_awaiting_approval=tuple(stale_awaiting_approval),
+        awaiting_activation=tuple(awaiting_activation),
+    )
 
 
 def proposal_touches(
@@ -1634,7 +1934,7 @@ def author_repair(
         )
     if _target_leaf(source).startswith("claim-type-migration-"):
         return RepairOperation(operation="cruxible.claim-type.migrate")
-    return RepairOperation(operation="cruxible.authoring.list")
+    return RepairOperation(operation="cruxible.write")
 
 
 def _proposed_kit_receipt(
@@ -2236,6 +2536,39 @@ def _close_once(
             # The index row precedes the record (a crash between them leaves a
             # row a read ignores until a record says rejected) ...
             instance.refusal_index().record_rejection(instance, record)
+        # Collect any CAS provider code digests referenced by this proposal before closing so
+        # rejected/withdrawn proposals sweep unreferenced code blobs without scanning the CAS.
+        closed_cas_digests: frozenset[str] = frozenset()
+        if record.kind in {"rejected", "withdrawn"}:
+            try:
+                pre_eval = instance.proposal_evidence().read_evaluation(record.proposal_id)
+                if (
+                    pre_eval.candidate_digest is not None
+                    and pre_eval.evaluated_tree_oid is not None
+                ):
+                    pre_candidate = instance.proposal_evidence().read_candidate(
+                        pre_eval.candidate_digest
+                    )
+                    provider_paths = tuple(
+                        m.path
+                        for m in pre_candidate.members
+                        if m.path.startswith("providers/") and m.path.endswith(".json")
+                    )
+                    if provider_paths:
+                        from cruxible_core.providers.cas_code import (
+                            candidate_provider_cas_digests,
+                        )
+
+                        blobs = instance.proposal_blobs(
+                            pre_eval.evaluated_tree_oid,
+                            provider_paths,
+                            proposal_id=record.proposal_id,
+                        )
+                        closed_cas_digests = candidate_provider_cas_digests(
+                            blobs, paths=provider_paths
+                        )
+            except Exception:
+                closed_cas_digests = frozenset()
         # A pinned close confirms the live accepted head and records while
         # holding it still (R12).
         with mode.committing():
@@ -2263,6 +2596,10 @@ def _close_once(
                 else "withdrawn"
             ),
         )
+    if closed_cas_digests and record.kind in {"rejected", "withdrawn"}:
+        from cruxible_core.providers.cas_code import sweep_unreferenced_proposal_code_blobs
+
+        sweep_unreferenced_proposal_code_blobs(instance, candidate_digests=closed_cas_digests)
     _end_closed_intent(instance, record.proposal_id)
     from cruxible_core.service.procedures.line_dispatch import reconcile_proposal_obligations
 
@@ -2425,6 +2762,7 @@ __all__ = [
     "PlaybillProposalRejectResultV1",
     "PlaybillProposalWithdrawResultV1",
     "PlaybillWhoAmIV1",
+    "CallerProposalWork",
     "CredentialPermissionMode",
     "PrincipalRegistrationStatus",
     "ProposalAwaitingApproval",
@@ -2433,6 +2771,7 @@ __all__ = [
     "ProposalTerminalReason",
     "StaleProposal",
     "WhoAmIActorIdSource",
+    "caller_proposal_work",
     "proposal_readmission",
     "proposal_still_open",
     "proposals_awaiting_activation",

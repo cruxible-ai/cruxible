@@ -174,19 +174,11 @@ def epss_spec() -> Any:
             _fetch("epss"),
             {"read": "watched", "query": "security.watched-vulnerabilities"},
             {
-                "transform": "watch_keys",
-                "kind": "shape",
-                "spec": {
-                    "input": "$steps.watched.rows",
-                    "fields": {"cve_id": {"from": "$item.fields.cve_id"}},
-                },
-            },
-            {
                 "extract": "scores",
                 "capture": "$steps.catalog.capture",
                 "records": "data",
                 "header": ["score_date"],
-                "only_keys": "$steps.watch_keys.rows",
+                "only_keys": "$steps.watched.rows",
             },
             {
                 "id": "write",

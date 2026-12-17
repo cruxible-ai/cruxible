@@ -11,9 +11,9 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validat
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle, ArtifactPin
 from cruxible_client.contracts.canonical import (
     ArtifactDigest,
-    Sha256Value,
     pretty_canonical_bytes,
     typed_digest,
+    validate_sha256_tagged,
 )
 from cruxible_client.contracts.claim_handles import CLAIM_ANY_ID_RE, parse_claim_slot_ref
 from cruxible_client.contracts.claims import (
@@ -52,11 +52,7 @@ class ClaimVersionReference(_ContractModel):
     statement_digest: str
     coordinate: AcceptedCoordinate
 
-    @field_validator("artifact_digest", "statement_digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("artifact_digest", "statement_digest")(validate_sha256_tagged)
 
     @model_validator(mode="after")
     def _claim(self) -> ClaimVersionReference:

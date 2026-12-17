@@ -17,6 +17,7 @@ from cruxible_core.compiler.projection_artifacts import registered_path_kind
         ("claim-types/project.work_item/status.json", "claim-type"),
         ("capture-contracts/erp-release.json", "capture-contract"),
         ("claims/12/CLM-12" + "ab" * 15 + ".json", "claim"),
+        ("claim-evidence/12/CEV-12" + "ab" * 15 + ".json", "claim-evidence"),
         ("procedures/product-lot-release.json", "procedure"),
         ("lines/product-lot-release.json", "line"),
         ("query-definitions/project.active_work.json", "query-definition"),

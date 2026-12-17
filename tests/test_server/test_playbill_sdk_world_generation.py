@@ -16,12 +16,15 @@ from cruxible_client.authoring.schema_stub import (
     render_schema_stub,
     schema_vocabulary_digest,
 )
-from cruxible_client.authoring.sdk_types import (
-    PendingClaimTypeRef,
-    PendingSubjectRef,
-)
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactLifecycle
 from cruxible_client.contracts.attestations import ApprovalStatement
+from cruxible_client.contracts.authoring.inputs import (
+    ClaimInput,
+    ClaimTypeInput,
+    LiteralObjectInput,
+    SelfSourceInput,
+    SubjectInput,
+)
 from cruxible_client.contracts.claim_types import ClaimType
 from cruxible_client.contracts.subjects import SubjectShell
 from cruxible_client.transport.http import CruxibleClient
@@ -139,19 +142,18 @@ def _accept_vocabulary(
 ) -> None:
     """Land the vocabulary and one Subject the later sets read."""
 
-    draft = playbill.changes(rationale="Open the vulnerability vocabulary.")
-    draft.claim_type(_severity_type())
-    draft.claim_type(_affects_type())
-    # Advisories and packages are named by their slug (identity D6).
-    declare_by_slug(draft, VULNERABILITY_KIND, PACKAGE_KIND)
-    draft.subject(playbill.new_subject(VULNERABILITY_KIND, key="cve-2026-69247"))
-    intent = draft.prepare()
-    assert not intent.refused, intent.diagnostics
-    submitted = intent.submit(accept="never")
-    assert submitted._candidate_status is not None
-    proposal_id = submitted._candidate_status.proposal_id
-    assert proposal_id is not None
-    _approve_and_activate(http, instance_id, private_key_path, proposal_id)
+    with playbill.tx(because="Open the vulnerability vocabulary.", accept="never") as tx:
+        tx.add_definitions(
+            ClaimTypeInput(kind="claim_type", claim_type=_severity_type()),
+            ClaimTypeInput(kind="claim_type", claim_type=_affects_type()),
+        )
+        # Advisories and packages are named by their slug (identity D6).
+        declare_by_slug(tx, VULNERABILITY_KIND, PACKAGE_KIND)
+        tx.add_definitions(
+            SubjectInput(kind="subject", subject_kind=VULNERABILITY_KIND, key="cve-2026-69247")
+        )
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, private_key_path, tx.receipt.proposal_id)
     playbill.refresh()
 
 
@@ -166,50 +168,16 @@ def test_a_same_set_definition_lands_with_the_claim_that_reads_it_in_one_generat
     base_coord = playbill.coordinate
     pinned_base = playbill.at(base_coord)
 
-    draft = playbill.changes(rationale="Name the package this advisory affects.")
-    package = draft.subject(playbill.new_subject("sec.package", key="click"))
-    assert isinstance(package, PendingSubjectRef)
-    draft.claim(
-        subject="sec.vulnerability/cve-2026-69247",
-        predicate=AFFECTS,
-        value=package,
-        role="observation",
-        rationale="The advisory names this package.",
-        supported_by=None,
-        copied_from=None,
-        self_source="affects: click\n",
-        qualifier=None,
-        effective_period=None,
-        revises=None,
-        dispositions={},
-        subject_definition=None,
-        claim_type_definition=None,
-    )
-    draft.claim(
-        subject="sec.vulnerability/cve-2026-69247",
-        predicate=SEVERITY,
-        value="high",
-        role="observation",
-        rationale="The advisory rates this vulnerability.",
-        supported_by=None,
-        copied_from=None,
-        self_source="severity: high\n",
-        qualifier=None,
-        effective_period=None,
-        revises=None,
-        dispositions={},
-        subject_definition=None,
-        claim_type_definition=None,
-    )
-    intent = draft.prepare()
-    assert not intent.refused, intent.diagnostics
-    assert len(intent._raw["payload"]["members"]) == 3
-
-    submitted = intent.submit(accept="never")
-    assert submitted._candidate_status is not None
-    proposal_id = submitted._candidate_status.proposal_id
-    assert proposal_id is not None
-    receipt = _approve_and_activate(http, instance_id, private_key_path, proposal_id)
+    with playbill.tx(because="Name the package this advisory affects.", accept="never") as tx:
+        pkg = tx.put_raw("sec.package", "click")
+        tx.update_raw(
+            VULNERABILITY_KIND,
+            "cve-2026-69247",
+            {"sec.vuln.affects_package": [pkg], "sec.vuln.severity": "high"},
+            role="observation",
+        )
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None
+    receipt = _approve_and_activate(http, instance_id, private_key_path, tx.receipt.proposal_id)
     assert receipt.accepted_coordinate is not None
     # Another client accepted. The live connection has not refreshed or read
     # the new head, and the pinned snapshot still has no severity Claims.
@@ -234,7 +202,6 @@ def test_a_same_set_claim_type_ref_states_a_claim_under_the_type_it_defines(
     playbill, http, instance_id, private_key_path = connection
     _accept_vocabulary(playbill, http, instance_id, private_key_path)
 
-    draft = playbill.changes(rationale="Open the severity note slot and use it once.")
     note_type = _severity_type().model_copy(
         update=claim_type_changes(
             predicate="sec.vuln.note",
@@ -242,32 +209,21 @@ def test_a_same_set_claim_type_ref_states_a_claim_under_the_type_it_defines(
             identity=ArtifactIdentity(kind="ClaimType", name="sec.vuln.note"),
         )
     )
-    predicate = draft.claim_type(note_type)
-    assert isinstance(predicate, PendingClaimTypeRef)
-    draft.claim(
-        subject=f"{VULNERABILITY_KIND}/cve-2026-69247",
-        predicate=predicate,
-        value="Escalated by the platform leads.",
-        role="observation",
-        rationale="The runbook records the escalation.",
-        supported_by=None,
-        copied_from=None,
-        self_source="note: escalated\n",
-        qualifier=None,
-        effective_period=None,
-        revises=None,
-        dispositions={},
-        subject_definition=None,
-        claim_type_definition=None,
-    )
-    intent = draft.prepare()
-
-    assert not intent.refused, intent.diagnostics
-    submitted = intent.submit(accept="never")
-    assert submitted._candidate_status is not None
-    proposal_id = submitted._candidate_status.proposal_id
-    assert proposal_id is not None
-    _approve_and_activate(http, instance_id, private_key_path, proposal_id)
+    with playbill.tx(because="Open the severity note slot and use it once.", accept="never") as tx:
+        tx.add_definitions(
+            ClaimTypeInput(kind="claim_type", claim_type=note_type),
+            ClaimInput(
+                kind="claim",
+                subject=f"{VULNERABILITY_KIND}/cve-2026-69247",
+                predicate="sec.vuln.note",
+                object=LiteralObjectInput(kind="literal", value="Escalated by the platform leads."),
+                role="observation",
+                rationale="The runbook records the escalation.",
+                source=SelfSourceInput(kind="self_source", body="note: escalated\n"),
+            ),
+        )
+    assert tx.receipt is not None and tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, private_key_path, tx.receipt.proposal_id)
     playbill.refresh()
 
     predicates = {

@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from cruxible_client.contracts._repr import one_line_repr
 from cruxible_client.contracts.gate_outcome import GateOutcome
 from cruxible_client.contracts.procedures.results import (
     ProcedureAdmissionRefusal,
@@ -304,10 +305,7 @@ class LineEnablement(BaseModel):
 
         return "\n".join(line_enablement_lines(self))
 
-    def __repr__(self) -> str:
-        from cruxible_client.contracts.text_display import one_line_repr
-
-        return one_line_repr(self)
+    __repr__ = one_line_repr
 
 
 class LineDispatchItem(BaseModel):

@@ -97,6 +97,7 @@ class DirectClaimAuthoringV1(_StrictFixtureModel):
     dependency_subject_shells: tuple[SubjectShell, ...] = ()
     dependency_claim_types: tuple[ClaimType, ...] = ()
     existing_statement_handoffs: tuple[ExistingStatementHandoffV1, ...] = ()
+    replaces_citations: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -244,6 +245,7 @@ def _payload(
             else None
         ),
         "existing_claim_dispositions": _dispositions(instance, authoring),
+        "replaces_citations": authoring.replaces_citations,
     }
     if authoring.subject_shell is None and authoring.claim_type_artifact is None:
         return ClaimAuthoringPayload.model_validate(base)
@@ -408,10 +410,22 @@ def service_propose_playbill_claim(
         raise AssertionError(inspection.proposal.evaluation.diagnostics)
     identity = submitted.intent.semantic_identity
     path = claim_path(identity)
-    claim = parse_claim(instance.proposal_tree(evaluated_oid)[path], path=path)
+    proposal_tree = instance.proposal_tree(evaluated_oid)
+    claim = parse_claim(proposal_tree[path], path=path)
     if claim.retirement is not None:
         raise AssertionError("AuthoringIntent fixture did not lower to a live Claim")
-    captures = tuple(item.capture_digest for item in claim.backing.citations)
+    from cruxible_client.contracts.claim_evidence_attachments import parse_claim_evidence
+
+    captures_list = [item.capture_digest for item in claim.backing.citations]
+    for member_path, raw in sorted(proposal_tree.items()):
+        if not (member_path.startswith("claim-evidence/") and member_path.endswith(".json")):
+            continue
+        attachment = parse_claim_evidence(raw, path=member_path)
+        if attachment.claim == claim.identity and attachment.lifecycle.state == "live":
+            for item in attachment.backing.citations:
+                if item.capture_digest not in captures_list:
+                    captures_list.append(item.capture_digest)
+    captures = tuple(captures_list)
     return DirectClaimProposalV1(
         proposal=inspection,
         claim_identity=claim.identity.qualified,

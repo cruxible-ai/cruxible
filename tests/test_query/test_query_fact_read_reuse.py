@@ -112,17 +112,25 @@ def test_live_only_read_does_not_require_retired_law_evidence(
     assert len(reader.build().claims) == live
 
 
+@pytest.mark.parametrize("mapping_kind", ("dict", "indexed"))
 @pytest.mark.parametrize("include_retired", (False, True))
 def test_evidence_lookup_and_claim_parse_keep_original_refusal_order(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, include_retired: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    include_retired: bool,
+    mapping_kind: str,
 ) -> None:
     instance, _owner = seed_claims(tmp_path)
     coordinate, tree, path = _retired_tree(instance)
     history = query._claim_read_history_index(instance, coordinate=coordinate)
-    history = replace(
-        history,
-        law_evidence={item: law for item, law in history.law_evidence.items() if item != path},
-    )
+    if mapping_kind == "dict":
+        history = replace(
+            history,
+            law_evidence={item: law for item, law in history.law_evidence.items() if item != path},
+        )
+    else:
+        assert isinstance(history.law_evidence, query._IndexedClaimLawEvidence)
+        history.law_evidence._prefetched[path] = None
     tree[path] = b"not a Claim"
     monkeypatch.setattr(
         instance, "blobs_at", lambda oid, paths: {p: tree[p] for p in paths if p in tree}

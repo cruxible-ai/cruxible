@@ -13,10 +13,8 @@ from cruxible_client.contracts.procedures.node_summary import (
     NODE_SUMMARY_MAX_BYTES,
     ClaimsRunSummary,
     ExtractRunSummary,
-    GuardRunSummary,
 )
-from tests.support.procedures import procedure_spec, refs
-from tests.test_pilot.support import FIXTURES, kev_spec, pilot_world
+from tests.test_pilot.support import FIXTURES, pilot_world
 from tests.test_procedures.test_claims_terminal import activate, candidate_claims, run
 
 # Executor-only fixtures: these tests author Procedure step kinds the template
@@ -104,38 +102,6 @@ def test_invalid_field_and_duplicates_are_counted_where_they_arise(tmp_path: Pat
     assert extract.records == _fixture_records("kev-duplicates.json")
     assert extract.duplicates == 2 and not extract.complete
     assert _summaries(state)["write"].written == len(candidate_claims(instance, state)) == 4
-
-
-@pytest.mark.parametrize(("threshold", "branch"), [(0, "then"), (5, "else")])
-def test_guard_summary_names_its_branch_and_numeric_operands(
-    tmp_path: Path, threshold: int, branch: str
-) -> None:
-    base = kev_spec().model_dump(mode="python", by_alias=True)
-    guard = refs(
-        {
-            "guard": {
-                "op": "gt",
-                "left": "$steps.entries.count",
-                "right": {"literal": threshold},
-            },
-            "else": {"halt": "nothing_listed"},
-        }
-    )
-    base["steps"] = [*base["steps"][:-1], guard, base["steps"][-1]]
-    instance, root = pilot_world(tmp_path, "kev.json", spec=procedure_spec(base=base))
-    state = run(instance, root)
-    summaries = _summaries(state)
-    (guard_summary,) = (s for s in summaries.values() if isinstance(s, GuardRunSummary))
-    assert guard_summary.branch == branch
-    (operand,) = guard_summary.operands
-    assert (operand.operator, operand.left, operand.right) == ("gt", 2, threshold)
-    if branch == "else":
-        assert state.status == "halted"
-        assert "write" not in summaries
-        (halt,) = (n for n in state.nodes if n.kind == "halt")
-        assert halt.summary is not None and halt.summary.kind == "halt"
-    else:
-        assert summaries["write"].written == 8
 
 
 def test_node_fired_summaries_stay_within_the_byte_bound(tmp_path: Path) -> None:

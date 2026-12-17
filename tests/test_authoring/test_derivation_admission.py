@@ -37,7 +37,6 @@ from cruxible_client.contracts.procedures.artifacts import (
 )
 from cruxible_client.contracts.procedures.authored import (
     ClaimsStep,
-    GuardStep,
     ProjectStep,
     ReadStep,
 )
@@ -113,14 +112,6 @@ def derivation_world(tmp_path):
                 claim_type="project.work_item.status",
                 subject="wi-42",
                 subject_kind="project.work_item",
-            ),
-            GuardStep(
-                guard={
-                    "op": "eq",
-                    "left": ref("$steps.basis.value"),
-                    "right": {"literal": "ready"},
-                },
-                else_={"halt": "The work item is not ready."},
             ),
             ProjectStep(project="rows", fields={"items": [ref("$steps.basis")]}),
             ProjectStep(project="result", fields={"ready": True}),

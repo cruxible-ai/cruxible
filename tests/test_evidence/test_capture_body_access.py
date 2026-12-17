@@ -65,7 +65,9 @@ def test_a_restricted_kind_round_trips_and_is_fixed_with_its_name() -> None:
 
 def test_body_and_capture_reads_are_read_only_and_restricted_bytes_need_the_key() -> None:
     assert RUNTIME_OPERATION_PERMISSIONS["cruxible_body_read"] == PermissionMode.READ_ONLY
-    assert TOOL_PERMISSIONS["cruxible_capture_read"] == PermissionMode.READ_ONLY
+    assert "cruxible_capture_read" not in TOOL_PERMISSIONS
+    assert RUNTIME_OPERATION_PERMISSIONS["cruxible_capture_read"] == PermissionMode.READ_ONLY
+    assert PERMISSION_REQUIREMENTS["cruxible_capture_read"] == PermissionMode.READ_ONLY
     # Not an MCP tool: every body-reading surface consults it per Capture.
     assert "cruxible_body_read_restricted" not in TOOL_PERMISSIONS
     assert RUNTIME_OPERATION_PERMISSIONS["cruxible_body_read_restricted"] == (

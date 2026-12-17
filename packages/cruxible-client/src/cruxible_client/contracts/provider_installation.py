@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .canonical import Sha256Value
+from .canonical import validate_optional_sha256_tagged, validate_sha256_tagged
 from .change_control import DryRun, PreviewAt
 from .projection import AcceptedCoordinate
 from .providers import ProviderLocalDistributionPin, parse_provider_build_name
@@ -26,11 +26,7 @@ class ProviderWheelObject(_Strict):
             raise ValueError("provider installation accepts built wheels")
         return value
 
-    @field_validator("digest")
-    @classmethod
-    def _digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _digest = field_validator("digest")(validate_sha256_tagged)
 
 
 def _line_names(value: tuple[str, ...], *, label: str) -> tuple[str, ...]:
@@ -73,12 +69,7 @@ class ProviderInstallRequest(_Strict):
     def _move_only(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         return _line_names(value, label="move_only")
 
-    @field_validator("lock_digest")
-    @classmethod
-    def _lock_digest(cls, value: str | None) -> str | None:
-        if value is not None:
-            Sha256Value.from_tagged(value)
-        return value
+    _lock_digest = field_validator("lock_digest")(validate_optional_sha256_tagged)
 
     @model_validator(mode="after")
     def _source(self) -> "ProviderInstallRequest":
@@ -191,11 +182,7 @@ class ProviderBuildResolutionV1(_Strict):
     considered: tuple[ProviderBuildSummaryV1, ...] = ()
     coordinate: AcceptedCoordinate
 
-    @field_validator("artifact_digest")
-    @classmethod
-    def _artifact_digest(cls, value: str) -> str:
-        Sha256Value.from_tagged(value)
-        return value
+    _artifact_digest = field_validator("artifact_digest")(validate_sha256_tagged)
 
 
 #: Why one Line was not moved to a build: ``contract_changed`` (the build serves

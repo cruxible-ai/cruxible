@@ -36,13 +36,11 @@ from cruxible_client.contracts.procedures.models import (
     HaltNode,
     ProjectNode,
     ReadNode,
-    TransformNode,
     caps_budget,
 )
 from cruxible_client.contracts.procedures.results import (
     ProcedureAdmissionRefusal,
     ProcedureBudgetExhausted,
-    ProcedureHaltTerminal,
     ProcedureNodeRefusal,
     ProcedureOperationalFailure,
     ProcedureRunReceipt,
@@ -50,7 +48,7 @@ from cruxible_client.contracts.procedures.results import (
 from cruxible_client.contracts.query.definitions import query_definition_digest
 from cruxible_client.contracts.refs import step_ref
 from cruxible_client.contracts.repairs import HandEditRepair
-from cruxible_client.contracts.shapes import Comparison, LiteralOperand, Presence
+from cruxible_client.contracts.shapes import Presence
 from cruxible_client.contracts.triggers import (
     AcceptedTrigger,
     CadenceSchedule,
@@ -1097,50 +1095,17 @@ def test_served_compute_pipeline_replays_byte_identically_at_pinned_coordinate(
     read = procedure.definition.nodes[0]
     project = procedure.definition.nodes[-1]
     assert isinstance(read, ReadNode)
-    # Closed transforms type their records as they flow: no owned Contracts.
     nodes = (
-        read.model_copy(update={"next": "filter"}),
-        TransformNode.model_validate(
-            {
-                "node_id": "filter",
-                "transform_kind": "filter",
-                "spec": {
-                    "tag": "cruxible-transform-filter-spec-v1",
-                    "input": "$steps.query.result.rows",
-                    "where": {
-                        "op": "present",
-                        "of": {"$ref": "item", "path": ["fields", "bindings"]},
-                    },
-                },
-                "as": "filtered",
-                "next": "aggregate",
-            }
-        ),
-        TransformNode.model_validate(
-            {
-                "node_id": "aggregate",
-                "transform_kind": "aggregate",
-                "spec": {
-                    "tag": "cruxible-transform-aggregate-spec-v1",
-                    "input": "$steps.filtered",
-                    "op": "count",
-                },
-                "as": "counted",
-                "next": "gate",
-            }
-        ),
-        GuardNode(
-            node_id="gate",
-            predicate=Comparison(
-                op="gt", left=step_ref("counted", "result"), right=LiteralOperand(literal=0)
-            ),
-            on_true="project",
-            refusal_code="query.empty",
-            message="The query returned no rows.",
+        read.model_copy(update={"next": "stage"}),
+        ProjectNode(
+            node_id="stage",
+            fields={"rows": "$steps.query.rows"},
+            as_="staged",
+            next="project",
         ),
         # Raw result rows fit no declared Contract: the typed return is the
         # plain row view the output Contract's rows hold.
-        project.model_copy(update={"fields": {"rows": "$steps.query.rows"}}),
+        project.model_copy(update={"fields": {"rows": "$steps.staged.rows"}}),
     )
     definition = procedure.definition.model_copy(
         update={
@@ -1303,7 +1268,9 @@ def test_a_final_payload_without_its_budget_is_refused_not_reinterpreted(
         service_get_playbill_procedure_run(instance, run_id=run.run_id)
 
 
-def test_served_guard_runs_through_the_existing_executor(tmp_path: Path) -> None:
+def test_served_historical_guard_and_halt_refuse_at_readiness_and_admission(
+    tmp_path: Path,
+) -> None:
     instance, owner, procedure = _world(tmp_path)
     nodes = list(procedure.definition.nodes)
     read = nodes[0]
@@ -1351,55 +1318,13 @@ def test_served_guard_runs_through_the_existing_executor(tmp_path: Path) -> None
         actor_context=_actor(instance),
     )
 
-    assert readiness.runnable == "direct"
-    assert readiness.unsupported_nodes == ()
-    assert run.status == "succeeded"
-    assert run.terminal is None
-    assert run.next_operation.kind == "done"
-    assert journal_root.exists()
-
-    refusing_nodes = list(unsupported.definition.nodes)
-    gate = refusing_nodes[1]
-    assert isinstance(gate, GuardNode)
-    assert isinstance(gate.predicate, Presence)
-    refusing_nodes[1] = gate.model_copy(
-        update={"predicate": gate.predicate.model_copy(update={"op": "absent"})}
-    )
-    refusing_definition = unsupported.definition.model_copy(update={"nodes": tuple(refusing_nodes)})
-    refusing = unsupported.model_copy(
-        update={
-            "definition": refusing_definition,
-            "definition_digest": compute_procedure_definition_digest(refusing_definition).tagged,
-            "lifecycle": unsupported.lifecycle.model_copy(
-                update={"predecessor_digest": procedure_artifact_digest(unsupported).tagged}
-            ),
-        }
-    )
-    _activate_procedure(
-        instance,
-        owner,
-        refusing,
-        sequence=6,
-        timestamp="2026-08-24T17:00:00.000000Z",
-    )
-
-    refused = service_run_playbill_procedure(
-        instance,
-        name=refusing.identity.name,
-        request=ProcedureRunRequest(evaluation_time=READ_TIME, input={}),
-        actor_context=_actor(instance).model_copy(update={"operation_id": "guard-refusal"}),
-    )
-
-    assert refused.status == "node_refused"
-    assert isinstance(refused.terminal, ProcedureNodeRefusal)
-    assert refused.terminal.code == "guard_refused"
-    assert refused.terminal.detail_code == "query.empty"
-    assert refused.terminal.node_id == "gate"
-    assert refused.terminal.journal_coordinate is not None
-    assert isinstance(refused.receipt, ProcedureRunReceipt)
-    assert refused.receipt.status == "node_refused"
-    assert refused.receipt.terminal == refused.terminal
-    assert refused.receipt.budget.observed.result_bytes.high_water == 0
+    assert readiness.runnable == "unsupported"
+    assert [row.kind for row in readiness.unsupported_nodes] == ["guard"]
+    assert run.status == "admission_refused"
+    assert isinstance(run.terminal, ProcedureAdmissionRefusal)
+    assert run.terminal.code == "unsupported_node"
+    assert run.next_operation.kind == "terminal"
+    assert not journal_root.exists()
 
     halting_nodes = list(unsupported.definition.nodes)
     halting_gate = halting_nodes[1]
@@ -1419,8 +1344,8 @@ def test_served_guard_runs_through_the_existing_executor(tmp_path: Path) -> None
         update={
             "definition": halting_definition,
             "definition_digest": compute_procedure_definition_digest(halting_definition).tagged,
-            "lifecycle": refusing.lifecycle.model_copy(
-                update={"predecessor_digest": procedure_artifact_digest(refusing).tagged}
+            "lifecycle": unsupported.lifecycle.model_copy(
+                update={"predecessor_digest": procedure_artifact_digest(unsupported).tagged}
             ),
         }
     )
@@ -1428,10 +1353,17 @@ def test_served_guard_runs_through_the_existing_executor(tmp_path: Path) -> None
         instance,
         owner,
         halting,
-        sequence=7,
+        sequence=6,
         timestamp="2026-08-24T18:00:00.000000Z",
     )
 
+    halted_readiness = service_playbill_procedure_readiness(
+        instance,
+        name=halting.identity.name,
+        request=ProcedureReadinessRequestV1(),
+    )
+    assert halted_readiness.runnable == "unsupported"
+    assert [row.kind for row in halted_readiness.unsupported_nodes] == ["guard", "halt"]
     halted = service_run_playbill_procedure(
         instance,
         name=halting.identity.name,
@@ -1439,15 +1371,10 @@ def test_served_guard_runs_through_the_existing_executor(tmp_path: Path) -> None
         actor_context=_actor(instance).model_copy(update={"operation_id": "guard-halt"}),
     )
 
-    assert halted.status == "halted"
-    assert halted.result is None
-    assert halted.next_operation.kind == "terminal"
-    assert isinstance(halted.terminal, ProcedureHaltTerminal)
-    assert halted.terminal.node_id == "stop"
-    assert halted.terminal.reason == "No matching rows."
-    assert isinstance(halted.receipt, ProcedureRunReceipt)
-    assert halted.receipt.status == "halted"
-    assert halted.receipt.terminal == halted.terminal
+    assert halted.status == "admission_refused"
+    assert isinstance(halted.terminal, ProcedureAdmissionRefusal)
+    assert halted.terminal.code == "unsupported_node"
+    assert not journal_root.exists()
 
 
 def _line_mandate(

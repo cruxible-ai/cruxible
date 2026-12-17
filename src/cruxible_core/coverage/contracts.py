@@ -428,100 +428,6 @@ class CoverageRequestV1(_StrictCoverageModel):
 # -- result grammar -------------------------------------------------------
 
 
-class CoverageCardV1(_StrictCoverageModel):
-    """One relationship between a working occurrence and accepted state.
-
-    A drift card binds the complete §11.6.2 tuple: the accepted Claim/Capture
-    handle, the accepted coordinate, the expected commitment digest, the
-    observed working digest, the source/selection identity, the dereference
-    handle when the caller projected one, and a bounded dependent count when it
-    is known. It points at accepted history; it grants the changed material
-    nothing.
-    """
-
-    tag: Literal["playbill-coverage-card-v1"] = "playbill-coverage-card-v1"
-    match_state: Literal["exact", "drifted", "candidate"]
-    match_basis: DiscoveryMatchBasisKind | None = None
-    resolves_equivalence: Literal[False] = False
-    grants_mutation_authority: Literal[False] = False
-    at: AcceptedCoordinate
-    claim_addresses: tuple[SemanticAddress, ...] = ()
-    capture_digests: tuple[str, ...] = ()
-    expected_commitment_digest: str
-    observed_commitment_digest: str | None = None
-    accepted_source: LogicalSourceIdentity | None = None
-    observed_source: LogicalSourceIdentity
-    occurrence_identity_digest: str | None = None
-    line_overlay: CoverageLineOverlay | None = None
-    dereference_handle_digest: str | None = None
-    dependent_claim_count: int | None = Field(default=None, ge=0)
-    reason_codes: tuple[str, ...] = ()
-
-    @field_validator("capture_digests")
-    @classmethod
-    def _captures(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        if value != byte_sorted(value):
-            raise ValueError("coverage card capture digests must be sorted and unique")
-        for item in value:
-            Sha256Value.from_tagged(item)
-        return value
-
-    @field_validator("reason_codes")
-    @classmethod
-    def _reasons(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        if value != byte_sorted(value):
-            raise ValueError("coverage card reason codes must be sorted and unique")
-        return value
-
-    @field_validator(
-        "expected_commitment_digest",
-        "observed_commitment_digest",
-        "occurrence_identity_digest",
-        "dereference_handle_digest",
-    )
-    @classmethod
-    def _digest(cls, value: str | None) -> str | None:
-        if value is not None:
-            Sha256Value.from_tagged(value)
-        return value
-
-    @model_validator(mode="after")
-    def _card_law(self) -> "CoverageCardV1":
-        if self.match_basis is not None and MATCH_BASIS_RESOLVES_EQUIVALENCE[self.match_basis]:
-            raise ValueError("a coverage card may not carry an equivalence-resolving match basis")
-        if self.match_state == "exact":
-            if self.accepted_source != self.observed_source:
-                raise ValueError("an exact card requires the accepted and observed source to agree")
-            if self.observed_commitment_digest != self.expected_commitment_digest:
-                raise ValueError("an exact card requires the observed commitment to reproduce")
-            if self.occurrence_identity_digest is None:
-                raise ValueError("an exact card requires the verified occurrence identity")
-        if self.match_state == "drifted":
-            if self.accepted_source != self.observed_source:
-                raise ValueError("drift is located in the cited source, not a foreign one")
-            if self.observed_commitment_digest is None:
-                raise ValueError("a drift card requires the newly observed working digest")
-            if self.observed_commitment_digest == self.expected_commitment_digest:
-                raise ValueError("a drift card requires the observed commitment to differ")
-            if not self.capture_digests and self.dereference_handle_digest is None:
-                raise ValueError("a drift card requires the accepted Capture or dereference handle")
-        if (
-            self.match_basis == "content_equivalent"
-            and self.accepted_source == self.observed_source
-        ):
-            raise ValueError("content_equivalent labels a foreign occurrence, not the cited source")
-        return self
-
-    @property
-    def sort_key(self) -> tuple[int, bytes, bytes, bytes]:
-        return (
-            MATCH_STATE_PRECEDENCE[self.match_state],
-            self.observed_source.sort_key,
-            self.expected_commitment_digest.encode("ascii"),
-            (self.occurrence_identity_digest or "").encode("ascii"),
-        )
-
-
 CoverageCitationReferenceV2: TypeAlias = ClaimCitation
 
 
@@ -567,9 +473,63 @@ class CoverageClaimCitationV2(_StrictCoverageModel):
         )
 
 
-class CoverageCardV2(CoverageCardV1):
-    tag: Literal["playbill-coverage-card-v2"] = "playbill-coverage-card-v2"  # type: ignore[assignment]
+class CoverageCardV2(_StrictCoverageModel):
+    """One relationship between a working occurrence and accepted state.
+
+    A drift card binds the complete §11.6.2 tuple: the accepted Claim/Capture
+    handle, the accepted coordinate, the expected commitment digest, the
+    observed working digest, the source/selection identity, the dereference
+    handle when the caller projected one, and a bounded dependent count when it
+    is known. It points at accepted history; it grants the changed material
+    nothing.
+    """
+
+    tag: Literal["playbill-coverage-card-v2"] = "playbill-coverage-card-v2"
+    match_state: Literal["exact", "drifted", "candidate"]
+    match_basis: DiscoveryMatchBasisKind | None = None
+    resolves_equivalence: Literal[False] = False
+    grants_mutation_authority: Literal[False] = False
+    at: AcceptedCoordinate
+    claim_addresses: tuple[SemanticAddress, ...] = ()
+    capture_digests: tuple[str, ...] = ()
+    expected_commitment_digest: str
+    observed_commitment_digest: str | None = None
+    accepted_source: LogicalSourceIdentity | None = None
+    observed_source: LogicalSourceIdentity
+    occurrence_identity_digest: str | None = None
+    line_overlay: CoverageLineOverlay | None = None
+    dereference_handle_digest: str | None = None
+    dependent_claim_count: int | None = Field(default=None, ge=0)
+    reason_codes: tuple[str, ...] = ()
     citation_associations: tuple[CoverageClaimCitationV2, ...] = ()
+
+    @field_validator("capture_digests")
+    @classmethod
+    def _captures(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if value != byte_sorted(value):
+            raise ValueError("coverage card capture digests must be sorted and unique")
+        for item in value:
+            Sha256Value.from_tagged(item)
+        return value
+
+    @field_validator("reason_codes")
+    @classmethod
+    def _reasons(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if value != byte_sorted(value):
+            raise ValueError("coverage card reason codes must be sorted and unique")
+        return value
+
+    @field_validator(
+        "expected_commitment_digest",
+        "observed_commitment_digest",
+        "occurrence_identity_digest",
+        "dereference_handle_digest",
+    )
+    @classmethod
+    def _digest(cls, value: str | None) -> str | None:
+        if value is not None:
+            Sha256Value.from_tagged(value)
+        return value
 
     @field_validator("citation_associations")
     @classmethod
@@ -583,7 +543,30 @@ class CoverageCardV2(CoverageCardV1):
         return value
 
     @model_validator(mode="after")
-    def _association_projection(self) -> "CoverageCardV2":
+    def _card_law(self) -> "CoverageCardV2":
+        if self.match_basis is not None and MATCH_BASIS_RESOLVES_EQUIVALENCE[self.match_basis]:
+            raise ValueError("a coverage card may not carry an equivalence-resolving match basis")
+        if self.match_state == "exact":
+            if self.accepted_source != self.observed_source:
+                raise ValueError("an exact card requires the accepted and observed source to agree")
+            if self.observed_commitment_digest != self.expected_commitment_digest:
+                raise ValueError("an exact card requires the observed commitment to reproduce")
+            if self.occurrence_identity_digest is None:
+                raise ValueError("an exact card requires the verified occurrence identity")
+        if self.match_state == "drifted":
+            if self.accepted_source != self.observed_source:
+                raise ValueError("drift is located in the cited source, not a foreign one")
+            if self.observed_commitment_digest is None:
+                raise ValueError("a drift card requires the newly observed working digest")
+            if self.observed_commitment_digest == self.expected_commitment_digest:
+                raise ValueError("a drift card requires the observed commitment to differ")
+            if not self.capture_digests and self.dereference_handle_digest is None:
+                raise ValueError("a drift card requires the accepted Capture or dereference handle")
+        if (
+            self.match_basis == "content_equivalent"
+            and self.accepted_source == self.observed_source
+        ):
+            raise ValueError("content_equivalent labels a foreign occurrence, not the cited source")
         if not {item.capture_digest for item in self.citation_associations}.issubset(
             self.capture_digests
         ):
@@ -593,6 +576,15 @@ class CoverageCardV2(CoverageCardV1):
         ):
             raise ValueError("coverage card associations must name its Claim set")
         return self
+
+    @property
+    def sort_key(self) -> tuple[int, bytes, bytes, bytes]:
+        return (
+            MATCH_STATE_PRECEDENCE[self.match_state],
+            self.observed_source.sort_key,
+            self.expected_commitment_digest.encode("ascii"),
+            (self.occurrence_identity_digest or "").encode("ascii"),
+        )
 
 
 class CoverageSpanResultV3(_StrictCoverageModel):
@@ -745,13 +737,10 @@ class CoverageResultV3(_StrictCoverageModel):
         return self
 
 
-CoverageResultAny: TypeAlias = CoverageResultV3
-
-
 # -- the manifest family --------------------------------------------------
 
 
-class CoverageManifestProfileV1(_StrictCoverageModel):
+class CoverageManifestProfileV2(_StrictCoverageModel):
     """The fields every §11.6.3 manifest binds, in one place, so profiles inherit.
 
     §11.6.3 requires every coverage result *or manifest* to bind the instance and
@@ -771,7 +760,7 @@ class CoverageManifestProfileV1(_StrictCoverageModel):
     keeps one type for one field.
     """
 
-    format: Literal["playbill-coverage-manifest-v1"] = "playbill-coverage-manifest-v1"
+    format: Literal["playbill-coverage-manifest-v2"] = "playbill-coverage-manifest-v2"
     instance_id: str
     coordinate: AcceptedCoordinate
     index_digest: str
@@ -803,14 +792,10 @@ class CoverageManifestProfileV1(_StrictCoverageModel):
         return value
 
     @model_validator(mode="after")
-    def _completeness_is_explained(self) -> "CoverageManifestProfileV1":
+    def _completeness_is_explained(self) -> "CoverageManifestProfileV2":
         if (self.completeness == "partial") != bool(self.truncation_reason_codes):
             raise ValueError("manifest completeness must agree with its truncation reasons")
         return self
-
-
-class CoverageManifestProfileV2(CoverageManifestProfileV1):
-    format: Literal["playbill-coverage-manifest-v2"] = "playbill-coverage-manifest-v2"  # type: ignore[assignment]
 
 
 def weakest_health(*values: CoverageHealthV1) -> CoverageHealthV1:
@@ -853,7 +838,6 @@ __all__ = [
     "CoverageAccessProfile",
     "CoverageBatchSummaryV3",
     "CoverageCardBudget",
-    "CoverageCardV1",
     "CoverageCardV2",
     "CoverageClaimCitationV2",
     "CoverageCommitmentMaterializationCorrupt",
@@ -861,11 +845,9 @@ __all__ = [
     "CoverageError",
     "CoverageHealthV1",
     "CoverageLineOverlay",
-    "CoverageManifestProfileV1",
     "CoverageManifestProfileV2",
     "CoverageMatchStateV1",
     "CoverageRequestV1",
-    "CoverageResultAny",
     "CoverageResultV3",
     "CoverageSelection",
     "CoverageSpanRequestV1",
