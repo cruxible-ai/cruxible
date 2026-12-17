@@ -25,8 +25,13 @@ _AUTHORING = _SRC / "cruxible_client/authoring"
 _MODEL = {
     "Cruxible.target": "model_or_kind fields key replaces",
     "Cruxible.state_input": "claim_type model field fields subject subject_kind",
-    "Cruxible.set": "subject field based_on value",
+    "Cruxible.note": "about",
+    "Cruxible.link": "about guides",
+    "Cruxible.set": "subject field based_on value expect",
     "Cruxible.add": "subject field based_on value",
+    "Cruxible.rebind": "claim",
+    "Cruxible.repin": "targets from_upstream",
+    "Cruxible.retire": "target expect",
     "Cruxible.query": "kind where select follow order_by",
     "Cruxible.list": "model where filters",
     "Cruxible.get": "ref subject_id",
@@ -47,7 +52,7 @@ _MODEL = {
     "Tx.renew_mandate": "scope subject_creation allow_create",
     "Tx.migrate_claim_type": "predicate field allowed_subject_kinds from_model",
     "Tx.retire_claim_type": "predicate field",
-    "Read.__call__": "model_or_claim_type fields subject_kind",
+    "Read.__call__": "model_or_claim_type fields subject subject_kind",
     "Emit": "model_or_kind fields key replaces",
     "Pipeline.plan": "allow_create",
     "Subject.emit": "fields key replaces",
@@ -69,13 +74,9 @@ _EXEMPT = {
     "transport": {
         "Cruxible.verify_evidence": "ref",
         "Cruxible.predictions": "claim",
-        "Cruxible.rebind": "claim",
-        "Cruxible.repin": "targets from_upstream",
-        "Cruxible.retire": "target",
         "Cruxible.get": "field",
         "Cruxible.query": "spec",
         "Cruxible.backlinks": "ref",
-        "Read.__call__": "subject",
         "Ref.__new__": "target",
         "Ref.__init__": "target",
         "Cruxible.coverage": "targets",
@@ -123,13 +124,13 @@ _EXEMPT = {
 # as a model or selector always requires classification regardless of spelling.
 _OPTIONS = frozenset(
     """
-about accept access_profile all all_files all_stale allow_value_changed anchor at because
+accept access_profile all all_files all_stale allow_value_changed anchor at because
 bindings body budgets byte_range capture cardinality carry_lines carry_unspecified citation
 cite claims client clock cls code contains contend content context contract coordinate create
 create_key cursor cx cx_or_fn cx_or_name decoding_limits default_role dependency_wheels
 description detail dispositions dry_run enable env_file evaluation_time evidence expect
 expect_absent expect_existing expect_new expires expires_at expiring_within extras file
-findings fn fn_name force from_capture from_run from_step generation glob grants guides
+findings fn fn_name force from_capture from_run from_step generation glob grants
 hard_caps heading heading_path id include_claimed include_derived include_retired input_overrides
 inputs instance instance_id isolated item_id keep_citations kwargs lease_token limit line_name
 lines localns lock logical_source mandate mandate_name max_age max_bytes max_files max_rows
@@ -188,7 +189,9 @@ def _selectors(path: Path) -> set[str]:
                     continue
                 annotation = ast.unparse(arg.annotation) if arg.annotation else ""
                 if arg.arg not in _OPTIONS or re.search(
-                    r"_KindSelector|_PredicateSelector|type\[Subject|\bRef\[", annotation
+                    r"_KindSelector|_PredicateSelector|_WriteValueInput|type\[Subject|\bRef\["
+                    r"|SubjectRef|ClaimTypeRef|ClaimRef|SlotRef|WriteExpect",
+                    annotation,
                 ):
                     found.add(f"{prefix}{method.name}.{arg.arg}")
     return found
@@ -291,17 +294,109 @@ def test_equivalent_requests(cx: Cruxible) -> None:
             for op in ("set", "add")
             for field in ("title", (Record, "title"))
         ],
+        (
+            "set",
+            dict(
+                subject="sample.record/one",
+                field="sample.contact",
+                value=["sample.other/two"],
+                expect="sample.other/one",
+                because="Change owners",
+            ),
+            dict(
+                subject=typed,
+                field="owner",
+                value=[Ref(Other, "two")],
+                expect=Ref(Other, "one"),
+                because="Change owners",
+            ),
+        ),
+        (
+            "retire",
+            dict(
+                target="sample.record/one#sample.caption",
+                expect="sample.other/two",
+                because="Retire title",
+            ),
+            dict(
+                target=(typed, "title"),
+                expect=Ref(Other, "two"),
+                because="Retire title",
+            ),
+        ),
+        (
+            "repin",
+            dict(
+                targets=["sample.record/one#sample.caption"],
+                from_upstream="sample.other/two#sample.caption",
+                because="Repin caption",
+            ),
+            dict(
+                targets=(typed, "title"),
+                from_upstream=(Ref(Other, "two"), "label"),
+                because="Repin caption",
+            ),
+        ),
     ]:
-        transport = getattr(cx._client, "write" if method in ("set", "add") else method)
+        transport = getattr(
+            cx._client,
+            "write" if method in ("set", "add", "retire") else method,
+        )
         transport.side_effect = Sent
         for kwargs in (raw, model):
             with pytest.raises(Sent):
                 getattr(cx, method)(**kwargs)
         assert transport.call_args_list[-2] == transport.call_args_list[-1]
 
+    write_calls: list[object] = []
+
+    def _capture_write(request: object) -> None:
+        write_calls.append(request)
+        raise Sent
+
+    cx._write = _capture_write  # type: ignore[method-assign]
+    for method, raw, model in [
+        (
+            "note",
+            dict(
+                file="notes.md",
+                heading="Summary",
+                text="Body",
+                about=["sample.record/one"],
+                because="Record note",
+            ),
+            dict(
+                file="notes.md",
+                heading="Summary",
+                text="Body",
+                about=[typed],
+                because="Record note",
+            ),
+        ),
+        (
+            "link",
+            dict(source="notes.md#Summary", about=["sample.record/one"], because="Link note"),
+            dict(source="notes.md#Summary", about=[typed], because="Link note"),
+        ),
+        (
+            "rebind",
+            dict(claim="sample.record/one#sample.caption", file="notes.md#Body", because="Rebind"),
+            dict(claim=(typed, "title"), file="notes.md#Body", because="Rebind"),
+        ),
+    ]:
+        (cx._workspace_root / "notes.md").write_text("# Summary\n\nBody\n")
+        for kwargs in (raw, model):
+            with pytest.raises(Sent):
+                getattr(cx, method)(**kwargs)
+        assert write_calls[-2] == write_calls[-1]
+
 
 def test_read_and_scope_parity() -> None:
     assert Read((Record, "title"), subject_kind=Record, subject="one") == Read(
+        "sample.caption", subject_kind="sample.record", subject="one"
+    )
+    assert Read(Record, subject=Ref(Record, "one")) == Read(Record, subject="one")
+    assert Read((Record, "title"), subject=Ref(Record, "one")) == Read(
         "sample.caption", subject_kind="sample.record", subject="one"
     )
     assert Read((Other, "label")) == Read("sample.caption")
@@ -312,6 +407,8 @@ def test_read_and_scope_parity() -> None:
         entry = {"claim_type": selector, "changes": {"create": {"basis": ["extracted"]}}}
         assert _model_scope([entry]) == ({**entry, "claim_type": "sample.caption"},)
         assert entry["claim_type"] == selector
+    with pytest.raises(TypeError, match="sequence"):
+        _model_scope("preserve")
 
 
 def test_transaction_selectors_match_accepted_identities(
@@ -338,6 +435,22 @@ def test_transaction_selectors_match_accepted_identities(
         with pytest.raises(Sent):
             tx.stage(Mock(), scope=[{"claim_type": field}])
         assert stage.call_args.kwargs["scope"] == ({"claim_type": "sample.caption"},)
+
+    cx._client.get.side_effect = Sent
+    with pytest.raises(Sent):
+        tx.renew_mandate(
+            "m",
+            expires="P30D",
+            subject_creation=[Record],
+            scope=[{"claim_type": (Record, "title")}],
+        )
+    cx._client.get.side_effect = None
+
+    link_guides = Mock(side_effect=Sent)
+    monkeypatch.setattr("cruxible_client.authoring.links.link_guides", link_guides)
+    with pytest.raises(Sent):
+        cx.link("guide.md", guides=[(Record, "title")])
+    assert link_guides.call_args.kwargs["guides"] == ("ClaimType:sample.caption",)
 
 
 def test_unknown_fields_refuse_before_transport(cx: Cruxible) -> None:
@@ -377,16 +490,31 @@ def use(cx: Cruxible, tx: Tx) -> None:
     tx.retire_claim_type(Item, "state")
     tx.retire_claim_type((Item, "state"))
     tx.retire_claim_type("test.status")
-    tx.repin((item, "state"))
+    tx.repin((item, "state"), from_upstream=(item, "state"))
     tx.rebind((item, "state"), file="source#anchor")
-    cx.query(Item, select=[(Item, "state")], order_by=[(Item, "state")])
+    cx.query(
+        Item,
+        where=[{"field": (Item, "state"), "eq": "open"}],
+        select=[(Item, "state")],
+        follow=[((Item, "state"), "s"), {"field": (Item, "state"), "as": "s2"}],
+        order_by=[(Item, "state")],
+    )
     cx.query("test.item", select=["test.status"])
     cx.audit(claim_type_identities=((Item, "state"),), subject_kinds=(Item,))
     cx.orient(kind=Item)
     cx.duplicates(Item)
-    cx.set(item, "state", "done", because="Finish")
+    cx.set(item, "state", item, expect=item, based_on=(item, "state"), because="Finish")
+    cx.set(item, "state", [item], because="List refs")
     cx.add(item, (Item, "state"), "done", because="Finish")
-    Read((Item, "state"), subject_kind=Item)
+    cx.note("notes.md", heading="H", text="Body", about=[item], because="Note")
+    cx.link("notes.md#H", about=[item], because="Link")
+    cx.link("guide.md", guides=[(Item, "state")])
+    cx.rebind((item, "state"), file="source#anchor", because="Rebind")
+    cx.repin((item, "state"), from_upstream=(item, "state"), because="Repin")
+    cx.retire((item, "state"), expect=item, because="Retire")
+    Cruxible.state_input(claim_type=(Item, "state"), subject_kind=Item)
+    Read((Item, "state"), subject_kind=Item, subject=item)
+    Read(Item, subject=item)
 """
 
 _INVALID = """from valid import Item, Note
@@ -413,14 +541,22 @@ def test_typed_model_examples(tmp_path: Path, checker: str) -> None:
     good.write_text(_VALID)
     bad.write_text(_INVALID)
     if checker == "mypy":
-        command = [sys.executable, "-m", "mypy", "--no-error-summary", "--no-pretty"]
+        command = [
+            sys.executable,
+            "-m",
+            "mypy",
+            "--cache-dir",
+            str(tmp_path / ".mypy_cache"),
+            "--no-error-summary",
+            "--no-pretty",
+        ]
     else:
         config = tmp_path / "pyrightconfig.json"
         config.write_text(json.dumps({"extraPaths": [str(_SRC)], "typeCheckingMode": "basic"}))
         command = (
             ["pyright"]
             if shutil.which("pyright")
-            else ["uv", "run", "--with", "pyright==1.1.414", "pyright"]
+            else ["uv", "run", "--no-project", "--with", "pyright==1.1.414", "pyright"]
         )
         command += ["--outputjson", "-p", str(config), "--pythonpath", sys.executable]
     result = subprocess.run(

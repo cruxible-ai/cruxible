@@ -23,6 +23,11 @@ class Successor(Subject):
     number: int | None = None
 
 
+class OrderedRenamedSuccessor(Subject):
+    kind: ClassVar[str] = "sample.record"
+    phase: Annotated[Literal["open", "done"], Field(predicate="sample.phase", ordered=True)]
+
+
 class Other(Subject):
     kind: ClassVar[str] = "sample.other"
     status: str
@@ -63,6 +68,25 @@ def test_model_migration_and_retirement_match_raw_previews(
         tx.migrate_claim_type(Record, "number", from_model=Successor)
     assert tx.receipt.resolved["sample.record.number"].claim_type.value.kind == "int"
 
+    # Renamed attribute + Field(ordered=True) resolves identically for string and model selectors.
+    ordered_previews = []
+    for args in (("sample.phase",), (Record, "status")):
+        with cx.tx(because="Preview ordered rename", dry_run=True) as tx:
+            tx.migrate_claim_type(
+                *args,
+                from_model=OrderedRenamedSuccessor,
+                dispositions={"closed": "becomes:done"},
+            )
+        ct = tx.receipt.resolved["sample.phase"].claim_type
+        assert ct.value.members == ("open", "done")
+        assert ct.value.ordered is True
+        ordered_previews.append((ct, tx.receipt.affected_claims))
+    assert ordered_previews[0] == ordered_previews[1]
+
+    with pytest.raises(Exception, match="ordered="):
+        with cx.tx(because="Reject ordered on non-enum", dry_run=True) as tx:
+            tx.migrate_claim_type(Record, "number", from_model=Successor, ordered=True)
+
     retired = []
     for args in (("sample.phase",), (Record, "status"), ((Record, "status"),)):
         with cx.tx(because="Preview retirement", dry_run=True) as tx:
@@ -95,8 +119,10 @@ def test_invalid_selectors_do_not_stage(
     for options in ({"members": ("open",)}, {"value": "string"}):
         with pytest.raises(ValueError, match="from_model"):
             tx.migrate_claim_type(Record, "status", from_model=Successor, **options)
-    with pytest.raises(ValueError, match="expected 'sample.phase'"):
+    with pytest.raises(ValueError, match="must declare one field for 'sample.phase'"):
         tx.migrate_claim_type(Record, "status", from_model=Other)
-    with pytest.raises(TypeError, match="Other.*number"):
+    with pytest.raises(ValueError, match="must declare one field for 'sample.record.number'"):
         tx.migrate_claim_type(Record, "number", from_model=Other)
+    with pytest.raises(TypeError, match="Subject subclass"):
+        tx.migrate_claim_type("sample.phase", from_model=object)  # type: ignore[arg-type]
     assert not tx._definitions

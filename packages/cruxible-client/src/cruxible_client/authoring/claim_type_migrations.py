@@ -32,7 +32,6 @@ from cruxible_client.authoring.schema import (
     _ClearType,
     _kind_name,
     _KindSelector,
-    _model_field,
     _predicate_name,
     _PredicateSelector,
     _UnsetType,
@@ -795,23 +794,23 @@ def stage_claim_type_migration(
     selector = _claim_type_selector(predicate, field)
     pred_name = _predicate_name(selector)
     if from_model is not None:
+        if (
+            not isinstance(from_model, type)
+            or not issubclass(from_model, Subject)
+            or (from_model is Subject)
+        ):
+            raise TypeError(f"from_model= expects a Subject subclass, got {from_model!r}")
         if members is not None or value is not None:
             raise ValueError("from_model= cannot be combined with members= or value=")
         canonical = pred_name.strip().removeprefix("ClaimType:")
-        if isinstance(selector, str):
-            matches = [f for f in from_model.subject_fields().values() if f.predicate == canonical]
-            if len(matches) != 1:
-                raise ValueError(f"{from_model.__name__} must declare one field for {canonical!r}")
-            successor_field = matches[0]
-        else:
-            successor_field = _model_field(from_model, selector[1])
-            if successor_field.predicate != canonical:
-                raise ValueError(
-                    f"{from_model.__name__}.{successor_field.name} selects "
-                    f"{successor_field.predicate!r}, expected {canonical!r}"
-                )
+        matches = [f for f in from_model.subject_fields().values() if f.predicate == canonical]
+        if len(matches) != 1:
+            raise ValueError(f"{from_model.__name__} must declare one field for {canonical!r}")
+        successor_field = matches[0]
         if isinstance(successor_field.field_type, EnumType):
             members = successor_field.field_type.members
+            if ordered is None and successor_field.field_type.ordered:
+                ordered = True
         else:
             value = successor_field.field_type
     pred, current, coord = _ensure_accepted_claim_type(tx, pred_name)
@@ -855,6 +854,13 @@ def stage_claim_type_migration(
         next_value_obj = EnumType(kind="enum", members=tuple(member_list), ordered=eff_ordered)
         raw_input["value"] = next_value_obj.model_dump(mode="json")
     elif value is not None:
+        if ordered is not None:
+            raise _refusal(
+                "cruxible.claim_type.migration_invalid",
+                f"{pred}: ordered= applies only to enum ClaimTypes.",
+                field_path="ordered",
+                repair_line="Omit ordered= or provide members=(...) to migrate to an enum.",
+            )
         try:
             next_value_obj = coerce_field_type(value)
         except (FormatError, ValidationError, ValueError, TypeError) as exc:

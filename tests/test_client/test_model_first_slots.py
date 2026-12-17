@@ -75,3 +75,23 @@ def test_typed_slots_across_transaction_boundary(
     cx.add(ref, (Entry, "labels"), "new", because="Classify", based_on=(memo, "heading"))
     result = cx.get(Entry, ref)
     assert result.title == "Revised" and result.labels == ["new"]
+
+    with pytest.raises(TypeError, match="Entry.*missing"):
+        tx.retire(Entry, "one", "missing")
+    for bad_pin in (
+        (raw, 42),
+        (raw, ref),
+        (ref, "title", "extra"),
+    ):
+        with pytest.raises(TypeError):
+            cx.set(ref, "title", "Nope", based_on=bad_pin, because="Reject bad pin")  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            cx.set(ref, "title", "Nope", based_on=[bad_pin], because="Reject bad pin")  # type: ignore[list-item]
+    with pytest.raises(TypeError):
+        cx.set(
+            ref,
+            "title",
+            "Nope",
+            based_on=[("slot.entry/one", "title")],  # type: ignore[list-item]
+            because="Reject bad pin",
+        )

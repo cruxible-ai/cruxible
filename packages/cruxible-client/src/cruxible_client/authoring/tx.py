@@ -43,6 +43,7 @@ from cruxible_client.authoring.schema import (
     _coerce_field_value,
     _kind_name,
     _KindSelector,
+    _model_field,
     _PredicateSelector,
     _ref_predicate,
     _UnsetType,
@@ -1814,8 +1815,27 @@ class Tx:
             for fname in fields:
                 _assert_refs_owned_in_value(getattr(record, fname), owner_tx_id=self._tx_id)
             key_infos = model.key_fields()
+            kind_info = self._kind_info(kind)
+            is_minted = model.minted or (kind_info is not None and kind_info.rule == "minted")
+            if cite_by_field is not None and not isinstance(cite_by_field, Mapping):
+                raise TypeError(
+                    "cite_by_field must be a mapping of field names to citations, "
+                    f"got {type(cite_by_field).__name__}"
+                )
             overrides = {} if cite_by_field is None else cite_by_field
-            key_names = {info.name for info in key_infos}
+            accepted_single_key_preds: set[str] = set()
+            if (
+                not key_infos
+                and not is_minted
+                and kind_info is not None
+                and kind_info.rule == "keys"
+                and len(kind_info.keys) == 1
+                and kind_info.keys[0] != f"{kind}.id"
+            ):
+                accepted_single_key_preds.add(kind_info.keys[0])
+            key_names = {info.name for info in key_infos} | {
+                name for name, info in fields.items() if info.predicate in accepted_single_key_preds
+            }
             citable = (
                 {
                     name
@@ -1843,8 +1863,6 @@ class Tx:
             }
             use_default = not overrides or not citable.issubset(overrides)
             default_evidence = self._resolve_evidence(cite) if use_default else None
-            kind_info = self._kind_info(kind)
-            is_minted = model.minted or (kind_info is not None and kind_info.rule == "minted")
             pins = _normalize_based_on(
                 based_on,
                 pending_refs=self._pending_refs,
@@ -2684,11 +2702,14 @@ class Tx:
                 RetireChange(target=f"{kind}/{sid}", reason=reason, with_claims=with_claims)
             )
         else:
-            predicate = (
-                schema_fields[field].predicate
-                if field in schema_fields
-                else (field if "." in field else f"{kind}.{field}")
-            )
+            if isinstance(model, str):
+                predicate = field if "." in field else f"{kind}.{field}"
+            elif field in schema_fields:
+                predicate = schema_fields[field].predicate
+            elif any(info.predicate == field for info in schema_fields.values()):
+                predicate = field
+            else:
+                predicate = _model_field(model, field).predicate
             self._changes.append(RetireChange(target=f"{kind}/{sid}#{predicate}", reason=reason))
         return self
 

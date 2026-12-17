@@ -2370,6 +2370,8 @@ def _predicate_name(selector: _PredicateSelector) -> str:
 
 def _ref_predicate(ref: Ref[Any], name: str) -> str:
     """Typed slots also accept a canonical predicate, as in attest()."""
+    if not isinstance(name, str):
+        raise TypeError(f"Expected field name str for {ref!r}, got {name!r}")
     if ref._model is None:
         return name
     fields = ref._model.subject_fields()

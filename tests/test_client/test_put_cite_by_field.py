@@ -34,6 +34,8 @@ def test_refusal_leaves_staged_changes_intact(
         tx.put(Report(id="first", title="First", body="one"))
         before = (tx._changes.copy(), tx._docs.copy(), tx._label_counter, tx._pending_refs.copy())
         record = Report(id="next", title="Next", body="two")
+        with pytest.raises(TypeError, match="mapping"):
+            tx.put(record, cite_by_field=["title"])  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="Report.*text.*available fields: title, body"):
             tx.put(record, cite_by_field={"mixed.report.text": None})
         for name in ("note", "tags"):

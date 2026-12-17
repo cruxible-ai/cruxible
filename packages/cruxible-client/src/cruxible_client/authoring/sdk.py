@@ -945,6 +945,8 @@ def _query_field(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def _write_collection_item(value: object) -> ClaimValue:
+    if isinstance(value, Ref):
+        return _write_subject(value)
     if isinstance(value, SubjectRef):
         return value.address
     if isinstance(value, LiteralValue):
@@ -981,8 +983,19 @@ def _write_literal_value(value: object) -> ClaimValue:
     raise ValueError("the write verbs take a scalar or list value; this literal is structured")
 
 
+_WriteValueInput: TypeAlias = (
+    ClaimValue
+    | date
+    | SubjectRef
+    | Ref[Any]
+    | LiteralValue
+    | NoneValue
+    | Sequence[ClaimValue | date | SubjectRef | Ref[Any] | LiteralValue]
+)
+
+
 def _write_value(
-    value: ClaimValue | date | SubjectRef | Ref[Any] | LiteralValue | NoneValue | tuple[Any, ...],
+    value: _WriteValueInput,
 ) -> WriteValue:
     if isinstance(value, Ref):
         return _write_subject(value)
@@ -1022,12 +1035,15 @@ WriteExpect = (
     ClaimValue
     | date
     | SubjectRef
+    | Ref[Any]
     | LiteralValue
-    | Sequence[ClaimValue | date | SubjectRef | LiteralValue]
+    | Sequence[ClaimValue | date | SubjectRef | Ref[Any] | LiteralValue]
 )
 
 
-def _expected_value(value: ClaimValue | date | SubjectRef | LiteralValue) -> ClaimValue:
+def _expected_value(
+    value: ClaimValue | date | SubjectRef | Ref[Any] | LiteralValue,
+) -> ClaimValue:
     written = _write_value(value)
     assert not isinstance(written, NoneValue)
     return written
@@ -1038,7 +1054,7 @@ def _write_expect(expect: WriteExpect | None) -> ExpectedValue | None:
 
     if expect is None:
         return None
-    if isinstance(expect, bool | int | float | str | date | SubjectRef | LiteralValue):
+    if isinstance(expect, bool | int | float | str | date | SubjectRef | Ref | LiteralValue):
         written = _expected_value(expect)
         if isinstance(written, list):
             return (written,)
@@ -1057,11 +1073,18 @@ def _based_on(claims: _BasedOn | None) -> tuple[str, ...] | None:
         return None
     if isinstance(claims, str | ClaimRef):
         claims = (claims,)
-    if isinstance(claims, tuple) and len(claims) == 2 and isinstance(claims[0], Ref):
+    if (
+        isinstance(claims, tuple)
+        and len(claims) == 2
+        and isinstance(claims[0], Ref)
+        and isinstance(claims[1], str)
+    ):
         claims = (claims,)
     pins = []
     for item in claims:
         if isinstance(item, tuple):
+            if len(item) != 2 or not isinstance(item[0], Ref) or not isinstance(item[1], str):
+                raise TypeError("based_on requires a Claim or (Ref, field)")
             ref, name = item
             pins.append(f"{_write_subject(ref)}#{_ref_predicate(ref, name)}")
         elif isinstance(item, ClaimRef):
@@ -1073,23 +1096,49 @@ def _based_on(claims: _BasedOn | None) -> tuple[str, ...] | None:
     return tuple(pins)
 
 
-def _write_target(target: str | ClaimRef | SubjectRef | SlotRef) -> str | SlotRef:
+def _slot_target_ref(target: tuple[Any, ...], *, op: str) -> str:
+    if len(target) != 2 or not isinstance(target[0], Ref) or not isinstance(target[1], str):
+        raise TypeError(f"{op} slot target must be (Ref, field)")
+    return f"{_write_subject(target[0])}#{_ref_predicate(target[0], target[1])}"
+
+
+def _rebind_target(
+    claim: str | ClaimRef | SlotRef | tuple[Ref[Any], str] | None,
+) -> str | SlotRef | None:
+    if claim is None:
+        return None
+    if isinstance(claim, ClaimRef):
+        return claim.address
+    if isinstance(claim, tuple):
+        return _slot_target_ref(claim, op="rebind")
+    return claim
+
+
+def _write_target(
+    target: str | ClaimRef | SubjectRef | SlotRef | Ref[Any] | tuple[Ref[Any], str],
+) -> str | SlotRef:
     if isinstance(target, ClaimRef):
         return target.address
-    if isinstance(target, SubjectRef):
+    if isinstance(target, (SubjectRef, Ref)):
         return _write_subject(target)
+    if isinstance(target, tuple):
+        return _slot_target_ref(target, op="retire")
     return target
 
 
-def _repin_target(target: str | ClaimRef | SubjectRef | SlotRef) -> str:
+def _repin_target(
+    target: str | ClaimRef | SubjectRef | SlotRef | Ref[Any] | tuple[Ref[Any], str],
+) -> str:
     if isinstance(target, ClaimRef):
         return target.address
-    if isinstance(target, SubjectRef):
+    if isinstance(target, (SubjectRef, Ref)):
         return _write_subject(target)
     if isinstance(target, SlotRef):
         if not target.subject:
             raise ValueError("SlotRef target for repin requires subject")
         return f"{target.subject}#{target.field}"
+    if isinstance(target, tuple):
+        return _slot_target_ref(target, op="repin")
     return target
 
 
@@ -3206,7 +3255,7 @@ class Cruxible:
         file: str,
         *,
         text: str,
-        about: Sequence[str | SubjectRef],
+        about: Sequence[str | SubjectRef | Ref[Any]],
         because: str,
         under: str | tuple[str, ...] | None = None,
         heading: str | None = None,
@@ -3244,8 +3293,8 @@ class Cruxible:
         self,
         source: str,
         *,
-        about: Sequence[str | SubjectRef] = (),
-        guides: Sequence[str | ClaimTypeRef] = (),
+        about: Sequence[str | SubjectRef | Ref[Any]] = (),
+        guides: Sequence[_PredicateSelector | ClaimTypeRef] = (),
         unlink: bool = False,
         because: str | None = None,
         proposal_name: str | None = None,
@@ -3302,7 +3351,9 @@ class Cruxible:
             workspace=self._workspace_root,
             source=source,
             guides=tuple(
-                f"ClaimType:{item.address}" if isinstance(item, ClaimTypeRef) else item
+                f"ClaimType:{item.address}"
+                if isinstance(item, ClaimTypeRef)
+                else (f"ClaimType:{_predicate_name(item)}" if isinstance(item, tuple) else item)
                 for item in guides
             ),
             unlink=unlink,
@@ -3392,7 +3443,7 @@ class Cruxible:
         self,
         subject: str | SubjectRef | Ref[Any],
         field: _PredicateSelector | ClaimTypeRef,
-        value: ClaimValue | date | SubjectRef | Ref[Any] | LiteralValue | NoneValue,
+        value: _WriteValueInput,
         *,
         because: str,
         evidence: _WriteEvidence | None = None,
@@ -3478,7 +3529,7 @@ class Cruxible:
         self,
         subject: str | SubjectRef | Ref[Any],
         field: _PredicateSelector | ClaimTypeRef,
-        value: ClaimValue | date | SubjectRef | Ref[Any] | LiteralValue | NoneValue,
+        value: _WriteValueInput,
         *,
         because: str,
         evidence: _WriteEvidence | None = None,
@@ -3529,7 +3580,7 @@ class Cruxible:
 
     def rebind(
         self,
-        claim: str | ClaimRef | SlotRef | None = None,
+        claim: str | ClaimRef | SlotRef | tuple[Ref[Any], str] | None = None,
         *,
         because: str,
         file: str | None = None,
@@ -3564,7 +3615,7 @@ class Cruxible:
         """
 
         change = RebindChange(
-            target=claim.address if isinstance(claim, ClaimRef) else claim,
+            target=_rebind_target(claim),
             from_capture=(
                 from_capture.capture_digest
                 if isinstance(from_capture, CaptureRef)
@@ -3600,11 +3651,13 @@ class Cruxible:
         | ClaimRef
         | SubjectRef
         | SlotRef
-        | Sequence[str | ClaimRef | SubjectRef | SlotRef]
+        | Ref[Any]
+        | tuple[Ref[Any], str]
+        | Sequence[str | ClaimRef | SubjectRef | SlotRef | Ref[Any] | tuple[Ref[Any], str]]
         | None = None,
         *,
         all_stale: bool = False,
-        from_upstream: str | ClaimRef | SlotRef | None = None,
+        from_upstream: str | ClaimRef | SlotRef | tuple[Ref[Any], str] | None = None,
         allow_value_changed: bool = False,
         because: str,
         dry_run: bool = False,
@@ -3639,8 +3692,15 @@ class Cruxible:
         normalized_targets: tuple[str, ...]
         if targets is None:
             normalized_targets = ()
-        elif isinstance(targets, (str, ClaimRef, SubjectRef, SlotRef)):
+        elif isinstance(targets, (str, ClaimRef, SubjectRef, SlotRef, Ref)):
             normalized_targets = (_repin_target(targets),)
+        elif (
+            isinstance(targets, tuple)
+            and len(targets) == 2
+            and isinstance(targets[0], Ref)
+            and isinstance(targets[1], str)
+        ):
+            normalized_targets = (_repin_target((targets[0], targets[1])),)
         else:
             normalized_targets = tuple(_repin_target(item) for item in targets)
 
@@ -3694,7 +3754,7 @@ class Cruxible:
 
     def retire(
         self,
-        target: str | ClaimRef | SubjectRef | SlotRef,
+        target: str | ClaimRef | SubjectRef | SlotRef | Ref[Any] | tuple[Ref[Any], str],
         *,
         because: str,
         reason: WriteRetireReason = "was-rescinded",
