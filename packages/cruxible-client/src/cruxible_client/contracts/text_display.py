@@ -1547,6 +1547,7 @@ def next_lines(
     total_items: int | None = None,
     next_cursor: str | None = None,
     leased_count: int = 0,
+    include_claimed: bool = False,
 ) -> list[str]:
     """A ``next`` queue as ``cruxible next`` prints it.
 
@@ -1615,7 +1616,8 @@ def next_lines(
             lines.append(f"removed  {removed_id}")
     if leased_count > 0 and not brief:
         noun = "item" if leased_count == 1 else "items"
-        lines.append(f"Leased: {leased_count} {noun} hidden by active leases.")
+        visibility = "shown with active leases." if include_claimed else "hidden by active leases."
+        lines.append(f"Leased: {leased_count} {noun} {visibility}")
     if unobserved and not brief:
         lines.append("Unobserved: " + "; ".join(unobserved))
     if next_cursor is not None:

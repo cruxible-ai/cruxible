@@ -92,6 +92,13 @@ def test_cli_lease_lifecycle_and_next_flags(
     assert hidden_text.exit_code == 0, hidden_text.output
     assert "Leased: 1 item hidden by active leases." in hidden_text.output
 
+    shown_text = _invoke_cli(
+        http, iid, monkeypatch, "next", "--skip-workspace-scan", "--include-claimed"
+    )
+    assert shown_text.exit_code == 0, shown_text.output
+    assert "Leased: 1 item shown with active leases." in shown_text.output
+    assert "hidden by active leases." not in shown_text.output
+
     shown = _invoke_cli(
         http, iid, monkeypatch, "next", "--skip-workspace-scan", "--include-claimed", "--json"
     )

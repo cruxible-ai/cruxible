@@ -1680,6 +1680,7 @@ def next_work(
             total_items=result.total_items,
             next_cursor=result.next_cursor,
             leased_count=result.leased_count,
+            include_claimed=include_claimed,
         )
     )
     # A proposal row names its proposal, and its repair command, by the 12-character

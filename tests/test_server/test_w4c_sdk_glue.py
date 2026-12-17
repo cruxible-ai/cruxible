@@ -60,10 +60,13 @@ def test_sdk_work_leases_and_next_display(
 
     shown = cx.next(include_claimed=True, skip_workspace_scan=True)
     assert shown.leased_count == 1
+    assert shown.include_claimed is True
     matching = [row for row in shown.items if row.item_id == item_id]
     assert len(matching) == 1
     assert matching[0].lease == claimed.lease
     assert "[leased by operator until " in str(shown)
+    assert "Leased: 1 item shown with active leases." in str(shown)
+    assert "hidden by active leases." not in str(shown)
 
     renewed = cx.next_renew(item_id, ttl_seconds=240, lease_token=claimed.lease_token)
     assert renewed.lease is not None

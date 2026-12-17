@@ -57,6 +57,13 @@ def test_verify_evidence_against_source(
         assert span.source_content_digest == "sha256:" + hashlib.sha256(content).hexdigest()
         digest = span.capture_digest
         assert digest is not None
+        # Canonical Capture:<digest> and Capture:CAP-<prefix> refs route directly to capture().
+        cap_handle = f"CAP-{digest.removeprefix('sha256:')[:12]}"
+        for capture_ref in (f"Capture:{digest}", f"Capture:{cap_handle}"):
+            by_ref = cx.verify_evidence(capture_ref, content=content, lines=(2, 3))
+            assert by_ref.status == "verified"
+            assert by_ref.capture_digest == digest
+            assert by_ref.source_matches and by_ref.selection_matches
         claim = cx.get("demo.report/span").claims("summary")[0].claim
         assert (
             cx.verify_evidence(claim, path=source, byte_range=span.byte_range).status == "verified"

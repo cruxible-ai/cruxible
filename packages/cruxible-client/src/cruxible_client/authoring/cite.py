@@ -130,7 +130,9 @@ def _matching_lines(path: Path, match: MatchArg) -> tuple[int, int]:
         needle = match.replace("\r\n", "\n").removesuffix("\n")
         size = needle.count("\n") + 1
         spans = []
-        normalized = text.replace("\r\n", "\n")
+        # Strip one trailing newline so EOF after a normal line terminator does
+        # not match an extra blank line past the end of the file.
+        normalized = text.replace("\r\n", "\n").removesuffix("\n")
         for found in re.finditer(r"(?m)(?=^" + re.escape(needle) + r"$)", normalized):
             start = normalized.count("\n", 0, found.start()) + 1
             spans.append((start, start + size - 1))

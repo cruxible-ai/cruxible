@@ -204,6 +204,27 @@ def test_match_exact_lines_and_workspace_relative_resolution(tmp_path: Path) -> 
         cite(path, match="x\nx")
 
 
+def test_match_trailing_blank_line_does_not_match_past_eof(tmp_path: Path) -> None:
+    path = tmp_path / "single.txt"
+    for raw in (b"alpha\n", b"alpha\r\n", b"alpha"):
+        path.write_bytes(raw)
+        assert cite(path, match="alpha").lines == (1, 1)
+        assert cite(path, match="alpha\n").lines == (1, 1)
+        with pytest.raises(ValueError, match="no match"):
+            cite(path, match="alpha\n\n")
+        with pytest.raises(ValueError, match="no match"):
+            cite(path, match="alpha\r\n\r\n")
+
+    path.write_bytes(b"alpha\n\n")
+    assert cite(path, match="alpha\n\n").lines == (1, 2)
+    with pytest.raises(ValueError, match="no match"):
+        cite(path, match="alpha\n\n\n")
+
+    path.write_bytes(b"alpha\n\nbeta\n")
+    assert cite(path, match="alpha\n\n").lines == (1, 2)
+    assert cite(path, match="alpha\n\nbeta").lines == (1, 3)
+
+
 def test_match_json_object_with_escaped_and_nested_braces(tmp_path: Path) -> None:
     path = tmp_path / "items.json"
     path.write_text(

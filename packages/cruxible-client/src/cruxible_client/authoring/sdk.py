@@ -753,8 +753,10 @@ class NextPage:
     requested_since_result_digest: str | None = None
     #: Actionable explanation when ``requested_since_result_digest`` was unavailable.
     delta_unavailable_reason: str | None = None
-    #: Count of matching rows currently hidden by active work leases.
+    #: Count of matching rows with active work leases (hidden unless ``include_claimed=True``).
     leased_count: int = 0
+    #: Whether leased items were included in this page (``include_claimed=True``).
+    include_claimed: bool = False
 
     @property
     def is_delta(self) -> bool:
@@ -831,6 +833,7 @@ class NextPage:
                 total_items=self.total_items,
                 next_cursor=self.next_cursor,
                 leased_count=self.leased_count,
+                include_claimed=self.include_claimed,
             )
         )
 
@@ -2104,12 +2107,10 @@ class Cruxible:
         if lines is not None and byte_range is not None:
             raise ValueError("choose either lines= or byte_range=")
         capture: str | CaptureRef
-        if (
-            isinstance(ref, CaptureRef)
-            or isinstance(ref, str)
-            and ref.startswith(("CAP-", "sha256:"))
-        ):
+        if isinstance(ref, CaptureRef):
             capture = ref
+        elif isinstance(ref, str) and ref.removeprefix("Capture:").startswith(("CAP-", "sha256:")):
+            capture = ref.removeprefix("Capture:")
         else:
             card = self.get(ref, detail="evidence", at=at)
             evidence = card.value
@@ -5329,6 +5330,7 @@ class Cruxible:
             requested_since_result_digest=effective_requested_since,
             delta_unavailable_reason=unavailable_reason,
             leased_count=first_result.leased_count,
+            include_claimed=include_claimed,
         )
         if next_page.delta_unavailable and on_unavailable_delta == "raise":
             assert effective_requested_since is not None
