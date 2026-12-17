@@ -90,6 +90,13 @@ class ReleaseArtifact(Subject):
     ] = None
 
 
+class ReleaseBuild(Subject):
+    kind: ClassVar[str] = "w3c2b.release_build"
+    subject: Annotated[str, Field(key=True)]
+    revision: Annotated[int, Field(key=True)]
+    ready: bool
+
+
 class AttestedWaiver(Subject):
     kind: ClassVar[str] = "w3c2b.waiver"
     decision: Annotated[
@@ -603,14 +610,17 @@ def test_local_to_live_parity_authored_keys_canonical_ids_and_t32_attestation_ex
             waiver_file = workspace / "waiver_evidence.txt"
             waiver_file.write_text("signed waiver approval\n", encoding="utf-8")
             with cx.tx(because="Seed T32 schemas and authored-key subject") as tx:
-                tx.schema(ReleaseArtifact, AttestedWaiver, ContestedWaiver, AuditResult)
-                tx.put(ReleaseArtifact(slug="svc-alpha", status="approved"))
+                tx.schema(
+                    ReleaseArtifact, ReleaseBuild, AttestedWaiver, ContestedWaiver, AuditResult
+                )
+                tx.put(ReleaseBuild(subject="Fast API", revision=0, ready=False))
+                tx.put(ReleaseArtifact(slug="Svc Alpha", status="approved"))
             assert tx.receipt is not None and tx.receipt.status == "accepted"
             cx.refresh()
 
             with cx.tx(because="Record expiring and contested waivers at t_now") as tx_w:
                 tx_w.put(
-                    AttestedWaiver(id="waiver-expiring", decision="allow"),
+                    AttestedWaiver(key="FastAPI/v1", decision="allow"),
                     cite=cite(waiver_file, whole=True),
                 )
                 tx_w.put(
@@ -624,7 +634,7 @@ def test_local_to_live_parity_authored_keys_canonical_ids_and_t32_attestation_ex
             # (temporary contradict until t_expire) using real Ed25519 signing.
             signer = cx.attestation_signer("operator", key=owner.private_key_path)
             cx.attest(
-                Ref(AttestedWaiver, "waiver-expiring"),
+                Ref(AttestedWaiver, "fastapi-v1"),
                 field="decision",
                 stance="support",
                 signer=signer,
@@ -649,11 +659,12 @@ def test_local_to_live_parity_authored_keys_canonical_ids_and_t32_attestation_ex
                 "from cruxible_provider_runtime import decline\n\n"
                 "class Codes(StrEnum):\n"
                 "    BLOCKED = 'audit_blocked'\n\n"
-                "def evaluate(trigger, releases, waivers, contested):\n"
+                "def evaluate(trigger, releases, builds, waivers, contested):\n"
                 "    cfg = trigger.json()\n"
                 "    if cfg.get('refuse'):\n"
                 "        raise decline(Codes.BLOCKED, 'Refused by trigger flag.')\n"
                 "    snapshot = {\n"
+                "        'builds': builds,\n"
                 "        'releases': sorted(releases, key=lambda r: r['subject_id']),\n"
                 "        'waivers': sorted(waivers, key=lambda r: r['subject_id']),\n"
                 "        'contested': sorted(contested, key=lambda r: r['subject_id']),\n"
@@ -672,7 +683,8 @@ def test_local_to_live_parity_authored_keys_canonical_ids_and_t32_attestation_ex
                 "w3c2b.t32_parity",
                 inputs={
                     "trigger": Read.file("check.json"),
-                    "releases": Read(ReleaseArtifact),
+                    "releases": Read(ReleaseArtifact, fields=["status"]),
+                    "builds": Read(ReleaseBuild, fields=["ready"]),
                     "waivers": Read(AttestedWaiver),
                     "contested": Read(ContestedWaiver),
                 },
@@ -708,11 +720,27 @@ def test_local_to_live_parity_authored_keys_canonical_ids_and_t32_attestation_ex
             assert local_before_row["verdict"] == "clear"
             before_snap = json.loads(local_before_row["seen_json"])
             assert before_snap["waivers"] == [
-                {"decision": "allow", "subject_id": "waiver-expiring"}
+                {"decision": "allow", "id": "FastAPI/v1", "subject_id": "fastapi-v1"}
             ]
             assert before_snap["contested"] == [
-                {"decision": "allow", "subject_id": "waiver-contested"}
+                {"decision": "allow", "id": "waiver-contested", "subject_id": "waiver-contested"}
             ]
+
+            assert before_snap["builds"] == [
+                {"subject": "Fast API", "revision": 0, "ready": False, "subject_id": "fast-api--0"}
+            ]
+            assert before_snap["releases"] == [
+                {"slug": "Svc Alpha", "subject_id": "svc-alpha", "status": "approved"}
+            ]
+            fixtures = {
+                "trigger": {"refuse": False},
+                "builds": [ReleaseBuild(subject="Fast API", revision=0, ready=False)],
+                "releases": [ReleaseArtifact(slug="Svc Alpha", status="approved")],
+                "waivers": [AttestedWaiver(key="FastAPI/v1", decision="allow")],
+                "contested": [ContestedWaiver(id="waiver-contested", decision="allow")],
+            }
+            fixture = pipe.test(isolated=True, inputs=fixtures)
+            assert fixture.writes == local_before.writes
 
             live_before = cx.line("w3c2b.t32_parity").run()
             assert live_before.status == "succeeded", (
@@ -724,6 +752,74 @@ def test_local_to_live_parity_authored_keys_canonical_ids_and_t32_attestation_ex
             assert live_before_audit.seen_json == local_before_row["seen_json"]
             assert live_before_audit.verdict == local_before_row["verdict"] == "clear"
 
+            # Live acceptance refuses key_contended. Supply two distinct visible
+            # values at the query boundary to exercise surface_conflicts, and
+            # simulate an absent single key. Conflicts refuse the whole read.
+            from cruxible_core.query.backends import DirectClaimFactIndex
+
+            claims_on = DirectClaimFactIndex.claims_on
+
+            conflicts: dict[str, str] = {}
+
+            def competing_values(index: Any, path: str, predicate: str) -> tuple[Any, ...]:
+                if predicate == "w3c2b.release_artifact.slug":
+                    return ()
+                values = claims_on(index, path, predicate)
+                other = conflicts.get(predicate)
+                return values if other is None else values + claims_on(index, path, other)
+
+            with monkeypatch.context() as competing:
+                competing.setattr(DirectClaimFactIndex, "claims_on", competing_values)
+                current_clock[0] += timedelta(seconds=1)
+                missing = ReleaseArtifact._from_read(  # noqa: SLF001
+                    subject_id="svc-alpha",
+                    values={"status": "approved"},
+                    claims_by_field={},
+                    conflicts_by_field={},
+                )
+                absent = pipe.test(cx, evaluation_time=current_clock[0])
+                missing_inputs = {**fixtures, "releases": [missing]}
+                assert pipe.test(isolated=True, inputs=missing_inputs).writes == absent.writes
+                snapshot = json.loads(absent.writes["audit_result"][0]["seen_json"])
+                assert snapshot["releases"] == [{"subject_id": "svc-alpha", "status": "approved"}]
+                assert cx.line("w3c2b.t32_parity").run().status == "succeeded"
+                cx.refresh()
+                assert json.loads(cx.get(AuditResult, "t32-echo").seen_json) == snapshot
+
+                waiver = AttestedWaiver._from_read(  # noqa: SLF001
+                    subject_id="fastapi-v1",
+                    values={"decision": "allow"},
+                    claims_by_field={},
+                    conflicts_by_field={},
+                    default_key_conflict=("first", "second"),
+                )
+                build = ReleaseBuild._from_read(  # noqa: SLF001
+                    subject_id="fast-api--0",
+                    values={"revision": 0, "ready": False},
+                    claims_by_field={},
+                    conflicts_by_field={"subject": ("first", "second")},
+                )
+                for name, row, slot, other_slot in (
+                    ("waivers", waiver, "waiver.id", "waiver.decision"),
+                    ("builds", build, "release_build.subject", "release_build.ready"),
+                ):
+                    conflicts.clear()
+                    conflicts[f"w3c2b.{slot}"] = f"w3c2b.{other_slot}"
+                    current_clock[0] += timedelta(seconds=1)
+                    conflicted = pipe.test(cx, evaluation_time=current_clock[0])
+                    conflict_fixture = pipe.test(
+                        isolated=True,
+                        inputs={**missing_inputs, name: [row]},
+                    )
+                    for simulation in (conflicted, conflict_fixture):
+                        assert simulation.status == "refused"
+                        assert simulation.refusal is not None
+                        assert simulation.refusal.code == "query_contract_violated"
+                        assert simulation.writes == {}
+                    run = cx.line("w3c2b.t32_parity").run()
+                    assert run.status == "admission_refused", run.outcome.terminal
+                    assert run.outcome.terminal.code == "query_contract_violated"
+
             # B1. Mid window (t_mid = t_now + 45m): 30m waiver expired (hidden) while 1h waiver
             #     remains current (visible) -> IDENTICAL rows locally and live!
             current_clock[0] = t_mid
@@ -731,8 +827,12 @@ def test_local_to_live_parity_authored_keys_canonical_ids_and_t32_attestation_ex
             assert local_mid.status == "would_write" and local_mid.settled is False
             local_mid_row = local_mid.writes["audit_result"][0]
             mid_snap = json.loads(local_mid_row["seen_json"])
-            assert mid_snap["waivers"] == [{"decision": "allow", "subject_id": "waiver-expiring"}]
-            assert mid_snap["contested"] == [{"subject_id": "waiver-contested"}]
+            assert mid_snap["waivers"] == [
+                {"decision": "allow", "id": "FastAPI/v1", "subject_id": "fastapi-v1"}
+            ]
+            assert mid_snap["contested"] == [
+                {"id": "waiver-contested", "subject_id": "waiver-contested"}
+            ]
 
             live_mid = cx.line("w3c2b.t32_parity").run()
             assert live_mid.status == "succeeded", (
@@ -752,11 +852,13 @@ def test_local_to_live_parity_authored_keys_canonical_ids_and_t32_attestation_ex
             local_after_row = local_after.writes["audit_result"][0]
             assert local_after_row["verdict"] == "blocked"
             after_snap = json.loads(local_after_row["seen_json"])
-            assert after_snap["waivers"] == [{"subject_id": "waiver-expiring"}]
-            assert after_snap["contested"] == [{"subject_id": "waiver-contested"}]
+            assert after_snap["waivers"] == [{"id": "FastAPI/v1", "subject_id": "fastapi-v1"}]
+            assert after_snap["contested"] == [
+                {"id": "waiver-contested", "subject_id": "waiver-contested"}
+            ]
             # Authored key field `slug` + canonical `subject_id` both present identically!
             assert len(after_snap["releases"]) == 1
-            assert after_snap["releases"][0]["slug"] == "svc-alpha"
+            assert after_snap["releases"][0]["slug"] == "Svc Alpha"
             assert after_snap["releases"][0]["subject_id"]
 
             live_after = cx.line("w3c2b.t32_parity").run()
@@ -1284,7 +1386,7 @@ def test_typeddict_postponed_requiredness_inheritance_generics_and_recursion_par
 def test_s2_bug2_bug3_allof_anyof_oneof_siblings_fail_fast_and_single_source_shim_parity() -> None:
     """S2 BUG-2/3 (Option A): allOf evaluated, anyOf/oneOf never short-circuit sibling keywords,
     unsupported JSON Schema keywords fail fast at compile time, and local validation and the
-    packaged cas_python shim source execute the exact same single-source runtime.
+    subjectd cas_python shim source execute the exact same single-source runtime.
     """
     import ast
     import importlib.resources
@@ -1585,3 +1687,51 @@ def test_refusal_vocabulary_and_dispatch(
         pipe.test(isolated=True, inputs={"feed": {"mode": "unknown"}})
     with pytest.raises(RuntimeError, match="Operational failure"):
         pipe.test(isolated=True, inputs={"feed": {"mode": "crash"}})
+
+
+def test_state_fixture_preserves_falsy_keys_assigned_ids_and_missing_keys() -> None:
+    pipe = Pipeline(
+        "w3c2b.key_fixture",
+        inputs={"rows": Read(AttestedWaiver, fields=[])},
+        output=Emit(AuditResult),
+        fn=lambda rows: [{"id": "echo", "verdict": "clear", "seen_json": json.dumps(rows)}],
+    )
+    missing = AttestedWaiver._from_read(  # noqa: SLF001
+        subject_id="missing", values={}, claims_by_field={}, conflicts_by_field={}
+    )
+    result = pipe.test(
+        isolated=True,
+        inputs={
+            "rows": [
+                AttestedWaiver(key=False, decision="allow"),
+                AttestedWaiver(key=0, decision="allow"),
+                AttestedWaiver(id="FastAPI/v1", decision="allow"),
+                AttestedWaiver(id="fastapi-v1-12345678", key="FastAPI/v1", decision="allow"),
+                missing,
+            ]
+        },
+    )
+    rows = json.loads(result.writes["audit_result"][0]["seen_json"])
+    assert rows == [
+        {"id": False, "subject_id": "false"},
+        {"id": 0, "subject_id": "x0"},
+        {"id": "FastAPI/v1", "subject_id": "fastapi-v1"},
+        {"id": "FastAPI/v1", "subject_id": "fastapi-v1-12345678"},
+        {"subject_id": "missing"},
+    ]
+    assert rows[0]["id"] is False and type(rows[1]["id"]) is int
+
+
+def test_state_key_cannot_shadow_identity_even_when_fields_omits_it() -> None:
+    class BadKey(Subject):
+        subject_id: Annotated[str, Field(key=True)]
+        label: str
+
+    pipe = Pipeline(
+        "w3c2b.bad_key",
+        inputs={"rows": Read(BadKey, fields=["label"])},
+        output=Emit(AuditResult),
+        fn=lambda rows: [],
+    )
+    with pytest.raises(PipelineError, match="collides.*subject_id"):
+        pipe.test(isolated=True, inputs={"rows": []})

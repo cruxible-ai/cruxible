@@ -317,6 +317,7 @@ def test_law_model_pipeline_state_symmetry(
     row_a, row_b = runtime_all
     assert row_a == {
         "subject_id": "item-a",
+        "id": "item-a",
         "status": "open",
         "note": "Needs work",
         "tags": ["alpha", "zeta"],
@@ -326,6 +327,7 @@ def test_law_model_pipeline_state_symmetry(
     }
     assert row_b == {
         "subject_id": "item-b",
+        "id": "item-b",
         "status": "closed",
         "tags": [],
         "aliases": [],
@@ -335,8 +337,8 @@ def test_law_model_pipeline_state_symmetry(
     assert "owner" not in row_b
     assert len(runtime_one) == 1 and runtime_one[0] == row_a
     assert runtime_subset == [
-        {"subject_id": "item-a", "status": "open", "tags": ["alpha", "zeta"]},
-        {"subject_id": "item-b", "status": "closed", "tags": []},
+        {"subject_id": "item-a", "id": "item-a", "status": "open", "tags": ["alpha", "zeta"]},
+        {"subject_id": "item-b", "id": "item-b", "status": "closed", "tags": []},
     ]
 
     # Also verify passing Subject instances explicitly to pipe.test() normalizes identically!
@@ -429,7 +431,9 @@ def test_law_model_pipeline_state_symmetry(
     assert (
         captured_test_rows["subset_items"]
         == runtime_subset_after
-        == [{"subject_id": "item-a", "status": "triaged", "tags": ["alpha", "zeta"]}]
+        == [
+            {"subject_id": "item-a", "id": "item-a", "status": "triaged", "tags": ["alpha", "zeta"]}
+        ]
     )
     assert all(r["subject_id"] != "item-b" for r in runtime_all_after)
 
@@ -576,7 +580,7 @@ def test_filtered_state_input_resolves_retired_id_to_surviving_key_holder(
         {f.name: f.value for f in row.fields if f.state == "present"}
         for row in direct_collide.result.rows
     ]
-    expected = [{"subject_id": lower_ref.id, "status": "lower-survivor"}]
+    expected = [{"subject_id": lower_ref.id, "id": "adv-004", "status": "lower-survivor"}]
     assert captured == runtime_rows == direct_collide_rows == expected
 
 
@@ -1051,7 +1055,7 @@ def test_existing_installed_query_definition_semantics_and_pipeline_restage_succ
     direct_updated = service_run_playbill_query(inst, name=q_name, evaluation_time=when)
     proc_updated_rows = _read_query_rows_as_procedure_runtime(instance_id, q_name)
     assert [r.bindings[0].subject_id for r in direct_updated.result.rows] == ["i1"]
-    assert proc_updated_rows == [{"subject_id": "i1", "status": "active"}]
+    assert proc_updated_rows == [{"subject_id": "i1", "id": "i1", "status": "active"}]
 
     # Historical receipt recorded before succession still reproduces at its coordinate.
     assert direct_legacy.receipt.coordinate.git_oid == pre_restage_coord.git_oid
