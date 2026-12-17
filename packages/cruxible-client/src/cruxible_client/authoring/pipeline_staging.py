@@ -74,7 +74,7 @@ if TYPE_CHECKING:
         SourcePipelineInput,
         StatePipelineInput,
     )
-    from cruxible_client.authoring.schema import Subject
+    from cruxible_client.authoring.schema import Subject, _KindSelector, _PredicateSelector
     from cruxible_client.authoring.sdk import Cruxible
     from cruxible_client.contracts.write import WriteDefinitionInput
 
@@ -213,23 +213,43 @@ def Emit(  # noqa: N802
     )
 
 
+def _model_scope(scope: Sequence[Any]) -> tuple[Any, ...]:
+    """Normalize explicit authoring mappings before Mandate contract validation."""
+    from cruxible_client.authoring.schema import Ref, _predicate_name, _ref_predicate
+
+    items = []
+    for item in scope:
+        if isinstance(item, Mapping) and isinstance(selector := item.get("claim_type"), tuple):
+            predicate = (
+                _ref_predicate(*selector)
+                if len(selector) == 2 and isinstance(selector[0], Ref)
+                else _predicate_name(selector)
+            )
+            item = {**item, "claim_type": predicate}
+        items.append(item)
+    return tuple(items)
+
+
 class _ReadFactory:
     """Client-free input declaration helpers: ``Read(Model)``, ``Read.file(...)``, etc."""
 
     def __call__(
         self,
-        model_or_claim_type: type[Subject] | str,
+        model_or_claim_type: type[Subject] | _PredicateSelector,
         *,
         name: str | None = None,
         fields: Sequence[str] | None = None,
         subject: str | None = None,
         subject_param: str | None = None,
-        subject_kind: str | None = None,
+        subject_kind: _KindSelector | None = None,
         all: int | None = None,  # noqa: A002
         description: str | None = None,
     ) -> StatePipelineInput:
         from cruxible_client.authoring.pipeline import StatePipelineInput
-        from cruxible_client.authoring.schema import Subject
+        from cruxible_client.authoring.schema import Subject, _kind_name, _predicate_name
+
+        if isinstance(model_or_claim_type, tuple):
+            model_or_claim_type = _predicate_name(model_or_claim_type)
 
         if (
             isinstance(model_or_claim_type, type)
@@ -255,7 +275,7 @@ class _ReadFactory:
                 claim_type=model_or_claim_type,
                 subject=subject,
                 subject_param=subject_param,
-                subject_kind=subject_kind,
+                subject_kind=None if subject_kind is None else _kind_name(subject_kind),
                 all=all,
                 description=description,
                 _name_inferred=name is None,

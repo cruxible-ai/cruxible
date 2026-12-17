@@ -1,0 +1,77 @@
+"""A typed slot uses its model's predicate for pending and accepted references."""
+
+from pathlib import Path
+from typing import Annotated, ClassVar
+
+import pytest
+from fastapi.testclient import TestClient
+
+from cruxible_client import Field, Ref, Subject
+from tests.test_client.test_parity_papercuts_and_based_on import _make_sdk
+from tests.test_server.conftest import playbill_http  # noqa: F401
+
+
+class Entry(Subject):
+    kind: ClassVar[str] = "slot.entry"
+    title: Annotated[str, Field(predicate="slot.caption")]
+    labels: Annotated[list[str], Field(predicate="slot.tags")] = []
+
+
+class Memo(Subject):
+    kind: ClassVar[str] = "slot.memo"
+    heading: Annotated[str, Field(predicate="slot.caption")]
+
+
+def test_typed_slots_across_transaction_boundary(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    client, instance, _ = playbill_http
+    workspace = tmp_path / "ws"
+    cx = _make_sdk(client, instance, workspace)
+    with cx.tx(because="Declare shared caption") as tx:
+        tx.schema(Entry, Memo)
+    with cx.tx(because="Create and pin the shared caption") as tx:
+        ref = tx.put(Entry(id="one", title="First"))
+        for operation in (tx.rebind, tx.repin):
+            with pytest.raises(ValueError, match="pending"):
+                operation((ref, "title"))
+        with pytest.raises(ValueError, match="pending"):
+            cx.set(ref, "title", "Other", because="Too early")
+        memo = tx.put(Memo(id="two", heading="Second"), based_on=(ref, "title"))
+        assert tx._changes[-1].based_on == (f"{ref._target.created}#slot.caption",)
+    assert not ref.pending and not memo.pending
+
+    (workspace / "caption.txt").write_text("First\nSecond\n")
+    for source, name in ((ref, "title"), (memo, "heading"), (Ref(Entry, "one"), "title")):
+        slot = f"{source.canonical}#slot.caption"
+        tx = cx.tx(because="Check every slot form")
+        tx.rebind((source, name), file="caption.txt#First")
+        tx.rebind(slot, file="caption.txt#First")
+        assert tx._changes[-2] == tx._changes[-1]
+        tx.repin((source, name))
+        tx.repin(slot)
+        assert tx._changes[-2] == tx._changes[-1]
+        tx.repin(from_upstream=(source, name))
+        assert tx._changes[-1].from_upstream == slot
+        tx.put(Entry(id="three", title="Third"), based_on=(source, name))
+        assert tx._changes[-1].based_on == (slot,)
+        before = list(tx._changes)
+        for operation in (tx.rebind, tx.repin):
+            with pytest.raises(TypeError, match="missing.*available fields"):
+                operation((source, "missing"))
+        with pytest.raises(TypeError, match="missing.*available fields"):
+            tx.put(Entry(id="bad", title="Third"), based_on=(source, "missing"))
+        assert tx._changes == before
+    raw = Ref("slot.entry", "one")
+    tx.repin((raw, "legacy"))
+    assert tx._changes[-1].targets == ("slot.entry/one#legacy",)
+    tx.rebind((raw, "legacy"), file="caption.txt#First")
+    assert tx._changes[-1].target == "slot.entry/one#legacy"
+    tx.put(Entry(id="four", title="Fourth"), based_on=(raw, "legacy"))
+    assert tx._changes[-1].based_on == ("slot.entry/one#legacy",)
+
+    cx.set(ref, "title", "Revised", because="Revise caption")
+    cx.add(ref, (Entry, "labels"), "new", because="Classify", based_on=(memo, "heading"))
+    result = cx.get(Entry, ref)
+    assert result.title == "Revised" and result.labels == ["new"]

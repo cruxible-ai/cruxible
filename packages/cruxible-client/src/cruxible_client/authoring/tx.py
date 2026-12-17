@@ -41,8 +41,10 @@ from cruxible_client.authoring.schema import (
     _claim_type_content_digest,
     _ClearType,
     _coerce_field_value,
+    _kind_name,
     _KindSelector,
     _PredicateSelector,
+    _ref_predicate,
     _UnsetType,
     compile_subject_schema,
     from_wire_claim_value,
@@ -262,6 +264,7 @@ def _normalize_based_on(
         ):
             ref_obj, field_name = item
             _assert_ref_owned(ref_obj, owner_tx_id=owner_tx_id)
+            field_name = _ref_predicate(ref_obj, field_name)
             if (
                 ref_obj._target is not None
                 and isinstance(ref_obj._target, CreatedSubject)
@@ -2724,7 +2727,9 @@ class Tx:
             and isinstance(target[1], str)
         ):
             _assert_ref_owned(target[0], owner_tx_id=self._tx_id)
-            resolved_target = f"{target[0].canonical}#{target[1]}"
+            if target[0].pending or target[0]._target is not None:
+                raise ValueError("tx.rebind() cannot target a pending Ref; commit the create first")
+            resolved_target = f"{target[0].canonical}#{_ref_predicate(*target)}"
         elif isinstance(claim_attr := getattr(target, "claim", None), str):
             resolved_target = claim_attr
         else:
@@ -2845,7 +2850,7 @@ class Tx:
                         "tx.repin() cannot target a pending same-transaction Ref; commit the "
                         "create first or target an accepted Claim."
                     )
-                return f"{raw[0].canonical}#{raw[1]}"
+                return f"{raw[0].canonical}#{_ref_predicate(*raw)}"
             if isinstance(claim_attr := getattr(raw, "claim", None), str):
                 return claim_attr
             raise TypeError(
@@ -3153,6 +3158,7 @@ class Tx:
             _merge_staged_pipeline_definitions,
             compile_pipeline_definitions,
         )
+        from cruxible_client.authoring.pipeline_staging import _model_scope
         from cruxible_client.contracts.authoring.inputs import (
             ClaimTypeInput,
             ClaimTypeSuccessionInput,
@@ -3181,7 +3187,7 @@ class Tx:
             carry_lines=carry_lines,
             renew_mandate=renew_mandate,
             replace_mandate=replace_mandate,
-            scope=scope,
+            scope=scope if scope is None or isinstance(scope, str) else _model_scope(scope),
             line_name=line_name,
             mandate_name=mandate_name,
             trigger_name=trigger_name,
@@ -3313,7 +3319,7 @@ class Tx:
         valid_from: Any = None,
         grants: Literal["propose", "settle"] | None = None,
         scope: Sequence[MandateScopeAuthoring | Mapping[str, Any]] | None = None,
-        subject_creation: Sequence[str] | None = None,
+        subject_creation: Sequence[_KindSelector] | None = None,
         allow_create: bool | Sequence[str | type[Subject]] | None = None,
         subjects: Literal["expected"] | None = None,
         suspended: bool | None = None,
@@ -3333,7 +3339,12 @@ class Tx:
             raise ValueError(
                 "tx.renew_mandate() accepts either allow_create= or subject_creation=, not both"
             )
-        resolved_sc: Sequence[str] | None = subject_creation
+        from cruxible_client.authoring.pipeline_staging import _model_scope
+
+        resolved_scope = None if scope is None else _model_scope(scope)
+        resolved_sc: Sequence[str] | None = (
+            None if subject_creation is None else tuple(_kind_name(k) for k in subject_creation)
+        )
         if allow_create is not None:
             if allow_create is True:
                 raise ValueError(
@@ -3392,7 +3403,7 @@ class Tx:
             expires_at=expires_at,
             valid_from=valid_from,
             grants=grants,
-            scope=scope,
+            scope=resolved_scope,
             subject_creation=resolved_sc,
             subjects=subjects,
             suspended=suspended,
