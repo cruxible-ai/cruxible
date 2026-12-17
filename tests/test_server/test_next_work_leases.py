@@ -140,3 +140,197 @@ def test_two_principals_race_for_one_item(playbill_http: tuple[TestClient, str, 
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sorted(pool.map(claim, ["operator", "reviewer"])) == ["conflict", "won"]
+
+
+def test_work_lease_canonical_item_id_across_surfaces_tiers_full_ids_and_reviewers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One finding has one canonical item_id across surfaces, full_ids, tiers and reviewers."""
+    from cruxible_client import Subject
+    from cruxible_core.governance.keys import generate_client_principal_key
+    from cruxible_core.server.app import create_app
+    from cruxible_core.server.credentials import reset_runtime_credential_store
+    from cruxible_core.server.registry import get_registry, reset_registry
+    from cruxible_core.service.discovery.next import PlaybillNextResultV2
+
+    class ServiceItem(Subject):
+        kind = "lease.service"
+        status: str | None = None
+
+    state = tmp_path / "server-state"
+    monkeypatch.setenv("CRUXIBLE_STATE_ROOT", str(state))
+    monkeypatch.delenv("CRUXIBLE_SERVER_AUTH", raising=False)
+    monkeypatch.delenv("CRUXIBLE_SERVER_TOKEN", raising=False)
+    reset_permissions()
+    reset_registry()
+    reset_runtime_credential_store()
+    get_playbill_manager().clear()
+    try:
+        registered = get_registry().create_governed_instance_with_id("inst_lease_canon")
+        iid = registered.record.instance_id
+        managed = Path(registered.record.location)
+        author = generate_client_principal_key(
+            tmp_path / "author-custody",
+            principal_id="author",
+            kind="ordinary",
+            forbidden_roots=(managed,),
+        )
+        reviewer_a = generate_client_principal_key(
+            tmp_path / "reviewer-a-custody",
+            principal_id="reviewer-a",
+            kind="ordinary",
+            forbidden_roots=(managed,),
+        )
+        reviewer_b = generate_client_principal_key(
+            tmp_path / "reviewer-b-custody",
+            principal_id="reviewer-b",
+            kind="ordinary",
+            forbidden_roots=(managed,),
+        )
+        with TestClient(create_app()) as http:
+            initialized = http.post(
+                f"/api/v1/{iid}/init",
+                json={
+                    "require_independent_approval": False,
+                    "principals": [
+                        author.principal.model_dump(mode="json"),
+                        reviewer_a.principal.model_dump(mode="json"),
+                        reviewer_b.principal.model_dump(mode="json"),
+                    ],
+                },
+                headers={PRINCIPAL_ID_HEADER: "author"},
+            )
+            assert initialized.status_code == 200, initialized.text
+
+            cx = _make_sdk(http, iid, tmp_path / "work")
+            http.headers[PRINCIPAL_ID_HEADER] = "author"
+            with cx.tx(because="Seed uncovered claim for canonical item_id checks.") as tx:
+                tx.schema(ServiceItem)
+                tx.put(ServiceItem(id="api"))
+            cx.set("lease.service/api", "status", "degraded", because="Leave an uncovered claim.")
+            with cx.tx(because="Leave an open proposal for two reviewers.", accept="never") as tx:
+                tx.put(ServiceItem(id="worker"))
+            del http.headers[PRINCIPAL_ID_HEADER]
+
+            api = cx._client
+
+            def read_as(
+                principal: str,
+                *,
+                surface: str,
+                full_ids: bool = False,
+                include_claimed: bool = False,
+                caller_tools: list[str] | None = None,
+            ) -> contracts.NextResult:
+                http.headers[PRINCIPAL_ID_HEADER] = principal
+                try:
+                    return api.next(
+                        iid,
+                        evaluation_time="2026-12-16T00:00:00Z",
+                        access_profile={"profile_id": "fleet"},
+                        caller_surface=surface,
+                        full_ids=full_ids,
+                        include_claimed=include_claimed,
+                        caller_tools=caller_tools,
+                    )
+                finally:
+                    del http.headers[PRINCIPAL_ID_HEADER]
+
+            # 1. Humanized claim_uncovered matches across MCP, SDK, CLI, full_ids, and READ_ONLY.
+            mcp_a = read_as("reviewer-a", surface="mcp", full_ids=False)
+            sdk_b = read_as("reviewer-b", surface="sdk", full_ids=False)
+            cli_full = read_as("reviewer-b", surface="cli", full_ids=True)
+            cli_human = read_as("reviewer-b", surface="cli", full_ids=False)
+            # Round-trip humanized result through internal model validator (canonical item_id).
+            PlaybillNextResultV2.model_validate_json(cli_human.model_dump_json())
+
+            monkeypatch.setenv("CRUXIBLE_MODE", "read_only")
+            reset_permissions()
+            ro_b = read_as(
+                "reviewer-b", surface="mcp", full_ids=False, caller_tools=["cruxible_next"]
+            )
+            monkeypatch.delenv("CRUXIBLE_MODE")
+            reset_permissions()
+
+            def by_reason(
+                result: contracts.NextResult, reason: str, *, predicate: str | None = None
+            ) -> contracts.NextItem:
+                matches = [
+                    row
+                    for row in result.items
+                    if row.reason == reason
+                    and (predicate is None or row.detail.get("predicate") == predicate)
+                ]
+                assert len(matches) == 1, (reason, [r.reason for r in result.items])
+                return matches[0]
+
+            claim_mcp = by_reason(mcp_a, "claim_uncovered", predicate="lease.service.status")
+            claim_sdk = by_reason(sdk_b, "claim_uncovered", predicate="lease.service.status")
+            claim_cli_full = by_reason(
+                cli_full, "claim_uncovered", predicate="lease.service.status"
+            )
+            claim_cli_human = by_reason(
+                cli_human, "claim_uncovered", predicate="lease.service.status"
+            )
+            claim_ro = by_reason(ro_b, "claim_uncovered", predicate="lease.service.status")
+            # Humanization and surface/tier rendering differ while item_id stays identical.
+            assert claim_mcp.subject_identity == "lease.service/api#status"
+            assert claim_cli_full.subject_identity.startswith("Claim:CLM-")
+            assert claim_ro.repair is None and claim_ro.repair_requires is not None
+            assert (
+                claim_mcp.item_id
+                == claim_sdk.item_id
+                == claim_cli_full.item_id
+                == claim_cli_human.item_id
+                == claim_ro.item_id
+            )
+
+            # Claiming via reviewer-a on MCP hides the finding on SDK/CLI/READ_ONLY and allows
+            # admin force-release using the CLI-observed item_id.
+            http.headers[PRINCIPAL_ID_HEADER] = "reviewer-a"
+            claimed = api.next_claim(iid, claim_mcp.item_id, ttl_seconds=60)
+            del http.headers[PRINCIPAL_ID_HEADER]
+            assert claimed.lease is not None and claimed.lease.principal_id == "reviewer-a"
+
+            sdk_hidden = read_as("reviewer-b", surface="sdk", full_ids=False)
+            assert sdk_hidden.leased_count == 1
+            assert claim_mcp.item_id not in {row.item_id for row in sdk_hidden.items}
+
+            cli_shown = read_as("reviewer-b", surface="cli", full_ids=True, include_claimed=True)
+            leased_row = by_reason(cli_shown, "claim_uncovered", predicate="lease.service.status")
+            assert leased_row.lease == claimed.lease
+
+            http.headers[PRINCIPAL_ID_HEADER] = "reviewer-b"
+            released = api.next_release(iid, leased_row.item_id, force=True)
+            del http.headers[PRINCIPAL_ID_HEADER]
+            assert released.lease is None
+            assert read_as("reviewer-a", surface="mcp", full_ids=False).leased_count == 0
+
+            # 2. Shared proposal_awaiting_approval has different detail["signer_id"] per reviewer,
+            # yet the exact same canonical item_id so two reviewers cannot double-claim it.
+            prop_a = by_reason(mcp_a, "proposal_awaiting_approval")
+            prop_b = by_reason(sdk_b, "proposal_awaiting_approval")
+            assert prop_a.detail["signer_id"] == "reviewer-a"
+            assert prop_b.detail["signer_id"] == "reviewer-b"
+            assert prop_a.item_id == prop_b.item_id
+
+            http.headers[PRINCIPAL_ID_HEADER] = "reviewer-a"
+            prop_claim = api.next_claim(iid, prop_a.item_id, ttl_seconds=60)
+            del http.headers[PRINCIPAL_ID_HEADER]
+            assert prop_claim.lease is not None
+
+            sdk_b_after = read_as("reviewer-b", surface="sdk", full_ids=False)
+            assert sdk_b_after.leased_count == 1
+            assert prop_b.item_id not in {row.item_id for row in sdk_b_after.items}
+
+            conflict = http.post(
+                f"/api/v1/{iid}/next/claim",
+                json={"item_id": prop_b.item_id},
+                headers={PRINCIPAL_ID_HEADER: "reviewer-b"},
+            )
+            assert conflict.status_code == 409, conflict.text
+    finally:
+        get_playbill_manager().clear()
+        reset_runtime_credential_store()
+        reset_registry()
+        reset_permissions()

@@ -61,10 +61,10 @@ def test_retired_mcp_operation_renders_cli_fallback_and_still_enforces_tier(
 ) -> None:
     instance, line, when = _stopped_arm_world(tmp_path)
     tools = _mcp_surface_tools()
-    assert len(tools) == 16
+    assert len(tools) == 20
     assert "cruxible_line_enable" not in tools
 
-    # At ADMIN with all 16 tools, a retired MCP operation is not falsely withheld
+    # At ADMIN with all 20 tools, a retired MCP operation is not falsely withheld
     # behind the retired `full` profile; it renders its CLI fallback cleanly.
     request = NextRequest(
         evaluation_time=when,

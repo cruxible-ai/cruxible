@@ -636,3 +636,60 @@ def test_next_second_poll_skips_workspace_only_on_request(
         assert len(scans) == len(aliases) == 2
     finally:
         _close_world(gen)
+
+
+def test_next_delta_with_skip_workspace_scan_does_not_report_false_removals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_client import cite
+
+    gen, cx, _, _, ws = _make_world(tmp_path, monkeypatch)
+    try:
+        _seed_items(cx, "item-uncovered")
+        doc = ws / "spec.md"
+        doc.write_text("status: open\n", encoding="utf-8")
+        with cx.tx(because="Cite workspace file so drift produces a workspace finding.") as tx:
+            tx.put(WorkItem(id="item-cited", status="open"), cite=cite(doc, lines=(1, 1)))
+        uncovered_slot, _ = _add_conflict(cx, "item-uncovered")
+        # Modify the cited file on disk so workspace scanning reports drift.
+        doc.write_text("status: changed\n", encoding="utf-8")
+
+        full = _await_consumers(cx)
+        assert "workspace_sources" in full.observed_domains
+        workspace_rows = [
+            row for row in full.items if row.reason in {"citation_drifted", "document_modified"}
+        ]
+        assert workspace_rows, [row.reason for row in full.items]
+        assert any(row.subject_identity == uncovered_slot for row in full.items)
+
+        # Narrowing from a workspace-scanned poll to skip_workspace_scan=True must NOT
+        # fabricate removals for still-unresolved workspace findings.
+        skipped = cx.next(
+            since_result_digest=full.result_digest,
+            skip_workspace_scan=True,
+        )
+        assert skipped.is_delta is False
+        assert skipped.delta_unavailable is True
+        assert skipped.delta_since is None
+        assert skipped.removed_item_ids == ()
+        assert "workspace_sources" in skipped.unobserved_domains
+        assert any(row.subject_identity == uncovered_slot for row in skipped.items)
+
+        # Same-scope skip_workspace_scan=True polling still gets an incremental delta.
+        skipped_delta = cx.next(
+            since_result_digest=skipped.result_digest,
+            skip_workspace_scan=True,
+        )
+        assert skipped_delta.is_delta is True
+        assert skipped_delta.delta_unavailable is False
+        assert skipped_delta.added == ()
+        assert skipped_delta.removed == ()
+
+        # Widening back to full workspace scan also misses cleanly rather than diffing scopes.
+        widened = cx.next(since_result_digest=skipped.result_digest)
+        assert widened.is_delta is False
+        assert widened.delta_unavailable is True
+        assert widened.removed_item_ids == ()
+        assert any(row.reason in {"citation_drifted", "document_modified"} for row in widened.items)
+    finally:
+        _close_world(gen)

@@ -757,8 +757,6 @@ class PlaybillNextItemV1(_StrictNextModel):
     @model_validator(mode="after")
     def _identity(self) -> "PlaybillNextItemV1":
         _repair_or_requirement(self.repair, self.repair_requires)
-        if self.item_id != playbill_next_item_id(self):
-            raise ValueError("next item ID does not reproduce")
         return self
 
 
@@ -1294,13 +1292,38 @@ def _contradicting_capture_repair(
     )
 
 
+def _finding_identity_payload(entry: Mapping[str, object]) -> dict[str, object]:
+    """Caller- and surface-independent finding identity fields for ``item_id``.
+
+    Repairs (``repair``, ``repair_requires``) vary by caller surface, permission
+    tier, tool allowlist and authoring eligibility; ``detail["signer_id"]`` names
+    the viewing approver on shared proposal rows. Excluding those keeps one
+    canonical ``item_id`` across every caller, surface and humanization mode so
+    work leases and admin force-releases target the same underlying finding.
+    """
+
+    detail = entry.get("detail")
+    if isinstance(detail, Mapping) and "signer_id" in detail:
+        detail = {k: v for k, v in detail.items() if k != "signer_id"}
+    return {
+        "severity": entry["severity"],
+        "reason": entry["reason"],
+        "subject_identity": entry["subject_identity"],
+        "related_identities": entry["related_identities"],
+        "detail": detail,
+    }
+
+
 def playbill_next_item_id(item: PlaybillNextItemV1) -> str:
-    payload = item.model_dump(mode="json")
-    payload.pop("tag")
-    payload.pop("item_id")
-    # When a row's condition began describes the row; it does not identify it.
-    payload.pop("since", None)
-    payload.pop("lease", None)
+    raw = item.model_dump(mode="json")
+    payload = _finding_identity_payload(raw)
+    findings = raw.get("findings")
+    if findings:
+        payload["findings"] = [
+            _finding_identity_payload(finding)
+            for finding in findings
+            if isinstance(finding, Mapping)
+        ]
     return typed_digest(Sha256Value, NEXT_ITEM_ID_DOMAIN, payload).tagged
 
 
@@ -8384,7 +8407,12 @@ def _humanize_next_items(
     humanized: list[PlaybillNextItemV1] = []
     for item in items:
         new_subject = preferred(item.subject_identity)
-        new_related = tuple(preferred(r) for r in item.related_identities)
+        new_related = tuple(
+            sorted(
+                {preferred(r) for r in item.related_identities},
+                key=lambda value: value.encode("utf-8"),
+            )
+        )
         new_detail = rewrite_detail(item.detail, item.subject_identity, new_subject)
         new_repair = None if item.repair is None else rewrite_repair(item.repair)
         new_findings = tuple(rewrite_finding(f) for f in item.findings)
@@ -8406,7 +8434,9 @@ def _humanize_next_items(
                 "findings": new_findings,
             }
         )
-        humanized.append(updated.model_copy(update={"item_id": playbill_next_item_id(updated)}))
+        # Preserve the canonical pre-humanization item_id so work leases match
+        # identically between humanized (default) and full_ids=True reads.
+        humanized.append(updated)
     return tuple(sorted(humanized, key=_item_sort_key))
 
 
@@ -8636,6 +8666,9 @@ def service_playbill_next(
     scope = _queue_scope(
         instance,
         request,
+        observed_domains=observed,
+        observed_source_ids=queue.observed_source_ids,
+        workspace_files_observed=workspace_file_reader is not None,
         caller_principal_id=caller_principal_id,
         caller_rung=caller_rung,
         caller_authoring_refusal=caller_authoring_refusal,
@@ -8671,10 +8704,14 @@ def _queue_scope(
     instance: PlaybillInstance,
     request: NextRequest,
     *,
+    observed_domains: tuple[NextDomain, ...],
+    observed_source_ids: tuple[str, ...] | None = None,
+    workspace_files_observed: bool = False,
     caller_principal_id: str | None,
     caller_rung: int | None = None,
     caller_authoring_refusal: AuthoringRefusal | None = None,
 ) -> str:
+    obs = request.workspace_observation
     return typed_digest(
         Sha256Value,
         "playbill-next-queue-scope-v1",
@@ -8683,7 +8720,7 @@ def _queue_scope(
             "access_profile": request.access_profile.model_dump(mode="json"),
             "caller_principal_id": caller_principal_id,
             # A delta names removed rows, so a queue filtered or rendered for one
-            # caller never diffs against one read for another.
+            # caller -- or one observation scope -- never diffs against a wider one.
             "caller_surface": request.caller_surface,
             "caller_tools": None if request.caller_tools is None else sorted(request.caller_tools),
             "caller_rung": caller_rung,
@@ -8692,6 +8729,15 @@ def _queue_scope(
             ),
             "full_ids": request.full_ids,
             "include_claimed": request.include_claimed,
+            "observed_domains": list(observed_domains),
+            "observed_roots": (
+                None if obs is None or obs.observed_roots is None else list(obs.observed_roots)
+            ),
+            "observed_source_ids": (
+                None if observed_source_ids is None else list(observed_source_ids)
+            ),
+            "vocabulary_file_observed": obs is not None and obs.vocabulary_file is not None,
+            "workspace_files_observed": workspace_files_observed,
         },
     ).tagged
 
@@ -8728,16 +8774,14 @@ def _delta_of(
     changed = tuple(
         sorted(
             (
-                # A new row, or a kept one whose ``since`` moved: ``since`` is
-                # outside ``item_id`` (the row is the same finding), so a delta
-                # compares it to carry the row's current age to its reader.
-                # Removed rows are reported solely in ``removed_item_ids`` and
-                # never echoed back into ``items``.
+                # A new row, or a kept one whose presentation changed (since,
+                # lease, repair, or humanized ref): those sit outside item_id
+                # (the row is the same finding), so a delta carries the row's
+                # current rendering to its reader. Removed rows are reported
+                # solely in ``removed_item_ids`` and never echoed into ``items``.
                 item
                 for item in full.items
-                if item.item_id not in previous_ids
-                or previous_by_id[item.item_id].since != item.since
-                or previous_by_id[item.item_id].lease != item.lease
+                if item.item_id not in previous_ids or previous_by_id[item.item_id] != item
             ),
             key=_item_sort_key,
         )
