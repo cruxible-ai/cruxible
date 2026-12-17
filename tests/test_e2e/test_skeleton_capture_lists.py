@@ -1136,15 +1136,20 @@ def test_an_unchanged_derive_reuses_its_capture_at_3_and_24_pages(
         added = {path: size for path, size in _cas_files(instance.root).items() if path not in held}
         # The terminal's shared dependencies list every page; measured apart
         # (round 7: v2 names the read by identity, so they are reused too).
-        shared = {
-            path: size
-            for path, size in added.items()
-            if b'"tag":"playbill-terminal-shared-dependencies-' in Path(path).read_bytes()
-        }
+        from cruxible_core.procedures.terminal_payloads import _decode_compact_body
+
+        shared_stored: dict[str, int] = {}
+        shared_logical: dict[str, int] = {}
+        for path, size in added.items():
+            decoded = _decode_compact_body(Path(path).read_bytes())
+            if b'"tag":"playbill-terminal-shared-dependencies-' in decoded:
+                shared_stored[path] = size
+                shared_logical[path] = len(decoded)
         grown[count] = (
-            len(added) - len(shared),
-            sum(added.values()) - sum(shared.values()),
-            sum(shared.values()),
+            len(added) - len(shared_stored),
+            sum(added.values()) - sum(shared_stored.values()),
+            sum(shared_stored.values()),
+            sum(shared_logical.values()),
         )
         manifest = _manifest(instance, roots[-1][0])
         assert manifest.tag == "playbill-input-receipt-set-manifest-v2"
@@ -1167,7 +1172,7 @@ def test_an_unchanged_derive_reuses_its_capture_at_3_and_24_pages(
             assert len(produced) == 1
     print("DERIVE_COST", "fixed" if fixed else "before", grown)
     bytes_slope = (grown[24][1] - grown[3][1]) / 21
-    shared_slope = (grown[24][2] - grown[3][2]) / 21
+    shared_logical_slope = (grown[24][3] - grown[3][3]) / 21
     if fixed:
         # Nothing a page adds: no derived envelope, manifest, consumed lists,
         # row map or shared dependency set, only the run's own journal bodies.
@@ -1178,7 +1183,7 @@ def test_an_unchanged_derive_reuses_its_capture_at_3_and_24_pages(
         total = {size: grown[size][1] + grown[size][2] for size in grown}
         assert (total[24] - total[3]) / 21 < 16, total
     else:
-        assert bytes_slope > 100 and shared_slope > 100, grown
+        assert bytes_slope > 100 and shared_logical_slope > 100, grown
 
 
 def _stored(root: Path) -> tuple[int, int]:

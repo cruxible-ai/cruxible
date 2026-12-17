@@ -144,6 +144,7 @@ def test_compact_body_requires_one_complete_canonical_stream(monkeypatch) -> Non
     raw = canonical_bytes({"tag": "playbill-terminal-children-v3", "children": ["x" * 5000]})
     encoded = _compact(raw)
     for invalid in (
+        _MAGIC,
         encoded[:-1],
         encoded[:-1] + bytes([encoded[-1] ^ 1]),
         encoded + b"x",
@@ -157,7 +158,22 @@ def test_compact_body_requires_one_complete_canonical_stream(monkeypatch) -> Non
             join_terminal_egress_payload(
                 {"children_digest": _cas_digest(invalid)}, lambda _: invalid
             )
+    # Exact inclusive expansion boundary compresses and decodes cleanly.
+    payload_obj = {"tag": "playbill-terminal-children-v3", "children": ["x" * 5000]}
+    monkeypatch.setattr(payloads, "_MAX_TERMINAL_EXPANSION", len(raw))
+    exact_encoded = payloads.encode_terminal_body(payload_obj)
+    assert exact_encoded.startswith(_MAGIC)
+    assert join_terminal_egress_payload(
+        {"children_digest": _cas_digest(exact_encoded)}, lambda _: exact_encoded
+    ) == {"children": ["x" * 5000]}
+    # One byte over the ceiling stays plain canonical JSON and still decodes cleanly,
+    # whereas an already-compressed blob exceeding the ceiling is rejected.
     monkeypatch.setattr(payloads, "_MAX_TERMINAL_EXPANSION", len(raw) - 1)
+    plain_over_limit = payloads.encode_terminal_body(payload_obj)
+    assert plain_over_limit == raw
+    assert join_terminal_egress_payload(
+        {"children_digest": _cas_digest(plain_over_limit)}, lambda _: plain_over_limit
+    ) == {"children": ["x" * 5000]}
     with pytest.raises(TerminalPayloadError, match="oversized"):
         join_terminal_egress_payload({"children_digest": _cas_digest(encoded)}, lambda _: encoded)
 
@@ -260,6 +276,35 @@ def test_compact_dependency_graph_hashes_stored_bytes_through_record_overflow() 
         tags.remove(value["tag"])
         if not tags:
             break
+    # Mixed-version rejection: v2/ref records refuse legacy child tags and nested refs.
+    ref_target_digest = built.payload["items_digest"]
+    ref_target = _verified_json(store[ref_target_digest])
+    legacy_record = canonical_bytes({**ref_target, "tag": "playbill-terminal-items-v1"})
+    with pytest.raises(TerminalPayloadError):
+        resolve_terminal_items(
+            built.payload, {**store, ref_target_digest: legacy_record}.__getitem__
+        )
+    nested_ref = canonical_bytes(built.payload)
+    with pytest.raises(TerminalPayloadError):
+        resolve_terminal_items(built.payload, {**store, ref_target_digest: nested_ref}.__getitem__)
+    shared_digest = ref_target["shared_digest"]
+    legacy_shared = canonical_bytes(
+        {**_verified_json(store[shared_digest]), "tag": "playbill-terminal-shared-dependencies-v1"}
+    )
+    with pytest.raises(TerminalPayloadError):
+        resolve_terminal_items(built.payload, {**store, shared_digest: legacy_shared}.__getitem__)
+    chunk_digest = ref_target["chunks"][0]
+    legacy_chunk = canonical_bytes(
+        {**_verified_json(store[chunk_digest]), "tag": "playbill-terminal-item-chunk-v1"}
+    )
+    with pytest.raises(TerminalPayloadError):
+        resolve_terminal_items(built.payload, {**store, chunk_digest: legacy_chunk}.__getitem__)
+    body_digest = _verified_json(store[chunk_digest])["entries"][0][1]
+    legacy_body = canonical_bytes(
+        {**_verified_json(store[body_digest]), "tag": "playbill-procedure-item-dependencies-v3"}
+    )
+    with pytest.raises(TerminalPayloadError):
+        resolve_terminal_items(built.payload, {**store, body_digest: legacy_body}.__getitem__)
 
 
 def _frozen_group(manifests, derived, *, terminal_node_id, shared, digest):
