@@ -68,25 +68,40 @@ def test_the_tracked_pin_names_a_full_commit_of_the_console_repository() -> None
     pin = _script().read_pin()
     assert pin["repository"] == "cruxible-ai/cruxible-app"
     assert len(pin["commit"]) == 40
+    assert pin["core_minor"].count(".") == 1
 
 
-def test_pin_refuses_a_short_commit_or_extra_keys(tmp_path: Path) -> None:
+def test_pin_refuses_a_short_commit_bad_minor_or_extra_keys(tmp_path: Path) -> None:
     script = _script()
     path = tmp_path / "pin.json"
-    path.write_text(json.dumps({"repository": "o/r", "commit": "abc123"}))
+    path.write_text(json.dumps({"repository": "o/r", "commit": "abc123", "core_minor": "0.8"}))
     with pytest.raises(script.ReleaseRefused, match="40-character"):
         script.read_pin(path)
-    path.write_text(json.dumps({"repository": "o/r", "commit": COMMIT, "branch": "x"}))
+    path.write_text(json.dumps({"repository": "o/r", "commit": COMMIT, "core_minor": "0.8.0"}))
+    with pytest.raises(script.ReleaseRefused, match="major.minor"):
+        script.read_pin(path)
+    path.write_text(
+        json.dumps({"repository": "o/r", "commit": COMMIT, "core_minor": "0.8", "branch": "x"})
+    )
     with pytest.raises(script.ReleaseRefused, match="exactly"):
         script.read_pin(path)
 
 
 def test_archives_carrying_the_pinned_console_pass(tmp_path: Path) -> None:
     script = _script()
-    _build(tmp_path, FILES, _manifest(FILES))
-    manifest = script.check_dist(tmp_path, commit=COMMIT)
+    _build(tmp_path, FILES, _manifest(FILES, console_pin={"core_version": "9.9.1"}))
+    manifest = script.check_dist(tmp_path, commit=COMMIT, core_minor="9.9")
     assert set(manifest["files"]) == set(FILES)
     assert script.main(["check", str(tmp_path), "--commit", COMMIT]) == 0
+
+
+def test_archives_with_wrong_core_minor_are_refused(tmp_path: Path) -> None:
+    script = _script()
+    _build(tmp_path, FILES, _manifest(FILES, console_pin={"core_version": "9.8.3"}))
+    with pytest.raises(script.ReleaseRefused, match="declares core_minor 9.9"):
+        script.check_dist(tmp_path, commit=COMMIT, core_minor="9.9")
+    with pytest.raises(script.ReleaseRefused, match="declares core_minor 9.8"):
+        script.check_dist(tmp_path, commit=COMMIT, core_minor="9.8")
 
 
 @pytest.mark.parametrize(

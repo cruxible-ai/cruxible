@@ -1,4 +1,5 @@
 {
   "repository": "cruxible-ai/cruxible-app",
-  "commit": "642d34719c2e056c5d27f697d15a78c35c25858d"
+  "commit": "827c3fd5468a8b59339b756be8552ae6f975f8e4",
+  "core_minor": "0.8"
 }

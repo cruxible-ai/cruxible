@@ -35,6 +35,7 @@ from cruxible_core.console.bundle import DIST_DIRNAME, MANIFEST_NAME, MANIFEST_T
 PIN_PATH = REPO_ROOT / "scripts" / "console_release.json"
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_CORE_MINOR = re.compile(r"^\d+\.\d+$")
 WHEEL_DIR = f"cruxible_core/{DIST_DIRNAME}"
 SDIST_DIR = f"src/cruxible_core/{DIST_DIRNAME}"
 
@@ -43,18 +44,33 @@ class ReleaseRefused(Exception):
     """The pin or a built archive is not what a release ships; the message says why."""
 
 
+def _minor_line(version: object) -> str | None:
+    if not isinstance(version, str):
+        return None
+    parts = version.split(".")
+    if len(parts) < 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return None
+    return f"{parts[0]}.{parts[1]}"
+
+
 def read_pin(path: Path = PIN_PATH) -> dict[str, str]:
     try:
         pin = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError) as exc:
         raise ReleaseRefused(f"{path} is unreadable: {exc}") from exc
-    if not isinstance(pin, dict) or set(pin) != {"repository", "commit"}:
-        raise ReleaseRefused(f"{path} must hold exactly repository and commit")
+    if not isinstance(pin, dict) or set(pin) != {"repository", "commit", "core_minor"}:
+        raise ReleaseRefused(f"{path} must hold exactly repository, commit and core_minor")
     if not isinstance(pin["repository"], str) or not _REPOSITORY.match(pin["repository"]):
         raise ReleaseRefused(f"{path}: repository must be owner/name")
     if not isinstance(pin["commit"], str) or not _COMMIT.match(pin["commit"]):
         raise ReleaseRefused(f"{path}: commit must be a full 40-character lowercase SHA")
-    return {"repository": pin["repository"], "commit": pin["commit"]}
+    if not isinstance(pin["core_minor"], str) or not _CORE_MINOR.match(pin["core_minor"]):
+        raise ReleaseRefused(f"{path}: core_minor must be major.minor (for example 0.8)")
+    return {
+        "repository": pin["repository"],
+        "commit": pin["commit"],
+        "core_minor": pin["core_minor"],
+    }
 
 
 def _sha256(data: bytes) -> str:
@@ -76,7 +92,12 @@ def _check_files(
 
 
 def _check_manifest(
-    archive: str, manifest: Any, *, version: str, commit: str | None
+    archive: str,
+    manifest: Any,
+    *,
+    version: str,
+    commit: str | None,
+    core_minor: str | None = None,
 ) -> dict[str, Any]:
     if not isinstance(manifest, dict) or manifest.get("tag") != MANIFEST_TAG:
         raise ReleaseRefused(f"{archive}: the console manifest is not a {MANIFEST_TAG} manifest")
@@ -95,10 +116,28 @@ def _check_manifest(
             f"{archive}: the console was built from {manifest.get('console_commit')}, "
             f"the release pins {commit}"
         )
+    if core_minor is not None:
+        if _minor_line(version) != core_minor:
+            raise ReleaseRefused(
+                f"{archive}: the release pin declares core_minor {core_minor}, "
+                f"the archive is {version}"
+            )
+        console_pin = manifest.get("console_pin")
+        if (
+            isinstance(console_pin, dict)
+            and console_pin.get("core_version") is not None
+            and _minor_line(console_pin.get("core_version")) != core_minor
+        ):
+            raise ReleaseRefused(
+                f"{archive}: the console pin is for cruxible {console_pin.get('core_version')}, "
+                f"the release pin declares core_minor {core_minor}"
+            )
     return manifest
 
 
-def check_wheel(wheel: Path, *, commit: str | None) -> dict[str, Any]:
+def check_wheel(
+    wheel: Path, *, commit: str | None, core_minor: str | None = None
+) -> dict[str, Any]:
     """The wheel's console manifest, once the wheel carries every file it lists."""
 
     with zipfile.ZipFile(wheel) as archive:
@@ -109,13 +148,19 @@ def check_wheel(wheel: Path, *, commit: str | None) -> dict[str, Any]:
         if member not in names:
             raise ReleaseRefused(f"{wheel.name}: no {member}; the wheel carries no console")
         manifest = _check_manifest(
-            wheel.name, json.loads(archive.read(member)), version=version, commit=commit
+            wheel.name,
+            json.loads(archive.read(member)),
+            version=version,
+            commit=commit,
+            core_minor=core_minor,
         )
         _check_files(wheel.name, manifest, archive.read, names, WHEEL_DIR)
     return manifest
 
 
-def check_sdist(sdist: Path, *, commit: str | None) -> dict[str, Any]:
+def check_sdist(
+    sdist: Path, *, commit: str | None, core_minor: str | None = None
+) -> dict[str, Any]:
     """The sdist's console manifest, once it carries every file listed (and no checkout)."""
 
     with tarfile.open(sdist) as archive:
@@ -136,13 +181,17 @@ def check_sdist(sdist: Path, *, commit: str | None) -> dict[str, Any]:
         if member not in members:
             raise ReleaseRefused(f"{sdist.name}: no {member}; the sdist carries no console")
         manifest = _check_manifest(
-            sdist.name, json.loads(read(member)), version=version, commit=commit
+            sdist.name,
+            json.loads(read(member)),
+            version=version,
+            commit=commit,
+            core_minor=core_minor,
         )
         _check_files(sdist.name, manifest, read, set(members), SDIST_DIR)
     return manifest
 
 
-def check_dist(dist: Path, *, commit: str | None) -> dict[str, Any]:
+def check_dist(dist: Path, *, commit: str | None, core_minor: str | None = None) -> dict[str, Any]:
     """Check the one cruxible wheel and sdist in ``dist``; return the wheel's manifest."""
 
     wheels = sorted(dist.glob("cruxible-*.whl"))
@@ -152,8 +201,8 @@ def check_dist(dist: Path, *, commit: str | None) -> dict[str, Any]:
             f"{dist} must hold one cruxible wheel and one sdist, found "
             f"{[p.name for p in wheels + sdists]}"
         )
-    manifest = check_wheel(wheels[0], commit=commit)
-    check_sdist(sdists[0], commit=commit)
+    manifest = check_wheel(wheels[0], commit=commit, core_minor=core_minor)
+    check_sdist(sdists[0], commit=commit, core_minor=core_minor)
     return manifest
 
 
@@ -168,10 +217,20 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "pin":
             pin = read_pin()
-            print(f"repository={pin['repository']}\ncommit={pin['commit']}")
+            print(
+                f"repository={pin['repository']}\n"
+                f"commit={pin['commit']}\n"
+                f"core_minor={pin['core_minor']}"
+            )
             return 0
-        commit = args.commit or read_pin()["commit"]
-        manifest = check_dist(args.dist, commit=commit)
+        if args.commit:
+            commit = args.commit
+            core_minor = None
+        else:
+            pin = read_pin()
+            commit = pin["commit"]
+            core_minor = pin["core_minor"]
+        manifest = check_dist(args.dist, commit=commit, core_minor=core_minor)
     except ReleaseRefused as exc:
         print(f"refusing: {exc}", file=sys.stderr)
         return 1
