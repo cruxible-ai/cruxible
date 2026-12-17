@@ -693,3 +693,89 @@ def test_next_delta_with_skip_workspace_scan_does_not_report_false_removals(
         assert any(row.reason in {"citation_drifted", "document_modified"} for row in widened.items)
     finally:
         _close_world(gen)
+
+
+def test_next_delta_scope_isolates_expiring_within_and_observation_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_client import cite
+    from cruxible_client.contracts.captures import CanonicalDuration
+    from cruxible_core.coverage.contracts import CoverageAccessProfile
+    from cruxible_core.runtime.playbill_manager import get_playbill_manager
+    from cruxible_core.service.discovery.next import (
+        NextRequest,
+        NextWorkspaceObservation,
+        service_playbill_next,
+    )
+
+    gen, cx, _, iid, ws = _make_world(tmp_path, monkeypatch)
+    try:
+        doc = ws / "policy.md"
+        doc.write_text("status: open\n", encoding="utf-8")
+        with cx.tx(because="Cite a file so source_observations surfaces citation rows.") as tx:
+            tx.put(WorkItem(id="scoped-item", status="open"), cite=cite(doc, lines=(1, 1)))
+        instance = get_playbill_manager().get(iid)
+        now = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+        profile = CoverageAccessProfile(profile_id="fleet")
+
+        # 1. Narrowing expiring_within misses the delta memo cleanly (no fabricated removals).
+        wide = service_playbill_next(
+            instance,
+            request=NextRequest(
+                evaluation_time=now,
+                access_profile=profile,
+                expiring_within=CanonicalDuration(microseconds=30 * 86_400 * 1_000_000),
+            ),
+        )
+        narrow = service_playbill_next(
+            instance,
+            request=NextRequest(
+                evaluation_time=now,
+                access_profile=profile,
+                expiring_within=CanonicalDuration(microseconds=7 * 86_400 * 1_000_000),
+                since_result_digest=wide.result_digest,
+            ),
+        )
+        assert narrow.delta_since is None
+        assert narrow.removed_item_ids == ()
+
+        # 2. Switching from source_observations=() to drift_observations=() misses cleanly
+        # instead of reporting still-unobserved citation findings in removed_item_ids.
+        src_obs = NextWorkspaceObservation(source_observations=())
+        drift_obs = NextWorkspaceObservation(drift_observations=())
+        src_full = service_playbill_next(
+            instance,
+            request=NextRequest(
+                evaluation_time=now,
+                access_profile=profile,
+                workspace_observation=src_obs,
+            ),
+        )
+        assert any(row.reason == "citation_source_unobserved" for row in src_full.items)
+
+        same_mode_delta = service_playbill_next(
+            instance,
+            request=NextRequest(
+                evaluation_time=now,
+                access_profile=profile,
+                workspace_observation=src_obs,
+                since_result_digest=src_full.result_digest,
+            ),
+        )
+        assert same_mode_delta.delta_since == src_full.result_digest
+        assert same_mode_delta.items == ()
+        assert same_mode_delta.removed_item_ids == ()
+
+        switched = service_playbill_next(
+            instance,
+            request=NextRequest(
+                evaluation_time=now,
+                access_profile=profile,
+                workspace_observation=drift_obs,
+                since_result_digest=src_full.result_digest,
+            ),
+        )
+        assert switched.delta_since is None
+        assert switched.removed_item_ids == ()
+    finally:
+        _close_world(gen)

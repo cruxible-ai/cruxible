@@ -153,7 +153,9 @@ if TYPE_CHECKING:
 #: 36: ``account_captures`` and door resolution fold active live
 #: ``ClaimEvidenceAttachment`` backing alongside inline Claim citations, so
 #: states built at 35 rebuild once to clear stale attachment-resolved door rows.
-FORMAT = 36
+#: 37: canonical caller- and surface-independent ``item_id`` on persisted Claim
+#: rows, so upgraded states rebuild once instead of serving stale pre-0.8 IDs.
+FORMAT = 37
 #: (<TEXT>, <CLAIM_ID>), and a due dispatch names its Line. A state built at 15 stores
 #: rows with the old commands and ids, so it must rebuild once. (15: subject-end entries
 #: per (end, pair) key; live key-object index.)

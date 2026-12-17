@@ -1616,7 +1616,9 @@ def next_lines(
             lines.append(f"removed  {removed_id}")
     if leased_count > 0 and not brief:
         noun = "item" if leased_count == 1 else "items"
-        visibility = "shown with active leases." if include_claimed else "hidden by active leases."
+        visibility = (
+            "active in queue (included)." if include_claimed else "hidden by active leases."
+        )
         lines.append(f"Leased: {leased_count} {noun} {visibility}")
     if unobserved and not brief:
         lines.append("Unobserved: " + "; ".join(unobserved))

@@ -65,8 +65,18 @@ def test_sdk_work_leases_and_next_display(
     assert len(matching) == 1
     assert matching[0].lease == claimed.lease
     assert "[leased by operator until " in str(shown)
-    assert "Leased: 1 item shown with active leases." in str(shown)
+    assert "Leased: 1 item active in queue (included)." in str(shown)
     assert "hidden by active leases." not in str(shown)
+
+    empty_delta = cx.next(
+        since_result_digest=shown.result_digest,
+        include_claimed=True,
+        skip_workspace_scan=True,
+    )
+    assert empty_delta.is_delta is True and empty_delta.items == ()
+    assert empty_delta.leased_count == 1
+    assert "No changes since the requested queue digest." in str(empty_delta)
+    assert "Leased: 1 item active in queue (included)." in str(empty_delta)
 
     renewed = cx.next_renew(item_id, ttl_seconds=240, lease_token=claimed.lease_token)
     assert renewed.lease is not None

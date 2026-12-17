@@ -1297,14 +1297,30 @@ def _finding_identity_payload(entry: Mapping[str, object]) -> dict[str, object]:
 
     Repairs (``repair``, ``repair_requires``) vary by caller surface, permission
     tier, tool allowlist and authoring eligibility; ``detail["signer_id"]`` names
-    the viewing approver on shared proposal rows. Excluding those keeps one
-    canonical ``item_id`` across every caller, surface and humanization mode so
-    work leases and admin force-releases target the same underlying finding.
+    the viewing approver on shared proposal rows; and
+    ``detail["oldest_obligations"][*]["repair"]`` varies by restricted-body
+    access. Excluding those keeps one canonical ``item_id`` across every caller,
+    surface and humanization mode so work leases and admin force-releases target
+    the same underlying finding.
     """
 
     detail = entry.get("detail")
-    if isinstance(detail, Mapping) and "signer_id" in detail:
-        detail = {k: v for k, v in detail.items() if k != "signer_id"}
+    if isinstance(detail, Mapping):
+        normalized_detail: dict[str, object] | None = None
+        if "signer_id" in detail:
+            normalized_detail = {k: v for k, v in detail.items() if k != "signer_id"}
+        obligations = detail.get("oldest_obligations")
+        if isinstance(obligations, list | tuple) and any(
+            isinstance(row, Mapping) and "repair" in row for row in obligations
+        ):
+            if normalized_detail is None:
+                normalized_detail = dict(detail)
+            normalized_detail["oldest_obligations"] = [
+                {k: v for k, v in row.items() if k != "repair"} if isinstance(row, Mapping) else row
+                for row in obligations
+            ]
+        if normalized_detail is not None:
+            detail = normalized_detail
     return {
         "severity": entry["severity"],
         "reason": entry["reason"],
@@ -8729,12 +8745,19 @@ def _queue_scope(
             ),
             "full_ids": request.full_ids,
             "include_claimed": request.include_claimed,
+            "expiring_within_us": request.expiring_within.microseconds,
             "observed_domains": list(observed_domains),
             "observed_roots": (
                 None if obs is None or obs.observed_roots is None else list(obs.observed_roots)
             ),
             "observed_source_ids": (
                 None if observed_source_ids is None else list(observed_source_ids)
+            ),
+            "source_observations_present": obs is not None and obs.source_observations is not None,
+            "drift_citation_ids": (
+                None
+                if obs is None or obs.drift_observations is None
+                else [item.citation_id for item in obs.drift_observations]
             ),
             "vocabulary_file_observed": obs is not None and obs.vocabulary_file is not None,
             "workspace_files_observed": workspace_files_observed,
