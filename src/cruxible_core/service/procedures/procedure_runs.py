@@ -2581,8 +2581,11 @@ def _run_mandate_name(
     }
     if len(selected) > 1:
         return None
+    coordinate_for_oid = getattr(instance, "coordinate_for_oid", None)
+    if coordinate_for_oid is None:
+        return None
     try:
-        coordinate = instance.coordinate_for_oid(admission.accepted_coordinate.git_oid)
+        coordinate = coordinate_for_oid(admission.accepted_coordinate.git_oid)
         with instance.bind_retained_accepted_projection(coordinate) as projection:
             instant = utc_microseconds(admission.admitted_at)
             rows = projection.typed.connection.execute(
@@ -4485,7 +4488,10 @@ def _slug_collision(
     details = refusal.details
     if not isinstance(details, dict) or details.get("code") != IDENTITY_REFERENCE_UNSTABLE:
         return None
-    base = instance.coordinate_for_oid(request.accepted_coordinate.git_oid)
+    coordinate_for_oid = getattr(instance, "coordinate_for_oid", None)
+    if coordinate_for_oid is None:
+        return None
+    base = coordinate_for_oid(request.accepted_coordinate.git_oid)
     tree = instance.immutable_tree_at(base.git_oid)
     with instance.bind_accepted_projection(base) as projection:
         for change in details["references"]:

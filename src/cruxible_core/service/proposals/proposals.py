@@ -393,7 +393,7 @@ def service_playbill_proposal_status(
             evidence.read_candidate(evaluation.candidate_digest)
     if entry.withdrawal_present:
         evidence.read_withdrawal(resolved)
-    (entry,) = _with_closing_details(instance, (entry,))
+    (entry,) = _with_closing_details(instance, _with_subject_counts(instance, (entry,)))
     return entry
 
 
@@ -421,14 +421,18 @@ def open_proposal_at_target(
     """
 
     coordinate = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
-    return next(
+    entry = next(
         (
-            entry
-            for entry in _proposal_entries(instance, coordinate, target_ref=target_ref)
-            if entry.status == "open"
+            candidate
+            for candidate in _proposal_entries(instance, coordinate, target_ref=target_ref)
+            if candidate.status == "open"
         ),
         None,
     )
+    if entry is None:
+        return None
+    (entry,) = _with_closing_details(instance, _with_subject_counts(instance, (entry,)))
+    return entry
 
 
 def proposal_is_open(instance: PlaybillInstance, proposal_id: str) -> bool:
@@ -588,8 +592,11 @@ def _with_subject_counts(
     """Seek only this page's open Claim slots, after pagination and cursor hashing.
 
     The index drops these slots on settlement. A closed card must not claim
-    zero affected Subjects. No candidate loads, approval folds or review builds.
+    zero affected Subjects. For a proposal that was open at an earlier pinned
+    coordinate and settled/closed since, recover its exact Claim slots from its
+    retained or settled candidate rather than reporting zero.
     """
+    from cruxible_core.indexes.proposals.proposal_index import _claim_slots
     from cruxible_core.indexes.subject_identity import subject_kind_of
 
     pending = [entry.proposal_id for entry in entries if entry.status in _UNSETTLED_STATUSES]
@@ -599,6 +606,7 @@ def _with_subject_counts(
     assert evidence.index is not None
     kinds: dict[str, set[str]] = {key: set() for key in pending}
     counts: dict[str, int] = defaultdict(int)
+    closed_since_pin: list[tuple[str, str | None, str | None]] = []
     with evidence.index.read(evidence) as connection:
         for start in range(0, len(pending), 500):
             keys = pending[start : start + 500]
@@ -610,6 +618,24 @@ def _with_subject_counts(
             ):
                 kinds[proposal].add(subject_kind_of(path)[0])
                 counts[proposal] += 1
+            for proposal, candidate_digest, tree_oid in connection.execute(
+                "SELECT proposal_id,candidate_digest,evaluated_tree_oid FROM proposals "
+                f"WHERE proposal_id IN ({marks}) "
+                "AND (accepted_sequence IS NOT NULL OR withdrawal_path IS NOT NULL "
+                "OR EXISTS(SELECT 1 FROM proposal_readmissions r "
+                "WHERE r.source_proposal_id=proposals.proposal_id))",
+                keys,
+            ):
+                closed_since_pin.append((proposal, candidate_digest, tree_oid))
+    for proposal, candidate_digest, tree_oid in closed_since_pin:
+        try:
+            slots = _claim_slots(evidence, candidate_digest, tree_oid)
+        except CoreError:
+            kinds.pop(proposal, None)
+            continue
+        subjects = {subject for subject, _predicate in slots}
+        kinds[proposal] = {subject_kind_of(path)[0] for path in subjects}
+        counts[proposal] = len(subjects)
     return tuple(
         entry.model_copy(
             update={

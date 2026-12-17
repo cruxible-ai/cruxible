@@ -520,13 +520,21 @@ def review_proposal(
         if expected_candidate_digest is None
         else _validate_candidate_digest(expected_candidate_digest)
     )
-    raw = cx._client.review_proposal(
-        cx._instance_id,
-        proposal_id,
-        include_body=True,
-        detail=True,
-        evidence_only=evidence_only,
-    )
+    if evidence_only:
+        raw = cx._client.review_proposal(
+            cx._instance_id,
+            proposal_id,
+            include_body=True,
+            detail=True,
+            evidence_only=True,
+        )
+    else:
+        raw = cx._client.review_proposal(
+            cx._instance_id,
+            proposal_id,
+            include_body=True,
+            detail=True,
+        )
     review = api.ProposalReview.model_validate(raw.model_dump(mode="json"))
     if locked_digest is not None and review.candidate_digest != locked_digest:
         raise _candidate_changed_for_digest(
@@ -546,12 +554,19 @@ def review_proposal(
         raise
     except ValueError as exc:
         raise ApprovalReviewMismatch("Daemon returned an inconsistent review") from exc
-    summary = cx._client.review_proposal(
-        cx._instance_id,
-        proposal_id,
-        groups=False,
-        evidence_only=evidence_only,
-    )
+    if evidence_only:
+        summary = cx._client.review_proposal(
+            cx._instance_id,
+            proposal_id,
+            groups=False,
+            evidence_only=True,
+        )
+    else:
+        summary = cx._client.review_proposal(
+            cx._instance_id,
+            proposal_id,
+            groups=False,
+        )
     if (
         not isinstance(summary, api.ProposalReviewSummary)
         or summary.candidate_digest != review.candidate_digest
@@ -638,18 +653,31 @@ def review_proposal_page(
         emit_definitions = True
         req_definitions_from = 0
 
-    raw = cx._client.review_proposal(
-        cx._instance_id,
-        proposal_id,
-        detail=False,
-        evidence_only=evidence_only,
-        groups=False,
-        changes_from=req_changes_from,
-        changes_limit=limit,
-        definitions_from=req_definitions_from,
-        include_changes=emit_changes,
-        include_blast_radius=include_blast_radius,
-    )
+    if evidence_only:
+        raw = cx._client.review_proposal(
+            cx._instance_id,
+            proposal_id,
+            detail=False,
+            groups=False,
+            changes_from=req_changes_from,
+            changes_limit=limit,
+            definitions_from=req_definitions_from,
+            include_changes=emit_changes,
+            include_blast_radius=include_blast_radius,
+            evidence_only=True,
+        )
+    else:
+        raw = cx._client.review_proposal(
+            cx._instance_id,
+            proposal_id,
+            detail=False,
+            groups=False,
+            changes_from=req_changes_from,
+            changes_limit=limit,
+            definitions_from=req_definitions_from,
+            include_changes=emit_changes,
+            include_blast_radius=include_blast_radius,
+        )
     if not isinstance(raw, api.ProposalReviewSummary):
         raise ApprovalReviewMismatch(
             "Daemon returned an unexpected review payload for a paged call"

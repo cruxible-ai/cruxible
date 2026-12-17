@@ -147,8 +147,8 @@ def test_list_cardinality_0_1_many_across_typed_untyped_and_pipeline_reads(
     untyped_rows = {row["subject_id"]: row for row in cx.list("w3a_card.advisory")}
     assert untyped_rows["adv-0"]["tags"] == []
     assert untyped_rows["adv-0"]["reviewers"] == []
-    assert "aliases" not in untyped_rows["adv-0"]
-    assert "milestones" not in untyped_rows["adv-0"]
+    assert untyped_rows["adv-0"]["aliases"] is None
+    assert untyped_rows["adv-0"]["milestones"] is None
 
     assert untyped_rows["adv-1"]["tags"] == ["auth"]
     assert untyped_rows["adv-1"]["reviewers"] == [alice.subject_path]

@@ -337,14 +337,19 @@ def test_work_lease_canonical_item_id_across_surfaces_tiers_full_ids_and_reviewe
 
 
 def test_next_facts_format_bump_rebuilds_stale_item_ids_and_ignores_obligation_repair(
-    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Upgraded next/facts states rebuild stale item_ids, and obligation repair is excluded."""
     import json
     import sqlite3
 
+    from cruxible_client import Subject
     from cruxible_core.consumers.next import facts
     from cruxible_core.coverage.contracts import CoverageAccessProfile
+    from cruxible_core.governance.keys import generate_client_principal_key
+    from cruxible_core.server.app import create_app
+    from cruxible_core.server.credentials import reset_runtime_credential_store
+    from cruxible_core.server.registry import get_registry, reset_registry
     from cruxible_core.service.discovery.next import (
         NextRequest,
         PlaybillNextItemV1,
@@ -353,107 +358,172 @@ def test_next_facts_format_bump_rebuilds_stale_item_ids_and_ignores_obligation_r
         service_playbill_next,
     )
 
+    class ServiceItem(Subject):
+        kind = "lease.service"
+        status: str | None = None
+        plan: str | None = None
+
     assert facts.FORMAT == 37
 
-    http, iid, _ = playbill_http
-    instance = get_playbill_manager().get(iid)
-    cx = _make_sdk(http, iid, tmp_path / "work")
-    with cx.tx(because="Seed uncovered claim so next/facts stores a claim row.") as tx:
-        tx.schema(Mitigation)
-        tx.put(Mitigation(id="m1", owner="ops", active=True))
-
-    facts.catch_up(instance, now=datetime(2026, 12, 16, tzinfo=UTC))
-    db_path = instance.root / "exhaust" / "next" / "facts" / "state.sqlite3"
-    assert db_path.exists()
-
-    # Downgrade format table to 36 and rewrite stored claim_rows item_id to simulate a pre-0.8 DB.
-    stale_id = "sha256:" + "0" * 64
-    conn = sqlite3.connect(db_path)
+    state = tmp_path / "server-state"
+    monkeypatch.setenv("CRUXIBLE_STATE_ROOT", str(state))
+    monkeypatch.delenv("CRUXIBLE_SERVER_AUTH", raising=False)
+    monkeypatch.delenv("CRUXIBLE_SERVER_TOKEN", raising=False)
+    reset_permissions()
+    reset_registry()
+    reset_runtime_credential_store()
+    get_playbill_manager().clear()
     try:
-        conn.execute("DROP TABLE format")
-        conn.execute("CREATE TABLE format (v INTEGER NOT NULL CHECK(v=36)) STRICT")
-        conn.execute("INSERT INTO format VALUES (36)")
-        rows = conn.execute("SELECT family, key, ordinal, row_json FROM claim_rows").fetchall()
-        assert rows
-        for family, key, ordinal, row_json in rows:
-            parsed = json.loads(row_json)
-            parsed["item_id"] = stale_id
-            conn.execute(
-                "UPDATE claim_rows SET row_json = ? WHERE family = ? AND key = ? AND ordinal = ?",
-                (json.dumps(parsed), family, key, ordinal),
+        registered = get_registry().create_governed_instance_with_id("inst_facts_upgrade")
+        iid = registered.record.instance_id
+        managed = Path(registered.record.location)
+        owner = generate_client_principal_key(
+            tmp_path / "owner-custody",
+            principal_id="operator",
+            kind="ordinary",
+            forbidden_roots=(managed,),
+        )
+        # Seed inside TestClient, then shut down the server cleanly so no background
+        # next consumer thread races while we simulate an offline DB upgrade.
+        with TestClient(create_app()) as http:
+            initialized = http.post(
+                f"/api/v1/{iid}/init",
+                json={
+                    "require_independent_approval": False,
+                    "principals": [owner.principal.model_dump(mode="json")],
+                },
+                headers={PRINCIPAL_ID_HEADER: "operator"},
             )
-        conn.commit()
+            assert initialized.status_code == 200, initialized.text
+            cx = _make_sdk(http, iid, tmp_path / "work")
+            http.headers[PRINCIPAL_ID_HEADER] = "operator"
+            with cx.tx(because="Seed schema and subject for next/facts upgrade check.") as tx:
+                tx.schema(ServiceItem)
+                tx.put(ServiceItem(id="api"))
+            cx.set("lease.service/api", "status", "ok", because="Initial status.")
+            cx.set(
+                "lease.service/api",
+                "plan",
+                "steady",
+                based_on=["lease.service/api#status"],
+                because="Plan depends on status.",
+            )
+            cx.set(
+                "lease.service/api",
+                "status",
+                "degraded",
+                because="Trigger stale dependency so next/facts stores a claim_rows entry.",
+            )
+            del http.headers[PRINCIPAL_ID_HEADER]
+
+        instance = get_playbill_manager().get(iid)
+        eval_now = datetime.now(UTC)
+        facts.catch_up(instance, now=eval_now)
+        db_path = instance.root / "exhaust" / "next" / "facts" / "state.sqlite3"
+        assert db_path.exists()
+
+        # Downgrade format table to 36 and rewrite stored claim_rows item_id (pre-0.8 DB).
+        stale_id = "sha256:" + "0" * 64
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("DROP TABLE format")
+            conn.execute("CREATE TABLE format (v INTEGER NOT NULL CHECK(v=36)) STRICT")
+            conn.execute("INSERT INTO format VALUES (36)")
+            rows = conn.execute("SELECT family, key, ordinal, row_json FROM claim_rows").fetchall()
+            assert rows
+            for family, key, ordinal, row_json in rows:
+                parsed = json.loads(row_json)
+                parsed["item_id"] = stale_id
+                conn.execute(
+                    "UPDATE claim_rows SET row_json = ? "
+                    "WHERE family = ? AND key = ? AND ordinal = ?",
+                    (json.dumps(parsed), family, key, ordinal),
+                )
+            conn.commit()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            conn.close()
+        # Clear in-process schema verification cache to simulate a daemon restart on upgrade.
+        facts._STATE._verified.pop(db_path.resolve(), None)  # noqa: SLF001
+
+        # Both a cold read (before catch_up) and a served read (after catch_up rebuilds to 37)
+        # agree on canonical item_ids across CLI ADMIN and SDK.
+        profile = CoverageAccessProfile(profile_id="fleet")
+        for _phase in ("before_catch_up", "after_catch_up"):
+            cli_res = service_playbill_next(
+                instance,
+                request=NextRequest(
+                    evaluation_time=eval_now,
+                    access_profile=profile,
+                    caller_surface="cli",
+                ),
+            )
+            sdk_res = service_playbill_next(
+                instance,
+                request=NextRequest(
+                    evaluation_time=eval_now,
+                    access_profile=profile,
+                    caller_surface="sdk",
+                ),
+            )
+            cli_ids = {
+                item.item_id for item in cli_res.items if item.reason == "claim_dependency_stale"
+            }
+            sdk_ids = {
+                item.item_id for item in sdk_res.items if item.reason == "claim_dependency_stale"
+            }
+            assert cli_ids and cli_ids == sdk_ids
+            assert stale_id not in cli_ids
+            facts.catch_up(instance, now=eval_now)
+
+        with sqlite3.connect(db_path) as check_conn:
+            assert check_conn.execute("SELECT v FROM format").fetchone() == (37,)
+            rebuilt_rows = check_conn.execute("SELECT row_json FROM claim_rows").fetchall()
+            assert rebuilt_rows
+            assert all(json.loads(raw)["item_id"] != stale_id for (raw,) in rebuilt_rows)
+
+        # line_work_pending item_id ignores caller-redacted oldest_obligations[*]["repair"].
+        base_obligation = {
+            "occurrence_id": "occ-1",
+            "eligible_at": "2026-12-16T00:00:00+00:00",
+            "obligation_state": "review_required",
+            "run_id": "RUN-0001",
+        }
+        repair = PlaybillNextRepairV1(
+            operation="cruxible.line.dispatch",
+            target="Line:demo",
+            required_change="dispatch_due_line",
+            arguments={"line": "demo"},
+        )
+        unredacted = PlaybillNextItemV1.model_construct(
+            item_id=stale_id,
+            severity="repair",
+            reason="line_work_pending",
+            subject_identity="Line:demo",
+            related_identities=(),
+            detail={
+                "due": True,
+                "oldest_obligations": [{**base_obligation, "repair": "cruxible line run demo"}],
+            },
+            repair=repair,
+        )
+        redacted = PlaybillNextItemV1.model_construct(
+            item_id=stale_id,
+            severity="repair",
+            reason="line_work_pending",
+            subject_identity="Line:demo",
+            related_identities=(),
+            detail={
+                "due": True,
+                "oldest_obligations": [
+                    {**base_obligation, "repair": "details withheld (body_restricted)"}
+                ],
+            },
+            repair=repair,
+        )
+        assert playbill_next_item_id(unredacted) == playbill_next_item_id(redacted)
     finally:
-        conn.close()
-    # Clear in-process schema verification cache to simulate a daemon restart on upgrade.
-    facts._STATE._verified.pop(db_path.resolve(), None)  # noqa: SLF001
-
-    # Both a cold read (before catch_up) and a served read (after catch_up rebuilds to FORMAT 37)
-    # agree on canonical item_ids across CLI ADMIN and SDK.
-    profile = CoverageAccessProfile(profile_id="fleet")
-    for _phase in ("before_catch_up", "after_catch_up"):
-        cli_res = service_playbill_next(
-            instance,
-            request=NextRequest(
-                evaluation_time=datetime(2026, 12, 16, tzinfo=UTC),
-                access_profile=profile,
-                caller_surface="cli",
-            ),
-        )
-        sdk_res = service_playbill_next(
-            instance,
-            request=NextRequest(
-                evaluation_time=datetime(2026, 12, 16, tzinfo=UTC),
-                access_profile=profile,
-                caller_surface="sdk",
-            ),
-        )
-        cli_ids = {item.item_id for item in cli_res.items if item.reason == "claim_uncovered"}
-        sdk_ids = {item.item_id for item in sdk_res.items if item.reason == "claim_uncovered"}
-        assert cli_ids and cli_ids == sdk_ids
-        assert stale_id not in cli_ids
-        facts.catch_up(instance, now=datetime(2026, 12, 16, tzinfo=UTC))
-
-    with sqlite3.connect(db_path) as check_conn:
-        assert check_conn.execute("SELECT v FROM format").fetchone() == (37,)
-
-    # line_work_pending item_id ignores caller-redacted oldest_obligations[*]["repair"].
-    base_obligation = {
-        "occurrence_id": "occ-1",
-        "eligible_at": "2026-12-16T00:00:00+00:00",
-        "obligation_state": "review_required",
-        "run_id": "RUN-0001",
-    }
-    repair = PlaybillNextRepairV1(
-        operation="cruxible.line.dispatch",
-        target="Line:demo",
-        required_change="dispatch_due_line",
-        arguments={"line": "demo"},
-    )
-    unredacted = PlaybillNextItemV1.model_construct(
-        item_id=stale_id,
-        severity="repair",
-        reason="line_work_pending",
-        subject_identity="Line:demo",
-        related_identities=(),
-        detail={
-            "due": True,
-            "oldest_obligations": [{**base_obligation, "repair": "cruxible line run demo"}],
-        },
-        repair=repair,
-    )
-    redacted = PlaybillNextItemV1.model_construct(
-        item_id=stale_id,
-        severity="repair",
-        reason="line_work_pending",
-        subject_identity="Line:demo",
-        related_identities=(),
-        detail={
-            "due": True,
-            "oldest_obligations": [
-                {**base_obligation, "repair": "details withheld (body_restricted)"}
-            ],
-        },
-        repair=repair,
-    )
-    assert playbill_next_item_id(unredacted) == playbill_next_item_id(redacted)
+        get_playbill_manager().clear()
+        reset_runtime_credential_store()
+        reset_registry()
+        reset_permissions()
