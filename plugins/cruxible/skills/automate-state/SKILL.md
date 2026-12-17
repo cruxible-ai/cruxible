@@ -61,7 +61,7 @@ with Cruxible.connect() as cx:
 ```
 
 - `file_input` defaults both contract and logical source to `feed.raw` here. Add `model=MyPayload` to validate in tests and live runs.
-- `Emit` defaults to observation. Default Subject fields permit normative writes only. Choose `role="normative"` explicitly for those fields or declare observation fields with their CaptureContracts.
+- `Emit` defaults to observation (use `outputs={"name": Emit(...), ...}` to update multiple Subject kinds). Default Subject fields permit normative writes only. Choose `role="normative"` explicitly for those fields or declare observation fields with their CaptureContracts.
 - `cx.state_input("items", model=M)` yields rows with lowercase `subject_id` and authored fields. Always emit the authored key (`row["id"]` or the declared key field), never `subject_id`. A single `field=` with `subject=` yields `{subject, value}`.
 - Reducers return wire dicts (`list[T]` for `cardinality="many"`, including `[]`) + optional `holds` (`[{"target", "reason"}]`). Revisions clear `based_on`; use `Field(revision_evidence="accumulate")` to keep citations.
 - `tx.stage` bundles code, Procedure, Line and Mandate. Or use `cruxible pipeline plan|test|stage|replay TARGET`. Generate row types with `pipe.write_types(cx)`.

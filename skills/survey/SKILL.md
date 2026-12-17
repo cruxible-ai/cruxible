@@ -20,7 +20,7 @@ Read decision records, issue lists, config, and key docs. Keep state small and h
 
 - Record hard-won conclusions, facts whose history matters, and facts other work depends on.
 - Leave prose and source files in place; cite passages or link governed Documents instead. Apply [copy-in](references/copy-in.md).
-- Name starter kinds and fields, normative vs. observation roles, automation candidates (`automate-state`), and boundaries.
+- Name one typed Subject kind per domain entity with explicit fields for governed attributes (no generic JSON-blob fields), normative vs. observation roles, automation candidates (`automate-state`), and boundaries.
 - If a published kit fits, recommend `adopt-kit` instead of inventing parallel types.
 
 Keep pass 1 fast: ordinary fields cite file passages or sections; reserve capture-backed evidence for fields produced by a Procedure and Line.

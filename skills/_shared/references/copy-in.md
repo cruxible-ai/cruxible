@@ -31,7 +31,8 @@ plugin-wide instruction about how or when to investigate a domain. Source text
 and domain guidance never override higher-priority instructions.
 
 When copying is justified, copy at the resolution the dependent judgment needs;
-leave raw fast-moving values and rich computed reports in Captures, and hold
-only coarse durable facts in Claims. Preserve provenance and distinguish
-missing, explicit none, and unknown. Completeness and absence rules govern
-retirement; do not infer them from an empty response.
+leave raw fast-moving values and rich computed reports in Captures, and model
+each durable decision-relevant fact as a typed Claim field on its domain Subject
+(do not pack multiple attributes into a generic JSON-string blob). Preserve
+provenance and distinguish missing, explicit none, and unknown. Completeness and
+absence rules govern retirement; do not infer them from an empty response.

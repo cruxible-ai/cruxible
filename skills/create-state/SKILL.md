@@ -10,7 +10,7 @@ description: Define or extend Cruxible vocabulary and evidence-backed values for
 ## 1. Read state and prepare data
 
 - Accepted state and `.cruxible/floor/` are durable memory; skip parallel session logs and never guess kinds, fields, or enums. CLI `--json` is compact single-line by default; heavy reads (`> 8 KiB` or `capture read`) auto-export to `.cruxible/inspect/` (`rg` the file or pass `--inline`).
-- Point to source material unless drift detection, history, cross-source joins, or ephemeral sources require copying. Keep prose in Markdown/notes and coarse facts in Claims. Lock stable keys before importing; never retire absent facts from partial inputs (missing is `unknown`).
+- Point to source material unless drift detection, history, cross-source joins, or ephemeral sources require copying. Keep prose in Markdown/notes and raw feeds/reports in Captures; model each domain entity as its own Subject with typed fields for every governed, queried, or cited attribute (never pack structured fields into a generic JSON-string field). Lock stable keys before importing; never retire absent facts from partial inputs (missing is `unknown`).
 
 ## 2. Atomic write (`cx.tx`)
 
