@@ -6481,6 +6481,14 @@ class _Planner:
 
     @timed_phase("plan")
     def build(self) -> _Plan:
+        # Only an explicit --at may rebuild the old slot indexes needed to
+        # compare values. A normal write or replan grants no such permission.
+        if self.request.at is not None and self.read_at != self.head:
+            with self.instance.historical_read(self.read_at):
+                return self._build()
+        return self._build()
+
+    def _build(self) -> _Plan:
         self._plan_definitions()
         self._plan_sources()
         # Retirements first, so a set in the same write sees what it leaves;

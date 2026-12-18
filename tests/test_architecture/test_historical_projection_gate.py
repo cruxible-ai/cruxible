@@ -25,6 +25,7 @@ _BUILDS = {
 # second coordinate encountered while assembling a card (e.g. a run's graph).
 _SCOPES = {
     ("runtime/direct_ledger.py", "run_with_direct_ledger_fallback"),
+    ("service/authoring/write_verbs.py", "build"),  # explicit --at slot comparison
     ("service/discovery/audit.py", "_service_playbill_audit"),
     ("service/discovery/backlinks.py", "service_playbill_backlinks"),
     ("service/discovery/next.py", "service_playbill_next"),

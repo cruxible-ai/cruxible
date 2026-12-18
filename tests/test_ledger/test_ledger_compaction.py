@@ -81,7 +81,7 @@ def test_compaction_and_prune_keep_refs_notes_replay_old_reads_and_new_writes(
     _write(reopened, _set(WI1, "status", "blocked"))
     reopened.retention = RetentionSettings(generations=1)
     reopened.evict_projection_pieces()
-    with reopened.bind_accepted_projection(behind) as projection:
+    with reopened.bind_accepted_projection(behind, allow_historical_build=True) as projection:
         assert projection.accepted.git_oid == behind.git_oid
     reopened.settled_workspace_advertisement()
     assert reopened.compact_ledger() is False

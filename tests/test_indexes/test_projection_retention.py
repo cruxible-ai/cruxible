@@ -631,3 +631,18 @@ def test_released_pieces_with_cutoff_preserves_newer_entries(tmp_path: Path) -> 
     assert mvcc_module.released_mvcc_manifests(directory, through=4) == {}
     assert mvcc_module.released_mvcc_manifests(directory, through=5) == {newer.name: 5}
     assert mvcc_module.released_mvcc_manifests(directory) == {}
+
+
+def test_write_checks_an_explicit_evicted_read_coordinate(tmp_path: Path) -> None:
+    instance, _ = seed_write_surface(tmp_path)
+    instance.retention = RetentionSettings(generations=2)
+    early = instance.accepted_coordinate()
+    for title in ("later", "latest", "current"):
+        _write(instance, _set(WI1, "title", title))
+    instance.evict_projection_pieces()
+    assert early.git_oid not in _manifest_oids(instance)
+    _write(
+        instance,
+        {"op": "add", "subject": WI1, "field": "labels", "value": "urgent"},
+        at=early.git_oid,
+    )

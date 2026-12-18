@@ -57,3 +57,6 @@ def test_run_graph_after_eviction(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         analyze_procedure(procedure.definition).edges,
         "read",
     )
+    for blob in (None, b"invalid"):
+        monkeypatch.setattr(instance, "blob_at", lambda oid, path, data=blob: data)
+        assert _graph(instance, procedure.identity, run.bound_coordinate) == ({}, None, None)
