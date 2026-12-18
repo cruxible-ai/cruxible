@@ -102,6 +102,7 @@ from cruxible_core.derived.derived_state import (
     advance_accepted_tree,
 )
 from cruxible_core.derived.memo import memo_get, memo_put
+from cruxible_core.exhaust.events import emit_event
 from cruxible_core.exhaust.producer_receipts import (
     LocalProducerReceiptResolver,
     local_producer_receipt_resolver,
@@ -2117,6 +2118,9 @@ class PlaybillInstance:
             receive_limits=self._receive_limits,
             require_writable=self.require_writable,
             ledger_publisher=self.request_ledger_mirror,
+            on_submitted=lambda pid, actor: emit_event(
+                self, "proposal_submitted", proposal_id=pid, actor_principal_id=actor
+            ),
             tree_state_provider=lambda tree: derive_indexed_state(
                 tree, domains=merkle_domains_for_compiler(self.accepted_coordinate().compiler)
             ),
@@ -4218,6 +4222,18 @@ class PlaybillInstance:
                 self.refresh()
                 raise
         if activated.status == "accepted":
+            pid = accepting_admission.proposal_id if accepting_admission else None
+            emit_event(
+                self,
+                "generation_accepted",
+                proposal_id=pid,
+                generation_git_oid=bundle.oid,
+                actor_principal_id=proposal_actor_id,
+            )
+            if pid is not None:
+                emit_event(
+                    self, "proposal_activated", proposal_id=pid, generation_git_oid=bundle.oid
+                )
             # Outside the activation locks: eviction is unlinks, and a bind
             # that wants an evicted coordinate rebuilds it under the same lock.
             with phase("post_accept"):

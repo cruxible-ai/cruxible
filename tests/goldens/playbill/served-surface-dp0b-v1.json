@@ -2,8 +2,8 @@
   "format": "playbill-served-surface-v1",
   "succession": {
     "ratified_by": "maintainer",
-    "register_entry": "2026-12-16:core-080-w4c-ergonomics-leases-and-review",
-    "surface_digest": "sha256:da61b30371a7c24d3b2627db32af2532b149f2f8d7ad61cd32701d4c98e97dbf"
+    "register_entry": "core-082-slice-b-events-and-hooks",
+    "surface_digest": "sha256:45b35c8c88eeaed592a42d5da1e0964173cb98dd7aa5f06d68c4a6c099be4c2f"
   },
   "surface": {
     "cli_leaves": [
@@ -243,6 +243,13 @@
         ],
         "command": "get",
         "delegate": "cruxible_core.cli.commands.playbill.get_by_ref"
+      },
+      {
+        "client_operations": [
+          "read_events"
+        ],
+        "command": "hook check",
+        "delegate": "cruxible_core.cli.commands.hook.hook_check"
       },
       {
         "client_operations": [],
@@ -929,6 +936,14 @@
       },
       {
         "client_operations": [
+          "iter_events",
+          "read_events"
+        ],
+        "command": "watch",
+        "delegate": "cruxible_core.cli.commands.watch.watch"
+      },
+      {
+        "client_operations": [
           "whoami"
         ],
         "command": "whoami",
@@ -1038,6 +1053,7 @@
       "playbill_read_capture",
       "playbill_read_claim_backings",
       "playbill_read_claim_batch",
+      "playbill_read_events",
       "playbill_readmit_proposal",
       "playbill_reject_proposal",
       "playbill_repin",
@@ -1273,6 +1289,16 @@
         "request_schema_digest": "sha256:641d2e6de82fc3500193a3b717324a3e84dc95b62ea7d6d665eea8782bdaf8bf",
         "response_model": "cruxible_client.contracts.duplicates.DuplicatesAuditResult",
         "response_schema_digest": "sha256:8839b7a3532b730269f9b5c7c216e9e68c9f348ddd52d787565f7b3b394c429d"
+      },
+      {
+        "delegate": "cruxible_core.server.routes.events.read_events",
+        "facade_operations": [],
+        "method": "GET",
+        "path": "/api/v1/{instance_id}/events",
+        "request_model": null,
+        "request_schema_digest": null,
+        "response_model": "cruxible_client.contracts.events.InstanceEventsResponseV1",
+        "response_schema_digest": "sha256:706c04da3ed596a0660d8dc7e6b1976fa3e6bd8ac5ab48e24cee485ab0a85d34"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.check_files",

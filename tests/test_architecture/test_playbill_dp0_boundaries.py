@@ -39,6 +39,7 @@ SERVED_ROOTS = (
     "cruxible_core.server.auth",
     "cruxible_core.server.actor_identity",
     "cruxible_core.server.playbill_request_models",
+    "cruxible_core.server.routes.events",
     "cruxible_core.server.routes.hosted_instances",
     "cruxible_core.server.routes.instances",
     "cruxible_core.server.routes.playbill",
@@ -181,7 +182,8 @@ def test_http_and_mcp_playbill_calls_delegate_to_the_dedicated_facade() -> None:
     verify_served_surface_snapshot(expected)
     surface = expected["surface"]
     facade = _facade_operations()
-    http = _playbill_facade_calls(HTTP_ROUTES)
+    routes = (HTTP_ROUTES, HTTP_ROUTES.with_name("events.py"))
+    http = tuple(sorted({call for path in routes for call in _playbill_facade_calls(path)}))
 
     assert list(facade) == surface["facade_verbs"]
     assert http == facade
@@ -190,7 +192,8 @@ def test_http_and_mcp_playbill_calls_delegate_to_the_dedicated_facade() -> None:
     assert _playbill_facade_calls(MCP_HANDLERS) == ()
     assert "playbill_api" not in MCP_HANDLERS.read_text(encoding="utf-8")
     assert "host_api" not in MCP_HANDLERS.read_text(encoding="utf-8")
-    assert "from cruxible_core.runtime import api\n" not in HTTP_ROUTES.read_text(encoding="utf-8")
+    for path in routes:
+        assert "from cruxible_core.runtime import api\n" not in path.read_text(encoding="utf-8")
 
 
 def test_legacy_public_modules_and_mixed_runtime_facade_are_absent() -> None:
@@ -334,6 +337,8 @@ def test_public_registration_catalogs_are_playbill_only() -> None:
         if callable(value) and not name.startswith("_")
     }
     assert public_client_methods == {
+        "read_events",
+        "iter_events",
         "run_runbook",
         "preview_runbook",
         "list_predictions",

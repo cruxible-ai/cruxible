@@ -75,6 +75,7 @@ from cruxible_client.contracts.temporal import format_datetime, parse_datetime
 from cruxible_core.consumers.next import rows
 from cruxible_core.consumers.protocol import ConsumerHealth, ConsumerRepair, ConsumerWork
 from cruxible_core.consumers.state import DisposableState
+from cruxible_core.exhaust.events import emit_event
 from cruxible_core.indexes.typed_state import LIVE_SELECTED_SLOT_CLAIMS_SQL, utc_microseconds
 from cruxible_core.server.config import get_disabled_consumers
 from cruxible_core.startup_progress import slow_step
@@ -5942,6 +5943,18 @@ def _catch_up_to(
             _arm(instance, _earliest_end(connection))
             if step is not None:
                 step.set(claims=len(change.delta.facts), slots=len(change.delta.slots))
+    # The persisted heads are the worker revision. A sweep alone is housekeeping.
+    if (
+        original is None
+        or original.heads != replace(heads, sweep=original.sweep).key()
+        or (swept and (swept.claims or swept.moved))
+    ):
+        emit_event(
+            instance,
+            "next_changed",
+            generation_git_oid=heads.generation_oid,
+            detail={"generation": heads.generation},
+        )
 
 
 @dataclass(frozen=True)

@@ -7,7 +7,7 @@ call and every other request on the daemon waits behind it. `export_floor` did
 exactly that: a 3-15 s floor export stalled health checks, writes and reads alike.
 
 A route is a plain `def`, with one exception: an `async def` route whose only
-work on the loop is to await admission and then offload. `export_floor` and
+work on the loop is to await admission or an instance notification and offload. `export_floor` and
 `floor_delta` are that shape, so floor renders queued behind an instance's
 running one wait on the loop without holding a threadpool worker. The check
 admits exactly that shape, by binding rather than by name:
@@ -189,6 +189,9 @@ class _RouteModule:
         admission_class = _imports_exactly(
             self.bindings.get(_ADMISSION_CLASS[1], []), *_ADMISSION_CLASS
         )
+        self.hub = _imports_exactly(
+            self.bindings.get("EVENT_HUB", []), "cruxible_core.runtime.events_hub", "EVENT_HUB"
+        )
         self.admissions: set[str] = set()
         for name, bound in self.bindings.items():
             if (
@@ -263,6 +266,16 @@ def _loop_work(node: ast.AsyncFunctionDef, module: _RouteModule) -> list[str]:
                     and first.value.id == ticket
                 ):
                     problems.append("<offload not through the admission ticket>")
+        if (
+            isinstance(inner, ast.Await)
+            and isinstance(inner.value, ast.Call)
+            and ast.unparse(inner.value.func) == "EVENT_HUB.wait_for"
+            and module.hub
+            and "EVENT_HUB" not in local
+            and id(inner) not in admitted
+            and _plain(_call_arguments(inner.value))
+        ):
+            allowed.add(id(inner.value))
     work = [
         ast.unparse(inner.func)
         for inner in body
@@ -340,6 +353,17 @@ _FIELDS: dict[str, tuple[str, str]] = {
 def _admission_violations(tree: ast.Module) -> list[str]:
     """Why ``KeyedAdmission.admit`` in ``tree`` may not run on the loop, if it may not."""
 
+    return _check_bookkeeping(tree, _ON_LOOP_CALLS, _FIELDS, _RECEIVER_VALUES, hub=False)
+
+
+def _check_bookkeeping(
+    tree: ast.Module,
+    calls: dict[str, frozenset[str]],
+    fields: dict[str, tuple[str, str]],
+    receivers: dict[str, frozenset[str]],
+    *,
+    hub: bool,
+) -> list[str]:
     module = _bound_names(tree)
     problems: list[str] = []
     for name in ("asyncio", "threading"):
@@ -350,7 +374,9 @@ def _admission_violations(tree: ast.Module) -> list[str]:
             and [(alias.name, alias.asname) for alias in bound[0].names] == [(name, None)]
         ):
             problems.append(f"{name} is not the {name} module")
-    for name, origin in (("asynccontextmanager", "contextlib"), ("deque", "collections")):
+    for name, origin in (
+        () if hub else (("asynccontextmanager", "contextlib"), ("deque", "collections"))
+    ):
         if not _imports_exactly(module.get(name, []), origin, name):
             problems.append(f"{name} is not {origin}'s")
     functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
@@ -364,11 +390,16 @@ def _admission_violations(tree: ast.Module) -> list[str]:
                     qualified = f"{node.name}.{member.name}"
                     defined[qualified] = defined.get(qualified, 0) + 1
                     functions[qualified] = member
-    for name in ("KeyedAdmission", "_Entry", "_Waiter", "_Ticket", "_grant"):
+    required = (
+        ("InstanceEventHub", "_wake")
+        if hub
+        else ("KeyedAdmission", "_Entry", "_Waiter", "_Ticket", "_grant")
+    )
+    for name in required:
         if len(module.get(name, [])) != 1:
             problems.append(f"{name} is missing or rebound")
     # A checked method is defined once in its class and never rebound on an instance.
-    for qualified in _ON_LOOP_CALLS:
+    for qualified in calls:
         if "." in qualified and defined.get(qualified) != 1:
             problems.append(f"{qualified} is missing or defined twice")
     for inner in ast.walk(tree):
@@ -377,10 +408,10 @@ def _admission_violations(tree: ast.Module) -> list[str]:
             and isinstance(inner.ctx, ast.Store | ast.Del)
             and isinstance(inner.value, ast.Name)
             and inner.value.id == "self"
-            and any(qualified.endswith("." + inner.attr) for qualified in _ON_LOOP_CALLS)
+            and any(qualified.endswith("." + inner.attr) for qualified in calls)
         ):
             problems.append(f"self.{inner.attr} is rebound")
-    for field_name, (where, value) in _FIELDS.items():
+    for field_name, (where, value) in fields.items():
         writes = [
             inner
             for inner in ast.walk(tree)
@@ -402,12 +433,17 @@ def _admission_violations(tree: ast.Module) -> list[str]:
         ):
             problems.append(f"{field_name} is not only {value}")
     admit = functions.get("KeyedAdmission.admit")
-    if not isinstance(admit, ast.AsyncFunctionDef) or [
-        ast.unparse(decorator) for decorator in admit.decorator_list
-    ] != ["asynccontextmanager"]:
+    if not hub and (
+        not isinstance(admit, ast.AsyncFunctionDef)
+        or [ast.unparse(decorator) for decorator in admit.decorator_list] != ["asynccontextmanager"]
+    ):
         problems.append("admit is not an asynccontextmanager")
         return problems
-    for qualified, allowed in _ON_LOOP_CALLS.items():
+    wait_for = functions.get("InstanceEventHub.wait_for")
+    if hub and (not isinstance(wait_for, ast.AsyncFunctionDef) or bool(wait_for.decorator_list)):
+        problems.append("InstanceEventHub.wait_for is not a plain async def")
+        return problems
+    for qualified, allowed in calls.items():
         function = functions.get(qualified)
         if function is None:
             problems.append(f"{qualified} is missing")
@@ -422,6 +458,7 @@ def _admission_violations(tree: ast.Module) -> list[str]:
             "_Waiter",
             "_Ticket",
             "_grant",
+            "_wake",
             "self",
         ):
             bound = [
@@ -431,7 +468,7 @@ def _admission_violations(tree: ast.Module) -> list[str]:
             ]
             if bound or (name != "self" and name in parameters):
                 problems.append(f"{qualified} rebinds {name}")
-        for receiver, values in _RECEIVER_VALUES.items():
+        for receiver, values in receivers.items():
             for binding in local.get(receiver, []):
                 if isinstance(binding, ast.arg) and receiver in parameters:
                     continue
@@ -454,13 +491,99 @@ def _admission_violations(tree: ast.Module) -> list[str]:
     return problems
 
 
+def _hub_violations(tree: ast.Module) -> list[str]:
+    problems = _check_bookkeeping(
+        tree,
+        {
+            "InstanceEventHub.__init__": frozenset({"threading.Lock"}),
+            "InstanceEventHub.wait_for": frozenset(
+                {
+                    "asyncio.get_running_loop",
+                    "loop.create_future",
+                    "self._versions.get",
+                    "self._waiters.setdefault",
+                    "self._waiters.get",
+                    "self._counts.get",
+                    "waiting.get",
+                    "asyncio.wait",
+                }
+            ),
+            "_wake": frozenset({"future.done", "future.set_result"}),
+        },
+        {
+            "self." + name: ("InstanceEventHub.__init__", value)
+            for name, value in (
+                ("_lock", "threading.Lock()"),
+                ("_versions", "{}"),
+                ("_counts", "{}"),
+                ("_waiters", "{}"),
+            )
+        },
+        {
+            "loop": frozenset({"asyncio.get_running_loop()"}),
+            "waiting": frozenset({"self._waiters.setdefault(key, {})"}),
+            "future": frozenset({"waiting.get(loop)", "loop.create_future()"}),
+        },
+        hub=True,
+    )
+    bound = _bound_names(tree).get("EVENT_HUB", [])
+    if (
+        len(bound) != 1
+        or bound[0] not in tree.body
+        or ast.unparse(bound[0]) != "EVENT_HUB = InstanceEventHub()"
+    ):
+        problems.append("not the shared hub")
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+            and node.attr == "wait_for"
+        ):
+            problems.append("rebound wait_for")
+        if isinstance(node, ast.With):
+            for child in ast.walk(node):
+                if isinstance(child, ast.Call) and ast.unparse(child.func) not in {
+                    "self._versions.get",
+                    "self._waiters.pop",
+                    "self._waiters.get",
+                    "self._waiters.setdefault",
+                    "self._counts.get",
+                    "waiting.get",
+                    "loop.create_future",
+                    "tuple",
+                }:
+                    problems.append("unexpected work under hub lock")
+    return problems
+
+
+def test_event_wait_is_bound_to_nonblocking_bookkeeping() -> None:
+    source = ADMISSION.with_name("events_hub.py").read_text()
+    assert not _hub_violations(ast.parse(source))
+    for before, after in [
+        ("threading.Lock()", "slow()"),
+        ("loop.create_future()", "read()"),
+        ("asyncio.wait(", "other.wait("),
+        ("EVENT_HUB = InstanceEventHub()", "EVENT_HUB = other"),
+    ]:
+        assert _hub_violations(ast.parse(source.replace(before, after)))
+    route = (
+        _ROUTE_HEADER + "from cruxible_core.runtime.events_hub import EVENT_HUB\n"
+        "async def r(a):\n    await EVENT_HUB.wait_for(a)\n"
+        "    return await run_in_threadpool(work,a)"
+    )
+    assert not _check(route)
+    assert _check(route.replace("runtime.events_hub", "other"))
+    assert _check(route.replace("r(a):", "r(a,EVENT_HUB):"))
+    assert _check(route.replace("wait_for(a)", "wait_for(read())"))
+
+
 def _async_routes_doing_loop_work() -> dict[str, str]:
     found: dict[str, str] = {}
     for path in sorted(ROUTES.glob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         module = _RouteModule(tree)
         for node in tree.body:
-            if isinstance(node, ast.AsyncFunctionDef) and _is_route(node):
+            if isinstance(node, ast.AsyncFunctionDef) and (_is_route(node) or module.hub):
                 work = _loop_work(node, module)
                 if work:
                     found[f"{path.name}:{node.name}"] = ", ".join(sorted(set(work)))

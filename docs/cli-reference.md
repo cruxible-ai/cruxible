@@ -824,7 +824,8 @@ or remembered context.
 
 ```text
 cruxible hook session-start [--dir DIR] [--timeout SECONDS] [--quiet-when-clean]
-cruxible hook install [--settings PATH] [--command TEXT] [--print] [--json]
+cruxible hook check [--directory DIR] [--cursor-file PATH] [--timeout SECONDS] [--json]
+cruxible hook install [--active] [--settings PATH] [--command TEXT] [--print] [--json]
 ```
 
 `session-start` is a coding-agent `SessionStart` hook. It reads `next` for the
@@ -854,6 +855,37 @@ under the current directory unless `--settings` names another, keeping every
 other setting and hook. A file that already runs the command is left
 unchanged; a file that is not a JSON object is refused, never overwritten.
 `--print` prints the JSON snippet and writes nothing.
+
+With `--active`, installation also adds `cruxible hook check` to
+`UserPromptSubmit`. The first check saves the current cursor silently under
+`~/.cruxible/hook-cursors/` for this instance and workspace. Later checks report
+new events once, or stay silent when nothing changed. They also stay silent
+on errors or timeout (default 5 seconds). Use `--json` to receive a page of
+events instead of a summary.
+
+## watch
+
+```text
+cruxible watch [--on TYPE]... [--exec CMD] [--after CURSOR] [--cursor-file PATH]
+               [--once] [--json] [--reconnect-delay SECONDS]
+```
+
+Watch starts at the current head and prints one line per event. Use `--json`
+for JSON lines. Filter by `generation_accepted`, `proposal_submitted`,
+`proposal_approved`, `proposal_rejected` (including withdrawals),
+`proposal_activated`, `inbox_added`, or `next_changed`.
+
+For example, `cruxible watch --on proposal_approved --once` waits for the next
+approval. Use `--exec CMD` to run a local shell command for each match. It
+receives event JSON on stdin and the variables `CRUXIBLE_EVENT_TYPE`,
+`CRUXIBLE_EVENT_CURSOR`, `CRUXIBLE_EVENT_SEQ`, `CRUXIBLE_INSTANCE_ID`,
+`CRUXIBLE_PROPOSAL_ID` and `CRUXIBLE_GENERATION_GIT_OID`. An unsuccessful
+command logs its exit status and watching continues unless you used `--once`.
+
+Watch reconnects with the last cursor. Use `--cursor-file` to resume across
+runs or `--after` to override the saved cursor. Notifications are best effort.
+If a cursor has expired or the daemon rebuilt the event log, watch warns and
+resumes from the current head. Run `cruxible next` to refresh your view.
 
 ## console
 

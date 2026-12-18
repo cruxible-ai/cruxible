@@ -147,6 +147,17 @@
         "linked"
       ]
     },
+    "InstanceEventType": {
+      "values": [
+        "generation_accepted",
+        "proposal_submitted",
+        "proposal_approved",
+        "proposal_rejected",
+        "proposal_activated",
+        "inbox_added",
+        "next_changed"
+      ]
+    },
     "LineEnablementOutcome": {
       "values": [
         "enabled",
@@ -39911,6 +39922,501 @@
         "instance_id",
         "reason",
         "status"
+      ]
+    },
+    "InstanceEventV1": {
+      "fields": {
+        "actor_principal_id": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "actor_principal_id",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Actor Principal Id"
+          }
+        },
+        "cursor": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "cursor",
+          "required": true,
+          "schema": {
+            "title": "Cursor",
+            "type": "string"
+          }
+        },
+        "detail": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "detail",
+          "required": false,
+          "schema": {
+            "additionalProperties": true,
+            "title": "Detail",
+            "type": "object"
+          }
+        },
+        "event_type": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "event_type",
+          "required": true,
+          "schema": {
+            "enum": [
+              "generation_accepted",
+              "proposal_submitted",
+              "proposal_approved",
+              "proposal_rejected",
+              "proposal_activated",
+              "inbox_added",
+              "next_changed"
+            ],
+            "title": "Event Type",
+            "type": "string"
+          }
+        },
+        "generation_git_oid": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "generation_git_oid",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Generation Git Oid"
+          }
+        },
+        "instance_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "instance_id",
+          "required": true,
+          "schema": {
+            "title": "Instance Id",
+            "type": "string"
+          }
+        },
+        "occurred_at": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "occurred_at",
+          "required": true,
+          "schema": {
+            "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?Z$",
+            "title": "Occurred At",
+            "type": "string"
+          }
+        },
+        "proposal_id": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "proposal_id",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Proposal Id"
+          }
+        },
+        "seq": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "seq",
+          "required": true,
+          "schema": {
+            "minimum": 1,
+            "title": "Seq",
+            "type": "integer"
+          }
+        },
+        "summary": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "summary",
+          "required": true,
+          "schema": {
+            "maxLength": 240,
+            "pattern": "^[^\\r\\n]*$",
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "tag": {
+          "default": "cruxible-instance-event-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "cruxible-instance-event-v1",
+            "default": "cruxible-instance-event-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "actor_principal_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Actor Principal Id"
+          },
+          "cursor": {
+            "title": "Cursor",
+            "type": "string"
+          },
+          "detail": {
+            "additionalProperties": true,
+            "title": "Detail",
+            "type": "object"
+          },
+          "event_type": {
+            "enum": [
+              "generation_accepted",
+              "proposal_submitted",
+              "proposal_approved",
+              "proposal_rejected",
+              "proposal_activated",
+              "inbox_added",
+              "next_changed"
+            ],
+            "title": "Event Type",
+            "type": "string"
+          },
+          "generation_git_oid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Generation Git Oid"
+          },
+          "instance_id": {
+            "title": "Instance Id",
+            "type": "string"
+          },
+          "occurred_at": {
+            "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?Z$",
+            "title": "Occurred At",
+            "type": "string"
+          },
+          "proposal_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Proposal Id"
+          },
+          "seq": {
+            "minimum": 1,
+            "title": "Seq",
+            "type": "integer"
+          },
+          "summary": {
+            "maxLength": 240,
+            "pattern": "^[^\\r\\n]*$",
+            "title": "Summary",
+            "type": "string"
+          },
+          "tag": {
+            "const": "cruxible-instance-event-v1",
+            "default": "cruxible-instance-event-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "seq",
+          "cursor",
+          "event_type",
+          "occurred_at",
+          "instance_id",
+          "summary"
+        ],
+        "title": "InstanceEventV1",
+        "type": "object"
+      },
+      "required_fields": [
+        "cursor",
+        "event_type",
+        "instance_id",
+        "occurred_at",
+        "seq",
+        "summary"
+      ]
+    },
+    "InstanceEventsResponseV1": {
+      "fields": {
+        "cursor": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "cursor",
+          "required": true,
+          "schema": {
+            "title": "Cursor",
+            "type": "string"
+          }
+        },
+        "events": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "events",
+          "required": true,
+          "schema": {
+            "items": {
+              "$ref": "#/$defs/InstanceEventV1"
+            },
+            "title": "Events",
+            "type": "array"
+          }
+        },
+        "has_more": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "has_more",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Has More",
+            "type": "boolean"
+          }
+        },
+        "instance_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "instance_id",
+          "required": true,
+          "schema": {
+            "title": "Instance Id",
+            "type": "string"
+          }
+        },
+        "resync_required": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "resync_required",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Resync Required",
+            "type": "boolean"
+          }
+        },
+        "tag": {
+          "default": "cruxible-instance-events-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "cruxible-instance-events-v1",
+            "default": "cruxible-instance-events-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "InstanceEventV1": {
+            "additionalProperties": false,
+            "properties": {
+              "actor_principal_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Actor Principal Id"
+              },
+              "cursor": {
+                "title": "Cursor",
+                "type": "string"
+              },
+              "detail": {
+                "additionalProperties": true,
+                "title": "Detail",
+                "type": "object"
+              },
+              "event_type": {
+                "enum": [
+                  "generation_accepted",
+                  "proposal_submitted",
+                  "proposal_approved",
+                  "proposal_rejected",
+                  "proposal_activated",
+                  "inbox_added",
+                  "next_changed"
+                ],
+                "title": "Event Type",
+                "type": "string"
+              },
+              "generation_git_oid": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Generation Git Oid"
+              },
+              "instance_id": {
+                "title": "Instance Id",
+                "type": "string"
+              },
+              "occurred_at": {
+                "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?Z$",
+                "title": "Occurred At",
+                "type": "string"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Proposal Id"
+              },
+              "seq": {
+                "minimum": 1,
+                "title": "Seq",
+                "type": "integer"
+              },
+              "summary": {
+                "maxLength": 240,
+                "pattern": "^[^\\r\\n]*$",
+                "title": "Summary",
+                "type": "string"
+              },
+              "tag": {
+                "const": "cruxible-instance-event-v1",
+                "default": "cruxible-instance-event-v1",
+                "title": "Tag",
+                "type": "string"
+              }
+            },
+            "required": [
+              "seq",
+              "cursor",
+              "event_type",
+              "occurred_at",
+              "instance_id",
+              "summary"
+            ],
+            "title": "InstanceEventV1",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "title": "Cursor",
+            "type": "string"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/$defs/InstanceEventV1"
+            },
+            "title": "Events",
+            "type": "array"
+          },
+          "has_more": {
+            "default": false,
+            "title": "Has More",
+            "type": "boolean"
+          },
+          "instance_id": {
+            "title": "Instance Id",
+            "type": "string"
+          },
+          "resync_required": {
+            "default": false,
+            "title": "Resync Required",
+            "type": "boolean"
+          },
+          "tag": {
+            "const": "cruxible-instance-events-v1",
+            "default": "cruxible-instance-events-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instance_id",
+          "cursor",
+          "events"
+        ],
+        "title": "InstanceEventsResponseV1",
+        "type": "object"
+      },
+      "required_fields": [
+        "cursor",
+        "events",
+        "instance_id"
       ]
     },
     "InvestigationBinding": {
