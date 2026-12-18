@@ -38,12 +38,9 @@ def _command_modules() -> list[ModuleType]:
     # formatting/dispatch helper.
     assert {module.__name__.rsplit(".", 1)[-1] for module in modules} == {
         "_common",
-<<<<<<< HEAD
-        "cloud",
-=======
         "_event_cursor",
+        "cloud",
         "watch",
->>>>>>> 296b0b17aa9ef6b39cea16e27138c5adf8735dab
         "console",
         "context",
         "credentials",
