@@ -84,3 +84,42 @@ def test_mixed_citations_round_trip(
             for line in (2, 3)
             if cx.verify_evidence(capture, path=source, lines=line).status == "verified"
         } == {2, 3}
+
+
+def test_file_preflight_lists_all_fields_and_accepts_none_overrides(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    from cruxible_client import ClaimPolicy
+    from cruxible_client.contracts.claim_type_inputs import default_evidence_policy
+
+    policy = default_evidence_policy(("observation",), "self")
+    policy["rules"][0].pop("capture_contract_families")  # type: ignore[index]
+    self_only = ClaimPolicy(evidence_requirement="self", evidence_admission_policy=policy)
+
+    class Mixed(Subject):
+        kind: ClassVar[str] = "mixed.check"
+        title: str
+        body: Annotated[
+            str, Field(role="observation", predicate="mixed.check.text", policy=self_only)
+        ]
+        note: Annotated[str, Field(role="observation", policy=self_only)]
+
+    client, instance, _ = playbill_http
+    workspace = tmp_path / "ws"
+    cx = _make_sdk(client, instance, workspace)
+    (workspace / "facts.txt").write_text("First\nSecond\n")
+    with cx.tx(because="Define mixed admission") as tx:
+        tx.schema(Mixed)
+    with cx.tx(because="Only quote the title") as tx:
+        record = Mixed(id="first", title="First", body="text", note="note")
+        before = (tx._changes.copy(), tx._docs.copy(), tx._label_counter)
+        with pytest.raises(ValueError) as err:
+            tx.put(record, cite="facts.txt:1-2")
+        assert "body (mixed.check.text), note (mixed.check.note)" in str(err.value)
+        assert "cite_by_field={'body': None, 'note': None}" in str(err.value)
+        with pytest.raises(ValueError, match="mixed.check.text"):
+            tx.put(record, cite_by_field={"body": ["facts.txt:1-2"]})
+        assert (tx._changes, tx._docs, tx._label_counter) == before
+        tx.put(record, cite="facts.txt:1-2", cite_by_field={"body": None, "note": None})
+    assert cx.get(Mixed, "first").body == "text"

@@ -113,7 +113,7 @@ from cruxible_client.contracts.claim_handles import (
     parse_claim_slot_ref,
     short_claim_id,
 )
-from cruxible_client.contracts.claim_type_inputs import WORKSPACE_FILE_FAMILY
+from cruxible_client.contracts.claim_type_inputs import admits_workspace_file
 from cruxible_client.contracts.claim_type_structure import (
     ClaimRole,
     active_claim_role,
@@ -4054,13 +4054,7 @@ class _Planner:
         if not requires_captured_evidence(info.claim_type):
             return
         rules = info.claim_type.evidence_admission_policy.rules
-        if any(WORKSPACE_FILE_FAMILY in rule.capture_contract_families for rule in rules) or any(
-            item.target.name.startswith(
-                (FOREIGN_SOURCE_CONTRACT_PREFIX, SNAPSHOT_SOURCE_CONTRACT_PREFIX)
-            )
-            for rule in rules
-            for item in rule.capture_contracts
-        ):
+        if admits_workspace_file(info.claim_type.evidence_admission_policy):
             return
         shown = tuple(
             public_name(item.target.name) for rule in rules for item in rule.capture_contracts

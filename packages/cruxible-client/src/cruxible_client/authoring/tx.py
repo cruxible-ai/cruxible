@@ -1788,6 +1788,31 @@ class Tx:
                     self._changes.append(RetireChange(target=view.claim, reason="superseded"))
                     already_retired.add(view.claim)
 
+    def _check_file_citations(self, cited: dict[str, str]) -> None:
+        """Batch only uncached predicates at the transaction's schema coordinate."""
+        from cruxible_client.contracts.claim_type_inputs import admits_workspace_file
+
+        if not cited:
+            return
+        self._load_accepted_claim_types(cited.values())
+        blocked = {}
+        for name, predicate in cited.items():
+            claim_type = self._staged_claim_types.get(predicate) or self._accepted_claim_types.get(
+                predicate
+            )
+            if claim_type is None:
+                continue
+            policy = claim_type.evidence_admission_policy
+            if policy.rules and not admits_workspace_file(policy):
+                blocked[name] = predicate
+        if blocked:
+            fields = ", ".join(f"{name} ({predicate})" for name, predicate in blocked.items())
+            repair = dict.fromkeys(blocked)
+            raise ValueError(
+                f"tx.put() cannot cite workspace_file evidence for {fields}. "
+                f"Suppress the file citation with cite_by_field={repair!r}."
+            )
+
     def put(
         self,
         record: S,
@@ -1852,7 +1877,7 @@ class Tx:
                     and (val := getattr(record, name)) is not None
                     and (info.cardinality != "many" or val)
                 }
-                if overrides
+                if overrides or cite is not None
                 else set()
             )
             for name in overrides:
@@ -1871,6 +1896,18 @@ class Tx:
             }
             use_default = not overrides or not citable.issubset(overrides)
             default_evidence = self._resolve_evidence(cite) if use_default else None
+            file_fields = {}
+            for name in fields:
+                if name not in citable:
+                    continue
+                source = evidence_by_field.get(name, default_evidence)
+                if any(
+                    isinstance(item, (FileEvidence, SnapshotEvidence))
+                    or (isinstance(item, SectionEvidence) and not item.own_words)
+                    for item in (source if isinstance(source, tuple) else (source,))
+                ):
+                    file_fields[name] = fields[name].predicate
+            self._check_file_citations(file_fields)
             pins = _normalize_based_on(
                 based_on,
                 pending_refs=self._pending_refs,
