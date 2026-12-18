@@ -2738,6 +2738,7 @@ def _claim_slot_rows(
                 subject_identity=claim.identity.qualified,
                 related_identities=(subject,),
                 detail={
+                    "subject": subject,
                     "currency": verdict.currency,
                     "predicate": claim.statement.predicate,
                     "verdict": verdict.verdict,

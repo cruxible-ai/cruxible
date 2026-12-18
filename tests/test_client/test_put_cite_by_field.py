@@ -71,6 +71,7 @@ def test_mixed_citations_round_trip(
     report = cx.get(Report, "a")
     for name, line in (("title", 1), ("body", 2)):
         (claim,) = report.claims(name)
+        assert cx.get(claim).value == cx.get(claim.claim).value
         assert len(claim.captures) == 1
         assert cx.verify_evidence(claim.claim, path=source, lines=line).status == "verified"
     assert all(c.citation_role == "copy" for c in report.claims("note")[0].captures)

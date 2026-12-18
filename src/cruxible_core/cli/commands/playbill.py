@@ -11295,13 +11295,14 @@ def inbox_get(item_id: str, output_inline: bool, output_json: bool) -> None:
 
 @inbox_group.command("ack")
 @click.argument("item_id")
+@click.option("--reason", help="Optional reason for the acknowledgment. Recorded verbatim.")
 @json_option
 @handle_errors
-def inbox_ack(item_id: str, output_json: bool) -> None:
+def inbox_ack(item_id: str, reason: str | None, output_json: bool) -> None:
     """Acknowledge an item: seen, and owed nothing further."""
 
     result = _server_call(
-        lambda client, instance_id: client.ack_inbox_item(instance_id, item_id),
+        lambda client, instance_id: client.ack_inbox_item(instance_id, item_id, reason=reason),
         command_name="cruxible inbox ack",
     )
     if output_json:

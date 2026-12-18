@@ -35000,6 +35000,74 @@
         "status"
       ]
     },
+    "InboxAckRequest": {
+      "fields": {
+        "reason": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "reason",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason"
+          }
+        },
+        "tag": {
+          "default": "cruxible-inbox-ack-request-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "cruxible-inbox-ack-request-v1",
+            "default": "cruxible-inbox-ack-request-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason"
+          },
+          "tag": {
+            "const": "cruxible-inbox-ack-request-v1",
+            "default": "cruxible-inbox-ack-request-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "title": "InboxAckRequest",
+        "type": "object"
+      },
+      "required_fields": []
+    },
     "InboxAcknowledged": {
       "fields": {
         "actor_id": {
@@ -35037,6 +35105,28 @@
             "type": "string"
           }
         },
+        "reason": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "reason",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason"
+          }
+        },
         "tag": {
           "default": "cruxible-inbox-acknowledged-v1",
           "default_json_serializable": true,
@@ -35070,6 +35160,20 @@
             "default": "acknowledged",
             "title": "Disposition",
             "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason"
           },
           "tag": {
             "const": "cruxible-inbox-acknowledged-v1",
@@ -35311,6 +35415,20 @@
                 "default": "acknowledged",
                 "title": "Disposition",
                 "type": "string"
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "maxLength": 1000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Reason"
               },
               "tag": {
                 "const": "cruxible-inbox-acknowledged-v1",
@@ -35832,6 +35950,20 @@
                 "default": "acknowledged",
                 "title": "Disposition",
                 "type": "string"
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "maxLength": 1000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Reason"
               },
               "tag": {
                 "const": "cruxible-inbox-acknowledged-v1",
@@ -36464,6 +36596,20 @@
                 "default": "acknowledged",
                 "title": "Disposition",
                 "type": "string"
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "maxLength": 1000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Reason"
               },
               "tag": {
                 "const": "cruxible-inbox-acknowledged-v1",
@@ -37408,6 +37554,20 @@
                 "title": "Disposition",
                 "type": "string"
               },
+              "reason": {
+                "anyOf": [
+                  {
+                    "maxLength": 1000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Reason"
+              },
               "tag": {
                 "const": "cruxible-inbox-acknowledged-v1",
                 "default": "cruxible-inbox-acknowledged-v1",
@@ -38085,6 +38245,20 @@
                 "default": "acknowledged",
                 "title": "Disposition",
                 "type": "string"
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "maxLength": 1000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Reason"
               },
               "tag": {
                 "const": "cruxible-inbox-acknowledged-v1",

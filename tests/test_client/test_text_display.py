@@ -289,6 +289,13 @@ def test_a_next_page_prints_what_cruxible_next_prints() -> None:
         next_lines(status=status, items=page.items, unobserved=page.unobserved)
     )
     assert repr(page) == "Status: floor stale  next=cruxible floor export"
+    subject_only = item.model_copy(
+        update={
+            "related_identities": (),
+            "detail": {"predicate": "dev.item.state", "subject": "subjects/dev.item/a.json"},
+        }
+    )
+    assert "(dev.item/a dev.item.state)" in next_lines(status=status, items=[subject_only])[1]
     command = "cruxible line dispatch check --occurrence-id X --resolve --because <note>"
     pending = item.model_copy(
         update={"reason": "line_work_pending", "detail": {"repair_command": command}}

@@ -472,6 +472,8 @@ def test_next_surfaces_slot_refs_for_unambiguous_slots_and_12hex_for_multi_claim
     assert f"{WI1}#measured" in by_subject, list(by_subject)
     single_item = by_subject[f"{WI1}#measured"]
     assert single_item.detail.get("claim") == measured_handle
+    assert single_item.detail["subject"] == f"subjects/{WI1}.json"
+    assert single_item.detail["subject"] in single_item.related_identities
     assert single_item.repair is not None and single_item.repair.command is not None
     assert "CLM-" not in single_item.repair.command or measured_handle in single_item.repair.command
     _assert_no_32hex(single_item.repair.command)

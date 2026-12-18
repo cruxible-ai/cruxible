@@ -259,13 +259,16 @@ def service_acknowledge_inbox_item(
     instance: PlaybillInstance,
     *,
     item: str,
+    reason: str | None = None,
     actor_context: GovernedActorContext,
     decided_at: datetime,
 ) -> InboxDispositionResult:
     return _record(
         instance,
         item=item,
-        disposition=InboxAcknowledged(actor_id=actor_context.actor_id, decided_at=decided_at),
+        disposition=InboxAcknowledged(
+            actor_id=actor_context.actor_id, decided_at=decided_at, reason=reason
+        ),
         actor_context=actor_context,
         decided_at=decided_at,
     )

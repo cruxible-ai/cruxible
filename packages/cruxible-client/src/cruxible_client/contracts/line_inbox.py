@@ -137,6 +137,12 @@ class InboxAcknowledged(_StrictInboxModel):
     disposition: Literal["acknowledged"] = "acknowledged"
     actor_id: str
     decided_at: datetime
+    reason: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=INBOX_REASON_MAX_CHARS,
+        exclude_if=lambda value: value is None,
+    )
 
     _time = field_validator("decided_at")(_utc)
 
@@ -304,6 +310,13 @@ class InboxItem(_StrictInboxModel):
         return "\n".join(inbox_item_lines(self))
 
     __repr__ = one_line_repr
+
+
+class InboxAckRequest(_StrictInboxModel):
+    tag: Literal["cruxible-inbox-ack-request-v1"] = "cruxible-inbox-ack-request-v1"
+    reason: Annotated[str, NotPlaceholder] | None = Field(
+        default=None, min_length=1, max_length=INBOX_REASON_MAX_CHARS
+    )
 
 
 class InboxDismissRequest(_StrictInboxModel):
@@ -482,6 +495,7 @@ __all__ = [
     "INBOX_RUN_ITEM_CAP_MAX",
     "INBOX_SUBJECT_REF_PATTERN",
     "InboxAcknowledged",
+    "InboxAckRequest",
     "InboxDismissRequest",
     "InboxDismissed",
     "InboxDisposition",
