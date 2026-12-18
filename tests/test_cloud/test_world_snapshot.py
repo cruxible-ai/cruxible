@@ -1,0 +1,157 @@
+import json
+from pathlib import Path
+
+import pytest
+from tests.core_support._head_mover import move_head
+from tests.core_support._support import initialize_without_base_kit
+
+from cruxible_client.contracts.canonical import canonical_bytes
+from cruxible_core.cloud._archive import SnapshotError, digest, extract, pack
+from cruxible_core.cloud.snapshot import (
+    pack_local_world_snapshot,
+    unpack_world_snapshot,
+    verify_world_snapshot_archive,
+)
+
+ID = "inst_playbill_test"
+
+
+def world(root: Path) -> str:
+    instance, owner = initialize_without_base_kit(root, object_format="sha1")
+    first = move_head(instance, owner, "first")
+    move_head(instance, owner, "later")
+    (root / "trust").mkdir()
+    (root / "trust" / f"{ID}.json").write_bytes(
+        canonical_bytes(instance.trust_root.model_dump(mode="json")) + b"\n"
+    )
+    (root / "instances").mkdir()
+    instance.root.rename(root / "instances" / ID)
+    return first
+
+
+def test_roundtrip(tmp_path: Path) -> None:
+    first = world(tmp_path)
+    packed = pack_local_world_snapshot(tmp_path, ID, at=1)
+    assert (
+        packed.archive_bytes == pack_local_world_snapshot(tmp_path, ID, at=first[:12]).archive_bytes
+    )
+    verified = verify_world_snapshot_archive(
+        packed.archive_bytes, expected_sha256=packed.archive_sha256
+    )
+    assert verified.manifest.target_generation.git_oid == first
+    assert verified.manifest.referenced_cas_digests == [digest(b"first\n")]
+    dest = tmp_path / "offline"
+    unpacked = unpack_world_snapshot(packed.archive_bytes, dest)
+    assert {p.name for p in (unpacked.instance_dir / "credentials").iterdir()} == {
+        "daemon_ed25519.pub",
+        "allowed_signers",
+    }
+    assert (
+        json.loads((unpacked.instance_dir / "snapshot-import-receipt.json").read_bytes())[
+            "target_generation"
+        ]["sequence"]
+        == 1
+    )
+    assert pack_local_world_snapshot(dest, ID).archive_bytes == packed.archive_bytes
+    with pytest.raises(SnapshotError):
+        unpack_world_snapshot(packed.archive_bytes, dest)
+
+
+def test_journal_prefix_sha256(tmp_path: Path) -> None:
+    from tests.test_storage.test_journal_backends import _draft, _stream
+
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+    from cruxible_core.exhaust import LocalJournalBackend, journal_payload_bytes
+
+    instance, owner = initialize_without_base_kit(tmp_path)
+    stream = _stream().model_copy(update={"instance_id": ID})
+    runs = instance.root / "exhaust" / "procedure-runs"
+    runs.mkdir(exist_ok=True)
+    backend = LocalJournalBackend(runs)
+    for label in ("one", "two"):
+        move_head(instance, owner, label)
+        instance.body_store().store(journal_payload_bytes({"label": label}))
+        draft = _draft(label, stream=stream).model_copy(
+            update={
+                "accepted_coordinate": AcceptedCoordinate.from_internal(
+                    instance.accepted_coordinate()
+                )
+            }
+        )
+        head = backend.read_head(stream, draft.partition_id)
+        if label == "one":
+            backend.activate_writer(
+                stream, draft.partition_id, fencing_token="writer", expected_head=head
+            )
+        backend.append(draft, fencing_token="writer", expected_head=head)
+    (tmp_path / "trust").mkdir()
+    (tmp_path / "trust" / f"{ID}.json").write_bytes(
+        canonical_bytes(instance.trust_root.model_dump(mode="json")) + b"\n"
+    )
+    (tmp_path / "instances").mkdir()
+    instance.root.rename(tmp_path / "instances" / ID)
+    packed = pack_local_world_snapshot(tmp_path, ID, at=1)
+    manifest = packed.verified.manifest
+    assert len(manifest.exhaust_segments) == 1 and manifest.exhaust_segments[0].last_seq == 1
+    assert len(manifest.cas_objects) == 2
+    out = unpack_world_snapshot(packed.archive_bytes, tmp_path / "restored")
+    restored = LocalJournalBackend(out.instance_dir / "exhaust" / "procedure-runs")
+    assert restored.read_head(stream, draft.partition_id).sequence == 1
+    files = extract(packed.archive_bytes)
+    path = manifest.exhaust_segments[0].path
+    files[path] = files[path].replace(b'"record_count":1', b'"record_count":2')
+    with pytest.raises(SnapshotError):
+        verify_world_snapshot_archive(pack(files))
+
+
+def test_tamper_and_no_residue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    world(tmp_path)
+    packed = pack_local_world_snapshot(tmp_path, ID)
+    original = extract(packed.archive_bytes)
+    dest = tmp_path / "empty"
+    dest.mkdir()
+    for path in ("ledger.bundle", "trust-root.json", packed.verified.manifest.cas_objects[0].path):
+        with pytest.raises(SnapshotError):
+            unpack_world_snapshot(pack({**original, path: b"invalid"}), dest)
+        assert not any(dest.iterdir())
+    with pytest.raises(SnapshotError):
+        verify_world_snapshot_archive(packed.archive_bytes, expected_sha256=digest(b"bad"))
+    with pytest.raises(SnapshotError):
+        verify_world_snapshot_archive(pack({**original, "../outside": b"x"}))
+    with monkeypatch.context() as ctx:
+        ctx.setattr("cruxible_core.cloud._archive.check_secret", lambda *_: None)
+        secret = pack({**original, "credentials/daemon_ed25519": b"x"})
+        pem = pack({**original, "instance.json": b"-----BEGIN OPENSSH PRIVATE KEY-----"})
+    for archive in (secret, pem):
+        with pytest.raises(SnapshotError, match="Private key"):
+            verify_world_snapshot_archive(archive)
+    old = Path.write_bytes
+
+    def fail(path: Path, data: bytes) -> int:
+        if path.name == "snapshot-import-receipt.json":
+            raise OSError()
+        return old(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", fail)
+    with pytest.raises(SnapshotError):
+        unpack_world_snapshot(packed.archive_bytes, dest)
+    assert not any(dest.iterdir())
+
+
+def test_confined_source_and_selectors(tmp_path: Path) -> None:
+    world(tmp_path)
+    inst = tmp_path / "instances" / ID
+    (inst / "credentials").rename(tmp_path / "unavailable")
+    zero = pack_local_world_snapshot(tmp_path, ID, at=0)
+    target = zero.verified.manifest.target_generation
+    assert not zero.verified.manifest.cas_objects
+    for root in (target.generation_root, target.semantic_root):
+        assert pack_local_world_snapshot(tmp_path, ID, at=root).archive_bytes == zero.archive_bytes
+    for selector in (-1, 3, "not-a-selector"):
+        with pytest.raises(SnapshotError):
+            pack_local_world_snapshot(tmp_path, ID, at=selector)
+    trust = tmp_path / "trust" / f"{ID}.json"
+    trust.rename(tmp_path / "redirect")
+    trust.symlink_to(tmp_path / "redirect")
+    with pytest.raises(SnapshotError):
+        pack_local_world_snapshot(tmp_path, ID)
