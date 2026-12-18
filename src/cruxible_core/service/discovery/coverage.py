@@ -167,7 +167,7 @@ def _accepted_evidence_inputs_v2(
     classify = citation_access(
         capture_access_resolver(instance, internal), access or NO_RESTRICTED_ACCESS
     )
-    with instance.bind_accepted_projection(internal) as projection:
+    with instance.bind_accepted_projection(internal, allow_historical_build=True) as projection:
         return coverage_rows(
             projection.citations,
             bodies=instance.body_store(),
@@ -364,7 +364,7 @@ def _retired_citation_window_inputs(
         compiler_digest=coordinate.compiler_digest,
     )
     inputs: dict[tuple[bytes, bytes], tuple[LogicalSourceIdentity, str, str]] = {}
-    with instance.bind_accepted_projection(internal) as projection:
+    with instance.bind_accepted_projection(internal, allow_historical_build=True) as projection:
         observed_sources = {
             item.source.identity for item in observations if item.source.plane == "external"
         }
@@ -565,7 +565,7 @@ def coverage_claim_lines(
     if not paths:
         return ()
     coordinate = instance.coordinate_for_oid(result.at.git_oid)
-    with instance.bind_accepted_projection(coordinate) as projection:
+    with instance.bind_accepted_projection(coordinate, allow_historical_build=True) as projection:
         return indexed_claim_lines(projection, paths)
 
 

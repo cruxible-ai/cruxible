@@ -62,7 +62,7 @@ def service_get_playbill_claim_type(
 
     coordinate = accepted_coordinate_at(instance, at)
     path = claim_type_path(predicate)
-    with instance.bind_accepted_projection(coordinate) as projection:
+    with instance.bind_accepted_projection(coordinate, allow_historical_build=True) as projection:
         claim_type = projection.typed.source(f"ClaimType:{predicate}")
         if claim_type is None:
             declared = tuple(

@@ -123,7 +123,7 @@ def service_playbill_policies_in_force(
         "procedure",
         "trigger",
     )
-    with instance.bind_accepted_projection(coordinate) as projection:
+    with instance.bind_accepted_projection(coordinate, allow_historical_build=True) as projection:
         selected = [
             (row.path, kind, projection.typed.member_bytes(row.path))
             for kind in kinds

@@ -979,25 +979,26 @@ def service_playbill_backlinks(
 
     from cruxible_core.service.claims.shorten_payloads import shorten_backlinks_result
 
-    if request.file is not None:
-        if request.section is not None:
-            res = service_section_backlinks(
-                instance,
-                source_id=request.file,
-                section=request.section,
-                request=request,
-                access=access,
-            )
-        else:
-            res = service_file_backlinks(
-                instance,
-                file=request.file,
-                request=request,
-                access=access,
-            )
-        return res if request.full_ids else shorten_backlinks_result(res)
-    resolved, _coordinate = resolve_backlink_target(instance, request, access=access)
-    return backlinks_of_resolved(instance, resolved, request=request, access=access)
+    with instance.historical_read(_read_coordinate(instance, request)):
+        if request.file is not None:
+            if request.section is not None:
+                res = service_section_backlinks(
+                    instance,
+                    source_id=request.file,
+                    section=request.section,
+                    request=request,
+                    access=access,
+                )
+            else:
+                res = service_file_backlinks(
+                    instance,
+                    file=request.file,
+                    request=request,
+                    access=access,
+                )
+            return res if request.full_ids else shorten_backlinks_result(res)
+        resolved, _coordinate = resolve_backlink_target(instance, request, access=access)
+        return backlinks_of_resolved(instance, resolved, request=request, access=access)
 
 
 __all__ = [

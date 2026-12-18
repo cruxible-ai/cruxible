@@ -2712,10 +2712,8 @@ def _bare_kind_names_query(instance: PlaybillInstance, request: QueryRequest) ->
         or request.status != _LIVE_ONLY
     ):
         return False
-    from cruxible_core.runtime.direct_ledger import needs_historical_rebuild
-
     coordinate = resolve_read_coordinate(instance, request.at)
-    if needs_historical_rebuild(instance, coordinate):
+    if not instance.has_retained_projection(coordinate):
         if instance.blob_at(coordinate.git_oid, query_definition_path(kind)) is None:
             return False
         if instance._ledger.list_tree_with_sizes(

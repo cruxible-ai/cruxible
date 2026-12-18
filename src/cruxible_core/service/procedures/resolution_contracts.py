@@ -144,14 +144,10 @@ def read_resolution_contract(
         **reference.coordinate.model_dump(exclude={"tag"})
     )
     path = resolution_contract_path(reference.identity.name)
-    with instance.bind_accepted_projection(coordinate) as projection:
-        row = projection.typed.envelope(reference.identity.qualified)
-        if row is None or row.path != path or row.artifact_digest != reference.artifact_digest:
-            raise ExecutionError("resolution contract does not match its accepted binding")
-        contract = parse_resolution_contract(
-            projection.typed.member_bytes(path),
-            path=path,
-        )
+    raw = instance.blob_at(coordinate.git_oid, path)
+    if raw is None:
+        raise ExecutionError("resolution contract does not match its accepted binding")
+    contract = parse_resolution_contract(raw, path=path)
     if resolution_contract_digest(contract).tagged != reference.artifact_digest:
         raise ExecutionError("resolution contract digest does not reproduce")
     with instance.accepted_history_reader(at=reference.coordinate) as history:
@@ -366,12 +362,13 @@ def service_resolution_contracts(
         else instance.resolve_accepted_coordinate(**request.at.model_dump(exclude={"tag"}))
     )
     coordinate = AcceptedCoordinate.from_internal(at)
-    hypothesis = resolve_claim_version(instance, request.hypothesis, at=at)
+    with instance.historical_read(at):
+        hypothesis = resolve_claim_version(instance, request.hypothesis, at=at)
     with instance.accepted_history_reader(at=coordinate) as history:
         if history.generation_for_oid(hypothesis.coordinate.git_oid) is None:
             raise ExecutionError("hypothesis is outside the requested accepted history")
     read_claim_reference(instance, hypothesis)
-    with instance.bind_accepted_projection(at) as projection:
+    with instance.historical_read(at), instance.bind_accepted_projection(at) as projection:
         rows = projection.typed.connection.execute(
             "SELECT identity,artifact_digest,path FROM resolution_contracts WHERE "
             "hypothesis_identity=? AND hypothesis_artifact_digest=? ORDER BY identity",

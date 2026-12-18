@@ -2064,8 +2064,15 @@ class CruxibleClient:
         response = self._client.get(f"/api/v1/{instance_id}/inbox/{item_id}")
         return self._parse_model(response, contracts.InboxItem)
 
-    def ack_inbox_item(self, instance_id: str, item_id: str) -> contracts.InboxDispositionResult:
-        response = self._client.post(f"/api/v1/{instance_id}/inbox/{item_id}/ack")
+    def ack_inbox_item(
+        self, instance_id: str, item_id: str, *, reason: str | None = None
+    ) -> contracts.InboxDispositionResult:
+        url = f"/api/v1/{instance_id}/inbox/{item_id}/ack"
+        if reason is None:
+            response = self._client.post(url)
+        else:
+            body = contracts.InboxAckRequest(reason=reason)
+            response = self._client.post(url, json=body.model_dump(mode="json"))
         return self._parse_model(response, contracts.InboxDispositionResult)
 
     def dismiss_inbox_item(

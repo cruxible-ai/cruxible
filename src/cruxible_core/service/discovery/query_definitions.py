@@ -96,7 +96,8 @@ def service_get_playbill_query_definition(
     """Return one accepted QueryDefinition, refusing when the name is absent."""
 
     coordinate = accepted_coordinate_at(instance, at)
-    accepted = accepted_query_definition(instance, name=name, coordinate=coordinate)
+    with instance.historical_read(coordinate):
+        accepted = accepted_query_definition(instance, name=name, coordinate=coordinate)
     return _view(accepted.query, path=accepted.path, coordinate=coordinate)
 
 

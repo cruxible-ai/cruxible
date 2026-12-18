@@ -229,22 +229,29 @@ def _graph(
     Edges are ``None`` when the run's Procedure is not readable at its coordinate.
     """
 
+    from cruxible_client.contracts.procedures.artifacts import parse_procedure, procedure_path
     from cruxible_client.contracts.procedures.graph import analyze_procedure
-    from cruxible_client.contracts.procedures.models import ProcedureDefinition
+    from cruxible_core.errors import CoreError
 
     bound = instance.resolve_accepted_coordinate(
         **coordinate.model_dump(mode="python", exclude={"tag"})  # type: ignore[attr-defined]
     )
-    with instance.bind_accepted_projection(bound) as projection:
-        procedure = projection.typed.source(identity.qualified)
-    definition = getattr(procedure, "definition", None)
-    nodes = tuple(getattr(definition, "nodes", ()))
+
+    # One immutable path, even when the run predates projection retention.
+    path = procedure_path(identity.name)
+    try:
+        raw = instance.blob_at(bound.git_oid, path)
+        if raw is None:
+            return {}, None, None
+        definition = parse_procedure(raw, path=path).definition
+    except (CoreError, ValueError, OSError):
+        return {}, None, None
+    nodes = definition.nodes
     kinds = {str(node.node_id): str(node.kind) for node in nodes}
     first = str(nodes[0].node_id) if nodes else None
     edges: dict[str, dict[str, str]] | None = None
     try:
-        if isinstance(definition, ProcedureDefinition):
-            edges = analyze_procedure(definition).edges
+        edges = analyze_procedure(definition).edges
     except Exception:  # noqa: BLE001 -- a graph the analyzer refuses has no known edges
         edges = None
     return kinds, edges, first

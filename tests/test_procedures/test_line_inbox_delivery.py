@@ -737,3 +737,118 @@ def test_posts_whose_terminal_record_fails_to_append_still_count_and_need_attent
     assert LineInboxStore(instance).posted_by_run(state.run_id) == (3, 3)
     assert state.counts is not None
     assert (state.counts.inbox, state.counts.needs_attention) == (3, True)
+
+
+@pytest.mark.parametrize("capped", [False, True])
+def test_disposing_last_item_closes_only_inbox_review(tmp_path: Path, capped: bool) -> None:
+    from cruxible_client.contracts.procedures.line_specs import line_identity_digest
+    from cruxible_client.contracts.temporal import format_datetime
+    from cruxible_core.exhaust.line_dispatch import LineDispatchStore
+    from cruxible_core.service.procedures.line_dispatch import _obligation_from_run
+    from cruxible_core.service.procedures.line_inbox import (
+        service_acknowledge_inbox_item,
+        service_dismiss_inbox_item,
+    )
+    from tests.test_procedures.test_line_obligations_f63 import _next_items
+    from tests.test_procedures.test_procedure_source_runs import _actor
+
+    instance, root, line = inbox_world(tmp_path, max_items=2 if capped else None)
+    run = manual_run(instance, line, at=NOW, root=root)
+    actor = _actor(instance)
+    state, proposal, code, repair, written, _ = _obligation_from_run(instance, run)
+    assert state == "review_required"
+    assert (code == "inbox_review") is not capped
+    # Bind the real run to an occurrence through the same two journal transitions
+    # as trigger dispatch. The manual fixture needs no listening worker.
+    store = LineDispatchStore(instance)
+    identity = line_identity_digest(line.identity)
+    occurrence = "sha256:" + "1" * 64
+    with store.locked() as conn:
+        store.append(
+            conn,
+            "pending",
+            {
+                "line_identity_digest": identity,
+                "line": line.identity.qualified,
+                "occurrence_epoch": line.occurrence_epoch,
+                "occurrence": {"occurrence_id": occurrence, "eligible_at": format_datetime(NOW)},
+            },
+            actor=actor,
+            now=NOW,
+        )
+        store.append(
+            conn,
+            "admitted",
+            {
+                "line_id": identity,
+                "epoch": line.occurrence_epoch,
+                "occurrence_id": occurrence,
+                "run_id": run.run_id,
+                "proposal_id": proposal,
+                "gate_code": code,
+                "repair": repair,
+                "written_coordinate": written,
+                "obligation_state": state,
+            },
+            actor=actor,
+            now=NOW,
+        )
+    entries = _entries(instance)
+    for entry in entries[:-1]:
+        service_acknowledge_inbox_item(
+            instance, item=entry.envelope.item_id, actor_context=actor, decided_at=NOW
+        )
+    assert _next_items(instance, now=NOW, reason="line_work_pending")
+    for _ in range(2):
+        service_dismiss_inbox_item(
+            instance,
+            item=entries[-1].envelope.item_id,
+            reason="handled",
+            actor_context=actor,
+            decided_at=NOW,
+        )
+    assert bool(_next_items(instance, now=NOW, reason="line_work_pending")) is capped
+
+
+def test_reconcile_admitted_pending_closes_already_disposed_inbox_run(tmp_path: Path) -> None:
+    from cruxible_client.contracts.procedures.line_specs import line_identity_digest
+    from cruxible_client.contracts.temporal import format_datetime
+    from cruxible_core.exhaust.line_dispatch import LineDispatchStore
+    from cruxible_core.service.procedures.line_dispatch import _reconcile_admitted_pending
+    from cruxible_core.service.procedures.line_inbox import service_acknowledge_inbox_item
+    from tests.test_procedures.test_line_obligations_f63 import _next_items
+    from tests.test_procedures.test_procedure_source_runs import _actor
+
+    instance, root, line = inbox_world(tmp_path)
+    run = manual_run(instance, line, at=NOW, root=root)
+    actor = _actor(instance)
+    store = LineDispatchStore(instance)
+    identity = line_identity_digest(line.identity)
+    occurrence = "sha256:" + "2" * 64
+    # Simulate crash after run finished posting inbox items, while dispatch row is still pending.
+    with store.locked() as conn:
+        store.append(
+            conn,
+            "pending",
+            {
+                "line_identity_digest": identity,
+                "line": line.identity.qualified,
+                "occurrence_epoch": line.occurrence_epoch,
+                "occurrence": {"occurrence_id": occurrence, "eligible_at": format_datetime(NOW)},
+            },
+            actor=actor,
+            now=NOW,
+        )
+    for entry in _entries(instance):
+        service_acknowledge_inbox_item(
+            instance, item=entry.envelope.item_id, actor_context=actor, decided_at=NOW
+        )
+    resolved = _reconcile_admitted_pending(
+        instance,
+        store,
+        [(identity, line.occurrence_epoch, occurrence, run.run_id)],
+        actor=actor,
+        now=NOW,
+    )
+    assert resolved[occurrence] == ("reviewed", None)
+    assert not _next_items(instance, now=NOW, reason="line_work_pending")

@@ -43,6 +43,8 @@ from cruxible_client.contracts.canonical_forms import CanonicalTransform
 from cruxible_client.contracts.captures import (
     COORDINATOR_SELF_SOURCE_CONTRACT_ID,
     DIRECT_SELF_ASSERTED_CONTRACT_ID,
+    FOREIGN_SOURCE_CONTRACT_PREFIX,
+    SNAPSHOT_SOURCE_CONTRACT_PREFIX,
     capture_contract_digest,
     parse_capture_contract,
 )
@@ -852,6 +854,28 @@ class ClaimTypeFamilyRuleNotAuthored(FormatError):
 
 
 WORKSPACE_FILE_FAMILY = "workspace_file"
+
+
+def admits_workspace_file(
+    policy: ClaimEvidenceAdmissionPolicy, *, claim_role: str | None = None
+) -> bool:
+    """Whether file quotes can be admitted, including legacy per-source rules.
+
+    When ``claim_role`` is supplied, only rules permitting that Claim role count.
+    """
+    return any(
+        (claim_role is None or claim_role in rule.claim_roles)
+        and (
+            WORKSPACE_FILE_FAMILY in rule.capture_contract_families
+            or any(
+                item.target.name.startswith(
+                    (FOREIGN_SOURCE_CONTRACT_PREFIX, SNAPSHOT_SOURCE_CONTRACT_PREFIX)
+                )
+                for item in rule.capture_contracts
+            )
+        )
+        for rule in policy.rules
+    )
 
 
 def refuse_added_family_rules(

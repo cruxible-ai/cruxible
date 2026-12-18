@@ -517,7 +517,7 @@ def service_list_playbill_claims(
     subject_kind: str | None = None,
 ) -> PlaybillClaimList:
     coordinate = accepted_coordinate_at(instance, at)
-    with instance.bind_accepted_projection(coordinate) as projection:
+    with instance.bind_accepted_projection(coordinate, allow_historical_build=True) as projection:
         claims = tuple(
             _public_claim(item)
             for item in projection.list_claims(

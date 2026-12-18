@@ -2755,13 +2755,16 @@ def _inbox_actor(instance_id: str) -> GovernedActorContext:
     return _attributed_actor(instance_id, "An inbox disposition")
 
 
-def playbill_inbox_ack(instance_id: str, item_id: str) -> contracts.InboxDispositionResult:
+def playbill_inbox_ack(
+    instance_id: str, item_id: str, *, reason: str | None = None
+) -> contracts.InboxDispositionResult:
     check_permission("cruxible_inbox_ack", instance_id=instance_id)
     from cruxible_core.service.procedures.line_inbox import service_acknowledge_inbox_item
 
     return service_acknowledge_inbox_item(
         get_playbill_manager().get(instance_id),
         item=item_id,
+        reason=reason,
         actor_context=_inbox_actor(instance_id),
         decided_at=utc_now(),
     )
