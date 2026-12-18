@@ -44,9 +44,9 @@ uv pip install "$CRUXIBLE_PROVIDERS_CHECKOUT/packages/cruxible-provider-runtime"
 
 The CI and PyPI workflows check out the kits commit in
 `scripts/kits_release.json` and run its `python scripts/kits.py check` with
-the candidate Core virtual environment first on `PATH`. The checker commits
+the candidate Cruxible virtual environment first on `PATH`. The checker commits
 each preview on a fresh daemon, verifies the installed receipt offline, and
-previews the automation and recipes. Index providers need PyPI access. Core
+previews the automation and recipes. Index providers need PyPI access. Cruxible
 checks their exact wheel and embedded lock hashes against the kit manifest.
 A locally rebuilt wheel can have different bytes.
 
