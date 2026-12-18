@@ -216,12 +216,7 @@ def test_legitimate_credentials_path_and_custom_exported_at(tmp_path: Path) -> N
     with pytest.raises(SnapshotError):
         verify_world_snapshot_archive(pack(files))
 
-    if sys.platform == "darwin":
-        import shutil
-        import tempfile
-
-        with tempfile.TemporaryDirectory(dir="/tmp") as raw_tmp:
-            mac_root = Path("/tmp") / Path(raw_tmp).name / "state"
-            shutil.copytree(tmp_path / "src", mac_root)
-            packed_mac = pack_local_world_snapshot(mac_root, ID, at=1)
-            assert packed_mac.archive_bytes == packed.archive_bytes
+    if sys.platform == "darwin" and src.as_posix().startswith("/private/var/"):
+        mac_root = Path("/" + src.as_posix().removeprefix("/private/"))
+        packed_mac = pack_local_world_snapshot(mac_root, ID, at=1)
+        assert packed_mac.archive_bytes == packed.archive_bytes
