@@ -185,3 +185,5 @@ def test_invalid_spec_is_value_free(runner: CliRunner, tmp_path: Path) -> None:
     spec.write_text('{"private_key":"sensitive"}')
     result = runner.invoke(cli, ["deploy", str(spec)])
     assert result.exit_code != 0 and "sensitive" not in result.output
+    stdin = runner.invoke(cli, ["deploy", "-"], input=spec.read_text())
+    assert stdin.exit_code == result.exit_code and stdin.output == result.output

@@ -749,6 +749,10 @@ _ROOT_HELP_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     (
+        "Cruxible Cloud",
+        ("login", "deploy", "pull"),
+    ),
+    (
         "Server, Clients & Admin",
         (
             "server",

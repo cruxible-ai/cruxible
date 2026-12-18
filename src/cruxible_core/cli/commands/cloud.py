@@ -29,6 +29,7 @@ from cruxible_client.cloud.sessions import (
     remove_session,
     save_session,
 )
+from cruxible_core.cli.payloads import PayloadFile, read_payload_bytes
 from cruxible_core.cloud.snapshot import (
     pack_local_world_snapshot,
     unpack_world_snapshot,
@@ -184,9 +185,7 @@ def _snapshot(
 
 
 @click.command()
-@click.argument(
-    "spec_file", required=False, type=click.Path(exists=True, dir_okay=False, path_type=Path)
-)
+@click.argument("spec_file", required=False, type=PayloadFile())
 @_api
 @_org
 @_key
@@ -207,7 +206,7 @@ def _snapshot(
 @click.option("--principal")
 @_json
 def deploy(
-    spec_file: Path | None,
+    spec_file: str | None,
     api_url: str | None,
     org: str | None,
     api_key: str | None,
@@ -222,14 +221,14 @@ def deploy(
     principal: str | None,
     as_json: bool,
 ) -> None:
-    """Deploy a JSON spec or create a world from a verified snapshot."""
+    """Deploy a JSON spec (use - for stdin) or create a world from a verified snapshot."""
     if not spec_file and not from_snapshot:
         raise click.UsageError("Supply SPEC_FILE or --from-snapshot.")
     if not from_snapshot and (at is not None or state_root):
         raise click.UsageError("--at and --state-root require --from-snapshot.")
     with _errors(), redirect_stdout(sys.stderr):
         url, organization = _target(api_url, org)
-        spec = json.loads(spec_file.read_bytes()) if spec_file else {}
+        spec = json.loads(read_payload_bytes(spec_file)) if spec_file else {}
         if not isinstance(spec, dict):
             raise click.UsageError("SPEC_FILE must contain a JSON object.")
         if instance_id:
