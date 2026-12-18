@@ -4,8 +4,8 @@
 
 Checks that the console checkout is clean and at ``--commit``, that its
 ``api/pin.json`` was generated against this core's served surface (same core
-version and SDK contract digest as ``GET /version`` answers here), runs its
-production build (``pnpm install --frozen-lockfile`` then ``pnpm run build``) and
+minor line and SDK contract digest), and that its decoded OpenAPI document
+matches exactly. Runs the frozen install, tests and production build, then
 copies ``dist/`` into ``src/cruxible_core/console_dist/`` with a manifest naming
 the console commit, the pin and every file's SHA-256. ``cruxible console``
 serves exactly the files that manifest lists. The directory is ignored by Git;
@@ -25,6 +25,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,44 @@ def _minor_line(version: object) -> tuple[str, str] | None:
     return (parts[0], parts[1])
 
 
+def core_openapi() -> dict[str, Any]:
+    """Generate the schema away from the operator's registry and startup recovery."""
+    with tempfile.TemporaryDirectory(prefix="console-openapi-") as root:
+        home = Path(root)
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": root,
+            "XDG_CONFIG_HOME": str(home / "config"),
+            "XDG_DATA_HOME": str(home / "data"),
+            "XDG_STATE_HOME": str(home / "state"),
+            "XDG_CACHE_HOME": str(home / "cache"),
+            "XDG_RUNTIME_DIR": root,
+            "CRUXIBLE_STATE_ROOT": str(home / "daemon"),
+            "PYTHONPATH": os.pathsep.join(
+                str(REPO_ROOT / path) for path in ("src", "packages/cruxible-client/src")
+            ),
+        }
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import json; from cruxible_core.server.app import create_app; "
+                "print(json.dumps(create_app().openapi()))",
+            ],
+            cwd=home,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode:
+            raise BuildRefused(f"generating core OpenAPI failed: {result.stderr.strip()}")
+        try:
+            return json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise BuildRefused(f"invalid core OpenAPI output: {exc}") from exc
+
+
 def check_checkout(console: Path, commit: str, *, allow_pin_mismatch: bool) -> dict[str, Any]:
     """The identity the manifest records, once the checkout passes every check."""
 
@@ -120,6 +159,17 @@ def check_checkout(console: Path, commit: str, *, allow_pin_mismatch: bool) -> d
             f"core serves {ours['core_version']} ({ours['sdk_contract_snapshot_digest']}). "
             "Re-pin the console (its scripts/pin-openapi.sh) against this core."
         )
+    if matches:
+        snapshot = console / "api" / "openapi.json"
+        try:
+            matches = core_openapi() == json.loads(snapshot.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise BuildRefused(f"{snapshot} is unreadable: {exc}") from exc
+        if not matches and not allow_pin_mismatch:
+            raise BuildRefused(
+                "the console OpenAPI snapshot differs from this core. "
+                "Re-pin the console (its scripts/pin-openapi.sh) against this core."
+            )
     return {
         "console_commit": head,
         "console_pin": pin,
@@ -136,7 +186,7 @@ def run_build(console: Path, *, install: bool) -> Path:
         for key, value in os.environ.items()
         if not key.startswith("VITE_") and key != "CRUXIBLE_SERVER_BEARER_TOKEN"
     }
-    steps = [["pnpm", "run", "build"]]
+    steps = [["pnpm", "test"], ["pnpm", "run", "build"]]
     if install:
         steps.insert(0, ["pnpm", "install", "--frozen-lockfile"])
     for step in steps:
