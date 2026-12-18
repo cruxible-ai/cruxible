@@ -155,3 +155,34 @@ def test_confined_source_and_selectors(tmp_path: Path) -> None:
     trust.symlink_to(tmp_path / "redirect")
     with pytest.raises(SnapshotError):
         pack_local_world_snapshot(tmp_path, ID)
+
+
+def test_flattened_tree_bound() -> None:
+    from cruxible_core.cloud._git import _check_tree_sizes
+
+    trees = {b"leaf": (25000, []), b"parent": (0, [b"leaf", b"leaf"])}
+    _check_tree_sizes(trees)
+    with pytest.raises(SnapshotError, match="tree entries"):
+        _check_tree_sizes({**trees, b"root": (1, [b"parent"])})
+
+
+def test_unsigned_successor(tmp_path: Path) -> None:
+    """Matching file digests and an unchanged tree cannot replace a signature."""
+    from cruxible_core.cloud import _git
+
+    world(tmp_path)
+    files = extract(pack_local_world_snapshot(tmp_path, ID, at=1).archive_bytes)
+    repo = tmp_path / "edit.git"
+    _git.unbundle(repo, "sha1", files["ledger.bundle"])
+    genesis, head = _git.history(repo)
+    tree = _git.git(repo, "rev-parse", head + "^{tree}").decode().strip()
+    unsigned = _git.git(repo, "commit-tree", tree, "-p", genesis, "-m", "test").decode().strip()
+    _git.git(repo, "update-ref", _git.MAIN, unsigned)
+    data = _git.git(repo, "bundle", "create", "-", _git.MAIN)
+    files["ledger.bundle"] = data
+    manifest = json.loads(files["manifest.json"])
+    manifest["ledger_bundle"].update(length=len(data), sha256=digest(data))
+    manifest["target_generation"]["git_oid"] = unsigned
+    files["manifest.json"] = canonical_bytes(manifest) + b"\n"
+    with pytest.raises(SnapshotError):
+        verify_world_snapshot_archive(pack(files))

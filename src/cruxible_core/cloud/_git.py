@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import tempfile
+from functools import lru_cache
 from pathlib import Path
 
 from cruxible_client.contracts.attestations import approval_digest
@@ -228,7 +229,7 @@ def bundle(ledger: GitLedger, oids: list[str], fmt: str) -> bytes:
 
 def _inventory(repo: Path) -> None:
     inventory = git(repo, "cat-file", "--batch-all-objects", "--batch-check").splitlines()
-    require(len(inventory) <= MAX_COUNT * 4)
+    require(len(inventory) <= MAX_COUNT * 12)
     total = 0
     ids = set()
     for line in inventory:
@@ -250,6 +251,7 @@ def _inventory(repo: Path) -> None:
         repo, "cat-file", "--batch", data=b"\n".join(ids) + b"\n", limit=MAX_TOTAL + len(ids) * 128
     )
     check_secret("", batch)
+    trees: dict[bytes, tuple[int, list[bytes]]] = {}
     offset = 0
     while offset < len(batch):
         end = batch.index(b"\n", offset)
@@ -257,13 +259,37 @@ def _inventory(repo: Path) -> None:
         offset = end + 1
         if kind == b"tree":
             cursor = offset
+            blobs = 0
+            children: list[bytes] = []
             while cursor < offset + int(size):
                 zero = batch.index(b"\0", cursor)
                 mode, name = batch[cursor:zero].split(b" ", 1)
                 require(mode in (b"40000", b"100644", b"100755"), "Unsafe snapshot tree mode")
                 check_secret(name.decode() + "/", b"")
                 cursor = zero + 1 + len(oid) // 2
+                if mode == b"40000":
+                    children.append(batch[zero + 1 : cursor].hex().encode())
+                else:
+                    blobs += 1
+                require(blobs + len(children) <= MAX_COUNT, "Too many Git tree entries")
+            trees[oid] = (blobs, children)
         offset += int(size) + 1
+    _check_tree_sizes(trees)
+
+
+def _check_tree_sizes(trees: dict[bytes, tuple[int, list[bytes]]]) -> None:
+    # Reused subtrees count once per occurrence in each flattened listing.
+    # Memoize counts by OID so history never materializes the expanded trees.
+    @lru_cache(maxsize=None)
+    def count(oid: bytes) -> int:
+        blobs, children = trees[oid]
+        total = blobs + sum(count(child) for child in children)
+        require(total <= MAX_COUNT, "Too many Git tree entries")
+        return total
+
+    for oid in trees:
+        count(oid)
+    count.cache_clear()
 
 
 def unbundle(repo: Path, fmt: str, data: bytes) -> GitLedger:
