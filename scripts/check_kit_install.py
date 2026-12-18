@@ -39,7 +39,11 @@ def check_install(kit: str, root: Path) -> None:
             raise SystemExit(f"cruxible {' '.join(args)} failed: {reason}")
         return json.loads(result.stdout)
 
-    source = str(Path(kit).resolve()) if Path(kit).is_dir() else kit
+    candidate = Path(kit)
+    is_local_kit = candidate.is_dir() and (
+        (candidate / "cruxible-kit.json").is_file() or (candidate / "oci-layout").is_file()
+    )
+    source = str(candidate.resolve()) if is_local_kit else kit
     pulled = cli("kit", "pull", source, "--out", "release")
     print(f"Checking {pulled['source']}", flush=True)
     try:
