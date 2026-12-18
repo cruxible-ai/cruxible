@@ -1667,8 +1667,7 @@ definition. A missing file, a path outside the workspace, a hidden or reserved
 kit path, or the automation template's own path refuses
 `cruxible.kit.file_refused` with its repair, before the build runs.
 
-Kit build, status, add, and remove are CLI, HTTP, and SDK operations (not part
-of the 16-tool MCP surface). HTTP:
+Kit build, status, add, and remove are CLI, HTTP, and SDK operations. HTTP endpoints include
 `POST /{instance}/kits/build`, `GET /{instance}/kits`,
 `POST /{instance}/kits` and `POST /{instance}/kits/remove`.
 SDK: `read_kit_directory`, `write_kit_directory`, `stage_kit_providers`,
@@ -3839,8 +3838,8 @@ backing was the Claim it states would be a source block projected as its own
 projection, the overlap the two kinds never allow.
 
 Projection block operations (`block repin`, `block sync`, `block detach`,
-`block depublish`) run through the CLI and Python SDK (they are not part of the
-16-tool MCP surface; MCP `next` renders CLI fallback commands for block repairs).
+`block depublish`) run through the CLI and Python SDK.
+MCP `next` renders CLI fallback commands for block repairs.
 Detaching is `block detach`: its preview
 reports what the edit would change and is pinned to the pages' bytes, and a
 commit with `at` refuses if a page changed since. When no block can be detached

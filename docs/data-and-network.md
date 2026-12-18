@@ -1,157 +1,154 @@
 # Data and network
 
-What Cruxible 0.6 reads, writes and connects to, for a security or procurement
-review. Each statement cites the code it comes from. **[unverified]** marks
-anything that was not confirmed in code.
+This inventory covers Cruxible 0.8.x. It was checked against the
+[0.8.1 source](https://github.com/cruxible-ai/cruxible/tree/v0.8.1) and
+the provider runtime pinned in `uv.lock` (`cruxible-provider-runtime==0.7.0`).
+The security kit example below has its own version. Check the installed kit,
+provider builds and enabled Lines when assessing a deployment.
 
-Source prefixes:
-
-| Prefix | Source |
-|---|---|
-| `core:` | `src/cruxible_core/` in this repository |
-| `client:` | `packages/cruxible-client/src/cruxible_client/` in this repository |
-| `runtime:` | the `cruxible_provider_runtime` package, version 0.2.0 (the version `uv.lock` pins; the cited lines are the same in 0.4.0, which the security kit bundles) |
-| `kit:` | `kits/security/source/` in the [cruxible-kits](https://github.com/cruxible-ai/cruxible-kits) repository |
-| `osv:` | `kits/security/source/providers/security-osv-provider/src/security_osv_provider/osv.py` in the same repository (identical to the copy in the shipped wheel) |
-
-Line numbers were checked against the source before the 0.5.0 tag; the
-reviewer key directory and `provider publish` rows, new in 0.6, were checked
-against the 0.6.0 source. They can drift in later releases.
+Source references below use `core:` for `src/cruxible_core/` and `client:` for
+`packages/cruxible-client/src/cruxible_client/`. The inventory is based on source and configuration review. Actual traffic
+depends on your deployment.
 
 ## Files it writes
 
-| What | Where | Protection | Source |
-|---|---|---|---|
-| Daemon state root | `~/.cruxible`, or `$CRUXIBLE_STATE_ROOT` | refuses temporary directories (`/tmp`, `/var/tmp`, `/private/var/folders`) | client:contracts/workspace_layout.py:89-99; core:server/config.py:16-22 |
-| Instance registry | `<state root>/daemon/registry.db` (SQLite) | | core:server/registry.py:108 |
-| Per-instance data (git ledger, projections, content store, logs, credentials, leases) | `<state root>/instances/<id>/` | the instance directory and its subdirectories are created 0700; **[unverified]** that every file inside is 0600 | core:server/registry.py:308; client:contracts/types.py:110-118; core:runtime/instance.py:611-623; core:governance/keys.py:82 |
-| Daemon signing key (Ed25519, **not encrypted**) | `<instance>/credentials/daemon_ed25519` | 0600; the daemon refuses to load it if group or world can read it | core:governance/keys.py:20-21, 99-103, 134; core:runtime/instance.py:747-766 |
-| API tokens | `<state root>/daemon/runtime_credentials.db` | stored as SHA-256 hashes, compared in constant time | core:server/credentials.py:119, 176, 580 |
-| Bootstrap secret (auth on only) | `<state root>/daemon/` | 0600, never printed; removed when auth is off | core:server/bootstrap_secret.py:42-45, 66-95 |
-| Provider secrets (if an operator stores any) | `<state root>/daemon/provider-secrets/` | directories 0700, files 0600, **plaintext at rest** | core:runtime/provider_runtime.py:411-418; core:providers/provider_local_runtime.py:455-478 |
-| Request log | `<state root>/daemon/logs/server.log` (and `fatal.log`), rotated at 10 MiB, 5 files kept | each request logs method, route template, status, credential ID, label and type, principal ID, role, instance scope and ID, operation ID; no token and no body | core:server/config.py:208-228; core:server/request_logging.py:18-19, 174-188, 236-241 |
-| Principal (agent or person) key and settings | `~/.config/cruxible/keys/<instance>/<principal>/` (`$XDG_CONFIG_HOME` honoured); the reviewer `cruxible init --require-independent-approval` creates goes in `<instance>/reviewer/` unless `--reviewer-key-dir` names another directory | key unencrypted, 0600; `cruxible.env` holds the **bearer token in plaintext**, 0600 | core:cli/principal_settings.py:39-53, 83-87, 107-117; core:governance/keys.py:134; client:authoring/principal_settings.py:163-177 |
-| Workspace directory | `<your repo>/.cruxible/` (floor export, `schema.py` stub) | refuses `$HOME` and any path inside the state root | client:contracts/workspace_layout.py:23-26, 109-125 |
-| Login service (only after `cruxible server install-service`) | `~/Library/LaunchAgents/*.plist` or `~/.config/systemd/user/cruxible.service` | holds no secrets, only `CRUXIBLE_SERVER_AUTH=true/false` | core:server/service_install.py:68-74, 94-124 |
-| `provider publish` build directory | a temporary directory (`cruxible-publish-*`) on the client, removed when the command ends; it holds the generated project, its `uv.lock` and the wheel, which are sent to the daemon as bytes | | core:cli/provider_publish.py:471, 509-537 |
-| Update-check cache (interactive CLI only) | `$XDG_CACHE_HOME/cruxible/update-check.json`, else `~/.cache/cruxible/update-check.json`: `{last_checked_at, latest_version}` and nothing else | written atomically; a write that fails is ignored | core:cli/update_check.py:51-91 |
-| Provider environments | under the state root, built with `uv` | offline: `uv pip sync --no-index`, `uv build --offline` | runtime:backends.py:272-285; core:service/procedures/provider_installation.py:324-325 |
+The daemon state root defaults to `~/.cruxible`. Set `CRUXIBLE_STATE_ROOT`
+to move it to another durable directory. The daemon refuses temporary roots
+such as `/tmp` and `/var/tmp` (`core:server/config.py`).
+
+| Location under the state root | Contents | Source |
+|---|---|---|
+| `daemon/registry.db` | Instance registry | `core:server/registry.py` |
+| `instances/<id>/` | Signed Git ledger, evidence bodies, projections, operational journals, credentials and leases. Treat the whole directory as sensitive. | `core:runtime/instance.py` |
+| `instances/<id>/credentials/daemon_ed25519` | Unencrypted daemon signing key, mode 0600 | `core:governance/keys.py` |
+| `daemon/runtime_credentials.db` | Credential metadata and SHA-256 hashes of bearer tokens | `core:server/credentials.py` |
+| `daemon/bootstrap-secret` | Operator secret in an owner-only file when authentication is enabled. An operator can request an additional file. | `core:server/bootstrap_secret.py` |
+| `daemon/provider-secrets/` | Locally stored provider secrets in plaintext, directories 0700 and files 0600 | `core:runtime/provider_runtime.py`, `core:providers/provider_local_runtime.py` |
+| `daemon/logs/` | Default server and fatal logs. The request log rotates at 10 MiB with five backups. Request records include the method, route template, status, credential metadata, principal, scope and operation identifiers. The request logger omits the bearer token and body. | `core:server/config.py`, `core:server/request_logging.py` |
+| `provider-environments/` | Installed provider environments and cached build inputs | `core:runtime/provider_runtime.py`, `core:providers/package_materialization.py` |
+
+The client also writes outside the daemon state root.
+
+| Location | Contents | Source |
+|---|---|---|
+| `$XDG_CONFIG_HOME/cruxible/keys/<instance>/<principal>/` (default under `~/.config`) | Default local signing key and `cruxible.env` settings. The latter can contain a plaintext bearer token. Both files use mode 0600. | `core:cli/principal_settings.py`, `client:authoring/principal_settings.py`, `core:governance/keys.py` |
+| Project `.cruxible/` | Workspace identity and configuration, file catalog, floor files, vocabulary and generated Python types. The floor can contain readable copies of accepted values. | `client:contracts/workspace_layout.py` |
+| `~/Library/LaunchAgents/` or `~/.config/systemd/user/cruxible.service` | Optional login service installed by `server install-service`. The service unit records the auth flag and launch arguments. | `core:server/service_install.py` |
+| Temporary build directory | `provider publish` builds a project, lock and wheel locally and transfers installation inputs to the daemon. | `core:cli/provider_publish.py` |
+| `$XDG_CACHE_HOME/cruxible/update-check.json` (default under `~/.cache`) | Last check time and latest known package version | `core:cli/update_check.py` |
 
 ## What it listens on
 
-- **Default: a Unix socket** at `<state root>/run/daemon.sock`, bound 0600
-  inside an owner-only directory the user owns (core:mcp/daemon.py:59;
-  core:server/app.py:495-497, 601-604).
-- **Auth is off by default on a socket.** Any process running as the same OS
-  user can then act as any principal. The daemon prints this when it starts
-  (core:server/config.py:436-439, 456-463; core:server/app.py:758).
-  [SECURITY.md](https://github.com/cruxible-ai/cruxible/blob/main/SECURITY.md#trust-boundary)
-  states this as the trust boundary.
-- **TCP is opt-in** (`--host/--port`, default `127.0.0.1:8100`). The daemon
-  **refuses to start on TCP without auth** (core:server/config.py:441-453;
-  core:server/app.py:793-795). With auth on, it binds whatever host it is
-  given. It serves **plain HTTP and has no TLS option** (core:server/app.py:795;
-  no ssl or certificate argument anywhere in core:server).
-- **Browser protection:** a request with a non-loopback `Origin` header is
-  refused unless that origin is in `CRUXIBLE_ORIGIN_ALLOWLIST`. This blocks DNS
-  rebinding and hostile web pages (core:server/config.py:364-391).
-- **MCP server** (`cruxible mcp`) talks over **stdio only**
-  (core:mcp/server.py:280). If no daemon is running, it starts one on the
-  default socket with an admin ceiling. The daemon gets an allowlisted
-  environment, so API keys and tokens stay with the MCP process
-  (core:mcp/daemon.py:341-352, 435-444).
+- **Daemon.** The default Unix socket is `<state root>/run/daemon.sock`
+  (0600) in an owner-only directory. On a fresh local setup authentication
+  is off. Processes running as the same OS user can then claim any principal.
+  Enabling authentication latches that requirement for the state root.
+  See the [trust boundary](https://github.com/cruxible-ai/cruxible/blob/main/SECURITY.md#trust-boundary)
+  and [isolated deployment](isolated-deployment.md)
+  (`core:mcp/daemon.py`, `core:server/app.py`, `core:server/config.py`).
+- **TCP.** An explicit TCP listener requires authentication. The daemon
+  serves plain HTTP. Protect remote traffic with a trusted transport.
+  Requests with a non-loopback browser Origin require an entry in
+  `CRUXIBLE_ORIGIN_ALLOWLIST` (`core:server/config.py`, `core:server/app.py`).
+- **MCP.** `cruxible mcp` uses stdio. It connects to the configured daemon
+  or discovers a local one. It can start a daemon on the default socket
+  with an admin ceiling and an allowlisted environment
+  (`core:mcp/server.py`, `core:mcp/daemon.py`).
+- **Console.** `cruxible console` opens a separate listener on `127.0.0.1`.
+  A one-use URL token starts a browser session. The browser stores its session
+  token in local storage for that origin. The listener checks Host and browser
+  origin, serves static files and forwards only allowed read routes using
+  the CLI's daemon credentials (`core:cli/commands/console.py`,
+  `core:console/listener.py`, `core:console/routes.py`).
 
 ## Outbound network
 
-**The `cruxible` package makes no outbound calls unless an operator or agent
-asks for one of the actions below, apart from the once-a-day update check of
-an interactive CLI described after the table.** The source has no telemetry,
-analytics or crash reporting: a word search for sentry, posthog, analytics,
-opentelemetry and datadog finds nothing. The `telemetry summary` counters from
-0.3.2 are no longer in the source, and they only ever counted locally
-(CHANGELOG.md:1669-1674).
+CLI, SDK and MCP requests go to the selected daemon. If it is remote, that
+can include workspace file contents submitted as evidence, proposals,
+signatures and provider packages. Check the target before submitting data
+(`client:transport/http.py`). The daemon disables FastAPI tracing,
+metrics and log telemetry when the framework offers those options
+(`core:server/app.py`). The following actions can contact other services.
 
-| Destination | Triggered by | What is sent | Source |
-|---|---|---|---|
-| `pypi.org/simple`, `files.pythonhosted.org` (or operator-set `provider_index_urls`) | ADMIN `provider install`, which fetches dependency wheels | the package names and versions requested; files are checked against the index's sha256; no redirects followed; 60 s timeout; 512 MiB cap | core:providers/package_index.py:32, 176-181; core:providers/package_materialization.py:113-138; core:service/procedures/provider_installation.py:207-208 |
-| `pypi.org` (or the index uv is configured with on the client) | `provider publish FILE`, on the client: `uv lock` and `uv build` resolve the runtime, the pinned build backend (`hatchling==1.33.0`) and any dependencies, and without `--runtime-wheel`, `CRUXIBLE_PROVIDER_RUNTIME_PYTHON` or a local runtime that has the packager, `uv run --with cruxible-provider-runtime>=0.6.0` fetches the runtime. `--offline` uses only the uv cache and the wheels given. The packager imports FILE, running its top-level code, on the client | package names and versions | core:cli/provider_publish.py:52-57, 172-197, 529-537 |
-| `ghcr.io/cruxible-ai/kits` (or any OCI registry named) | `kit add <registry ref>`; `kit status`, which checks for newer tags with a 5 s timeout unless `--offline` | the kit name; registry credentials go only to the host named in `CRUXIBLE_REGISTRY` | client:kits.py:401-414, 498, 520-558; client:artifacts/registry.py:33, 140-150 |
-| An operator-configured git remote | ledger mirror publication, only if a mirror is bound | the accepted ledger refs (all governed state); the token goes to git as an HTTPS header through the environment, never on the command line | core:ledger/git.py:1186-1201; core:ledger/ledger_mirror.py:57-84 |
-| A provider's declared endpoints | a Procedure, Line or Runbook run that calls a provider | whatever that provider sends (below) | core:providers/provider_local_runtime.py:919-931 |
-| `https://pypi.org/simple/cruxible/` | the update check of an interactive CLI, at most once every 24 hours (below) | one `GET` with `Accept: application/vnd.pypi.simple.v1+json`; no instance, principal, workspace, version or usage data; no redirects followed; 1.5 s timeout | core:cli/update_check.py:30-42, 167-180 |
+| Action | Destination and data | Source |
+|---|---|---|
+| Install a provider or install one required by a kit | By default `pypi.org/simple` and `files.pythonhosted.org`, or configured provider indexes. Requests identify packages and wheels. Dependency downloads verify the expected digest, refuse redirects and cap each wheel at 512 MiB. | `core:providers/package_index.py`, `core:providers/package_materialization.py` |
+| Activate a pipeline with a staged wheel | Without a supplied lock, the daemon runs `uv lock`. Resolution and dependency installation can contact package indexes with package names and versions unless the wheel was staged offline. | `core:providers/cas_code.py` |
+| Publish a provider from a Python file | Client-side uv resolution and build can contact the configured package index for the runtime, build backend and dependencies. The packager imports the input file, so its top-level Python runs on the client. Use `--offline` with local wheels and cached build requirements for offline resolution. | `core:cli/provider_publish.py` |
+| Pull, add, preview or update a registry kit | The named OCI registry (default `ghcr.io/cruxible-ai/kits`) receives repository, tag and blob requests. Registry authentication and blob downloads can involve other hosts. `kit status` checks registry tags with a five-second timeout unless `--offline` is set. | `client:kits.py`, `client:artifacts/registry.py` |
+| Publish a bound ledger mirror | The configured Git remote receives accepted ledger refs and their Git objects, including governed state. For HTTPS, the mirror token goes to Git as a header via the process environment. | `core:ledger/ledger_mirror.py`, `core:ledger/git.py` |
+| Run a Procedure, Line or Runbook | Providers can transmit inputs to external services. Enabled automation can run without an interactive client. See the example below. | `core:providers/provider_local_runtime.py` |
+| Check for CLI updates | A GET to `https://pypi.org/simple/cruxible/` asks for the public release list. The check sends no workspace, instance, principal, installed version or usage data. It uses a 1.5-second timeout and refuses redirects. | `core:cli/update_check.py`, `core:cli/main.py` |
 
-**The update check.** After a command run by a person at a terminal, the CLI
-reads its update-check cache and, when the cache names a newer `cruxible`
-release than the one running (PEP 440 order), prints one dim line on stderr
-naming both versions and the upgrade command (`uv tool upgrade cruxible` for a
-uv tool install, otherwise `pip install -U cruxible`), then `cruxible server
-stop` to restart a running daemon. When the cache is missing or 24 hours old,
-the CLI marks it checked and starts a detached process that asks PyPI's simple
-index for the release list and records the newest final release; the notice
-shows on a later run. The command never waits on the network, and a failed or
-malformed answer is ignored. The request goes to PyPI directly, never to
-Cruxible infrastructure. It never runs in `cruxible mcp`, in the daemon
-(`cruxible server ...`) or through the SDK, nor when stderr is not a
-terminal, the command has `--json` or `--offline`, or `CI` is set. Turn it off
-with any of `CRUXIBLE_NO_UPDATE_CHECK=1`, `NO_UPDATE_NOTIFIER=1` or
-`DO_NOT_TRACK=1` (core:cli/update_check.py:95-108, 197-279;
-core:cli/main.py:569-582, 1382).
+**The update check.** The interactive CLI caches results for 24 hours and
+starts a detached check when the cache is missing or stale. A later command
+can show the upgrade notice on stderr. To disable it, set
+`CRUXIBLE_NO_UPDATE_CHECK=1`, `NO_UPDATE_NOTIFIER=1` or `DO_NOT_TRACK=1`.
+The check skips nonterminal stderr, CI, `--json`, `--offline`, `cruxible mcp`
+and `cruxible server`. SDK calls do not launch the CLI check. Disabling this
+check leaves explicit downloads and provider traffic enabled.
 
-**On a local machine, provider traffic is recorded, not contained.** The
-runtime records the endpoints a provider's instrumented client contacts in the
-run's receipt, but a local provider runs with the operator's privileges and
-could open a connection the runtime never sees. Only the hosted backend blocks
-undeclared traffic (runtime:egress.py:1-25).
+**Local provider traffic.** A local provider runs with the operator's
+privileges. The runtime records endpoints contacted through instrumented
+clients. A provider can use other network clients, so receipts alone cannot
+establish that no other traffic occurred. See the
+[runtime's egress model](https://github.com/cruxible-ai/cruxible-providers/blob/cruxible-provider-runtime-v0.7.0/packages/cruxible-provider-runtime/src/cruxible_provider_runtime/egress.py).
 
 ### Security kit providers
 
-Once the kit's automation is accepted, a daily trigger at 14:00 UTC runs these
-(kit:pilot/template.py:57-61, 108-111).
+The [security 1.5.0 kit](https://github.com/cruxible-ai/cruxible-kits/tree/b4c5476f175efdfa3034a85a35e75b3cff2796a5/kits/security)
+uses these services during the initial run and subsequent refreshes. Adopting
+the [optional schedule](https://github.com/cruxible-ai/cruxible-kits/blob/b4c5476f175efdfa3034a85a35e75b3cff2796a5/kits/security/source/pilot/template.py)
+adds a daily maintenance trigger at 14:00 UTC.
 
-| Provider | Destination | What leaves the machine | Source |
-|---|---|---|---|
-| OSV (`osv.query`) | `https://api.osv.dev` (`POST /v1/querybatch`, `GET /v1/vulns/{id}`) | **every versioned package URL in your SBOM, internal package names included**; distro packages and unversioned ones are skipped | osv:66, 93-106, 181-197, 228 |
-| CISA KEV (`web.fetch`) | `https://www.cisa.gov/.../known_exploited_vulnerabilities.json` | a plain GET | kit:pilot/definitions.py:62, 782 |
-| FIRST EPSS (`web.fetch.pages`) | `https://api.first.org/data/v1/epss?cve=...` | the CVE IDs on your watch list | kit:pilot/definitions.py:63, 605-613, 783-790 |
-| Web fetch (any kit or Procedure) | whatever URL the run input names (`dynamic:target-from-run-input`); redirects followed up to 20 hops, to http or https only | User-Agent `cruxible-provider-web/0.1 (+https://cruxible.ai)`; **no block on private, loopback or cloud-metadata addresses** | kit:providers/cruxible-provider-web/src/cruxible_provider_web/http.py:52-54, 201-202; manifest.yaml:33-34 |
-| SARIF import | none (reads a local file) | nothing | `declared_endpoints: []` in its manifest |
+| Operation | Destination | Data sent |
+|---|---|---|
+| [OSV query](https://github.com/cruxible-ai/cruxible-kits/blob/b4c5476f175efdfa3034a85a35e75b3cff2796a5/kits/security/source/providers/security-osv-provider/src/security_osv_provider/osv.py) | `api.osv.dev` via `POST /v1/querybatch` and `GET /v1/vulns/{id}` | **Package identities and versions can include internal names.** Queries use package URLs or supported distro ecosystem, package name and version. Advisory lookups send advisory IDs. |
+| [CISA KEV](https://github.com/cruxible-ai/cruxible-kits/blob/b4c5476f175efdfa3034a85a35e75b3cff2796a5/kits/security/source/pilot/definitions.py) | `www.cisa.gov` | GET of the public known exploited vulnerabilities feed |
+| [FIRST EPSS](https://github.com/cruxible-ai/cruxible-kits/blob/b4c5476f175efdfa3034a85a35e75b3cff2796a5/kits/security/source/pilot/definitions.py) | `api.first.org/data/v1/epss` | Watched CVE IDs in the query string |
+| [SARIF import](https://github.com/cruxible-ai/cruxible-kits/blob/b4c5476f175efdfa3034a85a35e75b3cff2796a5/kits/security/source/providers/security-sarif-provider/src/security_sarif_provider/manifest.yaml) | Local file | No external request |
+
+The kit pins [web provider 0.7.2](https://github.com/cruxible-ai/cruxible-providers/blob/cruxible-provider-web-v0.7.2/packages/cruxible-provider-web/src/cruxible_provider_web/http.py).
+Its `web.fetch` and `web.fetch.pages` operations check the initial target and
+each redirect against the [address policy](https://github.com/cruxible-ai/cruxible-providers/blob/cruxible-provider-web-v0.7.2/packages/cruxible-provider-web/src/cruxible_provider_web/addresses.py).
+They follow up to 20 redirects, reject private, loopback and link-local
+addresses and connect only to checked addresses. Requests carrying custom headers refuse cross-origin
+redirects. Other operations and provider versions can have different policies.
 
 ## Credentials it handles
 
-- **Daemon and principal Ed25519 keys**: files, unencrypted, 0600 (see the
-  table above). The OS keychain is not used.
-- **Bearer tokens**: random, with a `cruxible_...` prefix. The daemon keeps
-  only a hash. Client copies sit in plaintext in `cruxible.env` or in
-  `CRUXIBLE_SERVER_BEARER_TOKEN` (core:server/credentials.py:118-127;
-  client:authoring/principal_settings.py:20).
-- **Provider secrets**: managed locally by the operator with
-  `cruxible secret set|list|remove` under `<state-root>/daemon/provider-secrets/`
-  (mode `0700` directories, `0600` files) or via `CRUXIBLE_PROVIDER_SECRET_*`
-  environment variables (`file` checked before `environment` unless a Line
-  pins `resolver_kind`). No served HTTP route, MCP tool, or SDK method reads or
-  mutates secret custody. Governed Lines name only logical `realm/name`
-  references; active epochs resolve at run admission and reach the provider
-  subprocess keyed by declared secret slot name over an inherited pipe, never
-  argv, inherited env, ledger artifacts, receipts, or logs
-  (core:cli/commands/secret.py; core:providers/provider_local_runtime.py).
-- **Registry and mirror tokens**: environment only
-  (`CRUXIBLE_REGISTRY_PASSWORD`, `CRUXIBLE_MIRROR_TOKEN`)
-  (client:artifacts/registry.py:140-150; client:contracts/ledger_mirror.py:18).
+- **Signing keys.** File-based Ed25519 keys are unencrypted. Keep each
+  principal's key and settings outside the reach of other actors. With
+  WebAuthn ES256 the authenticator retains the private key. See
+  [Review and governance](review-and-governance.md#signature-algorithms-and-daemon-key-succession).
+- **Bearer tokens.** The client can read a token from `cruxible.env` or
+  `CRUXIBLE_SERVER_BEARER_TOKEN`. The daemon compares its hash against stored
+  credential records (`core:server/credentials.py`).
+- **Provider secrets.** Operators can use `cruxible secret` for local file
+  custody or supply `CRUXIBLE_PROVIDER_SECRET_*` environment variables.
+  The built-in resolvers try files before environment variables unless a
+  reference selects a resolver. Lines carry logical references. The local
+  runtime passes resolved values to the child by slot over an inherited
+  pipe (`core:providers/provider_local_runtime.py`).
+- **Registry and mirror credentials.** The client selects
+  `CRUXIBLE_REGISTRY_USERNAME` and `CRUXIBLE_REGISTRY_PASSWORD` for the host
+  specified by `CRUXIBLE_REGISTRY`. The mirror uses `CRUXIBLE_MIRROR_TOKEN`
+  (`client:artifacts/registry.py`, `client:contracts/ledger_mirror.py`).
 
 ## What an agent can do through MCP, by tier
 
-`CRUXIBLE_MODE` sets the process ceiling. **When it is unset, the default is
-ADMIN**, unless `CRUXIBLE_DEFAULT_READ_ONLY=1` (core:runtime/permissions.py:229-283).
-A credential can narrow the ceiling but never raise it
-(core:runtime/permissions.py:1-6). The tool table is at
-core:runtime/permissions.py:76-172.
+`CRUXIBLE_MODE` sets the process ceiling. It defaults to ADMIN unless
+`CRUXIBLE_DEFAULT_READ_ONLY=1`. Credentials can narrow access. The table counts
+tools added at each tier before an optional `CRUXIBLE_MCP_TOOLS` allowlist.
+See the [tool-by-tool permissions](mcp-tools.md) and
+`core:runtime/permissions.py`, `core:mcp/curation.py`.
 
-| Tier | Tools | What it allows |
-|---|---|---|
-| READ_ONLY | 37 | reads, queries, audit, kit status. **A read-only caller can also run observe-only Lines, Procedures and Runbooks, which can call providers and so reach the network**, as long as the daemon's ceiling is above read-only; a daemon whose ceiling is read-only refuses every run (core:service/procedures/procedure_runs.py:422-450) |
-| GOVERNED_WRITE | +36 | for example: propose claims, documents, contracts and procedures; store bodies; attest; add or remove kits; any run that proposes or settles |
-| GRAPH_WRITE | +5 | approve, reject or activate proposals; erase a captured body |
-| ADMIN | +4 | install or retire providers (fetches and builds code), upgrade the compiler, propose principals |
+| Minimum tier | Additional tools | Operations |
+|---|---:|---|
+| READ_ONLY | 11 | Read state, query, inspect proposals and evidence landings, check identity and server information |
+| GOVERNED_WRITE | 7 | Propose writes, withdraw proposals, manage work leases and acknowledge or dismiss inbox items |
+| GRAPH_WRITE | 2 | Approve and activate proposals under the instance's governance rules |
+| ADMIN | 0 | All preceding tools. Administrative commands such as provider installation and compiler upgrades use the CLI or SDK. |
 
-**[unverified]** Whether a read-only run whose provider fails still sends the
-request was not exercised; only the code path was read.
+A tier permits a call. The approval policy still decides whose signatures
+are required. See [Review and governance](review-and-governance.md).

@@ -339,7 +339,7 @@ updated.
 
 | Change | Where |
 |---|---|
-| `based-on` pins: `set`/`add --based-on`, `write --based-on`, `based_on` in the SDK, MCP and write files, naming a `CLM-...` id or `kind/id#field` (revision 74) | [write](cli-reference.md#set-add-retire-rebind-and-write) |
+| `based-on` pins: `set`/`add --based-on`, `write --based-on`, `based_on` in the SDK, MCP and write files, naming a `CLM-...` id or `kind/id#field` (revision 74) | [write](cli-reference.md#set-add-retire-rebind-repin-and-write) |
 | Observation settle kept across a pure, non-widening build move (revision 74) | [above](#provider-moves-and-observation-settle) |
 | `cruxible provider publish FILE [--move]`: a provider from one file of `@derive` functions, built on the client with `cruxible-provider-runtime` 0.6.0 or later; `provider install --move` | [Lines and automation](lines-and-automation.md#a-pure-provider-in-one-file) |
 | A pure operation's output committed as a `procedure_output` Capture | [Evidence and admission](evidence-and-admission.md#define-captured-evidence) |

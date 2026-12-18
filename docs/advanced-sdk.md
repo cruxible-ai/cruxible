@@ -3148,7 +3148,7 @@ block's one query backing, and `repin(..., dry_run=True)` returns the stamp it
 would write and writes nothing. The marker grammar is in the CLI
 reference under "Projection block markers"; projection block repin, sync,
 and detach run through the CLI and Python SDK (`cruxible block ...` and
-`cx.block.*`), not the 16-tool MCP surface.
+`cx.block.*`).
 
 <a id="api-projectionblocks"></a>
 

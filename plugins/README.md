@@ -51,13 +51,9 @@ the server refuses to treat the plugin directory as a workspace; set
 Supported: Linux x86-64 and macOS on Apple silicon; on Windows, use WSL2.
 
 The released stdio command is `uvx --from cruxible==VERSION cruxible mcp`.
-Install uv first. The MCP server exposes a single 16-tool surface (with compact
-read payloads): `cruxible_orient`, `cruxible_query`, `cruxible_sql`,
-`cruxible_get`, `cruxible_backlinks`, `cruxible_next`, `cruxible_write`,
-`cruxible_proposal_list`, `cruxible_proposal_review`,
-`cruxible_proposal_approve`, `cruxible_proposal_withdraw`,
-`cruxible_proposal_activate`, `cruxible_inbox_ack`, `cruxible_inbox_dismiss`,
-`cruxible_whoami`, and `cruxible_server_info`. Keep the matching CLI available
+Install uv first. The [MCP tool reference](https://docs.cruxible.ai/mcp-tools/)
+lists the tools and their minimum permissions, including work leases and
+source capture landings. Keep the matching CLI available
 for initialization, setup, and administration (`init`, `console`, `kit`,
 `provider`, `line`, `runbook`, `source`, `stub`, `vocabulary`, `capture read`,
 `context use`, `workspace attach`, and `principal add`), using the same pinned
@@ -122,14 +118,13 @@ back") covers it.
 ## Local use and pre-release testing
 
 With no explicit daemon transport, the adapter finds or auto-starts the local
-daemon. The default tier is **admin**, serving the single 16-tool MCP surface
-by default (the legacy `CRUXIBLE_MCP_PROFILE=full` split is retired; set
-`CRUXIBLE_MCP_TOOLS` only when restricting a host to a narrower subset). Admin permits endpoints, not unlawful state: evidence, principals,
-Mandates and approval policy still apply. A separate agent session (its own
-principal) reviews the exact candidate; never self-approve, including with auth
-off. The single plugin does not enforce separate identities while auth is off.
+daemon. The default tier is **admin**. Set `CRUXIBLE_MCP_TOOLS` to advertise
+a subset of the catalog. Evidence rules, principals, Mandates and approval
+policy still apply. Have a separate session with its own principal review the
+exact candidate. Never self-approve. With auth off, separate identities are
+a convention. See the [governance guide](https://docs.cruxible.ai/review-and-governance/).
 
-The 16-tool MCP catalog stays below the 10,400 estimated model-visible token
+The MCP catalog stays below the 10,400 estimated model-visible token
 ceiling (input schemas and descriptions, JSON characters/4). Instructions
 remain below 300 estimated tokens, without exhaustive tool lists. Output-schema
 wire size is separate from this estimate; actual host tokenization/tool
@@ -165,7 +160,7 @@ dependencies; no published package or new virtual environment is required:
 }
 ```
 
-Use `CRUXIBLE_MCP_TOOLS` when you want a narrower subset of the 16 MCP tools
+Use `CRUXIBLE_MCP_TOOLS` when you want a subset of the MCP tools
 (do not set the retired `CRUXIBLE_MCP_PROFILE=full`).
 Set a scratch HOME/XDG configuration when testing initialization. The smoke
 test loads each generated MCP configuration, substitutes this local checkout

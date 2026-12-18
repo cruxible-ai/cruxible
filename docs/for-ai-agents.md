@@ -72,8 +72,7 @@ only its client.
   it directly without copying tokens into client JSON.
 
 **Initialization and cosign.** Setup (starting a daemon, `cruxible init`,
-adding principals) is operator work on the CLI (not part of the 16-tool MCP
-surface).
+adding principals) is operator work on the CLI.
 
 - **New instance with cosign**: run `cruxible init
   --require-independent-approval`. It creates the reviewer's key and settings
@@ -177,13 +176,11 @@ from a kit, and `create-state`, `automate-state` and `review-state` cover the
 work after that. Optional Claude Code and Codex plugin bundles (which package
 the same five skills with `uvx cruxible mcp`) also live in `plugins/README.md`.
 
-The MCP server exposes a single 16-tool surface for the everyday agent loop:
-`orient`, `query`, `sql`, `get`, `backlinks`, `next`, `write`,
-`proposal_list`, `proposal_review`, `proposal_approve`, `proposal_withdraw`,
-`proposal_activate`, `inbox_ack`, `inbox_dismiss`, `whoami` and `server_info`
-(each prefixed `cruxible_`), with compact read and write payloads so MCP-only
-clients stay within tight token budgets. Specialized administration and
-authoring (init, providers, kits, blocks, captures, vocabulary files,
+The [MCP tool reference](mcp-tools.md) lists each tool and its minimum tier.
+Agents can read and write state, inspect source capture landings, lease work,
+review proposals and handle inbox items within those permissions.
+Specialized administration and authoring (init, providers, kits, blocks,
+captures, vocabulary files,
 Procedures, Lines, Runbooks, predictions and principals) stay on the CLI and
 Python SDK. `CRUXIBLE_MCP_TOOLS` narrows the advertised set further, and
 `CRUXIBLE_MODE` and the credential's tier still gate every call.

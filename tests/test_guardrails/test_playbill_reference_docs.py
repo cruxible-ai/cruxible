@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import re
+import tomllib
+from collections import Counter
 from pathlib import Path
 
 import click
 
+from cruxible_core import __version__
 from cruxible_core.cli.main import CLI_COMMANDS, cli
-from cruxible_core.runtime.permissions import TOOL_PERMISSIONS
+from cruxible_core.runtime.permissions import TOOL_PERMISSIONS, PermissionMode
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
@@ -56,6 +59,7 @@ def test_mcp_reference_lists_exact_public_tools_and_permissions() -> None:
     authoritative = {name: tier.name for name, tier in TOOL_PERMISSIONS.items()}
 
     assert documented == authoritative
+    assert set(re.findall(r"\b(\d+)-tool\b", text)) == {str(len(authoritative))}
     assert "private key" in text.lower()
     assert "client-side" in text.lower()
 
@@ -96,3 +100,24 @@ def test_security_support_tracks_releases_without_a_hardcoded_version() -> None:
     assert not re.search(r"\b[vV]?\d+\.\d+", support), (
         "Keep security support independent of version bumps"
     )
+
+
+def test_data_and_network_matches_release_and_locked_runtime() -> None:
+    text = (DOCS / "data-and-network.md").read_text(encoding="utf-8")
+    # A patch keeps the reviewed tag as provenance. A new minor needs a fresh review.
+    minor = __version__.rsplit(".", 1)[0]
+    assert f"Cruxible {minor}.x" in text
+    reviewed = re.search(
+        r"\[(\d+\.\d+\.\d+) source\]\(https://github.com/cruxible-ai/cruxible/tree/v\1\)", text
+    )
+    assert reviewed and reviewed[1].rsplit(".", 1)[0] == minor
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    (runtime,) = [p["version"] for p in lock["package"] if p["name"] == "cruxible-provider-runtime"]
+    assert re.findall(r"`cruxible-provider-runtime==([^`]+)`", text) == [runtime]
+
+
+def test_data_and_network_counts_mcp_tools_by_minimum_tier() -> None:
+    text = (DOCS / "data-and-network.md").read_text(encoding="utf-8")
+    rows = re.findall(r"^\| ([A-Z_]+) \| (\d+) \|", text, re.MULTILINE)
+    counts = Counter(TOOL_PERMISSIONS.values())
+    assert rows == [(tier.name, str(counts[tier])) for tier in PermissionMode]

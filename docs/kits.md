@@ -1171,4 +1171,4 @@ there never moves to different content.
 ## On MCP
 
 Kit installation, building, status and removal are CLI and Python SDK
-operations (not part of the 16-tool MCP surface). See [MCP tools](mcp-tools.md).
+operations. See [MCP tools](mcp-tools.md) for the agent catalog.

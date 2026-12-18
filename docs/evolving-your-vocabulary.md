@@ -816,4 +816,4 @@ field your Claims use needs the same decisions as any succession; see
   every field defines.
 - [Kits](kits.md): installing and upgrading shared vocabularies.
 - The [CLI reference](cli-reference.md#claim-type) for `claim-type`, and
-  [authoring](cli-reference.md#authoring) for change-set members.
+  [definitions](cli-reference.md#definitions-and-subject-kinds) for change-set members.
