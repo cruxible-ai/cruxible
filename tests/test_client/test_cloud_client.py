@@ -151,3 +151,35 @@ def test_bad_export(fmt: str) -> None:
     ) as client:
         with pytest.raises(ValueError, match="headers" if fmt == "wrong" else "SHA-256"):
             client.export_world("org", "inst", at=5)
+
+
+def test_pending_budget_with_injected_sleep() -> None:
+    def handle(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/token"):
+            return error("authorization_pending")
+        return httpx.Response(200, json={**START, "expires_in": 5})
+
+    waits: list[float] = []
+    with CruxibleCloudClient(URL, transport=httpx.MockTransport(handle)) as client:
+        with pytest.raises(TimeoutError):
+            client.complete_device_login(on_code=lambda _: None, sleep=waits.append)
+    assert waits == [2, 2]
+
+
+def test_session_auth_and_safe_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CRUXIBLE_CLOUD_API_KEY", raising=False)
+
+    def handle(req: httpx.Request) -> httpx.Response:
+        assert "Authorization" not in req.headers
+        assert req.headers["X-Cruxible-Session"] == "opaque-token"
+        return httpx.Response(
+            403,
+            content=rb'{"error_type":"Denied","error_code":"denied","message":"opaque\u002dtoken"}',
+        )
+
+    with CruxibleCloudClient(
+        URL, session_token="opaque-token", transport=httpx.MockTransport(handle)
+    ) as client:
+        with pytest.raises(CloudApiError) as exc:
+            client.get_snapshot("org", "snap")
+        assert exc.value.error.message == "[redacted]"

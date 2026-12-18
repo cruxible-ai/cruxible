@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import stat
 import tempfile
 from pathlib import Path
 
@@ -54,10 +56,12 @@ def load_sessions(path: Path | None = None) -> Sessions:
 
 
 def _write(store: Sessions, path: Path) -> None:
-    import json
-
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path.parent.chmod(0o700)
+    parent = path.parent.lstat()
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_mode & stat.S_ISVTX:
+        raise ValueError("Choose a private Cloud session directory")
+    if stat.S_IMODE(parent.st_mode) != 0o700:
+        path.parent.chmod(0o700)
     data = store.model_dump()
     for url, item in store.sessions.items():
         data["sessions"][url]["session_token"] = item.session_token.get_secret_value()

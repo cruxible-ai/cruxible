@@ -24,10 +24,18 @@ def _id(value: str) -> str:
 
 def _error(response: httpx.Response, secrets: list[str]) -> c.CloudApiError:
     try:
-        body = response.read().decode()
-        for secret in secrets:
-            body = body.replace(secret, "[redacted]")
+        body = bytearray()
+        for chunk in response.iter_bytes():
+            if len(body) + len(chunk) > 65536:
+                raise ValueError()
+            body.extend(chunk)
         error = c.CloudError.model_validate_json(body)
+        message = error.message
+        for secret in secrets:
+            if secret in error.error_code or secret in error.error_type:
+                raise ValueError()
+            message = message.replace(secret, "[redacted]")
+        error = error.model_copy(update={"message": message})
         if not re.fullmatch("[a-zA-Z0-9_.-]+", error.error_code):
             raise ValueError()
     except ValueError:
@@ -141,13 +149,13 @@ class CruxibleCloudClient:
         timeout: float | None = None,
     ) -> c.DeviceSessionGrantResponse:
         start = self.start_device_auth()
-        deadline = time.monotonic() + min(
-            start.expires_in, timeout if timeout is not None else start.expires_in
-        )
+        remaining = min(start.expires_in, timeout if timeout is not None else start.expires_in)
+        deadline = time.monotonic() + remaining
         on_code(start)
         interval = start.interval
-        while time.monotonic() + interval < deadline:
+        while interval < remaining and time.monotonic() + interval < deadline:
             sleep(interval)
+            remaining -= interval
             if time.monotonic() >= deadline:
                 break
             try:

@@ -6,6 +6,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 
+from cruxible_client._error_base import CoreError
 from cruxible_client.contracts.runtime_credentials import (
     RuntimeCredentialPermissionMode,
     RuntimeCredentialPrincipalProof,
@@ -272,7 +273,7 @@ class CloudError(_Response):
     message: str
 
 
-class CloudApiError(Exception):
+class CloudApiError(CoreError):
     def __init__(self, error: CloudError, status_code: int, retry_after: int | None = None):
         self.error = error
         self.error_code = error.error_code
