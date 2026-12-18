@@ -505,10 +505,12 @@ accepted (generation 15, 65a4644294d3)
 A Line can do the re-checking on a schedule; see [Lines and
 automation](lines-and-automation.md).
 
-### What freshness does and does not do in 0.6.0
+<a id="what-freshness-does-and-does-not-do-in-060"></a>
 
-Freshness windows and prediction settlement have known limits in this
-release, and both are being redesigned. What the build does today:
+### Freshness and prediction settlement
+
+An observation can keep a Claim fresh without settling a prediction.
+The two checks use different evidence.
 
 - **Only fields that declare a window age.** `stale_after` applies to the
   fields whose ClaimType sets `evidence_freshness`; a field without one never

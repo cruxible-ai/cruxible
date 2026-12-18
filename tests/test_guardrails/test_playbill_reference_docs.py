@@ -87,3 +87,12 @@ def test_readme_introduces_the_served_surface() -> None:
         assert concept in lowered
     assert "playbill" not in lowered
     assert "<!-- mcp-name: io.github.cruxible-ai/cruxible-core -->" in text
+
+
+def test_security_support_tracks_releases_without_a_hardcoded_version() -> None:
+    text = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    support = text.split("## Supported versions\n", 1)[1].split("\n## ", 1)[0]
+    assert "latest released minor line" in " ".join(support.split())
+    assert not re.search(r"\b[vV]?\d+\.\d+", support), (
+        "Keep security support independent of version bumps"
+    )
