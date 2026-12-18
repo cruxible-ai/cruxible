@@ -75,7 +75,11 @@ class InstanceEventRing:
         actor_principal_id: str | None = None,
         detail: dict[str, Any] | None = None,
     ) -> None:
-        label = proposal_id or (generation_git_oid or "")[:12]
+        label = proposal_id or ""
+        if label.startswith("sha256:"):
+            label = label.removeprefix("sha256:")[:12]
+        if generation_git_oid and (not label or event_type == "generation_accepted"):
+            label = generation_git_oid[:12]
         actor = f" by {actor_principal_id}" if actor_principal_id else ""
         summary = " ".join(f"{event_type} {label}{actor}".split())[:240]
         with self._open(write=True) as (db, _):

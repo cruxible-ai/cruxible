@@ -150,6 +150,8 @@ def test_real_mutations_and_filters(playbill_http, tmp_path):
         "proposal_activated",
     ]
     assert selected[1]["actor_principal_id"] == "reviewer"
+    assert pid not in selected[1]["summary"]
+    assert selected[2]["generation_git_oid"][:12] in selected[2]["summary"]
     assert selected[2]["generation_git_oid"] == selected[3]["generation_git_oid"]
 
 
