@@ -289,6 +289,12 @@ def test_a_next_page_prints_what_cruxible_next_prints() -> None:
         next_lines(status=status, items=page.items, unobserved=page.unobserved)
     )
     assert repr(page) == "Status: floor stale  next=cruxible floor export"
+    command = "cruxible line dispatch check --occurrence-id X --resolve --because <note>"
+    pending = item.model_copy(
+        update={"reason": "line_work_pending", "detail": {"repair_command": command}}
+    )
+    assert f"  command: {command}" in next_lines(status=status, items=[pending])
+    assert command not in "\n".join(next_lines(status=status, items=[pending], brief=True))
 
 
 def test_a_large_proposal_row_counts_its_slots_and_names_the_review() -> None:

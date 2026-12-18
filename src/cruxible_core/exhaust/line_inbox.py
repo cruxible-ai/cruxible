@@ -94,6 +94,7 @@ _TABLES = (
     "items",
     "postings",
     "posting_batches",
+    "mixed_postings",
     "inbox_groups",
     "group_status",
     "unread",
@@ -115,6 +116,17 @@ CREATE TABLE IF NOT EXISTS items (
 CREATE TABLE IF NOT EXISTS dispositions (
  item_id TEXT NOT NULL, ordinal INTEGER NOT NULL, record TEXT NOT NULL,
  PRIMARY KEY(item_id, ordinal)) WITHOUT ROWID;
+-- A partial index also covers items posted before this index existed.
+CREATE INDEX IF NOT EXISTS unread_producer
+ ON items(json_extract(envelope,'$.first_sighting.run_id')) WHERE status='unread';
+-- A mixed batch can introduce a review obligation while re-sighting older
+-- unread items. Keep only those additional dependencies, never a row per
+-- member on repeated identical batches (which introduce no obligation).
+CREATE TABLE IF NOT EXISTS mixed_postings (
+ run_id TEXT NOT NULL, item_id TEXT NOT NULL, unread INTEGER NOT NULL,
+ PRIMARY KEY(run_id,item_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS mixed_unread ON mixed_postings(run_id) WHERE unread=1;
+CREATE INDEX IF NOT EXISTS mixed_by_item ON mixed_postings(item_id);
 CREATE INDEX IF NOT EXISTS items_recent ON items(last_seen, item_id);
 CREATE INDEX IF NOT EXISTS items_status ON items(status, last_seen, item_id);
 CREATE INDEX IF NOT EXISTS items_line ON items(line, last_seen, item_id);
@@ -513,6 +525,13 @@ class LineInboxStore:
                             "run": posting["run_id"],
                         },
                     )
+            if 0 < created < len(items):
+                conn.executemany(
+                    "INSERT OR IGNORE INTO mixed_postings SELECT ?, item_id, 1 FROM items "
+                    "WHERE item_id=? AND status='unread' "
+                    "AND json_extract(envelope,'$.first_sighting.run_id') != ?",
+                    ((data["run_id"], item["item_id"], data["run_id"]) for item in items),
+                )
             if items:
                 conn.execute(
                     "INSERT INTO posting_batches VALUES(?,?,?,?)",
@@ -899,6 +918,7 @@ class LineInboxStore:
             self._count_status(conn, member[0], disposition.disposition, 1)
         if row["status"] == "unread":
             self._bump_unread(conn, current.line, -1)
+            conn.execute("UPDATE mixed_postings SET unread=0 WHERE item_id=?", (item_id,))
         return current.line
 
     # -- writes ------------------------------------------------------------
@@ -1278,6 +1298,28 @@ class LineInboxStore:
             )
             for row in rows
         )
+
+    def producing_runs(self, item: InboxItemEnvelope) -> tuple[str, ...]:
+        """The producer and any mixed runs waiting on this specific item."""
+        with self.locked() as conn:
+            mixed = conn.execute(
+                "SELECT run_id FROM mixed_postings WHERE item_id=?", (item.item_id,)
+            )
+            return (item.first_sighting.run_id, *(row[0] for row in mixed))
+
+    def has_unread_posts(self, run_id: str) -> bool:
+        """One indexed existence probe per source, regardless of inbox size."""
+        with self.locked() as conn:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM items WHERE status='unread' "
+                    "AND json_extract(envelope,'$.first_sighting.run_id')=? "
+                    "UNION ALL SELECT 1 FROM mixed_postings "
+                    "WHERE run_id=? AND unread=1 LIMIT 1",
+                    (run_id, run_id),
+                ).fetchone()
+                is not None
+            )
 
     def posted_by_run(self, run_id: str) -> tuple[int, int | None]:
         """How many items one run posted, and how many of them were new items.

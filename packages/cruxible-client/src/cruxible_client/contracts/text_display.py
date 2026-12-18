@@ -1595,6 +1595,9 @@ def next_lines(
         ):
             lines.append(f"  {line}")
         lines.append(f"  repair: {next_repair_hint(item.repair)}")
+        command = item.detail.get("repair_command") if isinstance(item.detail, dict) else None
+        if isinstance(command, str) and command.strip() and command.strip() != item.repair.command:
+            lines.append(f"  command: {command.strip()}")
         for alternative in item.repair.alternatives:
             lines.append(f"  or: {next_repair_hint(alternative)}")
         operands = dict.fromkeys(

@@ -156,6 +156,78 @@ def _proposal_terminal_obligation(
     return ("proposal_open", entry.status, None)
 
 
+def _inbox_only(state: ProcedureRunStateV2) -> bool:
+    counts = state.counts
+    gate = state.gate_outcome
+    return (
+        state.status == "succeeded"
+        and gate is not None
+        and gate.cause == "attention_required"
+        and not gate.proposal_id
+        and not gate.proposal_ids
+        and not gate.written_coordinate
+        and counts is not None
+        and counts.complete
+        and bool(counts.inbox_new)
+        and not (counts.refused or counts.held or counts.inbox_unposted or counts.proposed)
+        and bool(state.terminal_egress)
+        and all(
+            e.kind == "post_inbox"
+            and e.verdict == "delivered"
+            and e.required_authority == "observe"
+            for e in state.terminal_egress
+        )
+    )
+
+
+def resolve_disposed_inbox_run(
+    instance: PlaybillInstance, run_id: str, *, actor: GovernedActorContext, now: datetime
+) -> None:
+    """Close only a successful observe run whose sole review reason was its inbox."""
+    from cruxible_core.exhaust.line_inbox import LineInboxStore
+
+    if not dispatch_root(instance).exists() or LineInboxStore(instance).has_unread_posts(run_id):
+        return
+    store = LineDispatchStore(instance)
+    sql = (
+        "SELECT line_id,epoch,occurrence_id,gate_code FROM pending WHERE run_id=? "
+        "AND disposition='admitted' AND obligation_state='review_required' "
+        "AND proposal_id IS NULL AND written_coordinate IS NULL"
+    )
+    with store.locked() as conn:
+        candidate = conn.execute(sql, (run_id,)).fetchone()
+    if candidate is None:
+        return
+    if candidate[3] != "inbox_review":
+        # Records written before the explicit classification need one exact run read.
+        if candidate[3] is not None:
+            return
+        try:
+            if not _inbox_only(service_get_playbill_procedure_run(instance, run_id=run_id)):
+                return
+        except (CruxibleError, OSError, ValueError):
+            return
+    with store.locked() as conn:
+        row = conn.execute(sql, (run_id,)).fetchone()
+        if row is None or tuple(row) != tuple(candidate):
+            return
+        store.append(
+            conn,
+            "obligation_updated",
+            {
+                "line_id": row[0],
+                "epoch": row[1],
+                "occurrence_id": row[2],
+                "run_id": run_id,
+                "obligation_state": "reviewed",
+                "gate_code": "reviewed",
+                "repair": "All inbox items have been disposed.",
+            },
+            actor=actor,
+            now=now,
+        )
+
+
 def _obligation_from_run(
     instance: PlaybillInstance, run_state: ProcedureRunStateV2
 ) -> tuple[
@@ -203,7 +275,7 @@ def _obligation_from_run(
         return (
             "review_required",
             None,
-            outcome.code,
+            "inbox_review" if _inbox_only(run_state) else outcome.code,
             outcome.repair or outcome.message,
             outcome.written_coordinate,
             outcome,
@@ -2728,6 +2800,9 @@ def service_dispatch_line(
                         actor=actor,
                         now=now,
                     )
+            if run_id is not None and gate_code == "inbox_review":
+                # A disposition can race the gap between posting and admission.
+                resolve_disposed_inbox_run(instance, run_id, actor=actor, now=now)
             results.append(
                 LineDispatchItem(
                     occurrence_id=occurrence.occurrence_id,
