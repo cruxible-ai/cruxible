@@ -138,11 +138,12 @@ class InstanceEventRing:
                     **fields,
                 )
             )
+        has_more = len(rows) > limit
         return InstanceEventsResponseV1(
             instance_id=self.instance_id,
-            cursor=events[-1].cursor if events else cursor,
+            cursor=events[-1].cursor if has_more else cursor,
             events=tuple(events),
-            has_more=len(rows) > limit,
+            has_more=has_more,
         )
 
 

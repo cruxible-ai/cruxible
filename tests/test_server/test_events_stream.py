@@ -246,3 +246,137 @@ def test_sse_resume_keepalive_disconnect(playbill_http, monkeypatch):
         await asyncio.wait_for(consume(), 3)
 
     asyncio.run(run())
+
+
+def test_filtered_read_advances_cursor_to_head_and_avoids_false_resync(tmp_path):
+    ring = InstanceEventRing(tmp_path, "inst_filter_head", max_events=5)
+    seed = ring.read_after(None).cursor
+    ring.append("proposal_approved")
+    for _ in range(4):
+        ring.append("next_changed")
+    page = ring.read_after(seed, types=frozenset({"proposal_approved"}))
+    assert not page.has_more
+    assert [e.seq for e in page.events] == [1]
+    assert page.cursor == ring.read_after(None).cursor
+    # Two more non-matching events prune seq=1..2; next poll must NOT trigger resync_required.
+    ring.append("next_changed")
+    ring.append("next_changed")
+    follow = ring.read_after(page.cursor, types=frozenset({"proposal_approved"}))
+    assert not follow.resync_required
+    assert follow.events == ()
+
+
+def test_sse_last_event_id_overrides_after_and_keepalive_skips_redundant_read(
+    playbill_http, monkeypatch
+):
+    from cruxible_core.server.routes import events as events_route
+
+    http, iid, _ = playbill_http
+    ring = InstanceEventRing.for_instance(get_playbill_manager().get(iid))
+    c0 = ring.read_after(None).cursor
+    ring.append("proposal_submitted")
+    c1 = ring.read_after(None).cursor
+    ring.append("proposal_approved")
+    monkeypatch.setattr("cruxible_core.server.routes.events.KEEPALIVE_S", 0.03)
+
+    read_calls = 0
+    original_read = events_route._Subscription.read
+
+    def counted_read(self):
+        nonlocal read_calls
+        read_calls += 1
+        return original_read(self)
+
+    monkeypatch.setattr(events_route._Subscription, "read", counted_read)
+
+    async def consume():
+        path = f"/api/v1/{iid}/events"
+        disconnect = asyncio.Event()
+        messages = []
+        keepalives = 0
+        v_start = EVENT_HUB.version(iid)
+
+        async def receive():
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            nonlocal keepalives
+            messages.append(message)
+            if b": keepalive" in message.get("body", b""):
+                keepalives += 1
+                if keepalives >= 4:
+                    disconnect.set()
+
+        await http.app(
+            {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode(),
+                "query_string": f"stream=1&after={c0}".encode(),
+                "headers": [(b"accept", b"text/event-stream"), (b"last-event-id", c1.encode())],
+                "client": ("testclient", 5000),
+                "server": ("testserver", 80),
+                "root_path": "",
+            },
+            receive,
+            send,
+        )
+        v_end = EVENT_HUB.version(iid)
+        body = b"".join(m.get("body", b"") for m in messages)
+        assert b"event: proposal_approved" in body
+        assert b"event: proposal_submitted" not in body
+        assert keepalives == 4
+        # Zero keepalive timeouts may trigger sub.read(); only initial read + real hub wakes count.
+        assert read_calls <= 1 + (v_end - v_start)
+
+    asyncio.run(asyncio.wait_for(consume(), 3))
+
+
+def test_sse_shutdown_during_frame_yield_returns_immediately(playbill_http, monkeypatch):
+    http, iid, _ = playbill_http
+    ring = InstanceEventRing.for_instance(get_playbill_manager().get(iid))
+    c0 = ring.read_after(None).cursor
+    ring.append("proposal_approved")
+    monkeypatch.setattr("cruxible_core.server.routes.events.KEEPALIVE_S", 15.0)
+    http.app.state.stopping = False
+
+    async def consume():
+        path = f"/api/v1/{iid}/events"
+
+        async def receive():
+            await asyncio.sleep(10)
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if b"event: proposal_approved" in message.get("body", b""):
+                http.app.state.stopping = True
+                EVENT_HUB.wake_all()
+
+        try:
+            await http.app(
+                {
+                    "type": "http",
+                    "asgi": {"version": "3.0", "spec_version": "2.3"},
+                    "http_version": "1.1",
+                    "method": "GET",
+                    "scheme": "http",
+                    "path": path,
+                    "raw_path": path.encode(),
+                    "query_string": f"stream=1&after={c0}".encode(),
+                    "headers": [(b"accept", b"text/event-stream")],
+                    "client": ("testclient", 5000),
+                    "server": ("testserver", 80),
+                    "root_path": "",
+                },
+                receive,
+                send,
+            )
+        finally:
+            http.app.state.stopping = False
+
+    asyncio.run(asyncio.wait_for(consume(), 2.0))

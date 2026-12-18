@@ -8,6 +8,7 @@ import sys
 import threading
 
 import httpx
+import pytest
 from click.testing import CliRunner
 
 from cruxible_client import contracts
@@ -170,3 +171,97 @@ with open(sys.argv[1],'w') as f:
         ["proposal_approved", "opaque-new", "12", "inst_example", "PRO-1", ""],
     ]
     client.close()
+
+
+def test_cursor_refuses_symlinks_and_hook_check_self_heals_corrupt_cursor(tmp_path, monkeypatch):
+    from cruxible_core.cli.commands import _event_cursor
+
+    real = tmp_path / "real.json"
+    real.write_text('{"cursor": "ev1:abc:1"}', encoding="utf-8")
+    link = tmp_path / "link.json"
+    link.symlink_to(real)
+    with pytest.raises(PermissionError):
+        _event_cursor.load_cursor(link)
+    with pytest.raises(PermissionError):
+        _event_cursor.save_cursor(link, "ev1:abc:2")
+
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{not-json", encoding="utf-8")
+
+    seed = contracts.InstanceEventsResponseV1(
+        instance_id="inst_example", cursor="ev1:fresh:5", events=()
+    )
+
+    class StubClient:
+        def __init__(self, **_kw):
+            self.calls: list[str | None] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read_events(self, instance_id, *, after=None, wait=0):
+            from cruxible_client.errors import DataValidationError
+
+            self.calls.append(after)
+            if after == "bad-cursor":
+                raise DataValidationError("invalid cursor")
+            return seed
+
+    stub = StubClient()
+    monkeypatch.setattr("cruxible_client.transport.http.CruxibleClient", lambda **kw: stub)
+    monkeypatch.setattr(
+        hook,
+        "attention_target",
+        lambda _cwd: hook.AttentionTarget(
+            instance_id="inst_example",
+            workspace=tmp_path,
+            server_url="http://test",
+            server_socket=None,
+        ),
+    )
+    res = CliRunner().invoke(cli, ["hook", "check", "--cursor-file", str(corrupt)])
+    assert res.exit_code == 0 and res.output == ""
+    assert json.loads(corrupt.read_text()) == {"cursor": "ev1:fresh:5"}
+
+    # Invalid cursor rejected by daemon (400 DataValidationError) also self-heals on retry.
+    corrupt.write_text('{"cursor": "bad-cursor"}', encoding="utf-8")
+    res2 = CliRunner().invoke(cli, ["hook", "check", "--cursor-file", str(corrupt)])
+    assert res2.exit_code == 0 and res2.output == ""
+    assert stub.calls[-2:] == ["bad-cursor", None]
+    assert json.loads(corrupt.read_text()) == {"cursor": "ev1:fresh:5"}
+
+
+def test_hook_install_active_derives_custom_prefix_and_watch_handles_sigint(tmp_path, monkeypatch):
+    settings = tmp_path / "settings.json"
+    res = CliRunner().invoke(
+        cli,
+        [
+            "hook",
+            "install",
+            "--active",
+            "--settings",
+            str(settings),
+            "--command",
+            "uvx cruxible hook session-start",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    data = json.loads(settings.read_text())
+    assert data["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"] == "uvx cruxible hook check"
+
+    class InterruptClient:
+        def read_events(self, _iid):
+            return contracts.InstanceEventsResponseV1(
+                instance_id="inst_example", cursor="c0", events=()
+            )
+
+        def iter_events(self, _iid, **_kw):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(watch, "_get_client", lambda: InterruptClient())
+    monkeypatch.setattr(watch, "_require_instance_id", lambda: "inst_example")
+    interrupted = CliRunner().invoke(cli, ["watch"])
+    assert interrupted.exit_code == 0 and "Aborted" not in interrupted.output

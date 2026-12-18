@@ -41,8 +41,10 @@ class _Subscription:
             else None
         )
         self.streaming = stream or "text/event-stream" in request.headers.get("accept", "").lower()
-        if self.streaming and after is None:
-            after = request.headers.get("last-event-id") or None
+        if self.streaming:
+            last_event_id = request.headers.get("last-event-id")
+            if last_event_id:
+                after = last_event_id
         self.after = after
         self.read()
 
@@ -78,7 +80,10 @@ async def _stream(sub: _Subscription) -> AsyncIterator[str]:
     while not sub.state.stopping:
         for frame in sub.frames:
             yield frame
+        sub.frames = ()
         if not sub.page.has_more:
+            if sub.state.stopping:
+                return
             changed = await EVENT_HUB.wait_for(
                 sub.instance_id, version=sub.version, timeout=KEEPALIVE_S
             )
@@ -86,6 +91,7 @@ async def _stream(sub: _Subscription) -> AsyncIterator[str]:
                 return
             if not changed:
                 yield ": keepalive\n\n"
+                continue
         await run_in_threadpool(sub.read)
 
 
@@ -116,5 +122,7 @@ async def read_events(
         and not sub.state.stopping
     ):
         await EVENT_HUB.wait_for(sub.instance_id, version=sub.version, timeout=sub.remaining)
+        if sub.state.stopping:
+            break
         await run_in_threadpool(sub.read)
     return sub.page

@@ -38,6 +38,10 @@ def _deliver(event: InstanceEventV1, command: str | None, output_json: bool) -> 
         click.echo(f"watch command exited with status {result.returncode}", err=True)
 
 
+STREAM_READ_TIMEOUT_S = 45.0
+MAX_RECONNECT_DELAY_S = 30.0
+
+
 @click.command("watch")
 @click.option("--on", "types", type=click.Choice(get_args(InstanceEventType)), multiple=True)
 @click.option("--exec", "command", help="Run this shell command with event JSON on stdin.")
@@ -58,9 +62,11 @@ def watch(
 ) -> None:
     """Stream instance events from now or after a saved cursor."""
     instance_id = _require_instance_id()
+    delay = reconnect_delay
     try:
         cursor = after if after is not None else load_cursor(cursor_file)
         while True:
+            received = False
             try:
                 client = _get_client()
                 if client is None:
@@ -70,7 +76,11 @@ def watch(
                     cursor = client.read_events(instance_id).cursor
                     if cursor_file:
                         save_cursor(cursor_file, cursor)
-                for event in client.iter_events(instance_id, after=cursor, types=types):
+                for event in client.iter_events(
+                    instance_id, after=cursor, types=types, timeout=STREAM_READ_TIMEOUT_S
+                ):
+                    received = True
+                    delay = reconnect_delay
                     if isinstance(event, dict):
                         cursor = event["cursor"]
                         click.echo("Events missed. Run `cruxible next` to refresh.", err=True)
@@ -83,6 +93,10 @@ def watch(
                         return
             except ServerUnreachableError as exc:
                 click.echo(f"{exc}. Reconnecting.", err=True)
-            time.sleep(reconnect_delay)
+            time.sleep(delay)
+            if not received and reconnect_delay > 0:
+                delay = min(max(delay * 2.0, reconnect_delay), MAX_RECONNECT_DELAY_S)
+    except KeyboardInterrupt:
+        return
     except (OSError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc

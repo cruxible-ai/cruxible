@@ -439,6 +439,10 @@ def _check_bookkeeping(
     ):
         problems.append("admit is not an asynccontextmanager")
         return problems
+    wait_for = functions.get("InstanceEventHub.wait_for")
+    if hub and (not isinstance(wait_for, ast.AsyncFunctionDef) or bool(wait_for.decorator_list)):
+        problems.append("InstanceEventHub.wait_for is not a plain async def")
+        return problems
     for qualified, allowed in calls.items():
         function = functions.get(qualified)
         if function is None:

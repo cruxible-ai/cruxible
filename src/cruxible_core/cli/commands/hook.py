@@ -421,7 +421,12 @@ def _has_command(groups: object, command: str) -> bool:
 def _entries(command: str, active: bool) -> dict[str, str]:
     entries = {"SessionStart": command}
     if active:
-        entries["UserPromptSubmit"] = CHECK_COMMAND
+        check_command = (
+            command.removesuffix("session-start") + "check"
+            if command.endswith("hook session-start")
+            else CHECK_COMMAND
+        )
+        entries["UserPromptSubmit"] = check_command
     return entries
 
 
@@ -517,6 +522,7 @@ def _check_events(
     directory: Path | None, cursor_file: Path | None
 ) -> tuple[Path, InstanceEventsResponseV1] | None:
     from cruxible_client.authoring.env_file import apply_env_file
+    from cruxible_client.errors import DataValidationError
     from cruxible_client.transport.http import CruxibleClient
     from cruxible_core.server.config import get_runtime_bearer_token
 
@@ -527,7 +533,10 @@ def _check_events(
     if cursor_file is None:
         key = hashlib.sha256(f"{target.instance_id}{target.workspace}".encode()).hexdigest()[:16]
         cursor_file = Path.home() / ".cruxible" / "hook-cursors" / f"{key}.json"
-    after = load_cursor(cursor_file)
+    try:
+        after = load_cursor(cursor_file)
+    except (ValueError, json.JSONDecodeError):
+        after = None
     with CruxibleClient(
         base_url=target.server_url,
         socket_path=target.server_socket,
@@ -535,7 +544,13 @@ def _check_events(
         principal_id=target.principal_id,
         permission_ceiling="read_only",
     ) as client:
-        page = client.read_events(target.instance_id, after=after, wait=0)
+        try:
+            page = client.read_events(target.instance_id, after=after, wait=0)
+        except DataValidationError:
+            if after is None:
+                raise
+            after = None
+            page = client.read_events(target.instance_id, after=None, wait=0)
     return (cursor_file, page) if page.cursor != after or page.resync_required else None
 
 
