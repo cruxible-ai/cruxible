@@ -1,0 +1,88 @@
+"""Stream resumable instance notifications, optionally forwarding each to a command."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+from pathlib import Path
+from typing import get_args
+
+import click
+
+from cruxible_client.contracts.events import InstanceEventType, InstanceEventV1
+from cruxible_client.errors import ServerUnreachableError
+from cruxible_core.cli.commands._common import _get_client, _require_instance_id
+from cruxible_core.cli.commands._event_cursor import load_cursor, save_cursor
+from cruxible_core.cli.main import handle_errors
+
+
+def _deliver(event: InstanceEventV1, command: str | None, output_json: bool) -> None:
+    if command is None:
+        click.echo(event.model_dump_json() if output_json else event.summary)
+        return
+    env = {
+        **os.environ,
+        "CRUXIBLE_EVENT_TYPE": event.event_type,
+        "CRUXIBLE_EVENT_CURSOR": event.cursor,
+        "CRUXIBLE_EVENT_SEQ": str(event.seq),
+        "CRUXIBLE_INSTANCE_ID": event.instance_id,
+        "CRUXIBLE_PROPOSAL_ID": event.proposal_id or "",
+        "CRUXIBLE_GENERATION_GIT_OID": event.generation_git_oid or "",
+    }
+    # Only the local command is shell syntax. Event content is always data.
+    result = subprocess.run(
+        command, shell=True, env=env, input=event.model_dump_json() + "\n", text=True, check=False
+    )
+    if result.returncode:
+        click.echo(f"watch command exited with status {result.returncode}", err=True)
+
+
+@click.command("watch")
+@click.option("--on", "types", type=click.Choice(get_args(InstanceEventType)), multiple=True)
+@click.option("--exec", "command", help="Run this shell command with event JSON on stdin.")
+@click.option("--after", help="Resume after this cursor, overriding the cursor file.")
+@click.option("--cursor-file", type=click.Path(path_type=Path, dir_okay=False))
+@click.option("--once", is_flag=True, help="Stop after one matching event.")
+@click.option("--json", "output_json", is_flag=True)
+@click.option("--reconnect-delay", type=click.FloatRange(min=0.0), default=1.0, show_default=True)
+@handle_errors
+def watch(
+    types: tuple[str, ...],
+    command: str | None,
+    after: str | None,
+    cursor_file: Path | None,
+    once: bool,
+    output_json: bool,
+    reconnect_delay: float,
+) -> None:
+    """Stream instance events from now or after a saved cursor."""
+    instance_id = _require_instance_id()
+    try:
+        cursor = after if after is not None else load_cursor(cursor_file)
+        while True:
+            try:
+                client = _get_client()
+                if client is None:
+                    raise click.UsageError("Choose a daemon with --server-url or --server-socket.")
+                # Reconnect can race even the first event, so seed before opening SSE.
+                if cursor is None:
+                    cursor = client.read_events(instance_id).cursor
+                    if cursor_file:
+                        save_cursor(cursor_file, cursor)
+                for event in client.iter_events(instance_id, after=cursor, types=types):
+                    if isinstance(event, dict):
+                        cursor = event["cursor"]
+                        click.echo("Events missed. Run `cruxible next` to refresh.", err=True)
+                    else:
+                        _deliver(event, command, output_json)
+                        cursor = event.cursor
+                    if cursor_file:
+                        save_cursor(cursor_file, cursor)
+                    if once and not isinstance(event, dict):
+                        return
+            except ServerUnreachableError as exc:
+                click.echo(f"{exc}. Reconnecting.", err=True)
+            time.sleep(reconnect_delay)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc

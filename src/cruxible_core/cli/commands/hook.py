@@ -20,6 +20,7 @@ convention add a hook command's stdout to the session's context.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
@@ -27,13 +28,18 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 
 from cruxible_core.cli.commands._common import _emit_json
+from cruxible_core.cli.commands._event_cursor import load_cursor, save_cursor
 from cruxible_core.cli.main import handle_errors
 
+if TYPE_CHECKING:
+    from cruxible_client.contracts import InstanceEventsResponseV1
+
+CHECK_COMMAND = "cruxible hook check"
 DEFAULT_HOOK_COMMAND = "cruxible hook session-start"
 DEFAULT_SETTINGS = Path(".claude") / "settings.json"
 DEFAULT_TIMEOUT_S = 8.0
@@ -412,7 +418,14 @@ def _has_command(groups: object, command: str) -> bool:
     return False
 
 
-def install_session_start_hook(settings_path: Path, command: str) -> bool:
+def _entries(command: str, active: bool) -> dict[str, str]:
+    entries = {"SessionStart": command}
+    if active:
+        entries["UserPromptSubmit"] = CHECK_COMMAND
+    return entries
+
+
+def install_session_start_hook(settings_path: Path, command: str, *, active: bool = False) -> bool:
     """Add the hook to ``settings_path`` (created when absent); False when already there.
 
     Every other setting and hook is kept. A file that is not a JSON object is
@@ -434,12 +447,16 @@ def install_session_start_hook(settings_path: Path, command: str) -> bool:
     hooks = settings.setdefault("hooks", {})
     if not isinstance(hooks, dict):
         raise click.ClickException(f"{settings_path}: hooks is not a JSON object")
-    groups = hooks.setdefault("SessionStart", [])
-    if not isinstance(groups, list):
-        raise click.ClickException(f"{settings_path}: hooks.SessionStart is not a list")
-    if _has_command(groups, command):
+    added = False
+    for event, cmd in _entries(command, active).items():
+        groups = hooks.setdefault(event, [])
+        if not isinstance(groups, list):
+            raise click.ClickException(f"{settings_path}: hooks.{event} is not a list")
+        if not _has_command(groups, cmd):
+            groups.append(session_start_hook_entry(cmd))
+            added = True
+    if not added:
         return False
-    groups.append(session_start_hook_entry(command))
     settings_path.parent.mkdir(parents=True, exist_ok=True)
     staged = settings_path.with_name(f".{settings_path.name}.{os.getpid()}.tmp")
     staged.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
@@ -448,6 +465,7 @@ def install_session_start_hook(settings_path: Path, command: str) -> bool:
 
 
 @hook_group.command("install")
+@click.option("--active", is_flag=True, help="Also check for events on UserPromptSubmit.")
 @click.option(
     "--settings",
     "settings_path",
@@ -468,20 +486,102 @@ def install_session_start_hook(settings_path: Path, command: str) -> bool:
 @click.option("--json", "output_json", is_flag=True, default=False, help="Emit JSON.")
 @handle_errors
 def hook_install(
-    settings_path: Path | None, command: str, print_only: bool, output_json: bool
+    settings_path: Path | None, command: str, print_only: bool, output_json: bool, active: bool
 ) -> None:
     """Add the session-start hook to a Claude Code settings file.
 
     Idempotent: a file that already runs the command is left unchanged.
     """
 
-    snippet = {"hooks": {"SessionStart": [session_start_hook_entry(command)]}}
+    snippet = {
+        "hooks": {
+            event: [session_start_hook_entry(cmd)]
+            for event, cmd in _entries(command, active).items()
+        }
+    }
     if print_only:
         _emit_json(snippet)
         return
     path = settings_path or Path.cwd() / DEFAULT_SETTINGS
-    added = install_session_start_hook(path, command)
+    added = install_session_start_hook(path, command, active=active)
     if output_json:
         _emit_json({"settings": str(path), "command": command, "added": added})
         return
-    click.echo(f"{'added' if added else 'unchanged'}: SessionStart hook {command!r} in {path}")
+    label = (
+        "SessionStart and UserPromptSubmit hooks" if active else f"SessionStart hook {command!r}"
+    )
+    click.echo(f"{'added' if added else 'unchanged'}: {label} in {path}")
+
+
+def _check_events(
+    directory: Path | None, cursor_file: Path | None
+) -> tuple[Path, InstanceEventsResponseV1] | None:
+    from cruxible_client.authoring.env_file import apply_env_file
+    from cruxible_client.transport.http import CruxibleClient
+    from cruxible_core.server.config import get_runtime_bearer_token
+
+    apply_env_file(None)
+    target = attention_target((directory or Path.cwd()).resolve())
+    if target is None:
+        return None
+    if cursor_file is None:
+        key = hashlib.sha256(f"{target.instance_id}{target.workspace}".encode()).hexdigest()[:16]
+        cursor_file = Path.home() / ".cruxible" / "hook-cursors" / f"{key}.json"
+    after = load_cursor(cursor_file)
+    with CruxibleClient(
+        base_url=target.server_url,
+        socket_path=target.server_socket,
+        token=get_runtime_bearer_token(),
+        principal_id=target.principal_id,
+        permission_ceiling="read_only",
+    ) as client:
+        page = client.read_events(target.instance_id, after=after, wait=0)
+    return (cursor_file, page) if page.cursor != after or page.resync_required else None
+
+
+@hook_group.command("check")
+@click.option("--directory", type=click.Path(path_type=Path, file_okay=False))
+@click.option("--cursor-file", type=click.Path(path_type=Path, dir_okay=False))
+@click.option("--timeout", type=click.FloatRange(min=0.0), default=5.0, show_default=True)
+@click.option("--json", "output_json", is_flag=True)
+def hook_check(
+    directory: Path | None, cursor_file: Path | None, timeout: float, output_json: bool
+) -> None:
+    """Report new instance events since the previous check. The first check is silent."""
+    outcome: list[tuple[Path, InstanceEventsResponseV1]] = []
+
+    def work() -> None:
+        try:
+            result = _check_events(directory, cursor_file)
+            if result:
+                outcome.append(result)
+        except Exception:
+            return  # Never interrupt the host.
+
+    try:
+        thread = threading.Thread(target=work, daemon=True, name="cruxible-hook-check")
+        thread.start()
+        thread.join(timeout)
+        if thread.is_alive() or not outcome:
+            return
+        # A late worker must never advance a cursor past an unreported event.
+        path, page = outcome[0]
+        save_cursor(path, page.cursor)
+        if page.resync_required:
+            message = "events missed since last check"
+        elif page.events:
+            summaries = "; ".join(e.summary for e in page.events[:3])
+            count = len(page.events)
+            message = (
+                f"{count}{'+' if page.has_more else ''} new event{'s' if count != 1 else ''} — "
+                f"{summaries}"
+            )
+        else:
+            return
+        click.echo(
+            page.model_dump_json()
+            if output_json
+            else f"Cruxible ({page.instance_id}): {message}. Run `cruxible next`."
+        )
+    except Exception:
+        return

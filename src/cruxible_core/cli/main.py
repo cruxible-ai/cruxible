@@ -691,6 +691,7 @@ _ROOT_HELP_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "orient",
             "status",
             "next",
+            "watch",
             "lease",
             "get",
             "query",
@@ -1278,6 +1279,7 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         module="playbill",
         attr="inbox_group",
     ),
+    "watch": _command("watch", "watch", "Stream instance events and optionally run a command."),
     "next": _command("read_commands", "next_work", "Read the deterministic repair queue."),
     "lease": _group(
         "Reserve, renew, release, or configure work-queue leases for next.",
@@ -1565,6 +1567,7 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
     "hook": _group(
         "Coding-agent session hooks.",
         {
+            "check": _command("hook", "hook_check", "Report new instance events."),
             "session-start": _command(
                 "hook", "hook_session_start", "Print attention a new agent session needs."
             ),

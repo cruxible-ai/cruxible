@@ -3,7 +3,7 @@
   "succession": {
     "ratified_by": "maintainer",
     "register_entry": "core-082-slice-b-events-and-hooks",
-    "surface_digest": "sha256:06f7ab11196a48a4a5e3fa52caca10011b35273b60e3ce52e5cde9023ee95dbc"
+    "surface_digest": "sha256:45b35c8c88eeaed592a42d5da1e0964173cb98dd7aa5f06d68c4a6c099be4c2f"
   },
   "surface": {
     "cli_leaves": [
@@ -243,6 +243,13 @@
         ],
         "command": "get",
         "delegate": "cruxible_core.cli.commands.playbill.get_by_ref"
+      },
+      {
+        "client_operations": [
+          "read_events"
+        ],
+        "command": "hook check",
+        "delegate": "cruxible_core.cli.commands.hook.hook_check"
       },
       {
         "client_operations": [],
@@ -926,6 +933,14 @@
         "client_operations": [],
         "command": "vocabulary plan",
         "delegate": "cruxible_core.cli.commands.playbill.plan_vocabulary"
+      },
+      {
+        "client_operations": [
+          "iter_events",
+          "read_events"
+        ],
+        "command": "watch",
+        "delegate": "cruxible_core.cli.commands.watch.watch"
       },
       {
         "client_operations": [

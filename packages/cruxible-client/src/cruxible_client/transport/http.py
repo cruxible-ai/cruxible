@@ -5,7 +5,8 @@ from __future__ import annotations
 import functools
 import os
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 from urllib.parse import quote
@@ -115,6 +116,14 @@ class _TransportGuard:
         except httpx.TransportError as exc:
             raise ServerUnreachableError(self._target, str(exc) or exc.__class__.__name__) from exc
         return response
+
+    @contextmanager
+    def stream(self, path: str, **kwargs: Any) -> Iterator[httpx.Response]:
+        try:
+            with self._client.stream("GET", path, **kwargs) as response:
+                yield response
+        except httpx.TransportError as exc:
+            raise ServerUnreachableError(self._target, str(exc) or type(exc).__name__) from exc
 
     def get(self, *args: Any, **kwargs: Any) -> httpx.Response:
         return self._guard("get", *args, **kwargs)
@@ -288,6 +297,69 @@ class CruxibleClient:
             raise CoreError("Server /version response missing version string")
         boot_id = payload.get("boot_id")
         return version, boot_id if isinstance(boot_id, str) else None
+
+    def read_events(
+        self,
+        instance_id: str,
+        *,
+        after: str | None = None,
+        wait: float = 0.0,
+        limit: int = 100,
+        types: Sequence[str] | None = None,
+    ) -> contracts.InstanceEventsResponseV1:
+        """Omit after to seed a cursor without replaying old notifications."""
+        params = {"wait": str(wait), "limit": str(limit)}
+        if after is not None:
+            params["after"] = after
+        if types:
+            params["types"] = ",".join(types)
+        response = self._client.get(f"/api/v1/{instance_id}/events", params=params)
+        self._check_error(response)
+        return contracts.InstanceEventsResponseV1.model_validate_json(response.content)
+
+    def iter_events(
+        self,
+        instance_id: str,
+        *,
+        after: str | None = None,
+        types: Sequence[str] | None = None,
+        timeout: float | None = None,
+    ) -> Iterator[contracts.InstanceEventV1 | dict[str, Any]]:
+        """Yield SSE events or a resync response dict. Close the iterator when done."""
+        headers = {"Accept": "text/event-stream"}
+        if after is not None:
+            headers["Last-Event-ID"] = after
+        with self._client.stream(
+            f"/api/v1/{instance_id}/events",
+            headers=headers,
+            params={"types": ",".join(types)} if types else {},
+            timeout=httpx.Timeout(timeout, connect=5.0, pool=5.0),
+        ) as response:
+            if response.is_error:
+                response.read()
+                self._check_error(response)
+            if not response.headers.get("content-type", "").startswith("text/event-stream"):
+                raise CoreError("Expected a Cruxible event stream. Check the daemon version.")
+            data: list[str] = []
+            kind = ""
+            for line in response.iter_lines():
+                if line:
+                    field, _, value = line.partition(":")
+                    if field == "event":
+                        kind = value.removeprefix(" ")
+                    elif field == "data":
+                        data.append(value.removeprefix(" "))
+                    continue
+                if data:
+                    payload = "\n".join(data)
+                    if kind == "resync_required":
+                        yield contracts.InstanceEventsResponseV1.model_validate_json(
+                            payload
+                        ).model_dump(mode="json")
+                    else:
+                        yield contracts.InstanceEventV1.model_validate_json(payload)
+                data.clear()
+                kind = ""
 
     def _version_info(self) -> tuple[str, str | None]:
         """Return package and served authoring-contract versions from the public probe."""

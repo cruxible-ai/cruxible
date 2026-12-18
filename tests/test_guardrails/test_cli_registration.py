@@ -38,6 +38,8 @@ def _command_modules() -> list[ModuleType]:
     # formatting/dispatch helper.
     assert {module.__name__.rsplit(".", 1)[-1] for module in modules} == {
         "_common",
+        "_event_cursor",
+        "watch",
         "console",
         "context",
         "credentials",
@@ -168,8 +170,9 @@ def test_every_command_defined_in_the_commands_package_is_reachable() -> None:
     # and `claim-type propose` (-10). 0.8.0 W4A-3 added `sql` (+1).
     # 0.8.0 W3C-2 added `pipeline plan|test|stage|replay` (+4).
     # 0.8.0 W4C added `lease claim|renew|release|policy` (+4) and `source landings` (+1).
-    assert len(leaf_claims) == 137, (
-        f"expected 137 Cruxible/host leaf commands, found {len(leaf_claims)}"
+    # Active hooks add hook check and watch (+2).
+    assert len(leaf_claims) == 139, (
+        f"expected 139 Cruxible/host leaf commands, found {len(leaf_claims)}"
     )
 
     reachable = set(leaf_claims)

@@ -563,8 +563,7 @@ def test_event_wait_is_bound_to_nonblocking_bookkeeping() -> None:
     ]:
         assert _hub_violations(ast.parse(source.replace(before, after)))
     route = (
-        _ROUTE_HEADER
-        + "from cruxible_core.runtime.events_hub import EVENT_HUB\n"
+        _ROUTE_HEADER + "from cruxible_core.runtime.events_hub import EVENT_HUB\n"
         "async def r(a):\n    await EVENT_HUB.wait_for(a)\n"
         "    return await run_in_threadpool(work,a)"
     )
