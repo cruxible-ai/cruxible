@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -93,7 +95,18 @@ def _write_tree(
         ),
         encoding="utf-8",
     )
+    kits_release = tmp_path / "kits_release.json"
+    kits_release.write_text(
+        json.dumps(
+            {
+                "repository": "cruxible-ai/cruxible-kits",
+                "commit": "b" * 40,
+                "core_minor": ".".join(core_version.split(".")[:2]),
+            }
+        )
+    )
     return {
+        "kits_release": kits_release,
         "core": core,
         "client": client,
         "server": server,
@@ -113,6 +126,8 @@ def _argv(paths: dict[str, Path], *extra: str) -> list[str]:
         str(paths["server"]),
         "--console-release-json",
         str(paths["console_release"]),
+        "--kits-release-json",
+        str(paths["kits_release"]),
         "--core-init",
         str(paths["core_init"]),
         "--client-init",
@@ -239,8 +254,9 @@ def test_publish_workflow_builds_and_verifies_console_before_any_pypi_upload() -
         return [str(step.get("run", "")) for step in steps if isinstance(step, dict)]
 
     # Build jobs carry zero PyPI publishing credentials or actions.
-    for build_job in ("build-client", "build-cruxible"):
+    for build_job in ("build-client", "build-cruxible", "kits-compat"):
         assert "verify-versions" in _needs(build_job)
+        assert not jobs[build_job].get("continue-on-error")
         perms = jobs[build_job].get("permissions") or {}
         assert isinstance(perms, dict)
         assert perms.get("id-token") is None
@@ -252,8 +268,9 @@ def test_publish_workflow_builds_and_verifies_console_before_any_pypi_upload() -
     # Every PyPI upload job waits on both build-client and build-cruxible,
     # publishes client before core, and enables attestations + skip-existing.
     for publish_job in ("publish-client", "publish-cruxible"):
+        assert "if" not in jobs[publish_job]
         ancestors = _ancestors(publish_job)
-        assert {"verify-versions", "build-client", "build-cruxible"} <= ancestors
+        assert {"verify-versions", "build-client", "build-cruxible", "kits-compat"} <= ancestors
         steps = jobs[publish_job].get("steps", [])
         pypi_steps = [
             step
@@ -265,6 +282,7 @@ def test_publish_workflow_builds_and_verifies_console_before_any_pypi_upload() -
         assert step_with.get("attestations") is True
         assert step_with.get("skip-existing") is True
 
+    assert "kits-compat" in _needs("publish-client")
     assert "publish-client" in _needs("publish-cruxible")
 
 
@@ -302,3 +320,196 @@ def test_a_module_version_behind_its_package_fails(
     assert script.main(_argv(paths)) == 1
     module = "cruxible_core" if package == "core" else "cruxible_client"
     assert f"{module}.__version__ 1.2.2 != package version 1.2.3" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ({"core_minor": "1.1"}, "core_minor 1.1 != cruxible minor 1.2"),
+        ({"core_minor": "1.2.3"}, "core_minor must be major.minor"),
+        ({"repository": "other/repo"}, "repository must be cruxible-ai/cruxible-kits"),
+        ({"commit": "abc1234"}, "40-character"),
+        ({"commit": "g" * 40}, "40-character"),
+        ({"commit": "a" * 40 + "\n"}, "40-character"),
+        ({"extra": "main"}, "must hold exactly"),
+    ],
+)
+def test_kits_pin_must_target_the_candidate(
+    tmp_path: Path, change: dict[str, str], error: str
+) -> None:
+    script = _load_script()
+    paths = _write_tree(tmp_path)
+    pin = paths["kits_release"]
+    pin.write_text(json.dumps({**json.loads(pin.read_text()), **change}))
+    with pytest.raises(ValueError, match=error):
+        script.kits_release_pin(pin, paths["core"])
+    assert script.main(_argv(paths)) == 1
+
+
+def test_kits_pin_outputs_are_the_validated_checkout() -> None:
+    scripts = _REPO_ROOT / "scripts"
+    pin = json.loads((scripts / "kits_release.json").read_text())
+    assert pin["repository"] == "cruxible-ai/cruxible-kits"
+    assert re.fullmatch("[0-9a-f]{40}", pin["commit"])
+    output = subprocess.check_output(
+        [sys.executable, scripts / "kits_release.py", "pin"], text=True
+    )
+    assert output.splitlines() == [f"repository={pin['repository']}", f"commit={pin['commit']}"]
+
+
+def _workflow(name: str) -> dict:
+    return yaml.safe_load((_REPO_ROOT / f".github/workflows/{name}.yml").read_text())
+
+
+def _action_steps(name: str) -> list[dict]:
+    action = yaml.safe_load((_REPO_ROOT / f".github/actions/{name}/action.yml").read_text())
+    return action["runs"]["steps"]
+
+
+def _check_actions(steps: list[dict]) -> None:
+    for step in steps:
+        uses = step.get("uses", "")
+        if uses and not uses.startswith("./"):
+            assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", uses)
+        if uses.startswith("actions/checkout@"):
+            assert step["with"]["persist-credentials"] is False
+
+
+def test_compatibility_gates_use_the_same_pinned_providers_checkout() -> None:
+    ci = _workflow("ci")
+    publish = _workflow("publish")
+    pin = ci["env"]["CRUXIBLE_PROVIDERS_COMMIT"]
+    assert re.fullmatch("[a-f0-9]{40}", pin)
+    assert pin == publish["env"]["CRUXIBLE_PROVIDERS_COMMIT"]
+    ref = "${{ env.CRUXIBLE_PROVIDERS_COMMIT }}"
+    for matrix in ("test", "wheel-install-test"):
+        checkouts = [
+            step["with"]
+            for step in ci["jobs"][matrix]["steps"]
+            if step.get("with", {}).get("repository") == "cruxible-ai/cruxible-providers"
+        ]
+        assert len(checkouts) == 1
+        assert checkouts[0]["ref"] == ref and checkouts[0]["persist-credentials"] is False
+
+    for workflow, name in (
+        (ci, "kits-compat"),
+        (publish, "kits-compat"),
+        (ci, "providers-core-parity"),
+    ):
+        job = workflow["jobs"][name]
+        assert job["permissions"] == {"contents": "read"}
+        assert "if" not in job and not job.get("continue-on-error")
+        _check_actions(job["steps"])
+        actions = [s for s in job["steps"] if s.get("uses") == f"./.github/actions/{name}"]
+        assert len(actions) == 1 and actions[0]["with"] == {"providers-ref": ref}
+        assert "if" not in actions[0] and not actions[0].get("continue-on-error")
+        steps = _action_steps(name)
+        _check_actions(steps)
+        assert any(
+            step.get("with", {}).get("repository") == "cruxible-ai/cruxible-providers"
+            and step["with"]["ref"] == "${{ inputs.providers-ref }}"
+            for step in steps
+        )
+        commands = "\n".join(step.get("run", "") for step in steps)
+        assert "uv sync --locked --all-packages --all-extras --python 3.12" in commands
+        if name == "kits-compat":
+            assert "scripts/kits_release.py pin" in commands
+            assert any(
+                step.get("with", {}).get("repository") == "${{ steps.pin.outputs.repository }}"
+                and "steps.pin.outputs.commit" in step["with"]["ref"]
+                for step in steps
+            )
+            assert "python scripts/kits.py check" in commands
+            assert 'CRUXIBLE_BIN="$GITHUB_WORKSPACE/.venv/bin/cruxible"' in commands
+        else:
+            assert "CRUXIBLE_CORE_PYTHON=" in commands and "-m core_parity" in commands
+            assert "tests/test_package_registration.py" in commands
+            assert "packages/cruxible-provider-runtime/tests/test_single_file.py" in commands
+
+    for job in (ci["jobs"]["console-wheel"], publish["jobs"]["build-cruxible"]):
+        assert any(
+            step.get("uses") == "./.github/actions/console-bundle" and not step.get("with")
+            for step in job["steps"]
+        )
+
+
+def test_ecosystem_sweep_floats_only_in_read_only_scheduled_or_manual_jobs() -> None:
+    workflow = _workflow("ecosystem-compat")
+    # YAML 1.1 decodes the unquoted key "on" as True.
+    triggers = workflow[True]
+    assert set(triggers) == {"schedule", "workflow_dispatch"}
+    assert triggers["schedule"][0]["cron"].split()[2:] == ["*", "*", "*"]
+    assert workflow["permissions"] == {"contents": "read"}
+    assert "secrets." not in str(workflow)
+    jobs = workflow["jobs"]
+    for job in jobs.values():
+        assert job.get("permissions", workflow["permissions"]) == {"contents": "read"}
+        _check_actions(job["steps"])
+        assert job["steps"][0]["with"]["ref"] == "main"
+    for name, action in (
+        ("providers", "providers-core-parity"),
+        ("app", "console-bundle"),
+        ("kits", "kits-compat"),
+    ):
+        _check_actions(_action_steps(action))
+        inputs = next(
+            s["with"] for s in jobs[name]["steps"] if s.get("uses") == f"./.github/actions/{action}"
+        )
+        if name != "app":
+            assert inputs["providers-ref"] == "main"
+        if name != "providers":
+            assert inputs["floating-main"] == "true"
+    assert "test_provider_runtime_real_child.py" in str(jobs["providers"]["steps"])
+    assert set(jobs["published-kits"]["strategy"]["matrix"]["kit"]) == {
+        "security",
+        "iot-fleet",
+        "project-state",
+        "legal-research",
+        "supply-chain",
+        "car-parts",
+    }
+    assert "scripts/check_kit_install.py" in str(jobs["published-kits"]["steps"])
+
+
+@pytest.mark.parametrize("outcome", ["accepted", "proposed", "drifted"])
+def test_live_check_commits_the_pull_and_requires_an_offline_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from scripts.check_kit_install import check_install
+
+    commands = []
+
+    def fake_cli(command, *, cwd, env, **kwargs):
+        assert cwd == tmp_path / "workspace"
+        assert env["HOME"] == str(tmp_path)
+        assert env["CRUXIBLE_STATE_ROOT"] == str(tmp_path / "state")
+        assert "CRUXIBLE_SERVER_SOCKET" not in env
+        args = command[1:]
+        commands.append(args)
+        receipt = {
+            "kit_id": "security",
+            "version": "1.5.0",
+            "content_digest": "digest",
+            "drifted": ["edit"] if outcome == "drifted" else [],
+            "kept": [],
+            "requires": [],
+            "providers": [],
+        }
+        responses = {
+            "pull": {"source": "ghcr", "content_digest": "digest"},
+            "add": {**receipt, "status": "proposed" if outcome == "proposed" else "accepted"},
+            "status": {"kits": [receipt]},
+        }
+        return subprocess.CompletedProcess(command, 0, json.dumps(responses.get(args[1], {})))
+
+    monkeypatch.setattr(subprocess, "run", fake_cli)
+    if outcome == "accepted":
+        check_install("security", tmp_path)
+    else:
+        with pytest.raises(SystemExit, match="did not land|offline status"):
+            check_install("security", tmp_path)
+    assert commands[0] == ["kit", "pull", "security", "--out", "release", "--json"]
+    assert ["kit", "add", "./release", "--commit", "--json"] in commands
+    if outcome != "proposed":
+        assert ["kit", "status", "--offline", "--json"] in commands
+    assert commands[-1] == ["server", "stop"]

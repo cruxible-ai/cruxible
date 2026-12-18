@@ -31,33 +31,54 @@ def _git(repo: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def _checkout(tmp_path: Path, pin: dict[str, str]) -> tuple[Path, str]:
+def _checkout(tmp_path: Path, pin: dict[str, str], schema: object = None) -> tuple[Path, str]:
     repo = tmp_path / "console"
     (repo / "api").mkdir(parents=True)
     (repo / "api" / "pin.json").write_text(json.dumps({"core_commit": "x", **pin}))
+    (repo / "api" / "openapi.json").write_text(json.dumps(schema, sort_keys=True))
     _git(repo, "init", "-q")
     _git(repo, "add", ".")
     _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "pin")
     return repo, _git(repo, "rev-parse", "HEAD")
 
 
-def test_a_clean_checkout_pinned_to_this_core_passes(tmp_path: Path) -> None:
+def test_a_clean_checkout_pinned_to_this_core_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     script = _script()
-    repo, head = _checkout(tmp_path, script.core_pin())
+    ambient = tmp_path / "must-not-exist"
+    for key in (
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
+        "CRUXIBLE_STATE_ROOT",
+    ):
+        monkeypatch.setenv(key, str(ambient))
+    schema = script.core_openapi()
+    assert schema["paths"]
+    repo, head = _checkout(tmp_path, script.core_pin(), schema)
     identity = script.check_checkout(repo, head[:12], allow_pin_mismatch=False)
+    assert not ambient.exists()
     assert identity["console_commit"] == head
     assert identity["pin_matches_core"] is True
     assert identity["console_pin"]["core_commit"] == "x"
 
 
-def test_same_minor_patch_pin_matches_when_contract_digest_matches(tmp_path: Path) -> None:
+def test_same_minor_patch_pin_matches_when_contract_digest_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     script = _script()
+    monkeypatch.setattr(script, "core_openapi", lambda: {"paths": {}})
     ours = script.core_pin()
     major, minor, *_rest = ours["core_version"].split(".")
 
     same_minor_repo, same_head = _checkout(
         tmp_path / "same-minor",
         {**ours, "core_version": f"{major}.{minor}.999"},
+        {"paths": {}},
     )
     identity = script.check_checkout(same_minor_repo, same_head, allow_pin_mismatch=False)
     assert identity["pin_matches_core"] is True
@@ -123,3 +144,40 @@ def test_install_writes_a_manifest_the_listener_loads_and_never_clobbers_other_f
     with pytest.raises(script.BuildRefused, match=f"no {MANIFEST_NAME}"):
         script.install_bundle(dist, unrelated, {})
     assert (unrelated / "keep.txt").read_text() == "keep"
+
+
+def test_openapi_array_order_drift_refuses_even_with_matching_sdk_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = _script()
+    monkeypatch.setattr(script, "core_openapi", lambda: {"parameters": ["a", "b"]})
+    repo, head = _checkout(tmp_path, script.core_pin(), {"parameters": ["b", "a"]})
+    with pytest.raises(script.BuildRefused, match="OpenAPI"):
+        script.check_checkout(repo, head, allow_pin_mismatch=False)
+    assert not script.check_checkout(repo, head, allow_pin_mismatch=True)["pin_matches_core"]
+
+
+@pytest.mark.parametrize("fail_tests", [False, True])
+def test_run_build_requires_pnpm_test_before_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_tests: bool
+) -> None:
+    script = _script()
+    commands = []
+
+    def run(command: list[str], *, cwd: Path, **kwargs: object) -> subprocess.CompletedProcess:
+        assert cwd == tmp_path
+        commands.append(command)
+        return subprocess.CompletedProcess(command, int(fail_tests and command == ["pnpm", "test"]))
+
+    monkeypatch.setattr(script.subprocess, "run", run)
+    (tmp_path / "dist").mkdir()
+    (tmp_path / "dist/index.html").touch()
+    if fail_tests:
+        with pytest.raises(script.BuildRefused, match="pnpm test"):
+            script.run_build(tmp_path, install=True)
+    else:
+        assert script.run_build(tmp_path, install=True) == tmp_path / "dist"
+    expected = [["pnpm", "install", "--frozen-lockfile"], ["pnpm", "test"]]
+    if not fail_tests:
+        expected.append(["pnpm", "run", "build"])
+    assert commands == expected

@@ -60,6 +60,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       # cruxible-providers is public, so this is an ordinary second checkout and
       # needs no credential. CRUXIBLE_PROVIDERS_REQUIRED makes its tests fail,
@@ -69,6 +70,7 @@ jobs:
           repository: cruxible-ai/cruxible-providers
           ref: ${{ env.CRUXIBLE_PROVIDERS_COMMIT }}
           path: cruxible-providers
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
 
@@ -141,6 +143,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
 
@@ -168,12 +172,15 @@ jobs:
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: cruxible-ai/cruxible-providers
           ref: ${{ env.CRUXIBLE_PROVIDERS_COMMIT }}
           path: cruxible-providers
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
 
@@ -203,6 +210,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
 
@@ -217,3 +226,33 @@ jobs:
 
       - name: Verify the wheel and sdist carry the console
         run: python scripts/console_release.py check dist
+
+  kits-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
+      - run: uv python install 3.12
+      - uses: ./.github/actions/kits-compat
+        with:
+          providers-ref: ${{ env.CRUXIBLE_PROVIDERS_COMMIT }}
+
+  providers-core-parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
+      - run: uv python install 3.12
+      - uses: ./.github/actions/providers-core-parity
+        with:
+          providers-ref: ${{ env.CRUXIBLE_PROVIDERS_COMMIT }}

@@ -1,0 +1,88 @@
+name: Ecosystem compatibility
+
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  providers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
+      - run: uv python install 3.12
+      - uses: ./.github/actions/providers-core-parity
+        with:
+          providers-ref: main
+      - name: Run Core provider runtime and installation tests
+        env:
+          CRUXIBLE_PROVIDERS_CHECKOUT: ${{ runner.temp }}/cruxible-providers
+          CRUXIBLE_PROVIDERS_REQUIRED: "1"
+          CRUXIBLE_NO_AUTOSTART: "1"
+        run: |
+          uv run --no-sync pytest -q tests/test_providers/test_provider_runtime_real_child.py \
+            tests/test_server/test_provider_installation.py tests/test_server/test_kit_providers.py
+
+  app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
+      - run: uv python install 3.12
+      - uses: ./.github/actions/console-bundle
+        with:
+          floating-main: "true"
+
+  kits:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
+      - run: uv python install 3.12
+      - uses: ./.github/actions/kits-compat
+        with:
+          providers-ref: main
+          floating-main: "true"
+
+  published-kits:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        kit: [security, iot-fleet, project-state, legal-research, supply-chain, car-parts]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
+      - run: uv python install 3.12
+      - name: Pull the latest GHCR release, commit and verify offline
+        run: |
+          uv sync --locked --all-packages --all-extras --python 3.12
+          .venv/bin/python scripts/check_kit_install.py "${{ matrix.kit }}"

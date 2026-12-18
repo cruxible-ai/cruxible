@@ -1,0 +1,48 @@
+name: Verify kits against candidate Core
+description: Run the kit repository checks and commit verified kit images on fresh daemons.
+inputs:
+  providers-ref:
+    description: Exact providers commit, or main for the scheduled compatibility check
+    required: true
+  floating-main:
+    description: Test the latest kits on the scheduled compatibility lane only
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: bash
+      run: python scripts/kits_release.py pin >> "$GITHUB_OUTPUT"
+
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        repository: ${{ steps.pin.outputs.repository }}
+        ref: ${{ inputs.floating-main == 'true' && 'main' || steps.pin.outputs.commit }}
+        path: cruxible-kits
+        persist-credentials: false
+
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        repository: cruxible-ai/cruxible-providers
+        ref: ${{ inputs.providers-ref }}
+        path: cruxible-providers
+        persist-credentials: false
+
+    # checkout requires paths under GITHUB_WORKSPACE. Move both before building.
+    - name: Install candidate Core and check every kit
+      shell: bash
+      run: |
+        set -euo pipefail
+        mv cruxible-kits cruxible-providers "$RUNNER_TEMP/"
+        uv sync --locked --all-packages --all-extras --python 3.12
+        export PATH="$GITHUB_WORKSPACE/.venv/bin:$PATH"
+        export CRUXIBLE_PROVIDERS_CHECKOUT="$RUNNER_TEMP/cruxible-providers"
+        export CRUXIBLE_BIN="$GITHUB_WORKSPACE/.venv/bin/cruxible"
+        unset CRUXIBLE_NO_AUTOSTART
+        cd "$RUNNER_TEMP/cruxible-kits"
+        # The kits checker commits the preview at its coordinate and checks
+        # offline receipts and recipe writes. Index providers come from PyPI,
+        # with the exact wheel and embedded lock hashes in the manifest.
+        python scripts/kits.py check

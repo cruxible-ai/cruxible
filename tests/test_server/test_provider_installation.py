@@ -297,7 +297,10 @@ def test_relocated_installation_reverifies_and_runs_after_restart(
     assert verified.status == "ready", verified
     assert verified.installation_id == installed.installation_id
     (current,) = operator.config.deployments
-    assert current.installation_verification.tag.endswith("-v2")
+    # Relocation must reproduce the original portable proof, including when the
+    # saved proof was downgraded to v1. A v3 seal uses v2, a v4 seal uses v3.
+    assert current.installation_verification == deployment.installation_verification
+    assert current.installation_verification.tag.endswith(("-v2", "-v3"))
     if legacy_proof:
         # Replay a crash between publishing the proof and updating the cache.
         prepared.write_bytes(old_prepared)

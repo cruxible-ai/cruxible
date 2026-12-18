@@ -1391,7 +1391,7 @@ sha256; a missing copy is fetched from the recorded source or `--from`, and
 reference. A short name resolves under `ghcr.io/cruxible-ai/kits`: a bare name
 without a tag (`security`, or `ghcr.io/acme/kits/foo`) resolves to the highest
 published `MAJOR.MINOR.PATCH` release tag and pins its manifest digest, while an
-explicit tag (`security:1.4.0`) or digest (`localhost:5000/kits/foo@sha256:...`)
+explicit tag (`security:1.5.0`) or digest (`localhost:5000/kits/foo@sha256:...`)
 pulls that exact release.
 
 Distributed, a kit is an OCI artifact (`application/vnd.cruxible.kit.v1`): the

@@ -42,6 +42,19 @@ export CRUXIBLE_PROVIDERS_CHECKOUT=../cruxible-providers
 uv pip install "$CRUXIBLE_PROVIDERS_CHECKOUT/packages/cruxible-provider-runtime"
 ```
 
+The CI and PyPI workflows check out the kits commit in
+`scripts/kits_release.json` and run its `python scripts/kits.py check` with
+the candidate Cruxible virtual environment first on `PATH`. The checker commits
+each preview on a fresh daemon, verifies the installed receipt offline, and
+previews the automation and recipes. Index providers need PyPI access. Cruxible
+checks their exact wheel and embedded lock hashes against the kit manifest.
+A locally rebuilt wheel can have different bytes.
+
+To reproduce the daily GHCR check for one kit, run
+`uv run python scripts/check_kit_install.py security`. It pulls the latest
+published version and verifies a fresh commit against that exact pull. Pass
+a local kit directory instead to test the same path before publishing.
+
 Some tests pin golden outputs (public contract and HTTP snapshots, wire
 catalogs, served surfaces). If a change intentionally shifts a pinned shape,
 regenerate it with the matching `scripts/update_*.py` updater and review the

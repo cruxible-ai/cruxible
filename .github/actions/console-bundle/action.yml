@@ -1,10 +1,16 @@
 name: Build the console bundle
 description: >-
-  Check out the console at the commit scripts/console_release.json pins, build
+  Check out the console at the commit scripts/console_release.json pins, test and build
   it with the Node and pnpm versions its package.json declares, and install it
   into src/cruxible_core/console_dist/ with scripts/build_console.py (which
-  refuses unless the console's pin matches this core). Run it after checking
+  checks the SDK pin and exact OpenAPI document). Run it after checking
   out core and setting up uv, before `uv build`.
+
+inputs:
+  floating-main:
+    description: Test the latest app on the scheduled compatibility lane only
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -18,7 +24,7 @@ runs:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
         repository: ${{ steps.pin.outputs.repository }}
-        ref: ${{ steps.pin.outputs.commit }}
+        ref: ${{ inputs.floating-main == 'true' && 'main' || steps.pin.outputs.commit }}
         path: cruxible-app
         persist-credentials: false
 
@@ -35,12 +41,12 @@ runs:
     # Out of core's tree before anything builds: hatch's sdist takes every file
     # .gitignore does not exclude, so a checkout (and its node_modules) left in
     # the workspace would ship inside the sdist.
-    - name: Build and install the console
+    - name: Check OpenAPI, run pnpm test, build and install the console
       shell: bash
       env:
-        CONSOLE_COMMIT: ${{ steps.pin.outputs.commit }}
+        CONSOLE_COMMIT: ${{ inputs.floating-main == 'true' && 'HEAD' || steps.pin.outputs.commit }}
       run: |
         set -euo pipefail
         mv cruxible-app "$RUNNER_TEMP/cruxible-app"
-        uv run --frozen --no-dev python scripts/build_console.py \
+        uv run --python 3.12 --frozen --no-dev python scripts/build_console.py \
           --console "$RUNNER_TEMP/cruxible-app" --commit "$CONSOLE_COMMIT"
