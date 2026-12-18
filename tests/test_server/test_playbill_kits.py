@@ -46,6 +46,9 @@ from cruxible_client.contracts.kits import (
     KitBuildRequest,
     KitBundle,
     KitChangeResult,
+    KitManifest,
+    KitProvider,
+    KitProviderFile,
     KitRemoveRequest,
     KitStatus,
 )
@@ -343,11 +346,8 @@ def _open_worlds(
     reset_permissions()
 
 
-def _missing_provider_bundle(contents: dict[str, bytes]) -> KitBundle:
-    from cruxible_client.contracts.kits import KitManifest, KitProvider, KitProviderFile
-    from cruxible_core.service.kits import _artifact_state
-
-    provider = KitProvider(
+def _missing_provider() -> KitProvider:
+    return KitProvider(
         provider_id="kit-call",
         package="kit-call",
         version="0.2.0",
@@ -358,12 +358,17 @@ def _missing_provider_bundle(contents: dict[str, bytes]) -> KitBundle:
         operations=("local.increment",),
         delivery="index",
     )
+
+
+def _missing_provider_bundle(contents: dict[str, bytes]) -> KitBundle:
+    from cruxible_core.service.kits import _artifact_state
+
     return KitBundle(
         manifest=KitManifest(
             kit_id="acme",
             version="1.0.0",
             owns=("acme.",),
-            providers=(provider,),
+            providers=(_missing_provider(),),
             artifacts=tuple(
                 KitArtifact(
                     path=path, artifact_digest=_artifact_state(path, contents[path]).artifact_digest
@@ -398,7 +403,15 @@ def test_missing_provider_preview_groups_new_authoring_errors_without_install_or
     for name in ("_inspect_staged", "_install_providers", "_submit"):
         monkeypatch.setattr(kits, name, forbidden)
     monkeypatch.setattr(socket.socket, "connect", forbidden)
-    valid = {_path(SEATS): render_claim_type(_claim_type(SEATS, {"type": "integer"}))}
+    # The publisher's exact digest cannot resolve until the consumer prepares
+    # the missing build. Full admission here would give a false pin_unresolved.
+    pin = ArtifactPin(
+        role="provider",
+        target=ArtifactIdentity(kind="Provider", name=_missing_provider().build),
+        artifact_digest="sha256:" + "3" * 64,
+    )
+    pinned = _claim_type(SEATS, {"type": "integer"}).model_copy(update={"pins": (pin,)})
+    valid = {_path(SEATS): render_claim_type(pinned)}
     clean = _kit_preview(consumer, KitAddRequest(bundle=_missing_provider_bundle(valid)))
     assert clean.status == "would_propose" and clean.approval_required
     assert clean.detail == kits.KIT_PREVIEW_AWAITING_INSTALL
@@ -407,10 +420,11 @@ def test_missing_provider_preview_groups_new_authoring_errors_without_install_or
     for predicate in (SEATS, PLAN):
         legacy = _claim_type(predicate, {"type": "integer"}).model_copy(
             update={
+                "pins": (pin,),
                 "precedence": ClaimPrecedence(
                     roles=("normative", "environment_binding", "observation", "derivation"),
                     revisable_by_procedures=("observation", "derivation"),
-                )
+                ),
             }
         )
         contents[_path(predicate)] = render_claim_type(legacy)
@@ -429,6 +443,7 @@ def test_missing_provider_preview_groups_new_authoring_errors_without_install_or
         result = _kit_preview(consumer, KitAddRequest(bundle=bundle))
         assert result.status == "would_block" and result.detail is not None, result
         assert "environment_binding" in result.detail
+        assert "pin_unresolved" not in result.detail
         if _path(SEATS) in paths:
             assert "cruxible.claim_type.retired_claim_role" in result.detail
         if "query-definitions/acme.accounts.json" in paths:
