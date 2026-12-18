@@ -343,6 +343,143 @@ def _open_worlds(
     reset_permissions()
 
 
+def _missing_provider_bundle(contents: dict[str, bytes]) -> KitBundle:
+    from cruxible_client.contracts.kits import KitManifest, KitProvider, KitProviderFile
+    from cruxible_core.service.kits import _artifact_state
+
+    provider = KitProvider(
+        provider_id="kit-call",
+        package="kit-call",
+        version="0.2.0",
+        wheel=KitProviderFile(
+            filename="kit_call-0.2.0-py3-none-any.whl", sha256="sha256:" + "1" * 64
+        ),
+        lock=KitProviderFile(filename="uv.lock", sha256="sha256:" + "2" * 64),
+        operations=("local.increment",),
+        delivery="index",
+    )
+    return KitBundle(
+        manifest=KitManifest(
+            kit_id="acme",
+            version="1.0.0",
+            owns=("acme.",),
+            providers=(provider,),
+            artifacts=tuple(
+                KitArtifact(
+                    path=path, artifact_digest=_artifact_state(path, contents[path]).artifact_digest
+                )
+                for path in sorted(contents)
+            ),
+        ),
+        artifacts=tuple(KitArtifactBytes.of(path, contents[path]) for path in sorted(contents)),
+    )
+
+
+def test_missing_provider_preview_groups_new_authoring_errors_without_install_or_proposal(
+    strict_worlds: tuple[_World, _World], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
+    from cruxible_client.contracts.claim_types import ClaimPrecedence, render_claim_type
+    from cruxible_client.contracts.query.definitions import render_query_definition
+    from cruxible_client.contracts.query.grammar import (
+        QueryClaimFieldRef,
+        QueryComparisonFilter,
+        QueryLiteralRef,
+    )
+    from cruxible_core.service import kits
+
+    _, consumer = strict_worlds
+    before = consumer.tree()
+
+    def forbidden(*args: object, **kwargs: object) -> typing.NoReturn:
+        pytest.fail("preview tried to install, connect or propose")
+
+    for name in ("_inspect_staged", "_install_providers", "_submit"):
+        monkeypatch.setattr(kits, name, forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    valid = {_path(SEATS): render_claim_type(_claim_type(SEATS, {"type": "integer"}))}
+    clean = _kit_preview(consumer, KitAddRequest(bundle=_missing_provider_bundle(valid)))
+    assert clean.status == "would_propose" and clean.approval_required
+    assert clean.detail == kits.KIT_PREVIEW_AWAITING_INSTALL
+    assert [step.action for step in clean.providers] == ["would_install"]
+    contents = {}
+    for predicate in (SEATS, PLAN):
+        legacy = _claim_type(predicate, {"type": "integer"}).model_copy(
+            update={
+                "precedence": ClaimPrecedence(
+                    roles=("normative", "environment_binding", "observation", "derivation"),
+                    revisable_by_procedures=("observation", "derivation"),
+                )
+            }
+        )
+        contents[_path(predicate)] = render_claim_type(legacy)
+    query = _query("acme.accounts", (SEATS,)).query_definition
+    where = QueryComparisonFilter(
+        left=QueryClaimFieldRef(binding="item", predicate=SEATS, field="role"),
+        operator="eq",
+        right=QueryLiteralRef(value="environment_binding"),
+        value_type="string",
+    )
+    contents["query-definitions/acme.accounts.json"] = render_query_definition(
+        QueryDefinition.model_validate({**query.model_dump(mode="json"), "where": where})
+    )
+    for paths in ([_path(SEATS)], ["query-definitions/acme.accounts.json"], list(contents)):
+        bundle = _missing_provider_bundle({path: contents[path] for path in paths})
+        result = _kit_preview(consumer, KitAddRequest(bundle=bundle))
+        assert result.status == "would_block" and result.detail is not None, result
+        assert "environment_binding" in result.detail
+        if _path(SEATS) in paths:
+            assert "cruxible.claim_type.retired_claim_role" in result.detail
+        if "query-definitions/acme.accounts.json" in paths:
+            assert "cruxible.query_definition.retired_claim_role" in result.detail
+        if len(paths) > 1:
+            assert "(2 definitions)" in result.detail
+        assert {step.path for step in result.plan} == set(paths)
+        assert result.providers == clean.providers
+        assert result.coordinate == clean.coordinate and result.coordinate is not None
+        assert result.proposal_id is None
+    assert consumer.tree() == before
+    assert not _kit_proposals(consumer, "acme")
+
+
+def test_missing_provider_preview_compares_only_writes_to_accepted_legacy_roles(
+    worlds: tuple[_World, _World],
+) -> None:
+    from cruxible_client.contracts.claim_types import render_claim_type
+    from cruxible_core.service.kits import KIT_PREVIEW_AWAITING_INSTALL
+
+    _, consumer = worlds
+    # Genesis carries this historical precedence. A release can carry it too.
+    alias = consumer.claim_type("semantic.alias")
+    assert "environment_binding" in alias.precedence.roles
+    edited = alias.model_copy(update={"description": "Edited legacy alias."})
+    widened = edited.model_copy(
+        update={"permitted_roles": ("environment_binding", *alias.permitted_roles)}
+    )
+    path = _path(alias.predicate)
+    for value, keep, action in (
+        (alias, (), "unchanged"),
+        (edited, (), "replace"),
+        (widened, (alias.identity.qualified,), "keep"),
+        (widened, (), "replace"),
+    ):
+        bundle = _missing_provider_bundle(
+            {
+                _path(SEATS): render_claim_type(_claim_type(SEATS, {"type": "integer"})),
+                path: render_claim_type(value),
+            }
+        )
+        preview = _kit_preview(consumer, KitAddRequest(bundle=bundle, keep=keep))
+        assert {row.path: row.action for row in preview.plan}.get(path) == action, preview
+        if value is widened and not keep:
+            assert preview.status == "would_block"
+            assert preview.detail and "permitted_roles" in preview.detail
+        else:
+            assert preview.status == "would_propose" and not preview.approval_required
+            assert preview.detail == KIT_PREVIEW_AWAITING_INSTALL
+
+
 def test_a_release_installs_byte_identical_and_reinstalling_it_changes_nothing(
     worlds: tuple[_World, _World],
 ) -> None:

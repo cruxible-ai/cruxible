@@ -522,6 +522,9 @@ def test_a_kit_bundles_its_provider_installs_it_first_and_its_blueprint_takes_an
         preview = _add(consumer, release)
         assert preview.status == "would_propose", preview
         assert [step.action for step in preview.providers] == ["would_install"]
+        from cruxible_core.service.kits import KIT_PREVIEW_AWAITING_INSTALL
+
+        assert preview.detail == KIT_PREVIEW_AWAITING_INSTALL
         assert "kit-call" not in str(_tree(consumer).keys())
 
         added = _add(consumer, release, dry_run=False)

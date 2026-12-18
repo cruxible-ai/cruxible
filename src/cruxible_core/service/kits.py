@@ -138,7 +138,11 @@ from cruxible_core.errors import ConfigError, DataValidationError, RequestRefuse
 from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProjectionCoordinate
 from cruxible_core.indexes.sql_batch import select_in
 from cruxible_core.ledger.bootstrap import genesis_seed_files
-from cruxible_core.proposals.proposals import ProposalAdmissionRequest, ProposalHeadMovedError
+from cruxible_core.proposals.proposals import (
+    ProposalAdmissionRequest,
+    ProposalHeadMovedError,
+    independent_authoring_diagnostics,
+)
 from cruxible_core.providers.automation_carry import carry_automation, parse_carry_line
 from cruxible_core.providers.build_moves import (
     Mover,
@@ -3146,7 +3150,7 @@ def _add_kit(
     }
     # The definitions pin what the bundled providers register, so a commit
     # prepares those first and proposes their builds beside the definitions. A
-    # preview cannot prepare, so it plans the definitions without evaluating them.
+    # preview can check only what is independent of those builds.
     awaiting_install = bool(missing) and not any(step.action == "blocked" for step in steps)
     prepared_batch: BatchedProviderPreparations | None = None
     provider_writes: dict[str, bytes] = {}
@@ -3306,8 +3310,10 @@ def _add_kit(
         connection = projection.typed.connection
         movers = _kit_movers(connection, tree, shipped, diff.writes)
         if awaiting_install:
-            # The kit's builds are not installed yet, so nothing can be moved or
-            # evaluated: the preview names what the change will move and stop.
+            issues = independent_authoring_diagnostics(diff.writes, tree, mode.head.compiler)
+            if issues:
+                blocked.append(_kit_refusal_detail(issues, tree, removal=False))
+            # Inventory moves and stops even when a definition would block.
             repins = tuple(
                 ProviderRepinV1(
                     identity=mover.identity.qualified,
@@ -3454,8 +3460,7 @@ def _add_kit(
             kit_id=manifest.kit_id,
             version=manifest.version,
             status="would_propose",
-            # Nothing is evaluated before the installs, so the instance's
-            # approval policy answers whether they and the definitions wait.
+            # Full admission needs the prepared providers. Report the current policy.
             approval_required=_policy_requires_approval(tree),
             plan=plan,
             detail=KIT_PREVIEW_AWAITING_INSTALL,
