@@ -205,7 +205,7 @@ def test_law_bounded_historical_reads_two_scales_reuse_parity_and_cleanup(
     # Reopening the CAS would allocate three directory descriptors and run landing
     # reconciliation again, even if no historical build is necessary.
     instance._disk_body_store()
-    with instance.bind_accepted_projection(evicted_1):
+    with instance.bind_accepted_projection(evicted_1, allow_historical_build=True):
         pass
     with monkeypatch.context() as patch:
 
@@ -214,7 +214,7 @@ def test_law_bounded_historical_reads_two_scales_reuse_parity_and_cleanup(
 
         patch.setattr(ContentAddressedBodyStore, "__init__", no_reopen)
         for _ in range(3):
-            with instance.bind_accepted_projection(evicted_1):
+            with instance.bind_accepted_projection(evicted_1, allow_historical_build=True):
                 pass
 
     # 2. Paginated query across multiple sequential pages at evicted_1 -> at most 1 build.
@@ -296,7 +296,7 @@ def test_law_bounded_historical_reads_two_scales_reuse_parity_and_cleanup(
 
     # Exact parity against cold reference reconstruction (including derived based_on claims).
     cold_digest = _cold_logical_digest(instance, evicted_1, tmp_path / "cold-ref")
-    with instance.bind_accepted_projection(evicted_1) as reused:
+    with instance.bind_accepted_projection(evicted_1, allow_historical_build=True) as reused:
         assert reused.manifest.logical_digest == cold_digest
 
     # Still only ONE build across ALL paginated, batch, missing, repeated and derived reads!
@@ -587,7 +587,7 @@ def test_single_oversized_build_refused_for_disk_and_memory_with_full_cleanup(
     )
     instance.set_historical_projection_coordinator(tiny_disk_mgr)
     with pytest.raises(ReadRefusalError) as disk_exc:
-        with instance.bind_accepted_projection(evicted_1):
+        with instance.bind_accepted_projection(evicted_1, allow_historical_build=True):
             pass
     assert disk_exc.value.error_code == "cruxible.read.historical_build_temp_budget_exceeded"
     assert disk_exc.value.http_status == 503
@@ -643,20 +643,20 @@ def test_ttl_lru_oversize_for_cache_abandoned_reader_and_orphan_sweep(
     )
     instance.set_historical_projection_coordinator(mgr)
 
-    with instance.bind_accepted_projection(evicted_1) as h1:
+    with instance.bind_accepted_projection(evicted_1, allow_historical_build=True) as h1:
         dir_1 = h1.manifest_path.parent
         assert dir_1.exists()
     assert dir_1.exists()  # cached within TTL
 
     # Re-read before TTL expires -> cache hit, same directory, 0 new builds.
     now[0] = 105.0
-    with instance.bind_accepted_projection(evicted_1) as h1b:
+    with instance.bind_accepted_projection(evicted_1, allow_historical_build=True) as h1b:
         assert h1b.manifest_path.parent == dir_1
     assert mgr.stats().builds_started == 1
     assert mgr.stats().cache_hits == 1
 
     # Building evicted_2 evicts idle evicted_1 via LRU (cache_max_entries=1).
-    with instance.bind_accepted_projection(evicted_2) as h2:
+    with instance.bind_accepted_projection(evicted_2, allow_historical_build=True) as h2:
         dir_2 = h2.manifest_path.parent
     assert not dir_1.exists()
     assert dir_2.exists()
@@ -679,7 +679,7 @@ def test_ttl_lru_oversize_for_cache_abandoned_reader_and_orphan_sweep(
         )
     )
     instance.set_historical_projection_coordinator(small_cache_mgr)
-    with instance.bind_accepted_projection(evicted_1) as h_big:
+    with instance.bind_accepted_projection(evicted_1, allow_historical_build=True) as h_big:
         big_dir = h_big.manifest_path.parent
         assert big_dir.exists()
     assert not big_dir.exists()
@@ -691,7 +691,7 @@ def test_ttl_lru_oversize_for_cache_abandoned_reader_and_orphan_sweep(
         budget=HistoricalProjectionBudget(cache_max_bytes=0)
     )
     instance.set_historical_projection_coordinator(no_cache_mgr)
-    leaked_handle = instance.bind_accepted_projection(evicted_1)
+    leaked_handle = instance.bind_accepted_projection(evicted_1, allow_historical_build=True)
     abandoned_dir = leaked_handle.manifest_path.parent
     assert abandoned_dir.exists()
     del leaked_handle
@@ -742,10 +742,10 @@ def test_trust_tamper_refusal_instance_isolation_and_c14_access_boundary(
     instance_b.set_historical_projection_coordinator(shared_mgr)
 
     # 1. Two instances sharing one coordinator stay strictly isolated.
-    with instance_a.bind_accepted_projection(evicted_a) as ha:
+    with instance_a.bind_accepted_projection(evicted_a, allow_historical_build=True) as ha:
         dir_a = ha.manifest_path.parent
         piece_a = ha.piece_paths[0]
-    with instance_b.bind_accepted_projection(evicted_b) as hb:
+    with instance_b.bind_accepted_projection(evicted_b, allow_historical_build=True) as hb:
         dir_b = hb.manifest_path.parent
     assert dir_a != dir_b
     assert shared_mgr.stats().builds_started == 2
@@ -757,7 +757,7 @@ def test_trust_tamper_refusal_instance_isolation_and_c14_access_boundary(
         fh.seek(0)
         fh.write(b"CORRUPTED_BYTES!")
     with pytest.raises(ProjectionIntegrityError):
-        instance_a.bind_accepted_projection(evicted_a)
+        instance_a.bind_accepted_projection(evicted_a, allow_historical_build=True)
     assert not dir_a.exists()
 
     # 3. C14 access boundary: two callers with different BodyAccessContext share the same
@@ -813,7 +813,7 @@ def test_aggregate_temp_byte_budget_protects_active_reader_and_refuses_second_bu
         budget=HistoricalProjectionBudget(cache_max_bytes=0)
     )
     instance.set_historical_projection_coordinator(probe_mgr)
-    with instance.bind_accepted_projection(evicted_1):
+    with instance.bind_accepted_projection(evicted_1, allow_historical_build=True):
         one_size = probe_mgr.stats().active_snapshot_bytes
     assert one_size > 0
 
@@ -830,11 +830,11 @@ def test_aggregate_temp_byte_budget_protects_active_reader_and_refuses_second_bu
     instance.set_historical_projection_coordinator(tight_mgr)
     access = BodyAccessContext(principal_id="reader", can_read_body=True)
 
-    with instance.bind_accepted_projection(evicted_1) as active_handle:
+    with instance.bind_accepted_projection(evicted_1, allow_historical_build=True) as active_handle:
         assert tight_mgr.stats().active_snapshot_bytes == one_size
         # 2nd distinct coordinate cannot fit alongside active_handle -> typed refusal, never head!
         with pytest.raises(ReadRefusalError) as exc:
-            with instance.bind_accepted_projection(evicted_2):
+            with instance.bind_accepted_projection(evicted_2, allow_historical_build=True):
                 pass
         assert exc.value.error_code == "cruxible.read.historical_build_temp_budget_exceeded"
         assert exc.value.http_status == 503
@@ -1041,7 +1041,7 @@ def test_line_derived_input_claim_digests_reconstruct_and_match_cold_oracle(
     mgr = HistoricalProjectionCoordinator()
     instance.set_historical_projection_coordinator(mgr)
     cold_digest = _cold_logical_digest(instance, evicted_target, tmp_path / "cold-derived")
-    with instance.bind_accepted_projection(evicted_target) as handle:
+    with instance.bind_accepted_projection(evicted_target, allow_historical_build=True) as handle:
         assert handle.manifest.logical_digest == cold_digest
         pin_rows = handle.typed.connection.execute(
             "SELECT source_identity, edge_kind, ordinal, target_identity, target_digest, "
@@ -1104,7 +1104,7 @@ def test_concurrent_distinct_builds_cannot_double_spend_temp_byte_budget(
         assert mgr.stats().reserved_staging_bytes == cap
         # While Build 1 holds the atomic reservation, Build 2 cannot double-spend the budget.
         with pytest.raises(ReadRefusalError) as exc:
-            with instance.bind_accepted_projection(evicted_2):
+            with instance.bind_accepted_projection(evicted_2, allow_historical_build=True):
                 pass
         assert exc.value.error_code == "cruxible.read.historical_build_temp_budget_exceeded"
         assert exc.value.context.get("single_build") is False
@@ -1135,7 +1135,7 @@ def test_sub_page_budget_rejected_before_sqlite_and_publication_overhead_bounded
         )
         instance.set_historical_projection_coordinator(mgr)
         with pytest.raises(ReadRefusalError) as exc:
-            with instance.bind_accepted_projection(evicted_1):
+            with instance.bind_accepted_projection(evicted_1, allow_historical_build=True):
                 pass
         assert exc.value.error_code == "cruxible.read.historical_build_temp_budget_exceeded"
         assert exc.value.context.get("single_build") is True
@@ -1216,7 +1216,7 @@ def test_abandoned_handle_releases_fds_and_holds_and_gc_does_not_deadlock(
     )
     instance.set_historical_projection_coordinator(mgr)
 
-    handle = instance.bind_accepted_projection(evicted_1)
+    handle = instance.bind_accepted_projection(evicted_1, allow_historical_build=True)
     abandoned_dir = handle.manifest_path.parent
     pin_key = handle._mvcc_pin_key
     assert pin_key is not None
@@ -1262,7 +1262,7 @@ def test_abandoned_handle_releases_fds_and_holds_and_gc_does_not_deadlock(
 
     monkeypatch.setattr(proj_sqlite.ProjectionHandle, "require_source_authentication", _boom)
     with pytest.raises(ProjectionIntegrityError, match="simulated attach_sources failure"):
-        instance.bind_accepted_projection(evicted_1)
+        instance.bind_accepted_projection(evicted_1, allow_historical_build=True)
     assert mgr.stats().total_temp_bytes == 0
     assert list(proj_dir.glob(f"{EPHEMERAL_DIR_PREFIX}*")) == []
 
@@ -1318,7 +1318,7 @@ def test_shutdown_close_forbids_cache_repopulation_and_timer_reaps_idle_entries(
         budget=HistoricalProjectionBudget(cache_ttl_seconds=0.15)
     )
     instance.set_historical_projection_coordinator(auto_mgr)
-    with instance.bind_accepted_projection(evicted_1) as h:
+    with instance.bind_accepted_projection(evicted_1, allow_historical_build=True) as h:
         auto_dir = h.manifest_path.parent
     assert auto_dir.exists()
     deadline = time.monotonic() + 3.0
@@ -1485,7 +1485,7 @@ def test_delayed_or_evicted_cursor_pagination_rebuilds_cleanly_with_exact_parity
         page_num += 1
         if page_num == 1:
             # Force LRU eviction of evicted_1 before page 2.
-            with instance.bind_accepted_projection(evicted_2):
+            with instance.bind_accepted_projection(evicted_2, allow_historical_build=True):
                 pass
         if not page.truncated or page.next_cursor is None:
             break
@@ -1625,7 +1625,7 @@ def test_cyclic_gc_finalizer_never_deadlocks_under_held_locks_and_drains_without
         (proj_mvcc._KNOWN_STAMPS_LOCK, "_KNOWN_STAMPS_LOCK"),
         (proj_sqlite._TRUSTED_STAMPS_LOCK, "_TRUSTED_STAMPS_LOCK"),
     ):
-        handle = instance.bind_accepted_projection(evicted_1)
+        handle = instance.bind_accepted_projection(evicted_1, allow_historical_build=True)
         abandoned_dir = handle.manifest_path.parent
         pin_key = handle._mvcc_pin_key
         assert pin_key is not None
@@ -1673,7 +1673,7 @@ def test_cyclic_gc_finalizer_never_deadlocks_under_held_locks_and_drains_without
     )
 
     # 3. Explicit close() stays synchronous and deterministic (no polling needed).
-    explicit_handle = instance.bind_accepted_projection(evicted_1)
+    explicit_handle = instance.bind_accepted_projection(evicted_1, allow_historical_build=True)
     explicit_dir = explicit_handle.manifest_path.parent
     exp_pin_key = explicit_handle._mvcc_pin_key
     assert exp_pin_key is not None
@@ -1911,7 +1911,7 @@ def test_oversized_cas_promotion_output_refused_before_read_and_matches_oracle_w
     )
     instance.set_historical_projection_coordinator(per_input_mgr)
     with pytest.raises(ReadRefusalError) as input_exc:
-        instance.bind_accepted_projection(evicted_promo)
+        instance.bind_accepted_projection(evicted_promo, allow_historical_build=True)
     assert input_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
     assert input_exc.value.http_status == 503
     assert input_exc.value.context.get("limit_kind") == "max_promotion_output_bytes"
@@ -1950,7 +1950,7 @@ def test_oversized_cas_promotion_output_refused_before_read_and_matches_oracle_w
     )
     instance.set_historical_projection_coordinator(tight_mem_mgr)
     with pytest.raises(ReadRefusalError) as mem_exc:
-        instance.bind_accepted_projection(evicted_promo)
+        instance.bind_accepted_projection(evicted_promo, allow_historical_build=True)
     assert mem_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
     assert mem_exc.value.context.get("limit_kind") == "max_build_memory_bytes"
     assert output_digest not in read_digests
@@ -1965,7 +1965,7 @@ def test_oversized_cas_promotion_output_refused_before_read_and_matches_oracle_w
     instance.set_historical_projection_coordinator(ok_mgr)
     cold_digest = _cold_logical_digest(instance, evicted_promo, tmp_path / "cold-promo")
     read_digests.clear()
-    with instance.bind_accepted_projection(evicted_promo) as handle:
+    with instance.bind_accepted_projection(evicted_promo, allow_historical_build=True) as handle:
         assert read_digests.count(output_digest) == 1
         assert handle.manifest.logical_digest == cold_digest
         facts = handle.typed.facts(
@@ -2062,7 +2062,7 @@ def test_many_distinct_citation_envelopes_bounded_without_duplicate_reads_and_ma
     )
     instance.set_historical_projection_coordinator(single_env_mgr)
     with pytest.raises(ReadRefusalError) as env_exc:
-        instance.bind_accepted_projection(evicted_cited)
+        instance.bind_accepted_projection(evicted_cited, allow_historical_build=True)
     assert env_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
     assert env_exc.value.context.get("limit_kind") == "max_citation_envelope_bytes"
     assert read_counts == {}
@@ -2083,7 +2083,7 @@ def test_many_distinct_citation_envelopes_bounded_without_duplicate_reads_and_ma
     )
     instance.set_historical_projection_coordinator(retained_cap_mgr)
     with pytest.raises(ReadRefusalError) as ret_exc:
-        instance.bind_accepted_projection(evicted_cited)
+        instance.bind_accepted_projection(evicted_cited, allow_historical_build=True)
     assert ret_exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
     assert ret_exc.value.context.get("limit_kind") == "max_retained_citation_bytes"
     assert 0 < len(read_counts) < 16
@@ -2097,7 +2097,7 @@ def test_many_distinct_citation_envelopes_bounded_without_duplicate_reads_and_ma
     read_counts.clear()
     ok_mgr = HistoricalProjectionCoordinator(budget=HistoricalProjectionBudget(cache_max_bytes=0))
     instance.set_historical_projection_coordinator(ok_mgr)
-    with instance.bind_accepted_projection(evicted_cited) as handle:
+    with instance.bind_accepted_projection(evicted_cited, allow_historical_build=True) as handle:
         ephemeral_digest = handle.manifest.logical_digest
         backlink_count = handle.typed.connection.execute(
             "SELECT COUNT(*) FROM backlinks WHERE relation='cites'"
@@ -2171,7 +2171,7 @@ def test_sqlite_memory_journal_and_temp_work_included_in_admission_and_midbuild_
         budget=HistoricalProjectionBudget(cache_max_bytes=0)
     )
     instance.set_historical_projection_coordinator(probe_mgr)
-    with instance.bind_accepted_projection(evicted_1) as handle:
+    with instance.bind_accepted_projection(evicted_1, allow_historical_build=True) as handle:
         actual_piece_bytes = handle.piece_paths[0].stat().st_size
     probe_stats = probe_mgr.stats()
     # Compute the working-set estimate right before SQLite's actual DB pages push
@@ -2272,7 +2272,7 @@ def test_failed_cleanup_wakes_slot_waiter_and_scoped_clear_retries_alias(
     with ThreadPoolExecutor(max_workers=1) as pool:
         builder = pool.submit(build_first)
         assert entered.wait(5)
-        with instance.bind_accepted_projection(second):
+        with instance.bind_accepted_projection(second, allow_historical_build=True):
             with pytest.raises(RuntimeError, match="injected build failure"):
                 builder.result(timeout=5)
             assert failed[0].exists() and mgr.stats().deleting_temp_bytes > 0
@@ -2371,7 +2371,7 @@ def test_in_memory_logical_db_and_row_copies_accounted_in_memory_budget(
         budget=HistoricalProjectionBudget(cache_max_bytes=0)
     )
     instance.set_historical_projection_coordinator(probe_mgr)
-    with instance.bind_accepted_projection(evicted_1) as handle:
+    with instance.bind_accepted_projection(evicted_1, allow_historical_build=True) as handle:
         actual_piece_bytes = handle.piece_paths[0].stat().st_size
     monkeypatch.undo()
 
@@ -2524,7 +2524,7 @@ def test_citation_pre_read_memory_budget_includes_resident_logical_sqlite_pages(
         budget=HistoricalProjectionBudget(cache_max_bytes=0)
     )
     instance.set_historical_projection_coordinator(probe_mgr)
-    with instance.bind_accepted_projection(evicted_cited):
+    with instance.bind_accepted_projection(evicted_cited, allow_historical_build=True):
         pass
     monkeypatch.undo()
 
@@ -2579,7 +2579,7 @@ def test_citation_pre_read_memory_budget_includes_resident_logical_sqlite_pages(
     )
     instance.set_historical_projection_coordinator(tight_mgr)
     with pytest.raises(ReadRefusalError) as exc:
-        instance.bind_accepted_projection(evicted_cited)
+        instance.bind_accepted_projection(evicted_cited, allow_historical_build=True)
     assert exc.value.error_code == "cruxible.read.historical_build_memory_budget_exceeded"
     assert "capture envelope" in str(exc.value).lower()
     assert "in-memory sqlite staging" in str(exc.value).lower()

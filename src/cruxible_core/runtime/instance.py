@@ -319,6 +319,10 @@ _VALIDATED_PATH_CAPACITY = 64
 _PROJECTION_POOL: ContextVar[ProjectionPool | None] = ContextVar(
     "cruxible_projection_pool", default=None
 )
+# Nested helpers in an explicit historical read can bind only its exact target.
+_HISTORICAL_READ: ContextVar[tuple[int, AcceptedProjectionCoordinate] | None] = ContextVar(
+    "cruxible_historical_read", default=None
+)
 _PathBinding = tuple[str, tuple[tuple[tuple[int, int, int], ...], ...]]
 _VALIDATED_PATHS: OrderedDict[
     tuple[str, tuple[tuple[str, Any], ...]],
@@ -3422,9 +3426,20 @@ class PlaybillInstance:
             fact_memo=self._owner_facts,
         )
 
+    @contextmanager
+    def historical_read(self, coordinate: AcceptedProjectionCoordinate) -> Iterator[None]:
+        """Opt a multi-bind historical request into bounded builds at one coordinate."""
+        token = _HISTORICAL_READ.set((id(self), coordinate))
+        try:
+            yield
+        finally:
+            _HISTORICAL_READ.reset(token)
+
     def bind_accepted_projection(
         self,
         coordinate: AcceptedProjectionCoordinate,
+        *,
+        allow_historical_build: bool = False,
     ) -> ProjectionHandle:
         """Bind a current serving or retained historical immutable projection.
 
@@ -3437,9 +3452,15 @@ class PlaybillInstance:
         direct = active_direct_ledger_handle(self, coordinate)
         if direct is not None:
             return direct
+
+        def fresh() -> ProjectionHandle:
+            if allow_historical_build or _HISTORICAL_READ.get() == (id(self), coordinate):
+                return self._bind_accepted_projection(coordinate, allow_historical_build=True)
+            return self._bind_accepted_projection(coordinate)
+
         pool = _PROJECTION_POOL.get()
         if pool is None:
-            return self._bind_accepted_projection(coordinate)
+            return fresh()
         key = (
             id(self),
             coordinate.git_oid,
@@ -3477,7 +3498,7 @@ class PlaybillInstance:
                 if memo is not None:
                     memo[verified] = recovered
             return reused
-        return pool.adopt(key, self._bind_accepted_projection(coordinate), owner=self)
+        return pool.adopt(key, fresh(), owner=self)
 
     @contextmanager
     def projection_scope(self) -> Iterator[None]:
@@ -3569,6 +3590,7 @@ class PlaybillInstance:
         coordinate: AcceptedProjectionCoordinate,
         *,
         allow_rebuild: bool = True,
+        allow_historical_build: bool = False,
     ) -> ProjectionHandle:
         verified = self.resolve_accepted_coordinate(
             git_oid=coordinate.git_oid,
@@ -3623,6 +3645,12 @@ class PlaybillInstance:
                     continue
             if not allow_rebuild:
                 raise ProjectionEvicted("historical projection was evicted; rebuild skipped")
+            if not allow_historical_build:
+                raise ProjectionEvicted(
+                    "Building an evicted historical projection is forbidden by default. "
+                    "Read the required artifacts directly from the ledger or explicitly "
+                    "opt in with allow_historical_build=True for a historical read."
+                )
             # Only replay-proven coordinates reach this point. Rebuild a missing
             # historical projection (never built, or evicted past retention)
             # under its own compiler via the bounded historical projection

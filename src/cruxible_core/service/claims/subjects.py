@@ -179,7 +179,7 @@ def service_get_playbill_subject(
     at: AcceptedCoordinate | None = None,
 ) -> PlaybillSubjectView:
     coordinate = accepted_coordinate_at(instance, at)
-    with instance.bind_accepted_projection(coordinate) as projection:
+    with instance.bind_accepted_projection(coordinate, allow_historical_build=True) as projection:
         subject = projection.subject(identity)
         if subject is None:
             raise SubjectNotFoundError(identity)

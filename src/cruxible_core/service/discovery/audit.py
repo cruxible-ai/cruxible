@@ -660,6 +660,17 @@ def _service_playbill_audit(
         instance,
         request.cursor.coordinate if request.cursor is not None else request.at,
     )
+    with instance.historical_read(internal):
+        return _audit_at(instance, request, actor_context, internal, coordinate)
+
+
+def _audit_at(
+    instance: PlaybillInstance,
+    request: PlaybillAuditRequestV1,
+    actor_context: GovernedActorContext,
+    internal: AcceptedProjectionCoordinate,
+    coordinate: AcceptedCoordinate,
+) -> PlaybillAuditResultV1:
     generation = _generation(instance, coordinate)
     input_head = _operational_input_head(instance)
     # G9 visibility note: all v1 audit facts are instance-class.  Until

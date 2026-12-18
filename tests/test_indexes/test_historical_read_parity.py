@@ -690,7 +690,7 @@ def test_f2_evidence_parity_retained_vs_evicted_across_access_damage_and_notices
     )
 
     claim_id = _claim_id_for(inst, WI1, "status")
-    with inst.bind_accepted_projection(target_coord) as proj:
+    with inst.bind_accepted_projection(target_coord, allow_historical_build=True) as proj:
         claim_obj = proj.typed.source(f"Claim:{claim_id}")
     cap_digest = claim_obj.backing.capture_digests[0]
     env = cm_mod.capture_envelope(inst.body_store(), cap_digest, access=keyholder)
@@ -2093,7 +2093,7 @@ def test_f4_freshness_horizon_missing_restricted_envelope_and_mixed_capture_proo
     # Locate restricted Capture digests for (a) and (b) by commitment digest (never sort order).
     from cruxible_client.contracts.claims import claim_citation_references
 
-    with inst.bind_accepted_projection(target_coord) as proj:
+    with inst.bind_accepted_projection(target_coord, allow_historical_build=True) as proj:
         c_fresh = proj.typed.source(f"Claim:{claim_fresh_id}")
         c_mixed_raw = proj.typed.source(f"Claim:{claim_mixed_id}")
     fresh_cap_digest = c_fresh.backing.capture_digests[0]
@@ -2457,7 +2457,7 @@ def test_f5_unindexed_withheld_attachment_never_bypasses_claim_wide_integrity_ch
     assert w2.status == "accepted", w2
     evicted = inst.accepted_coordinate()
 
-    with inst.bind_accepted_projection(evicted) as proj:
+    with inst.bind_accepted_projection(evicted, allow_historical_build=True) as proj:
         raw_c = proj.typed.source(f"Claim:{claim_id}")
         eff_c = att_mod.claim_with_active_attachments(
             inst, evicted, raw_c, connection=proj.typed.connection
@@ -3178,7 +3178,7 @@ def test_r3_mixed_proof_after_replace_fails_closed_when_metadata_missing(
         assert claim_id is not None
         target_coord = inst.accepted_coordinate()
 
-        with inst.bind_accepted_projection(target_coord) as proj:
+        with inst.bind_accepted_projection(target_coord, allow_historical_build=True) as proj:
             raw_c = proj.typed.source(f"Claim:{claim_id}")
         digests = [ref.capture_digest for ref in claim_citation_references(raw_c)]
         sec_digests = [
@@ -3573,7 +3573,7 @@ def test_r2_hydrated_restricted_capture_respects_max_citation_envelope_bytes(
     )
     claim_id = _claim_id_for(inst, WI1, "status")
     target_coord = inst.accepted_coordinate()
-    with inst.bind_accepted_projection(target_coord) as proj:
+    with inst.bind_accepted_projection(target_coord, allow_historical_build=True) as proj:
         cap_digest = proj.typed.source(f"Claim:{claim_id}").backing.capture_digests[0]
     env_size = inst.body_store()._path(cap_digest).stat().st_size
     assert env_size >= 1500, f"Expected envelope >= 1500 bytes, got {env_size}"
@@ -4092,7 +4092,7 @@ def test_r3_historical_why_cross_subject_span_historical_only_link_and_completen
     # (2) Replace WI1's evidence under `revision_evidence="replace"` so its old Capture
     #     LEAVES HEAD `captures` & `citation_group_members` completely!
     # (3) Evict `target_coord` from retained MVCC.
-    with inst.bind_accepted_projection(target_coord) as proj:
+    with inst.bind_accepted_projection(target_coord, allow_historical_build=True) as proj:
         old_target_cap = proj.typed.source(f"Claim:{live_wi1}").backing.capture_digests[0]
     _write(inst, RetireChange(target=later_ret_wi4), because="Retire WI4 after target coordinate.")
     _write(

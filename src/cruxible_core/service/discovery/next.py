@@ -8497,19 +8497,22 @@ def summarize_playbill_next(
         raise ValueError("a next summary reads the current queue, not a page or delta")
     coordinate = _resolve_coordinate(instance, request.at)
     request = request.model_copy(update={"at": AcceptedCoordinate.from_internal(coordinate)})
-    queue = _next_queue(
-        instance,
-        request=request,
-        caller_principal_id=caller_principal_id,
-        caller_rung=caller_rung,
-        read_context=ClaimVerdictReadContext(instance, coordinate),
-        heads=heads,
-    )
-    setup = sum(item.severity == "setup" for item in queue.items)
-    problems = queue.items[: len(queue.items) - setup]
-    top = problems[:3]
-    if not request.full_ids:
-        top = _humanize_next_items(instance, queue.coordinate, top, surface=request.caller_surface)
+    with instance.historical_read(coordinate):
+        queue = _next_queue(
+            instance,
+            request=request,
+            caller_principal_id=caller_principal_id,
+            caller_rung=caller_rung,
+            read_context=ClaimVerdictReadContext(instance, coordinate),
+            heads=heads,
+        )
+        setup = sum(item.severity == "setup" for item in queue.items)
+        problems = queue.items[: len(queue.items) - setup]
+        top = problems[:3]
+        if not request.full_ids:
+            top = _humanize_next_items(
+                instance, queue.coordinate, top, surface=request.caller_surface
+            )
     return PlaybillNextSummary(top, len(problems), setup)
 
 
@@ -8549,23 +8552,26 @@ def service_playbill_next(
             # rather than fold the whole past queue only to find it moved (R8).
             raise _cursor_mismatch("the queue moved since the cursor's first page")
         request = _continued(request, continuation)
-    queue = _next_queue(
-        instance,
-        request=request,
-        caller_principal_id=caller_principal_id,
-        caller_rung=caller_rung,
-        caller_authoring_refusal=caller_authoring_refusal,
-        workspace_file_reader=workspace_file_reader,
-        body_access=body_access,
-    )
-    coordinate = queue.coordinate
-    public_coordinate = AcceptedCoordinate.from_internal(coordinate)
-    attestation_head = queue.attestation_head
-    observed, unobserved = queue.observed, queue.unobserved
-    consumer_healths, caller = queue.consumer_healths, queue.caller
-    items = _stamp_since(instance, queue.items, coordinate=public_coordinate)
-    if not request.full_ids:
-        items = _humanize_next_items(instance, coordinate, items, surface=request.caller_surface)
+    with instance.historical_read(_resolve_coordinate(instance, request.at)):
+        queue = _next_queue(
+            instance,
+            request=request,
+            caller_principal_id=caller_principal_id,
+            caller_rung=caller_rung,
+            caller_authoring_refusal=caller_authoring_refusal,
+            workspace_file_reader=workspace_file_reader,
+            body_access=body_access,
+        )
+        coordinate = queue.coordinate
+        public_coordinate = AcceptedCoordinate.from_internal(coordinate)
+        attestation_head = queue.attestation_head
+        observed, unobserved = queue.observed, queue.unobserved
+        consumer_healths, caller = queue.consumer_healths, queue.caller
+        items = _stamp_since(instance, queue.items, coordinate=public_coordinate)
+        if not request.full_ids:
+            items = _humanize_next_items(
+                instance, coordinate, items, surface=request.caller_surface
+            )
     # Match only the rows this queue actually carries. Resolved findings cannot
     # reserve space or contribute to leased_count. Never enumerate the lease table.
     from cruxible_core.exhaust.work_leases import active_work_leases

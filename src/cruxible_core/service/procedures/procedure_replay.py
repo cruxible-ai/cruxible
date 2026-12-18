@@ -887,24 +887,27 @@ def _load_historical_run_bundle(
     bound_internal = instance.resolve_accepted_coordinate(
         **admission.bound_coordinate.model_dump(mode="python", exclude={"tag"})
     )
-    if all_capture_digests and not access.can_read_restricted:
-        _, notice = capture_access_resolver(instance, coordinate=bound_internal).withheld(
-            tuple(sorted(all_capture_digests)), access
-        )
-        if notice is not None:
-            raise _restricted_evidence_error(run_id)
+    with instance.historical_read(bound_internal):
+        if all_capture_digests and not access.can_read_restricted:
+            _, notice = capture_access_resolver(instance, coordinate=bound_internal).withheld(
+                tuple(sorted(all_capture_digests)), access
+            )
+            if notice is not None:
+                raise _restricted_evidence_error(run_id)
 
-    # 2. Load the pinned historical Procedure definition & CaptureContracts at bound_coordinate
-    capture_contracts_by_digest: dict[str, CaptureContractAny] = {}
-    capture_contracts_by_qualified: dict[str, CaptureContractAny] = {}
-    with instance.bind_accepted_projection(bound_internal) as projection:
-        accepted_proc = projection.typed.source(admission.procedure_identity.qualified)
-        for pin in admission.full_pins:
-            if pin.target.kind == "CaptureContract":
-                cc_obj = projection.typed.source(pin.target.qualified)
-                if isinstance(cc_obj, (CaptureContractV1, CaptureContract, NamedCaptureContract)):
-                    capture_contracts_by_digest[pin.artifact_digest] = cc_obj
-                    capture_contracts_by_qualified[pin.target.qualified] = cc_obj
+        # 2. Load the pinned historical Procedure definition & CaptureContracts at bound_coordinate
+        capture_contracts_by_digest: dict[str, CaptureContractAny] = {}
+        capture_contracts_by_qualified: dict[str, CaptureContractAny] = {}
+        with instance.bind_accepted_projection(bound_internal) as projection:
+            accepted_proc = projection.typed.source(admission.procedure_identity.qualified)
+            for pin in admission.full_pins:
+                if pin.target.kind == "CaptureContract":
+                    cc_obj = projection.typed.source(pin.target.qualified)
+                    if isinstance(
+                        cc_obj, (CaptureContractV1, CaptureContract, NamedCaptureContract)
+                    ):
+                        capture_contracts_by_digest[pin.artifact_digest] = cc_obj
+                        capture_contracts_by_qualified[pin.target.qualified] = cc_obj
     definition = getattr(accepted_proc, "definition", None)
     if not isinstance(definition, ProcedureDefinition):
         raise _unavailable_material_error(
@@ -1232,6 +1235,20 @@ def _replay_playbill_procedure_run_readonly(
     operator: ProviderRuntimeOperatorProtocol,
 ) -> ProcedureRunReplayResult:
     bundle = _load_historical_run_bundle(instance, run_id=run_id, access=access)
+    with instance.historical_read(bundle.bound_internal):
+        return _replay_bundle(
+            instance, run_id=run_id, bundle=bundle, access=access, operator=operator
+        )
+
+
+def _replay_bundle(
+    instance: PlaybillInstance,
+    *,
+    run_id: str,
+    bundle: _HistoricalRunBundle,
+    access: BodyAccessContext,
+    operator: ProviderRuntimeOperatorProtocol,
+) -> ProcedureRunReplayResult:
     admission = bundle.admission
     if not bundle.derive_nodes:
         raise _unavailable_material_error(

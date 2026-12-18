@@ -980,23 +980,35 @@ def service_playbill_orient(
     of the change records since, never the vocabulary).
     """
 
-    result = _service_playbill_orient(
-        instance,
-        kind=kind,
-        section=section,
-        limit=limit,
-        cursor=cursor,
-        at=at,
-        evaluation_time=evaluation_time,
-        surface=surface,
-        caller=caller,
-        caller_rung=caller_rung,
-        caller_tools=caller_tools,
-        provider_lane=provider_lane,
-        consumers_running=consumers_running,
-        vocabulary_at=vocabulary_at,
-        access=access,
-    )
+    if kind is not None and section is not None:
+        raise _request_invalid(
+            "pass kind or section, not both; orient(kind=K) reads one kind, "
+            "orient(section=S) pages one artifact family"
+        )
+    if kind is not None and cursor is not None:
+        raise _request_invalid("orient(kind=K) is one page and takes no cursor; drop the cursor")
+    view = section or ("kind" if kind is not None else "kinds")
+    continuation, at = _continuation(instance, cursor, view=view, at=at)
+    coordinate = resolve_read_coordinate(instance, at)
+    with instance.historical_read(coordinate):
+        result = _service_playbill_orient(
+            instance,
+            kind=kind,
+            section=section,
+            limit=limit,
+            continuation=continuation,
+            coordinate=coordinate,
+            view=view,
+            evaluation_time=evaluation_time,
+            surface=surface,
+            caller=caller,
+            caller_rung=caller_rung,
+            caller_tools=caller_tools,
+            provider_lane=provider_lane,
+            consumers_running=consumers_running,
+            vocabulary_at=vocabulary_at,
+            access=access,
+        )
     if not full_ids:
         from cruxible_core.service.claims.shorten_payloads import shorten_orient_result
 
@@ -1010,8 +1022,9 @@ def _service_playbill_orient(
     kind: str | None = None,
     section: OrientSection | None = None,
     limit: int = ORIENT_DEFAULT_LIMIT,
-    cursor: str | None = None,
-    at: AcceptedCoordinate | str | None = None,
+    continuation: ListContinuation | None,
+    coordinate: AcceptedProjectionCoordinate,
+    view: str,
     evaluation_time: datetime | None = None,
     surface: OrientSurface = "cli",
     caller: OrientCaller | None = None,
@@ -1023,16 +1036,6 @@ def _service_playbill_orient(
     access: BodyAccessContext | None = None,
 ) -> OrientResult:
 
-    if kind is not None and section is not None:
-        raise _request_invalid(
-            "pass kind or section, not both; orient(kind=K) reads one kind, "
-            "orient(section=S) pages one artifact family"
-        )
-    if kind is not None and cursor is not None:
-        raise _request_invalid("orient(kind=K) is one page and takes no cursor; drop the cursor")
-    view = section or ("kind" if kind is not None else "kinds")
-    continuation, at = _continuation(instance, cursor, view=view, at=at)
-    coordinate = resolve_read_coordinate(instance, at)
     # Named by the caller or a cursor, or selected here: every read below is at it,
     # whatever is accepted meanwhile (a point-in-time read).
     served = AcceptedCoordinate.from_internal(coordinate)
