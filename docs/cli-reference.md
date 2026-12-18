@@ -824,14 +824,18 @@ or remembered context.
 
 ```text
 cruxible hook session-start [--dir DIR] [--timeout SECONDS] [--quiet-when-clean]
-cruxible hook check [--directory DIR] [--cursor-file PATH] [--timeout SECONDS] [--json]
-cruxible hook install [--active] [--settings PATH] [--command TEXT] [--print] [--json]
+                            [--format text|gemini|antigravity|cursor|copilot|cline]
+cruxible hook check [--directory DIR] [--cursor-file PATH] [--timeout SECONDS]
+                    [--format text|gemini|antigravity|cursor|copilot|cline] [--json]
+cruxible hook install [--harness claude|codex|gemini|antigravity] [--active]
+                      [--settings PATH] [--command TEXT] [--print] [--json]
 ```
 
 `session-start` is a coding-agent `SessionStart` hook. It reads `next` for the
-instance the folder (or `DIR`) is attached to, through a daemon that already
-answers (the binding's transport, the environment or remembered context, else
-the default socket). When the queue holds drifted citations
+instance the folder (or `DIR`, or `cwd`/`workspacePaths`/`workspaceRoots` from
+stdin JSON when using a non-text `--format`) is attached to, through a daemon
+that already answers (the binding's transport, the environment or remembered
+context, else the default socket). When the queue holds drifted citations
 (`citation_drifted`), stale dependencies (`claim_dependency_stale`), unread
 inbox items (`line_inbox_unread`, counted by item) or proposals awaiting review
 (`proposal_awaiting_approval`, `proposal_awaiting_activation`), it prints a
@@ -843,25 +847,36 @@ proposal only a reviewer can approve. When the queue holds none of those, it
 reads `orient` and prints one quiet orientation line naming the attached
 instance, accepted claim count, and live Subject kinds so a new session knows
 Cruxible tracks this workspace; pass `--quiet-when-clean` to print nothing on a
-clean queue. It always prints nothing and exits 0 when no workspace is
-attached, when no daemon answers, on any error, or when the read takes longer
-than `--timeout` (default 8 seconds). It never starts a daemon and never
-writes. Like `skills`, it reads no root options; `CRUXIBLE_ENV_FILE` is
-honored.
+clean queue. `--format` wraps the message (or emits a harness-valid empty JSON
+no-op when silent, offline, or timed out) for harnesses that require structured
+JSON on stdout (`gemini`, `antigravity`, `cursor`, `copilot`, or `cline`);
+`text` (the default) prints raw text for Claude Code and Codex CLI and prints
+nothing when silent. It always exits 0 when no workspace is attached, when no
+daemon answers, on any error, or when the read takes longer than `--timeout`
+(default 8 seconds). It never starts a daemon and never writes. Like `skills`,
+it reads no root options; `CRUXIBLE_ENV_FILE` is honored.
 
-`install` adds `cruxible hook session-start` (or `--command`) as a
-`SessionStart` hook in a Claude Code settings file, `.claude/settings.json`
-under the current directory unless `--settings` names another, keeping every
-other setting and hook. A file that already runs the command is left
-unchanged; a file that is not a JSON object is refused, never overwritten.
-`--print` prints the JSON snippet and writes nothing.
+`install` adds `cruxible hook session-start` (or `--command`) to a coding-agent
+harness settings file, keeping every other setting and hook:
 
-With `--active`, installation also adds `cruxible hook check` to
-`UserPromptSubmit`. The first check saves the current cursor silently under
-`~/.cruxible/hook-cursors/` for this instance and workspace. Later checks report
-new events once, or stay silent when nothing changed. They also stay silent
-on errors or timeout (default 5 seconds). Use `--json` to receive a page of
-events instead of a summary.
+- `--harness claude` (default): `.claude/settings.json` (`SessionStart`, plus `UserPromptSubmit` with `--active`).
+- `--harness codex`: `.codex/hooks.json` (`SessionStart`, plus `UserPromptSubmit` with `--active`; approve project hooks once via `/hooks` in Codex).
+- `--harness gemini`: `.gemini/settings.json` (`SessionStart`, plus `BeforeAgent` with `--active`, using `--format gemini` and `timeout: 15000` ms).
+- `--harness antigravity`: `.agents/hooks.json` under the `"cruxible"` key (`SessionStart`, plus `PreInvocation` with `--active`, using `--format antigravity`).
+
+Pass `--settings` to target another file path. A file that already runs the
+command is left unchanged; a file that is not a JSON object is refused, never
+overwritten. `--print` prints the harness JSON snippet and writes nothing.
+
+With `--active`, installation also registers `cruxible hook check` (with
+`--format` when required by the harness). The first check saves the current
+cursor silently under `~/.cruxible/hook-cursors/` for this instance and
+workspace. Later checks report new events once, or stay silent (or emit the
+harness's empty JSON no-op under `--format`) when nothing changed, on errors,
+or on timeout (default 5 seconds). Under `--format antigravity`, `check` reads
+stdin JSON and exits silently when `invocationNum > 0` so it only checks once
+per turn. Use `--json` (cannot be combined with a non-text `--format`) to
+receive a raw page of events instead of a summary.
 
 ## watch
 

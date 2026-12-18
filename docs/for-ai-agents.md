@@ -348,14 +348,59 @@ when no daemon is answering (it never starts one), on any error, or on a read
 slower than `--timeout` (default 8 seconds). Install it once per project:
 
 ~~~bash
-cruxible hook install                       # adds it to .claude/settings.json
-cruxible hook install --print               # the JSON snippet, for another host
+cruxible hook install                                  # .claude/settings.json (Claude Code)
+cruxible hook install --active                         # also check events on each prompt
+cruxible hook install --harness codex --active         # .codex/hooks.json (approve once via /hooks)
+cruxible hook install --harness gemini --active        # .gemini/settings.json (--format gemini)
+cruxible hook install --harness antigravity --active   # .agents/hooks.json (--format antigravity)
+cruxible hook install --print                          # JSON snippet without writing
 cruxible hook install --command "uvx cruxible hook session-start"
 ~~~
 
-`cruxible hook install` writes Claude Code's `.claude/settings.json` format;
-`cruxible hook session-start` itself is a plain CLI command that any
-hook-capable harness can run at session start and inject into context.
+`cruxible hook session-start` and `cruxible hook check` accept `--format`
+(`text`, `gemini`, `antigravity`, `cursor`, `copilot`, `cline`) so any
+hook-capable harness can consume their output directly without shell or `jq`
+wrappers:
+
+- **Cursor** (`.cursor/hooks.json` — `sessionStart` injects `additional_context`;
+  Cursor's `beforeSubmitPrompt` is currently gate-only and does not inject context):
+
+~~~json
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      { "command": "cruxible hook session-start --format cursor", "timeout": 15 }
+    ]
+  }
+}
+~~~
+
+- **VS Code / GitHub Copilot** (`.github/hooks/cruxible.json` — both events
+  inject `additionalContext` in VS Code Agent; Copilot CLI uses `sessionStart`
+  and drops `userPromptSubmitted` stdout):
+
+~~~json
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      { "type": "command", "command": "cruxible hook session-start --format copilot" }
+    ],
+    "userPromptSubmitted": [
+      { "type": "command", "command": "cruxible hook check --format copilot" }
+    ]
+  }
+}
+~~~
+
+- **Cline** (executable scripts `.clinerules/hooks/TaskStart` and
+  `.clinerules/hooks/UserPromptSubmit`):
+
+~~~bash
+#!/usr/bin/env bash
+exec cruxible hook session-start --format cline   # TaskStart (use `hook check` for UserPromptSubmit)
+~~~
 
 For every coding-agent harness (Codex, Cursor, OpenCode, Windsurf, Gemini CLI,
 or Claude Code, with or without session hooks), add a short reminder to your

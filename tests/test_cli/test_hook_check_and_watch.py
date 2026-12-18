@@ -265,3 +265,135 @@ def test_hook_install_active_derives_custom_prefix_and_watch_handles_sigint(tmp_
     monkeypatch.setattr(watch, "_require_instance_id", lambda: "inst_example")
     interrupted = CliRunner().invoke(cli, ["watch"])
     assert interrupted.exit_code == 0 and "Aborted" not in interrupted.output
+
+
+def test_hook_check_formats_envelopes_and_gates_antigravity_invocations(tmp_path, monkeypatch):
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    cursor = tmp_path / "cursor.json"
+    target = hook.AttentionTarget("inst_example", workspace, "http://test", None)
+    seen_cwds = []
+
+    def fake_target(cwd):
+        seen_cwds.append(cwd)
+        return target
+
+    monkeypatch.setattr(hook, "attention_target", fake_target)
+    ring = InstanceEventRing(tmp_path / "exhaust", target.instance_id, max_events=8)
+    ring.append("generation_accepted")
+    monkeypatch.setattr(
+        CruxibleClient, "read_events", lambda self, iid, *, after, wait: ring.read_after(after)
+    )
+    runner = CliRunner()
+
+    # --json and --format cannot be combined.
+    bad = runner.invoke(cli, ["hook", "check", "--json", "--format", "gemini"])
+    assert bad.exit_code != 0 and "cannot be combined" in bad.output
+
+    # First check seeds cursor silently and still emits valid JSON no-op for Gemini.
+    seed = runner.invoke(
+        cli,
+        [
+            "hook",
+            "check",
+            "--directory",
+            str(workspace),
+            "--cursor-file",
+            str(cursor),
+            "--format",
+            "gemini",
+        ],
+    )
+    assert seed.exit_code == 0 and json.loads(seed.output) == {}
+
+    # Gemini BeforeAgent envelope on new event.
+    ring.append("proposal_approved", proposal_id="PRO-9", actor_principal_id="reviewer")
+    gem = runner.invoke(
+        cli,
+        [
+            "hook",
+            "check",
+            "--directory",
+            str(workspace),
+            "--cursor-file",
+            str(cursor),
+            "--format",
+            "gemini",
+        ],
+    )
+    assert gem.exit_code == 0
+    gem_payload = json.loads(gem.output)
+    assert gem_payload["hookSpecificOutput"]["hookEventName"] == "BeforeAgent"
+    assert "PRO-9" in gem_payload["hookSpecificOutput"]["additionalContext"]
+
+    # Antigravity PreInvocation skips daemon call when invocationNum > 0.
+    ring.append("next_changed")
+    before_calls = len(seen_cwds)
+    skipped = runner.invoke(
+        cli,
+        ["hook", "check", "--cursor-file", str(cursor), "--format", "antigravity"],
+        input=json.dumps({"invocationNum": 2, "cwd": str(workspace)}),
+    )
+    assert skipped.exit_code == 0 and json.loads(skipped.output) == {}
+    assert len(seen_cwds) == before_calls
+
+    # Antigravity PreInvocation runs on invocationNum == 0 and resolves cwd from stdin.
+    fired = runner.invoke(
+        cli,
+        ["hook", "check", "--cursor-file", str(cursor), "--format", "antigravity"],
+        input=json.dumps({"invocationNum": 0, "cwd": str(workspace)}),
+    )
+    assert fired.exit_code == 0
+    ag_payload = json.loads(fired.output)
+    msg = ag_payload["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "next_changed" in msg
+    assert seen_cwds[-1] == workspace.resolve()
+
+    # Copilot and Cline envelopes + silent no-ops.
+    ring.append("inbox_added")
+    cop = runner.invoke(
+        cli,
+        [
+            "hook",
+            "check",
+            "--directory",
+            str(workspace),
+            "--cursor-file",
+            str(cursor),
+            "--format",
+            "copilot",
+        ],
+    )
+    assert "inbox_added" in json.loads(cop.output)["additionalContext"]
+
+    ring.append("proposal_activated", proposal_id="PRO-10")
+    cln = runner.invoke(
+        cli,
+        [
+            "hook",
+            "check",
+            "--directory",
+            str(workspace),
+            "--cursor-file",
+            str(cursor),
+            "--format",
+            "cline",
+        ],
+    )
+    cln_payload = json.loads(cln.output)
+    assert cln_payload["cancel"] is False and "PRO-10" in cln_payload["contextModification"]
+
+    cln_quiet = runner.invoke(
+        cli,
+        [
+            "hook",
+            "check",
+            "--directory",
+            str(workspace),
+            "--cursor-file",
+            str(cursor),
+            "--format",
+            "cline",
+        ],
+    )
+    assert json.loads(cln_quiet.output) == {"cancel": False}

@@ -1,4 +1,4 @@
-"""`cruxible hook`: a coding-agent ``SessionStart`` hook that surfaces Cruxible state.
+"""`cruxible hook`: coding-agent lifecycle hooks that surface Cruxible state.
 
 ``hook session-start`` reads ``cruxible next`` for the instance the current
 folder is attached to. When there is attention work a new session should know
@@ -7,15 +7,19 @@ awaiting review), it prints a short attention summary of three to five lines.
 When the queue is clean, it prints one quiet orientation line naming the
 attached instance, claim count, and live Subject kinds so a new session still
 knows Cruxible tracks this workspace (pass ``--quiet-when-clean`` to print
-nothing on a clean queue). Everything else prints nothing and exits 0: a folder
-with no attached workspace, no daemon answering, a daemon on another contract,
-any error, or a read that does not finish within ``--timeout`` seconds. It
-never starts a daemon and never writes.
+nothing on a clean queue). Everything else stays silent (or emits an empty
+harness JSON no-op when ``--format`` selects a JSON harness) and exits 0: a
+folder with no attached workspace, no daemon answering, a daemon on another
+contract, any error, or a read that does not finish within ``--timeout``
+seconds. It never starts a daemon and never writes.
 
-``hook install`` adds the command to a Claude Code settings file
-(``.claude/settings.json`` by default) as a ``SessionStart`` hook, or prints the
-snippet for another host with ``--print``. Hosts that follow the same
-convention add a hook command's stdout to the session's context.
+``hook install`` writes hook entries for a supported coding-agent harness
+(``claude``, ``codex``, ``gemini``, or ``antigravity``; default ``claude`` in
+``.claude/settings.json``), or prints the JSON snippet with ``--print``.
+``--format`` on ``session-start`` and ``check`` adapts stdout to each harness's
+context-injection contract (plain text for Claude Code and Codex CLI, or strict
+JSON envelopes for Gemini CLI, Antigravity, Cursor, VS Code/GitHub Copilot, and
+Cline).
 """
 
 from __future__ import annotations
@@ -23,6 +27,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
+import sys
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -43,6 +49,21 @@ CHECK_COMMAND = "cruxible hook check"
 DEFAULT_HOOK_COMMAND = "cruxible hook session-start"
 DEFAULT_SETTINGS = Path(".claude") / "settings.json"
 DEFAULT_TIMEOUT_S = 8.0
+HOOK_FORMATS = ("text", "gemini", "antigravity", "cursor", "copilot", "cline")
+HOOK_HARNESSES = ("claude", "codex", "gemini", "antigravity")
+_HARNESS_SETTINGS: Mapping[str, Path] = {
+    "claude": DEFAULT_SETTINGS,
+    "codex": Path(".codex") / "hooks.json",
+    "gemini": Path(".gemini") / "settings.json",
+    "antigravity": Path(".agents") / "hooks.json",
+}
+_HARNESS_FORMATS: Mapping[str, str] = {
+    "claude": "text",
+    "codex": "text",
+    "gemini": "gemini",
+    "antigravity": "antigravity",
+}
+_STDIN_READ_CAP_BYTES = 1024 * 1024
 #: The page size read; a larger queue reports its counts with a ``+``.
 _PAGE = 200
 #: Maximum kinds fetched on a clean queue to summarize what the instance tracks.
@@ -354,6 +375,89 @@ def session_start_summary(
     return outcome[0] if outcome else None
 
 
+def _read_hook_stdin() -> dict[str, Any] | None:
+    """Read an optional JSON hook payload from non-interactive stdin."""
+
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return None
+        raw = sys.stdin.read(_STDIN_READ_CAP_BYTES)
+    except Exception:  # noqa: BLE001 - hooks must never fail on stdin issues
+        return None
+    if not raw or not raw.strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _cwd_from_stdin(payload: Mapping[str, Any] | None) -> Path | None:
+    """Extract an existing workspace directory from a harness stdin payload."""
+
+    if not payload:
+        return None
+    raw_cwd = payload.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        candidate = Path(raw_cwd).expanduser()
+        if candidate.is_dir():
+            return candidate
+    for list_key in ("workspacePaths", "workspaceRoots"):
+        workspaces = payload.get(list_key)
+        if isinstance(workspaces, list):
+            for item in workspaces:
+                if isinstance(item, str) and item.strip():
+                    candidate = Path(item).expanduser()
+                    if candidate.is_dir():
+                        return candidate
+    return None
+
+
+def format_hook_output(
+    text: str | None,
+    *,
+    output_format: str = "text",
+    event: str = "session-start",
+) -> str | None:
+    """Format a hook message (or silence) for the target harness stdout contract."""
+
+    fmt = output_format.lower()
+    if fmt == "text":
+        return text
+    if fmt == "gemini":
+        if not text:
+            return "{}"
+        event_name = "SessionStart" if event == "session-start" else "BeforeAgent"
+        return json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": event_name,
+                    "additionalContext": text,
+                }
+            }
+        )
+    if fmt == "antigravity":
+        if not text:
+            return "{}"
+        return json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]})
+    if fmt == "cursor":
+        payload: dict[str, Any] = {"continue": True}
+        if text:
+            payload["additional_context"] = text
+        return json.dumps(payload)
+    if fmt == "copilot":
+        if not text:
+            return "{}"
+        return json.dumps({"additionalContext": text})
+    if fmt == "cline":
+        payload = {"cancel": False}
+        if text:
+            payload["contextModification"] = text
+        return json.dumps(payload)
+    raise click.BadParameter(f"unsupported format: {output_format}")
+
+
 @click.group("hook")
 def hook_group() -> None:
     """Coding-agent session hooks."""
@@ -380,35 +484,70 @@ def hook_group() -> None:
     default=False,
     help="Print nothing when the attention queue is clean.",
 )
+@click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(HOOK_FORMATS, case_sensitive=False),
+    default="text",
+    show_default=True,
+    help=(
+        "Output envelope for the target harness "
+        "(text, gemini, antigravity, cursor, copilot, cline)."
+    ),
+)
 @handle_errors
-def hook_session_start(directory: Path | None, timeout: float, quiet_when_clean: bool) -> None:
+def hook_session_start(
+    directory: Path | None, timeout: float, quiet_when_clean: bool, output_format: str
+) -> None:
     """Print an attention summary or one-line orientation for the attached instance.
 
     Prints a three-to-five-line attention summary when the queue holds drifted
     citations, stale dependencies, unread inbox items, or proposals awaiting
     review; prints one quiet orientation line when the queue is clean (unless
-    ``--quiet-when-clean`` is set). Silent, exit 0, when no workspace is
-    attached, no daemon answers, or anything fails.
+    ``--quiet-when-clean`` is set). Silent (or empty JSON no-op for JSON
+    formats), exit 0, when no workspace is attached, no daemon answers, or
+    anything fails.
     """
 
+    fmt = output_format.lower()
+    stdin_payload = _read_hook_stdin() if fmt != "text" else None
+    resolved_dir = directory or _cwd_from_stdin(stdin_payload) or Path.cwd()
     summary = session_start_summary(
-        (directory or Path.cwd()).resolve(),
+        resolved_dir.resolve(),
         timeout=timeout,
         quiet_when_clean=quiet_when_clean,
     )
-    if summary:
-        click.echo(summary)
+    rendered = format_hook_output(summary, output_format=fmt, event="session-start")
+    if rendered is not None:
+        click.echo(rendered)
 
 
-def session_start_hook_entry(command: str = DEFAULT_HOOK_COMMAND) -> dict[str, Any]:
-    """The Claude Code ``SessionStart`` hook group that runs ``command``."""
+def session_start_hook_entry(
+    command: str = DEFAULT_HOOK_COMMAND,
+    *,
+    harness: str = "claude",
+    name: str | None = None,
+) -> dict[str, Any]:
+    """The harness hook entry that runs ``command``."""
 
-    return {"hooks": [{"type": "command", "command": command, "timeout": 15}]}
+    target = harness.lower()
+    if target == "antigravity":
+        return {"type": "command", "command": command, "timeout": 15}
+    handler: dict[str, Any] = {
+        "type": "command",
+        "command": command,
+        "timeout": 15000 if target == "gemini" else 15,
+    }
+    if target == "gemini" and name:
+        handler["name"] = name
+    return {"hooks": [handler]}
 
 
-def _has_command(groups: object, command: str) -> bool:
+def _has_command(groups: object, command: str, *, flat: bool = False) -> bool:
     if not isinstance(groups, list):
         return False
+    if flat:
+        return any(isinstance(entry, dict) and entry.get("command") == command for entry in groups)
     for group in groups:
         hooks = group.get("hooks") if isinstance(group, dict) else None
         if isinstance(hooks, list) and any(
@@ -418,25 +557,79 @@ def _has_command(groups: object, command: str) -> bool:
     return False
 
 
-def _entries(command: str, active: bool) -> dict[str, str]:
-    entries = {"SessionStart": command}
+def _with_format_flag(command: str, fmt: str) -> str:
+    if fmt == "text":
+        return command
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+    if any(token == "--format" or token.startswith("--format=") for token in tokens):
+        return command
+    return f"{command} --format {fmt}"
+
+
+def _derive_check_command(command: str) -> str:
+    if command.endswith("hook session-start"):
+        return command.removesuffix("session-start") + "check"
+    marker = " hook session-start "
+    if marker in command:
+        prefix = command.split(marker, 1)[0]
+        return f"{prefix} hook check"
+    return CHECK_COMMAND
+
+
+def _entries(command: str, active: bool, *, harness: str = "claude") -> dict[str, str]:
+    target = harness.lower()
+    fmt = _HARNESS_FORMATS[target]
+    start_cmd = _with_format_flag(command, fmt)
+    entries = {"SessionStart": start_cmd}
     if active:
-        check_command = (
-            command.removesuffix("session-start") + "check"
-            if command.endswith("hook session-start")
-            else CHECK_COMMAND
-        )
-        entries["UserPromptSubmit"] = check_command
+        check_cmd = _with_format_flag(_derive_check_command(command), fmt)
+        active_event = {
+            "claude": "UserPromptSubmit",
+            "codex": "UserPromptSubmit",
+            "gemini": "BeforeAgent",
+            "antigravity": "PreInvocation",
+        }[target]
+        entries[active_event] = check_cmd
     return entries
 
 
-def install_session_start_hook(settings_path: Path, command: str, *, active: bool = False) -> bool:
+def _hook_snippet(command: str, active: bool, *, harness: str = "claude") -> dict[str, Any]:
+    target = harness.lower()
+    entries = _entries(command, active, harness=target)
+    if target == "antigravity":
+        return {
+            "cruxible": {
+                event: [session_start_hook_entry(cmd, harness=target)]
+                for event, cmd in entries.items()
+            }
+        }
+    return {
+        "hooks": {
+            event: [
+                session_start_hook_entry(
+                    cmd,
+                    harness=target,
+                    name="cruxible-session-start" if event == "SessionStart" else "cruxible-check",
+                )
+            ]
+            for event, cmd in entries.items()
+        }
+    }
+
+
+def install_session_start_hook(
+    settings_path: Path, command: str, *, active: bool = False, harness: str = "claude"
+) -> bool:
     """Add the hook to ``settings_path`` (created when absent); False when already there.
 
     Every other setting and hook is kept. A file that is not a JSON object is
     refused, never overwritten.
     """
 
+    target = harness.lower()
     settings: dict[str, Any] = {}
     if settings_path.exists():
         try:
@@ -444,21 +637,24 @@ def install_session_start_hook(settings_path: Path, command: str, *, active: boo
         except json.JSONDecodeError as exc:
             raise click.ClickException(
                 f"{settings_path} is not valid JSON ({exc}); fix it, or add the hook by hand "
-                "(cruxible hook install --print)"
+                f"(cruxible hook install --harness {target} --print)"
             ) from exc
         if not isinstance(loaded, dict):
             raise click.ClickException(f"{settings_path} is not a JSON object")
         settings = loaded
-    hooks = settings.setdefault("hooks", {})
+    container_key = "cruxible" if target == "antigravity" else "hooks"
+    hooks = settings.setdefault(container_key, {})
     if not isinstance(hooks, dict):
-        raise click.ClickException(f"{settings_path}: hooks is not a JSON object")
+        raise click.ClickException(f"{settings_path}: {container_key} is not a JSON object")
     added = False
-    for event, cmd in _entries(command, active).items():
+    flat = target == "antigravity"
+    for event, cmd in _entries(command, active, harness=target).items():
         groups = hooks.setdefault(event, [])
         if not isinstance(groups, list):
-            raise click.ClickException(f"{settings_path}: hooks.{event} is not a list")
-        if not _has_command(groups, cmd):
-            groups.append(session_start_hook_entry(cmd))
+            raise click.ClickException(f"{settings_path}: {container_key}.{event} is not a list")
+        if not _has_command(groups, cmd, flat=flat):
+            name = "cruxible-session-start" if event == "SessionStart" else "cruxible-check"
+            groups.append(session_start_hook_entry(cmd, harness=target, name=name))
             added = True
     if not added:
         return False
@@ -470,13 +666,20 @@ def install_session_start_hook(settings_path: Path, command: str, *, active: boo
 
 
 @hook_group.command("install")
-@click.option("--active", is_flag=True, help="Also check for events on UserPromptSubmit.")
+@click.option("--active", is_flag=True, help="Also check for events before each turn/prompt.")
+@click.option(
+    "--harness",
+    type=click.Choice(HOOK_HARNESSES, case_sensitive=False),
+    default="claude",
+    show_default=True,
+    help="Target coding-agent harness (claude, codex, gemini, antigravity).",
+)
 @click.option(
     "--settings",
     "settings_path",
     type=click.Path(path_type=Path, dir_okay=False),
     default=None,
-    help="Settings file to edit (default .claude/settings.json in the current directory).",
+    help="Settings file to edit (defaults to the harness's project hook config).",
 )
 @click.option(
     "--command",
@@ -491,31 +694,45 @@ def install_session_start_hook(settings_path: Path, command: str, *, active: boo
 @click.option("--json", "output_json", is_flag=True, default=False, help="Emit JSON.")
 @handle_errors
 def hook_install(
-    settings_path: Path | None, command: str, print_only: bool, output_json: bool, active: bool
+    settings_path: Path | None,
+    command: str,
+    print_only: bool,
+    output_json: bool,
+    active: bool,
+    harness: str,
 ) -> None:
-    """Add the session-start hook to a Claude Code settings file.
+    """Add Cruxible hooks to a coding-agent harness settings file.
 
     Idempotent: a file that already runs the command is left unchanged.
     """
 
-    snippet = {
-        "hooks": {
-            event: [session_start_hook_entry(cmd)]
-            for event, cmd in _entries(command, active).items()
-        }
-    }
+    target = harness.lower()
+    entries = _entries(command, active, harness=target)
+    snippet = _hook_snippet(command, active, harness=target)
     if print_only:
         _emit_json(snippet)
         return
-    path = settings_path or Path.cwd() / DEFAULT_SETTINGS
-    added = install_session_start_hook(path, command, active=active)
+    path = settings_path or Path.cwd() / _HARNESS_SETTINGS[target]
+    added = install_session_start_hook(path, command, active=active, harness=target)
     if output_json:
-        _emit_json({"settings": str(path), "command": command, "added": added})
+        _emit_json(
+            {
+                "harness": target,
+                "settings": str(path),
+                "command": entries["SessionStart"],
+                "added": added,
+            }
+        )
         return
+    events = list(entries)
     label = (
-        "SessionStart and UserPromptSubmit hooks" if active else f"SessionStart hook {command!r}"
+        f"{events[0]} and {events[1]} hooks"
+        if len(events) == 2
+        else f"{events[0]} hook {entries[events[0]]!r}"
     )
     click.echo(f"{'added' if added else 'unchanged'}: {label} in {path}")
+    if target == "codex" and added:
+        click.echo("Note: approve project hooks once via `/hooks` in Codex before they run.")
 
 
 def _check_events(
@@ -558,16 +775,50 @@ def _check_events(
 @click.option("--directory", type=click.Path(path_type=Path, file_okay=False))
 @click.option("--cursor-file", type=click.Path(path_type=Path, dir_okay=False))
 @click.option("--timeout", type=click.FloatRange(min=0.0), default=5.0, show_default=True)
+@click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(HOOK_FORMATS, case_sensitive=False),
+    default="text",
+    show_default=True,
+    help=(
+        "Output envelope for the target harness "
+        "(text, gemini, antigravity, cursor, copilot, cline)."
+    ),
+)
 @click.option("--json", "output_json", is_flag=True)
 def hook_check(
-    directory: Path | None, cursor_file: Path | None, timeout: float, output_json: bool
+    directory: Path | None,
+    cursor_file: Path | None,
+    timeout: float,
+    output_format: str,
+    output_json: bool,
 ) -> None:
     """Report new instance events since the previous check. The first check is silent."""
+    fmt = output_format.lower()
+    if output_json and fmt != "text":
+        raise click.UsageError("--json and --format cannot be combined")
+
+    def _emit_silent() -> None:
+        if output_json:
+            return
+        silent = format_hook_output(None, output_format=fmt, event="check")
+        if silent is not None:
+            click.echo(silent)
+
+    stdin_payload = _read_hook_stdin() if fmt != "text" else None
+    if fmt == "antigravity":
+        invocation = stdin_payload.get("invocationNum") if stdin_payload else None
+        if isinstance(invocation, int) and not isinstance(invocation, bool) and invocation > 0:
+            _emit_silent()
+            return
+
+    resolved_dir = directory or _cwd_from_stdin(stdin_payload)
     outcome: list[tuple[Path, InstanceEventsResponseV1]] = []
 
     def work() -> None:
         try:
-            result = _check_events(directory, cursor_file)
+            result = _check_events(resolved_dir, cursor_file)
             if result:
                 outcome.append(result)
         except Exception:
@@ -578,6 +829,7 @@ def hook_check(
         thread.start()
         thread.join(timeout)
         if thread.is_alive() or not outcome:
+            _emit_silent()
             return
         # A late worker must never advance a cursor past an unreported event.
         path, page = outcome[0]
@@ -592,11 +844,18 @@ def hook_check(
                 f"{summaries}"
             )
         else:
+            _emit_silent()
             return
-        click.echo(
-            page.model_dump_json()
-            if output_json
-            else f"Cruxible ({page.instance_id}): {message}. Run `cruxible next`."
+        if output_json:
+            click.echo(page.model_dump_json())
+            return
+        rendered = format_hook_output(
+            f"Cruxible ({page.instance_id}): {message}. Run `cruxible next`.",
+            output_format=fmt,
+            event="check",
         )
+        if rendered is not None:
+            click.echo(rendered)
     except Exception:
+        _emit_silent()
         return

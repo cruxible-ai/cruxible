@@ -408,3 +408,204 @@ def test_install_refuses_a_settings_file_that_is_not_json(tmp_path: Path) -> Non
     assert result.exit_code != 0
     assert "not valid JSON" in result.output
     assert settings.read_text() == "{not json"
+
+
+@pytest.mark.parametrize(
+    ("fmt", "expected_present", "expected_silent"),
+    [
+        (
+            "gemini",
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": "hello",
+                }
+            },
+            {},
+        ),
+        (
+            "antigravity",
+            {"injectSteps": [{"systemMessage": {"systemMessage": "hello"}}]},
+            {},
+        ),
+        (
+            "cursor",
+            {"continue": True, "additional_context": "hello"},
+            {"continue": True},
+        ),
+        (
+            "copilot",
+            {"additionalContext": "hello"},
+            {},
+        ),
+        (
+            "cline",
+            {"cancel": False, "contextModification": "hello"},
+            {"cancel": False},
+        ),
+    ],
+)
+def test_session_start_formats_harness_envelopes_and_silent_noops(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fmt: str,
+    expected_present: dict[str, Any],
+    expected_silent: dict[str, Any],
+) -> None:
+    monkeypatch.setattr(hook, "session_start_summary", lambda *_a, **_kw: "hello")
+    present = CliRunner().invoke(
+        cli, ["hook", "session-start", "--dir", str(tmp_path), "--format", fmt]
+    )
+    assert present.exit_code == 0, present.output
+    assert json.loads(present.output) == expected_present
+
+    monkeypatch.setattr(hook, "session_start_summary", lambda *_a, **_kw: None)
+    silent = CliRunner().invoke(
+        cli, ["hook", "session-start", "--dir", str(tmp_path), "--format", fmt]
+    )
+    assert silent.exit_code == 0, silent.output
+    assert json.loads(silent.output) == expected_silent
+
+
+def test_session_start_resolves_workspace_from_stdin_cwd_for_json_formats(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    seen: list[Path] = []
+
+    def fake_summary(cwd: Path, **_kw: Any) -> str:
+        seen.append(cwd)
+        return "ok"
+
+    monkeypatch.setattr(hook, "session_start_summary", fake_summary)
+    res = CliRunner().invoke(
+        cli,
+        ["hook", "session-start", "--format", "antigravity"],
+        input=json.dumps({"cwd": str(repo), "workspacePaths": [str(repo)]}),
+    )
+    assert res.exit_code == 0, res.output
+    assert seen == [repo.resolve()]
+    assert json.loads(res.output) == {"injectSteps": [{"systemMessage": {"systemMessage": "ok"}}]}
+
+
+def test_install_supports_codex_gemini_and_antigravity_harnesses(tmp_path: Path) -> None:
+    runner = CliRunner()
+    with runner.isolated_filesystem(temp_dir=tmp_path) as cwd:
+        root = Path(cwd)
+
+        # Codex: same JSON layout as Claude, written to .codex/hooks.json.
+        codex_res = runner.invoke(cli, ["hook", "install", "--harness", "codex", "--active"])
+        assert codex_res.exit_code == 0, codex_res.output
+        assert "/hooks" in codex_res.output
+        codex_data = json.loads((root / ".codex" / "hooks.json").read_text())
+        assert codex_data == {
+            "hooks": {
+                "SessionStart": [hook.session_start_hook_entry("cruxible hook session-start")],
+                "UserPromptSubmit": [hook.session_start_hook_entry("cruxible hook check")],
+            }
+        }
+
+        # Gemini: .gemini/settings.json, BeforeAgent, timeout in ms, --format gemini.
+        gemini_res = runner.invoke(
+            cli,
+            [
+                "hook",
+                "install",
+                "--harness",
+                "gemini",
+                "--active",
+                "--command",
+                "uvx cruxible hook session-start",
+            ],
+        )
+        assert gemini_res.exit_code == 0, gemini_res.output
+        gemini_data = json.loads((root / ".gemini" / "settings.json").read_text())
+        assert gemini_data == {
+            "hooks": {
+                "SessionStart": [
+                    {
+                        "hooks": [
+                            {
+                                "name": "cruxible-session-start",
+                                "type": "command",
+                                "command": "uvx cruxible hook session-start --format gemini",
+                                "timeout": 15000,
+                            }
+                        ]
+                    }
+                ],
+                "BeforeAgent": [
+                    {
+                        "hooks": [
+                            {
+                                "name": "cruxible-check",
+                                "type": "command",
+                                "command": "uvx cruxible hook check --format gemini",
+                                "timeout": 15000,
+                            }
+                        ]
+                    }
+                ],
+            }
+        }
+        # Idempotent re-run leaves file unchanged.
+        gemini_again = runner.invoke(
+            cli,
+            [
+                "hook",
+                "install",
+                "--harness",
+                "gemini",
+                "--active",
+                "--command",
+                "uvx cruxible hook session-start",
+                "--json",
+            ],
+        )
+        assert json.loads(gemini_again.output) == {
+            "harness": "gemini",
+            "settings": str(root / ".gemini" / "settings.json"),
+            "command": "uvx cruxible hook session-start --format gemini",
+            "added": False,
+        }
+
+        # Antigravity: .agents/hooks.json top-level named map with flat handler lists,
+        # preserving unrelated named hooks.
+        agents_hooks = root / ".agents" / "hooks.json"
+        agents_hooks.parent.mkdir()
+        agents_hooks.write_text(json.dumps({"lint-checker": {"enabled": True}}))
+        ag_first = runner.invoke(cli, ["hook", "install", "--harness", "antigravity"])
+        assert ag_first.exit_code == 0, ag_first.output
+        ag_active = runner.invoke(cli, ["hook", "install", "--harness", "antigravity", "--active"])
+        assert ag_active.exit_code == 0, ag_active.output
+        ag_noop = runner.invoke(
+            cli, ["hook", "install", "--harness", "antigravity", "--active", "--json"]
+        )
+        assert json.loads(ag_noop.output)["added"] is False
+        assert json.loads(agents_hooks.read_text()) == {
+            "lint-checker": {"enabled": True},
+            "cruxible": {
+                "SessionStart": [
+                    {
+                        "type": "command",
+                        "command": "cruxible hook session-start --format antigravity",
+                        "timeout": 15,
+                    }
+                ],
+                "PreInvocation": [
+                    {
+                        "type": "command",
+                        "command": "cruxible hook check --format antigravity",
+                        "timeout": 15,
+                    }
+                ],
+            },
+        }
+
+        # --print emits harness-native snippet without writing.
+        printed = runner.invoke(
+            cli, ["hook", "install", "--harness", "antigravity", "--active", "--print"]
+        )
+        assert printed.exit_code == 0
+        assert "PreInvocation" in json.loads(printed.output)["cruxible"]
