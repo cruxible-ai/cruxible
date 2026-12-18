@@ -48,7 +48,7 @@ def check_install(kit: str, root: Path) -> None:
         if added["status"] != "accepted":
             raise SystemExit(f"kit add did not land: {added}")
         status = cli("kit", "status", "--offline")
-        installed = next((k for k in status["kits"] if k["kit_id"] == Path(kit).name), None)
+        installed = next((k for k in status["kits"] if k["kit_id"] == added["kit_id"]), None)
         if (
             installed is None
             or status.get("resumes")
@@ -65,7 +65,7 @@ def check_install(kit: str, root: Path) -> None:
             f"{installed['kit_id']} {installed['version']} accepted {installed['content_digest']}"
         )
     finally:
-        subprocess.run([binary, "server", "stop"], cwd=workspace, env=env, check=True)
+        subprocess.run([binary, "server", "stop"], cwd=workspace, env=env, check=False)
 
 
 if __name__ == "__main__":
