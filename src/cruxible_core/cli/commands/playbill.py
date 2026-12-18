@@ -3402,7 +3402,7 @@ def add_kit(
 
     KIT is ``base`` (the base kit this core bundles: installs or upgrades it, offline),
     a kit directory, an OCI image layout, or a registry reference such as
-    ``security`` (resolves to the highest published semver release), ``security:1.4.0``,
+    ``security`` (resolves to the highest published semver release), ``security:1.5.0``,
     or ``ghcr.io/acme/kits/foo@sha256:...``. A definition
     this instance holds differently takes the release's version (the preview
     says what that does: overwrites your edit, re-adds a retired definition,
@@ -3495,7 +3495,7 @@ def pull_kit(reference: str, out: Path, layout: bool, output_json: bool) -> None
 
     REFERENCE is what ``kit add`` takes: a kit directory, an OCI image layout, or a
     registry reference such as ``security`` (highest published semver release) or
-    ``security:1.4.0``.
+    ``security:1.5.0``.
     """
     _ensure(
         "KIT_ARTIFACT",

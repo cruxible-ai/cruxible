@@ -81,7 +81,7 @@ if TYPE_CHECKING:
 
 _KIT_FORMS = (
     "a kit directory (holding cruxible-kit.json), an OCI image layout, or a registry "
-    "reference such as security, security:1.4.0, or ghcr.io/acme/kits/foo@sha256:..."
+    "reference such as security, security:1.5.0, or ghcr.io/acme/kits/foo@sha256:..."
 )
 
 
