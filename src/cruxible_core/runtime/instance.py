@@ -3443,6 +3443,10 @@ class PlaybillInstance:
     ) -> ProjectionHandle:
         """Bind a current serving or retained historical immutable projection.
 
+        A missing historical manifest raises ``ProjectionEvicted`` unless the
+        caller opts into a bounded build here or via an exact ``historical_read``
+        scope. Use ``blob_at`` for a single immutable artifact.
+
         Inside ``projection_scope`` a handle of the same coordinate that its
         last holder closed cleanly is handed out again instead of rebinding.
         """
@@ -3632,7 +3636,7 @@ class PlaybillInstance:
             if manifest_path.exists():
                 try:
                     # The handle holds its piece from eviction; one evicted
-                    # between the look and the hold is bound again, rebuilt.
+                    # between the look and the hold returns to the build gate.
                     return self._projection_sources(
                         bind_projection(manifest_path, expected=verified)
                     )

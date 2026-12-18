@@ -609,7 +609,7 @@ def _source_repository(path: str) -> Any:
 
 
 class ProjectionEvicted(ProjectionIntegrityError):
-    """The coordinate was evicted while it was being bound; binding again rebuilds it."""
+    """The projection was evicted. Only an explicit historical read may rebuild it."""
 
 
 class ProjectionTrustEpochAdvanced(ProjectionIntegrityError):

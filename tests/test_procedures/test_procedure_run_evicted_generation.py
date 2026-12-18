@@ -47,6 +47,15 @@ def test_run_graph_after_eviction(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         "bind_historical_projection",
         lambda **kwargs: pytest.fail("unexpected historical build"),
     )
+    with instance.historical_read(instance.accepted_coordinate()):
+        with pytest.raises(ProjectionEvicted, match="allow_historical_build=True"):
+            instance.bind_accepted_projection(bound)
+    with instance.historical_read(bound):
+        with pytest.raises(ProjectionEvicted, match="rebuild skipped"):
+            instance._bind_accepted_projection(
+                bound, allow_rebuild=False, allow_historical_build=True
+            )
+    # The permission expires with its scope, even if a bind failed.
     with pytest.raises(ProjectionEvicted, match="allow_historical_build=True"):
         instance.bind_accepted_projection(bound)
     card = _get(instance, f"ProcedureRun:{run.run_id}").card
