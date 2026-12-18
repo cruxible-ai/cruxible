@@ -91,27 +91,94 @@ def test_file_preflight_lists_all_fields_and_accepts_none_overrides(
     playbill_http: tuple[TestClient, str, Path],  # noqa: F811
     tmp_path: Path,
 ) -> None:
-    from cruxible_client import ClaimPolicy
-    from cruxible_client.contracts.claim_type_inputs import default_evidence_policy
-
-    policy = default_evidence_policy(("observation",), "self")
-    policy["rules"][0].pop("capture_contract_families")  # type: ignore[index]
-    self_only = ClaimPolicy(evidence_requirement="self", evidence_admission_policy=policy)
+    from cruxible_client.contracts.claim_type_inputs import (
+        ClaimTypeInputRecord,
+        lower_claim_type_input,
+    )
+    from cruxible_client.contracts.write import WriteRequest
 
     class Mixed(Subject):
         kind: ClassVar[str] = "mixed.check"
         title: str
-        body: Annotated[
-            str, Field(role="observation", predicate="mixed.check.text", policy=self_only)
-        ]
-        note: Annotated[str, Field(role="observation", policy=self_only)]
+        body: Annotated[str, Field(role="observation", predicate="mixed.check.text")]
+        note: Annotated[str, Field(role="observation")]
 
     client, instance, _ = playbill_http
     workspace = tmp_path / "ws"
+    # Seed legacy pre-0.8.2 ClaimTypes whose direct self rule omitted
+    # workspace_file (new lowering always includes it, but pre-existing ledgers
+    # and older kits may still carry legacy rules).
+    legacy_defs = []
+    for pred in ("mixed.check.text", "mixed.check.note"):
+        lowered = lower_claim_type_input(
+            ClaimTypeInputRecord.model_validate(
+                {
+                    "predicate": pred,
+                    "cardinality": "one",
+                    "permitted_roles": ["observation"],
+                    "default_role": "observation",
+                    "evidence_requirement": "self",
+                }
+            ),
+            tree={},
+        )
+        stripped_rules = tuple(
+            rule.model_copy(update={"capture_contract_families": ()})
+            for rule in lowered.evidence_admission_policy.rules
+        )
+        legacy = lowered.model_copy(
+            update={
+                "evidence_admission_policy": lowered.evidence_admission_policy.model_copy(
+                    update={"rules": stripped_rules}
+                )
+            }
+        )
+        legacy_defs.append(
+            {"kind": "claim_type", "claim_type": legacy.model_dump(mode="json", by_alias=True)}
+        )
+    seed_req = WriteRequest.model_validate(
+        {
+            "because": "Seed legacy pre-0.8.2 self-only ClaimTypes",
+            "definitions": [
+                {
+                    "kind": "claim_type",
+                    "claim_type": lower_claim_type_input(
+                        ClaimTypeInputRecord.model_validate(
+                            {
+                                "predicate": "mixed.check.id",
+                                "cardinality": "one",
+                                "evidence_requirement": "none",
+                            }
+                        ),
+                        tree={},
+                    ).model_dump(mode="json", by_alias=True),
+                },
+                {
+                    "kind": "claim_type",
+                    "claim_type": lower_claim_type_input(
+                        ClaimTypeInputRecord.model_validate(
+                            {"predicate": "mixed.check.title", "cardinality": "one"}
+                        ),
+                        tree={},
+                    ).model_dump(mode="json", by_alias=True),
+                },
+                *legacy_defs,
+                {
+                    "kind": "subject_kind",
+                    "name": "mixed.check",
+                    "keys": ["mixed.check.id"],
+                },
+            ],
+        }
+    )
+    resp = client.post(
+        f"/api/v1/{instance}/write",
+        json=seed_req.model_dump(mode="json", exclude_none=True),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "accepted", resp.json()
     cx = _make_sdk(client, instance, workspace)
     (workspace / "facts.txt").write_text("First\nSecond\n")
-    with cx.tx(because="Define mixed admission") as tx:
-        tx.schema(Mixed)
     with cx.tx(because="Only quote the title") as tx:
         record = Mixed(id="first", title="First", body="text", note="note")
         before = (tx._changes.copy(), tx._docs.copy(), tx._label_counter)
@@ -143,14 +210,28 @@ def test_file_preflight_handles_captured_role_split_and_none_policies(
     captured_policy = ClaimPolicy(
         evidence_requirement="captured", evidence_admission_policy=cap_pol
     )
-    norm_rule = dict(default_evidence_policy(("normative",), "self")["rules"][0])  # type: ignore[index]
-    norm_rule["rule_id"] = "norm_file"
-    obs_rule = dict(default_evidence_policy(("observation",), "self")["rules"][0])  # type: ignore[index]
-    obs_rule["rule_id"] = "obs_self"
-    obs_rule.pop("capture_contract_families")
+    # Role-split field: observation requires a shaped contract (no workspace_file),
+    # while normative names own words (which automatically admits workspace_file).
     role_split_policy = ClaimPolicy(
         evidence_requirement="self",
-        evidence_admission_policy={"rules": [norm_rule, obs_rule]},
+        evidence_admission_policy={
+            "rules": [
+                {
+                    "rule_id": "norm_self",
+                    "claim_roles": ["normative"],
+                    "capture_contracts": [public_name(COORDINATOR_SELF_SOURCE_CONTRACT_ID)],
+                    "admission": "direct",
+                    "subject_binding": "exact_claim_subject",
+                },
+                {
+                    "rule_id": "obs_contract",
+                    "claim_roles": ["observation"],
+                    "capture_contracts": ["c2.sensor"],
+                    "admission": "direct",
+                    "subject_binding": "exact_claim_subject",
+                },
+            ]
+        },
     )
     none_pol = default_evidence_policy(("normative",), "self")
     none_pol["rules"][0].pop("capture_contract_families")  # type: ignore[index]
@@ -179,6 +260,22 @@ def test_file_preflight_handles_captured_role_split_and_none_policies(
     workspace = tmp_path / "ws"
     cx = _make_sdk(client, instance, workspace)
     (workspace / "facts.txt").write_text("First\nSecond\n")
+    from cruxible_client.contracts.write import WriteRequest
+    from tests.core_support._light_capture_support import file_contract
+
+    sensor = file_contract(name="c2.sensor")
+    cc_resp = client.post(
+        f"/api/v1/{instance}/write",
+        json=WriteRequest.model_validate(
+            {
+                "because": "Register shaped CaptureContract for role-split observation rule",
+                "definitions": [
+                    {"kind": "capture_contract", "capture_contract": sensor.model_dump(mode="json")}
+                ],
+            }
+        ).model_dump(mode="json", exclude_none=True),
+    )
+    assert cc_resp.status_code == 200 and cc_resp.json()["status"] == "accepted", cc_resp.text
     with cx.tx(because="Register R1 policy test schemas") as tx:
         tx.schema(CapturedRec)
         tx.schema(RoleSplitRec)
@@ -197,7 +294,9 @@ def test_file_preflight_handles_captured_role_split_and_none_policies(
         with pytest.raises(ValueError, match="obs_val"):
             tx.put(RoleSplitRec(id="b", obs_val="v"), cite="facts.txt:1-2")
         tx.put(RoleSplitRec(id="c", obs_val="v"), cite="facts.txt:1-2", role="normative")
-    assert cx.get(RoleSplitRec, "c").obs_val == "v"
+    got = cx.get(RoleSplitRec, "c")
+    assert got.obs_val == "v"
+    assert got.claims("obs_val")[0].verdict == "supported"
 
     # 3. evidence_requirement="none" is NOT falsely refused and lands cleanly
     with cx.tx(because="Check none requirement") as tx:

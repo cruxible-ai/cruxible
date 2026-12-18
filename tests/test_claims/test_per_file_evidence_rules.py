@@ -334,3 +334,153 @@ def test_vocabulary_export_says_a_short_form_policy_as_evidence() -> None:
     minimal = _minimal_input(lowered)
     assert minimal.get("evidence") == ["acme.quote"]
     assert "evidence_admission_policy" not in minimal
+
+
+def test_explicit_direct_own_words_rule_always_admits_workspace_file() -> None:
+    """Wherever a newly authored non-captured ClaimType admits own words directly,
+    lowering admits workspace_file on that same rule without widening shaped-contract
+    or captured-only rules."""
+
+    from cruxible_client.contracts.captures import COORDINATOR_SELF_SOURCE_CONTRACT_ID
+
+    role_split = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "sec.component.affected_by",
+                "cardinality": "many",
+                "permitted_roles": ["normative", "observation"],
+                "default_role": "observation",
+                "evidence_requirement": "self",
+                "evidence_admission_policy": {
+                    "rules": [
+                        {
+                            "rule_id": "osv",
+                            "claim_roles": ["observation"],
+                            "capture_contracts": ["sec.osv-matches"],
+                            "admission": "direct",
+                            "subject_binding": "exact_claim_subject",
+                        },
+                        {
+                            "rule_id": "self",
+                            "claim_roles": ["normative"],
+                            "capture_contracts": ["cruxible.coordinator-self-source-v1"],
+                            "admission": "direct",
+                            "subject_binding": "exact_claim_subject",
+                        },
+                    ]
+                },
+            }
+        ),
+        tree={},
+    )
+    assert _rules(role_split) == [
+        ("osv", ("observation",), "direct", ("sec.osv-matches",), ()),
+        (
+            "self",
+            ("normative",),
+            "direct",
+            (COORDINATOR_SELF_SOURCE_CONTRACT_ID,),
+            ("workspace_file",),
+        ),
+    ]
+    refuse_new_workspace_rules(role_split, {})
+
+    # Captured-only policies never gain workspace_file automatically.
+    captured = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                **_RECORD,
+                "evidence_requirement": "captured",
+                "evidence_admission_policy": {
+                    "rules": [
+                        {
+                            "rule_id": "shaped",
+                            "claim_roles": ["observation"],
+                            "capture_contracts": ["acme.quote"],
+                            "admission": "direct",
+                            "subject_binding": "exact_claim_subject",
+                        }
+                    ]
+                },
+            }
+        ),
+        tree={},
+    )
+    assert _rules(captured) == [("shaped", ("observation",), "direct", ("acme.quote",), ())]
+
+
+def test_unrelated_edit_preserves_legacy_self_rule_while_policy_edit_normalizes_it() -> None:
+    """An existing legacy ClaimType holding a self rule without workspace_file keeps
+    its predecessor policy on unrelated edits (preserving inherited attribution), while
+    an explicit policy change normalizes direct own-words rules to include workspace_file."""
+
+    from cruxible_client.contracts.captures import COORDINATOR_SELF_SOURCE_CONTRACT_ID
+    from cruxible_client.contracts.claim_type_inputs import (
+        claim_type_input_defaults,
+        lower_claim_type_input_with_attribution,
+        validate_claim_type_authoring_origins,
+    )
+    from cruxible_client.contracts.claim_types import claim_type_digest
+
+    legacy = build_claim_type(
+        predicate=PREDICATE,
+        allowed_subject_kinds=("catalog.part",),
+        value_type={"type": "integer"},
+        permitted_roles=("normative",),
+        default_role="normative",
+        evidence_requirement="self",
+        evidence_admission_policy=ClaimEvidenceAdmissionPolicy(
+            rules=(
+                ClaimEvidenceAdmissionRule(
+                    rule_id="self",
+                    claim_roles=("normative",),
+                    capture_contracts=(COORDINATOR_SELF_SOURCE_CONTRACT_ID,),
+                    admission="direct",
+                    subject_binding="exact_claim_subject",
+                ),
+            )
+        ),
+    )
+    legacy_tree = {claim_type_path(PREDICATE): render_claim_type(legacy)}
+
+    # Description-only edit preserves the predecessor policy and valid inherited origin.
+    desc_edit = ClaimTypeInputRecord.model_validate(
+        {"predicate": PREDICATE, "description": "Days."}
+    )
+    edited, attr = lower_claim_type_input_with_attribution(desc_edit, tree=legacy_tree)
+    assert edited.evidence_admission_policy == legacy.evidence_admission_policy
+    assert attr["evidence_admission_policy"] == "inherited"
+    validate_claim_type_authoring_origins(attr, before=legacy, after=edited, action="revised")
+    expanded = claim_type_input_defaults(desc_edit, legacy)
+    assert claim_type_digest(edited) == claim_type_digest(
+        lower_claim_type_input(expanded, tree=legacy_tree)
+    )
+
+    # Editing evidence_admission_policy upgrades any direct own-words rule.
+    policy_edit = ClaimTypeInputRecord.model_validate(
+        {
+            "predicate": PREDICATE,
+            "evidence_admission_policy": {
+                "rules": [
+                    {
+                        "rule_id": "own-words",
+                        "claim_roles": ["normative"],
+                        "capture_contracts": ["cruxible.coordinator-self-source-v1"],
+                        "admission": "direct",
+                        "subject_binding": "exact_claim_subject",
+                    }
+                ]
+            },
+        }
+    )
+    upgraded, up_attr = lower_claim_type_input_with_attribution(policy_edit, tree=legacy_tree)
+    assert _rules(upgraded) == [
+        (
+            "own-words",
+            ("normative",),
+            "direct",
+            (COORDINATOR_SELF_SOURCE_CONTRACT_ID,),
+            ("workspace_file",),
+        )
+    ]
+    validate_claim_type_authoring_origins(up_attr, before=legacy, after=upgraded, action="revised")

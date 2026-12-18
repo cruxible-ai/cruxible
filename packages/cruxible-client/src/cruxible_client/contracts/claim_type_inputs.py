@@ -878,6 +878,42 @@ def admits_workspace_file(
     )
 
 
+def own_words_admits_workspace_file(
+    policy: ClaimEvidenceAdmissionPolicy,
+    *,
+    evidence_requirement: EvidenceRequirement,
+) -> ClaimEvidenceAdmissionPolicy:
+    """Ensure every direct own-words rule also admits ``workspace_file`` citations.
+
+    Workspace file and section citations need no separate rule: wherever a
+    non-captured ClaimType admits own words (``cruxible.coordinator-self-source-v1``)
+    directly, lowering admits ``workspace_file`` on that same rule.
+    """
+    if evidence_requirement == "captured":
+        return policy
+    changed = False
+    updated_rules = []
+    for rule in policy.rules:
+        admits_own_words = rule.admission == "direct" and any(
+            item.target.name == COORDINATOR_SELF_SOURCE_CONTRACT_ID
+            for item in rule.capture_contracts
+        )
+        if admits_own_words and WORKSPACE_FILE_FAMILY not in rule.capture_contract_families:
+            families = tuple(
+                sorted(
+                    {*rule.capture_contract_families, WORKSPACE_FILE_FAMILY},
+                    key=lambda item: item.encode("utf-8"),
+                )
+            )
+            updated_rules.append(rule.model_copy(update={"capture_contract_families": families}))
+            changed = True
+        else:
+            updated_rules.append(rule)
+    if not changed:
+        return policy
+    return policy.model_copy(update={"rules": tuple(updated_rules)})
+
+
 def refuse_added_family_rules(
     predicate: str,
     policy: ClaimEvidenceAdmissionPolicy,
@@ -1933,7 +1969,11 @@ def lower_claim_type_input_with_attribution(
     *,
     tree: Mapping[str, bytes],
 ) -> tuple[ClaimType, dict[str, ValueOrigin]]:
-    """Lower ``value`` onto ``tree`` and return ``(ClaimType, per-value attribution)``."""
+    """Lower ``value`` onto ``tree`` and return ``(ClaimType, per-value attribution)``.
+
+    Any newly authored or explicitly edited direct own-words rule on a
+    non-captured ClaimType also admits ``workspace_file`` citations.
+    """
 
     path = claim_type_path(value.predicate)
     predecessor = None
@@ -1961,11 +2001,19 @@ def lower_claim_type_input_with_attribution(
         policy,
         identities=(_contract_identities(tree) if needs_digest_lookup else {}),
     )
-    payload.update(_description_fields(value, predecessor))
+    description_fields = _description_fields(value, predecessor)
+    payload.update(description_fields)
     try:
         evidence_policy = ClaimEvidenceAdmissionPolicy.model_validate(identity_policy)
     except ValidationError as exc:
         raise ClaimTypeInputValidationError(exc) from exc
+    if predecessor is None or evidence_policy != predecessor.evidence_admission_policy:
+        evidence_policy = own_words_admits_workspace_file(
+            evidence_policy,
+            evidence_requirement=cast(
+                EvidenceRequirement, description_fields["evidence_requirement"]
+            ),
+        )
     payload["evidence_admission_policy"] = evidence_policy.model_dump(mode="json")
     payload["identity"] = ArtifactIdentity(kind="ClaimType", name=value.predicate).model_dump(
         mode="json"
@@ -2884,6 +2932,8 @@ __all__ = [
     "SOURCES_RETIRED_REPAIR",
     "ClaimTypeFamilyRuleNotAuthored",
     "WORKSPACE_FILE_FAMILY",
+    "admits_workspace_file",
+    "own_words_admits_workspace_file",
     "ClaimTypePerFileEvidenceRule",
     "default_resolution_policy",
     "format_human_iso_duration",

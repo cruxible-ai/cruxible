@@ -39,10 +39,13 @@ from cruxible_client.contracts.authoring.models import (
 )
 from cruxible_client.contracts.authoring_landing import landing_from_write_outcome
 from cruxible_client.contracts.canonical import canonical_bytes
+from cruxible_client.contracts.captures import COORDINATOR_SELF_SOURCE_CONTRACT_ID
 from cruxible_client.contracts.claim_type_inputs import (
+    WORKSPACE_FILE_FAMILY,
     ClaimTypeEvidenceRulesRequired,
     ClaimTypeInputRecord,
     lower_claim_type_input,
+    own_words_admits_workspace_file,
 )
 from cruxible_client.contracts.claim_types import (
     ClaimPrecedence,
@@ -349,18 +352,74 @@ def _export_target(claim_type: ClaimType) -> tuple[ClaimType, bool]:
     """Return the active-role export target and whether historical precedence was stripped.
 
     Pre-0.8.0 instances hold ClaimTypes whose default ``precedence`` included the
-    retired ``environment_binding`` role. Exporting omits that historical default so
-    the file stays free of retired roles: applying over the accepted predecessor
-    inherits the historical precedence with zero diff, while applying to a fresh
-    instance adopts the 0.8.0 active 3-role default.
+    retired ``environment_binding`` role, and pre-0.8.2 instances may hold explicit
+    direct own-words rules that omitted ``workspace_file``. Exporting targets the
+    modern lowered form so applying over the accepted predecessor inherits the
+    historical form with zero diff, while applying to a fresh instance adopts the
+    current defaults and invariants.
     """
 
     retired_fields = {
         field.partition(".")[0] for field in retired_claim_role_violations(claim_type)
     }
-    if retired_fields == {"precedence"}:
-        return claim_type.model_copy(update={"precedence": ClaimPrecedence()}), True
+    stripped_historical_precedence = retired_fields == {"precedence"}
+    updates: dict[str, object] = {}
+    if stripped_historical_precedence:
+        updates["precedence"] = ClaimPrecedence()
+    normalized_policy = own_words_admits_workspace_file(
+        claim_type.evidence_admission_policy,
+        evidence_requirement=claim_type.evidence_requirement,
+    )
+    if normalized_policy != claim_type.evidence_admission_policy:
+        updates["evidence_admission_policy"] = normalized_policy
+    if updates:
+        return claim_type.model_copy(update=updates), stripped_historical_precedence
     return claim_type, False
+
+
+def _strip_implicit_workspace_file(policy: object) -> object:
+    """Drop ``workspace_file`` from direct own-words rules; lowering supplies it."""
+
+    if not isinstance(policy, Mapping) or not isinstance(policy.get("rules"), list):
+        return policy
+    own_words_names = {
+        COORDINATOR_SELF_SOURCE_CONTRACT_ID,
+        public_name(COORDINATOR_SELF_SOURCE_CONTRACT_ID),
+        f"CaptureContract:{COORDINATOR_SELF_SOURCE_CONTRACT_ID}",
+        f"CaptureContract:{public_name(COORDINATOR_SELF_SOURCE_CONTRACT_ID)}",
+    }
+    stripped_rules: list[object] = []
+    for raw_rule in policy["rules"]:
+        if not isinstance(raw_rule, Mapping):
+            stripped_rules.append(raw_rule)
+            continue
+        families = raw_rule.get("capture_contract_families")
+        if (
+            raw_rule.get("admission") == "direct"
+            and isinstance(families, list)
+            and WORKSPACE_FILE_FAMILY in families
+        ):
+            contracts = raw_rule.get("capture_contracts") or []
+            has_own_words = isinstance(contracts, list) and any(
+                (isinstance(item, str) and item in own_words_names)
+                or (
+                    isinstance(item, Mapping)
+                    and isinstance(item.get("target"), Mapping)
+                    and item["target"].get("name") in own_words_names
+                )
+                for item in contracts
+            )
+            if has_own_words:
+                remaining = [f for f in families if f != WORKSPACE_FILE_FAMILY]
+                updated = dict(raw_rule)
+                if remaining:
+                    updated["capture_contract_families"] = remaining
+                else:
+                    updated.pop("capture_contract_families", None)
+                stripped_rules.append(updated)
+                continue
+        stripped_rules.append(raw_rule)
+    return {**policy, "rules": stripped_rules}
 
 
 def _lowers_to(candidate: Mapping[str, object], target: str) -> bool:
@@ -402,6 +461,8 @@ def _minimal_input(claim_type: ClaimType) -> dict[str, object]:
             current = trial
     for name, value in tuple(current.items()):
         tidied = _public_contract_names(_tidy(value))
+        if name == "evidence_admission_policy":
+            tidied = _strip_implicit_workspace_file(tidied)
         if tidied != value and _lowers_to({**current, name: tidied}, target):
             current[name] = tidied
     return current

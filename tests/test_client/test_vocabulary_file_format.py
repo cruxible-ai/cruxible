@@ -339,16 +339,26 @@ def test_every_shape_the_security_kit_uses_exports_and_lowers_back() -> None:
     parsed = load_vocabulary_file(rendered)
     assert parsed.kinds["security.component"].fields["purl"].key is True
     assert parsed.kinds["security.exposure"].fields["component"].link == "security.component"
+    from cruxible_client.contracts.claim_type_inputs import own_words_admits_workspace_file
     from cruxible_client.contracts.claim_types import ClaimPrecedence
 
     assert "environment_binding" not in rendered
     for claim_type in accepted.claim_types.values():
         kind, _, name = claim_type.predicate.rpartition(".")
         entry = parsed.kinds[kind].fields[name]
-        # As a new 0.8.0 definition (active 3-role default precedence), and as an
-        # unchanged edit over the accepted historical definition.
+        # As a new 0.8.2 definition (active 3-role default precedence and
+        # workspace_file on direct own-words rules), and as an unchanged edit
+        # over the accepted historical definition.
         lowered = lower_entry(claim_type.predicate, entry, None)
-        expected_fresh = claim_type.model_copy(update={"precedence": ClaimPrecedence()})
+        expected_fresh = claim_type.model_copy(
+            update={
+                "precedence": ClaimPrecedence(),
+                "evidence_admission_policy": own_words_admits_workspace_file(
+                    claim_type.evidence_admission_policy,
+                    evidence_requirement=claim_type.evidence_requirement,
+                ),
+            }
+        )
         assert claim_type_digest(lowered) == claim_type_digest(expected_fresh), claim_type.predicate
         edited = lower_entry(claim_type.predicate, entry, claim_type)
         assert edited.model_copy(update={"lifecycle": claim_type.lifecycle}) == claim_type
@@ -405,13 +415,22 @@ def test_an_inverse_with_its_own_horizon_and_meaning_exports_and_lowers_back() -
 
     parsed = load_vocabulary_file(render_vocabulary_file(vocabulary, instance_id="inst_x"))
 
+    from cruxible_client.contracts.claim_type_inputs import own_words_admits_workspace_file
     from cruxible_client.contracts.claim_types import ClaimPrecedence
 
     entry = parsed.kinds["security.component"].fields["affected_by"]
     assert entry.stated["inverse"]["stale_after"] == "PT604800S"
     edited = lower_entry(varied.predicate, entry, varied)
     assert edited.model_copy(update={"lifecycle": varied.lifecycle}) == varied
-    expected_fresh = varied.model_copy(update={"precedence": ClaimPrecedence()})
+    expected_fresh = varied.model_copy(
+        update={
+            "precedence": ClaimPrecedence(),
+            "evidence_admission_policy": own_words_admits_workspace_file(
+                varied.evidence_admission_policy,
+                evidence_requirement=varied.evidence_requirement,
+            ),
+        }
+    )
     assert claim_type_digest(lower_entry(varied.predicate, entry, None)) == claim_type_digest(
         expected_fresh
     )
@@ -456,3 +475,64 @@ def test_entry_input_sorts_unique_permitted_roles_and_still_rejects_duplicates()
             VocabularyField.model_validate({"permitted_roles": ["normative", "normative"]}),
             None,
         )
+
+
+def test_role_split_own_words_policy_omits_implicit_workspace_file_on_export() -> None:
+    from typing import Any, cast
+
+    from cruxible_client.authoring.vocabulary_file import _plan_members
+    from cruxible_client.contracts.claim_type_inputs import (
+        ClaimTypeInputRecord,
+        lower_claim_type_input,
+    )
+
+    role_split = lower_claim_type_input(
+        ClaimTypeInputRecord.model_validate(
+            {
+                "predicate": "sec.pkg.affected",
+                "cardinality": "one",
+                "permitted_roles": ["normative", "observation"],
+                "default_role": "observation",
+                "evidence_requirement": "self",
+                "evidence_admission_policy": {
+                    "rules": [
+                        {
+                            "rule_id": "osv",
+                            "claim_roles": ["observation"],
+                            "capture_contracts": ["sec.osv-matches"],
+                            "admission": "direct",
+                            "subject_binding": "exact_claim_subject",
+                        },
+                        {
+                            "rule_id": "self",
+                            "claim_roles": ["normative"],
+                            "capture_contracts": ["cruxible.coordinator-self-source-v1"],
+                            "admission": "direct",
+                            "subject_binding": "exact_claim_subject",
+                        },
+                    ]
+                },
+            }
+        ),
+        tree={},
+    )
+    by_id = {rule.rule_id: rule for rule in role_split.evidence_admission_policy.rules}
+    assert by_id["self"].capture_contract_families == ("workspace_file",)
+    assert by_id["osv"].capture_contract_families == ()
+
+    vocabulary = AcceptedVocabulary(
+        coordinate=COORDINATE,
+        claim_types={role_split.predicate: role_split},
+        subject_kinds={},
+    )
+    rendered = render_vocabulary_file(vocabulary, instance_id="inst_x")
+    assert "workspace_file" not in rendered
+    parsed = load_vocabulary_file(rendered)
+    entry = parsed.kinds["sec.pkg"].fields["affected"]
+    assert claim_type_digest(lower_entry(role_split.predicate, entry, None)) == claim_type_digest(
+        role_split
+    )
+    edited = lower_entry(role_split.predicate, entry, role_split)
+    assert edited.model_copy(update={"lifecycle": role_split.lifecycle}) == role_split
+    planned = _plan_members(cast(Any, None), parsed, vocabulary)
+    assert planned.members == [] and planned.changes_only == []
