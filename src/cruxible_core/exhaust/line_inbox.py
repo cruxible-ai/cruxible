@@ -704,6 +704,20 @@ class LineInboxStore:
             ),
         )
 
+    @staticmethod
+    def _first_sighting(
+        conn: sqlite3.Connection, current: InboxItemEnvelope, sighting: InboxSighting
+    ) -> InboxSighting:
+        first = min(current.first_sighting, sighting, key=_sighting_order)
+        if first != current.first_sighting and current.status == "unread":
+            # Recovery can move the earliest sighting backwards. Keep the
+            # displaced producer waiting on this item until its disposition.
+            conn.execute(
+                "INSERT OR IGNORE INTO mixed_postings VALUES(?,?,1)",
+                (current.first_sighting.run_id, current.item_id),
+            )
+        return first
+
     def _sight_member(
         self, conn: sqlite3.Connection, posting: dict[str, Any], *, group: str, joined: int
     ) -> bool:
@@ -738,9 +752,7 @@ class LineInboxStore:
         updated = InboxItemEnvelope.model_validate(
             {
                 **current.model_dump(),
-                "first_sighting": min(
-                    current.first_sighting, sighting, key=_sighting_order
-                ).model_dump(),
+                "first_sighting": self._first_sighting(conn, current, sighting).model_dump(),
                 "recent_sightings": [item.model_dump() for item in recent],
             }
         )
@@ -848,7 +860,7 @@ class LineInboxStore:
         recent = sorted((*current.recent_sightings, sighting), key=_sighting_order, reverse=True)[
             :INBOX_RECENT_SIGHTINGS
         ]
-        first = min(current.first_sighting, sighting, key=_sighting_order)
+        first = self._first_sighting(conn, current, sighting)
         # An identical re-sighting is counted and keeps its decision: the same
         # dedupe key is the same payload, so re-judging it would scale with
         # the run count, not with what changed. Only a new key is new work.
@@ -1312,9 +1324,9 @@ class LineInboxStore:
         with self.locked() as conn:
             return (
                 conn.execute(
-                    "SELECT 1 FROM items WHERE status='unread' "
+                    "SELECT 1 FROM items INDEXED BY unread_producer WHERE status='unread' "
                     "AND json_extract(envelope,'$.first_sighting.run_id')=? "
-                    "UNION ALL SELECT 1 FROM mixed_postings "
+                    "UNION ALL SELECT 1 FROM mixed_postings INDEXED BY mixed_unread "
                     "WHERE run_id=? AND unread=1 LIMIT 1",
                     (run_id, run_id),
                 ).fetchone()

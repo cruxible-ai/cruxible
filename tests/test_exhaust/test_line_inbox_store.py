@@ -397,7 +397,7 @@ def test_a_run_count_splits_new_items_from_re_sightings(tmp_path: Path) -> None:
     _instance, store, write = _world(tmp_path)
     store.post([_posting({"a": 1}, run_id="RUN-1")], **write)  # type: ignore[arg-type]
 
-    store.post(  # type: ignore[arg-type]
+    old, new = store.post(  # type: ignore[arg-type]
         [
             _posting({"a": 1}, run_id="RUN-2", item_key="item-0"),
             _posting({"b": 2}, run_id="RUN-2", item_key="item-1"),
@@ -408,6 +408,13 @@ def test_a_run_count_splits_new_items_from_re_sightings(tmp_path: Path) -> None:
     assert store.posted_by_run("RUN-1") == (1, 1)
     assert store.posted_by_run("RUN-2") == (2, 1)
     assert store.posted_by_run("RUN-none") == (0, 0)
+    ack = InboxAcknowledged(actor_id="agent", decided_at=NOW)
+    store.record_disposition(store.resolve(new), ack, **write)  # type: ignore[arg-type]
+    assert store.has_unread_posts("RUN-2")
+    item, _ = store.record_disposition(store.resolve(old), ack, **write)  # type: ignore[arg-type]
+    assert set(store.producing_runs(item)) == {"RUN-1", "RUN-2"}
+    assert not store.has_unread_posts("RUN-1")
+    assert not store.has_unread_posts("RUN-2")
 
 
 def test_a_layout_5_projection_gains_the_split_in_place_with_earlier_postings_unknown(
@@ -692,8 +699,10 @@ def test_grouped_sightings_keep_their_true_first_and_latest_after_out_of_order_r
             )
         entries, _cursor = store.page(line=None, status=None, limit=10, cursor=None)
         assert len(entries) == len(items)
+        assert store.has_unread_posts("RUN-0")
         for entry in entries:
             envelope = entry.envelope
+            assert "RUN-0" in store.producing_runs(envelope)
             assert envelope.occurrences == len(minutes), name
             assert envelope.last_sighting.posted_at == NOW + timedelta(minutes=max(minutes)), name
             assert envelope.first_sighting.posted_at == NOW + timedelta(minutes=min(minutes)), name
