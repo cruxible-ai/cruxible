@@ -179,7 +179,9 @@ def _raise_held_workspace_refusal(
 
 #: Top-level commands that run without resolving any daemon, workspace or
 #: remembered context: the root callback returns before resolution for them.
-LOCAL_COMMANDS: frozenset[str] = frozenset({"skills", "docs", "hook", "secret"})
+LOCAL_COMMANDS: frozenset[str] = frozenset(
+    {"skills", "docs", "hook", "secret", "login", "deploy", "pull"}
+)
 
 
 #: The change control a re-run sets afresh: its own dry run, pin and consent.
@@ -895,6 +897,9 @@ def _group(
 # names and first-paragraph help live here so top-level help and completion can
 # enumerate the full surface without importing any domain command module.
 CLI_COMMANDS: dict[str, LazyCommandSpec] = {
+    "login": _command("cloud", "login", "Manage a Cruxible Cloud device session."),
+    "deploy": _command("cloud", "deploy", "Deploy a spec or verified snapshot to Cruxible Cloud."),
+    "pull": _command("cloud", "pull", "Download and verify a Cloud world at one generation."),
     "host": _group(
         "Allocate daemon-owned Cruxible hosts.",
         {

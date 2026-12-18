@@ -47,9 +47,9 @@ class DeviceSessionGrantResponse(_Response):
 
 class DeployFromSnapshotRef(_Request):
     sha256: Digest
-    snapshot_id: str | None = Field(None, min_length=1, max_length=128)
+    snapshot_id: str | None = Field(default=None, min_length=1, max_length=128)
     archive_base64: str | None = Field(
-        None, repr=False, min_length=1, max_length=4 * ((MAX_INLINE + 2) // 3)
+        default=None, repr=False, min_length=1, max_length=4 * ((MAX_INLINE + 2) // 3)
     )
 
     @model_validator(mode="after")
@@ -126,7 +126,7 @@ class PrincipalBinding(_Request):
 
 
 class DeclarativeDeployRequest(_Request):
-    instance_id: str | None = Field(None, min_length=1, max_length=128)
+    instance_id: str | None = Field(default=None, min_length=1, max_length=128)
     kits: list[str] = []
     provider_builds: list[ProviderBuild] = []
     providers: list[Provider] = []
@@ -135,7 +135,7 @@ class DeclarativeDeployRequest(_Request):
     secret_bindings: list[SecretBinding] = []
     init: Init | None = None
     principal_binding: PrincipalBinding | None = None
-    rationale: str | None = Field(None, max_length=2000)
+    rationale: str | None = Field(default=None, max_length=2000)
     accept: Literal["if_allowed", "never"] = "if_allowed"
     dry_run: bool = False
     from_snapshot: DeployFromSnapshotRef | None = None
@@ -201,9 +201,9 @@ class DeclarativeDeployResponse(_Response):
     instance: dict[str, object] | None = None
     provision_operation: dict[str, object] | None = None
     snapshot_import: dict[str, object] | None = None
-    init: dict[str, object] | None = Field(None, repr=False, exclude=True)
-    principal_binding: dict[str, object] | None = Field(None, repr=False, exclude=True)
-    authoring: dict[str, object] | None = Field(None, repr=False, exclude=True)
+    init: dict[str, object] | None = Field(default=None, repr=False, exclude=True)
+    principal_binding: dict[str, object] | None = Field(default=None, repr=False, exclude=True)
+    authoring: dict[str, object] | None = Field(default=None, repr=False, exclude=True)
 
 
 class DeploymentListResponse(_Response):
