@@ -1,0 +1,30 @@
+name: Run Providers parity against candidate Core
+description: Test registrations and single-file packages using the candidate's Python.
+inputs:
+  providers-ref:
+    description: Exact providers commit, or main for the scheduled compatibility check
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        repository: cruxible-ai/cruxible-providers
+        ref: ${{ inputs.providers-ref }}
+        path: cruxible-providers
+        persist-credentials: false
+
+    - name: Check Providers against Core
+      shell: bash
+      run: |
+        set -euo pipefail
+        mv cruxible-providers "$RUNNER_TEMP/"
+        uv sync --locked --all-packages --all-extras --python 3.12
+        export CRUXIBLE_CORE_PYTHON="$GITHUB_WORKSPACE/.venv/bin/python"
+        uv pip install --python "$CRUXIBLE_CORE_PYTHON" \
+          "$RUNNER_TEMP/cruxible-providers/packages/cruxible-provider-runtime"
+        cd "$RUNNER_TEMP/cruxible-providers"
+        uv sync --locked --python 3.12
+        CI=1 uv run --no-sync pytest -q -m core_parity tests/test_package_registration.py \
+          packages/cruxible-provider-runtime/tests/test_single_file.py
