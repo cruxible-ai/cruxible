@@ -1129,6 +1129,11 @@ class ProposalEvidenceStore:
                 self._pending_records.setdefault("candidate", {})[digest] = path
         return candidate_removed, approvals_removed
 
+    def has_approval_file(self, candidate_digest: str, signer_id: str) -> bool:
+        return (
+            self.approvals / candidate_digest.removeprefix("sha256:") / f"{signer_id}.json"
+        ).exists()
+
     def write_approval(
         self,
         candidate_digest_value: str,

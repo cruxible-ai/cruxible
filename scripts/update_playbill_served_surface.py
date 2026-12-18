@@ -242,7 +242,10 @@ def _http_surface() -> list[dict[str, object]]:
     result: list[dict[str, object]] = []
     for route in iter_api_routes(app.routes):
         endpoint = inspect.unwrap(route.endpoint)
-        if endpoint.__module__ != "cruxible_core.server.routes.playbill":
+        if endpoint.__module__ not in {
+            "cruxible_core.server.routes.playbill",
+            "cruxible_core.server.routes.events",
+        }:
             continue
         body_field = route.body_field
         request_annotation = None if body_field is None else body_field.field_info.annotation

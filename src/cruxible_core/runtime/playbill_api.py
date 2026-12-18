@@ -141,6 +141,7 @@ from cruxible_core.exhaust.consumption import (
     note_consumption_unobserved,
     record_consumption,
 )
+from cruxible_core.exhaust.events import InstanceEventRing, emit_event
 from cruxible_core.governance.actor_context import GovernedActorContext
 from cruxible_core.indexes.projection import AcceptedCoordinate
 from cruxible_core.ledger.ledger_mirror import LedgerMirrorStateV1
@@ -1466,8 +1467,9 @@ def playbill_withdraw_proposal(
 ) -> contracts.ProposalWithdrawResult:
     check_permission("cruxible_propose", instance_id=instance_id)
     with change_entry(dry_run, "direct"):
+        instance = get_playbill_manager().get(instance_id)
         result = service_withdraw_playbill_proposal(
-            get_playbill_manager().get(instance_id),
+            instance,
             proposal_id=proposal_id,
             actor_id=_governed_actor_id(instance_id),
             reason=reason,
@@ -1475,6 +1477,14 @@ def playbill_withdraw_proposal(
             withdrawn_at=canonical_candidate_timestamp(utc_now()),
             dry_run=dry_run,
             at=at,
+        )
+    if result.status == "withdrawn" and not result.already_withdrawn:
+        emit_event(
+            instance,
+            "proposal_rejected",
+            proposal_id=result.proposal_id,
+            actor_principal_id=result.actor_id,
+            detail={"kind": result.status, "reason": result.reason[:240]},
         )
     return contracts.ProposalWithdrawResult.model_validate(result.model_dump(mode="json"))
 
@@ -1490,8 +1500,9 @@ def playbill_reject_proposal(
 ) -> contracts.ProposalRejectResult:
     check_permission("cruxible_proposal_reject", instance_id=instance_id)
     with change_entry(dry_run, "direct"):
+        instance = get_playbill_manager().get(instance_id)
         result = service_reject_playbill_proposal(
-            get_playbill_manager().get(instance_id),
+            instance,
             proposal_id=proposal_id,
             actor_id=_governed_actor_id(instance_id),
             reason=reason,
@@ -1499,6 +1510,14 @@ def playbill_reject_proposal(
             rejected_at=canonical_candidate_timestamp(utc_now()),
             dry_run=dry_run,
             at=at,
+        )
+    if result.status == "rejected" and not result.already_rejected:
+        emit_event(
+            instance,
+            "proposal_rejected",
+            proposal_id=result.proposal_id,
+            actor_principal_id=result.actor_id,
+            detail={"kind": result.status, "reason": result.reason[:240]},
         )
     return contracts.ProposalRejectResult.model_validate(result.model_dump(mode="json"))
 
@@ -2686,6 +2705,18 @@ def playbill_line_evaluate(
         actor=actor,
         now=_evaluation_time(None),
     )
+
+
+def playbill_read_events(
+    instance_id: str,
+    *,
+    after: str | None = None,
+    types: frozenset[str] | None = None,
+    limit: int = 100,
+) -> contracts.InstanceEventsResponseV1:
+    check_permission("cruxible_events", instance_id=instance_id)
+    ring = InstanceEventRing.for_instance(get_playbill_manager().get(instance_id))
+    return ring.read_after(after, types=types, limit=limit)
 
 
 def playbill_inbox_list(

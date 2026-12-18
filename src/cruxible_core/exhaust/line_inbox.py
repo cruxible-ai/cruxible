@@ -56,6 +56,7 @@ from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.read_values import ShownValue
 from cruxible_client.contracts.temporal import format_datetime, parse_datetime
 from cruxible_core.exhaust.backends import LocalJournalBackend
+from cruxible_core.exhaust.events import emit_event
 from cruxible_core.exhaust.payloads import UnavailablePayload, read_payload
 from cruxible_core.exhaust.records import (
     LINE_INBOX_JOURNAL_FAMILY,
@@ -1034,6 +1035,13 @@ class LineInboxStore:
                     now=now,
                     coordinate=coordinate,
                 )
+        if fresh:
+            emit_event(
+                self.instance,
+                "inbox_added",
+                actor_principal_id=actor.actor_id,
+                detail={"item_id": fresh[0]["item_id"], "count": len(fresh)},
+            )
         return tuple(keys)
 
     def _posted_data(self, fresh: list[dict[str, Any]]) -> dict[str, Any]:
