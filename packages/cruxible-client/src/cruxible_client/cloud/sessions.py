@@ -49,31 +49,56 @@ def _path(path: Path | None) -> Path:
 
 
 def load_sessions(path: Path | None = None) -> Sessions:
+    target = _path(path)
     try:
-        return Sessions.model_validate_json(_path(path).read_bytes())
+        fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
         return Sessions()
+    except OSError as exc:
+        raise ValueError("Cloud session file must be a private regular file") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o077 != 0:
+            raise ValueError("Cloud session file must be a private regular file (mode 0600)")
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            return Sessions.model_validate_json(f.read())
+    finally:
+        if fd != -1:
+            os.close(fd)
 
 
 def _write(store: Sessions, path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError("Cloud session file must not be a symlink")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     parent = path.parent.lstat()
-    if not stat.S_ISDIR(parent.st_mode) or parent.st_mode & stat.S_ISVTX:
+    if (
+        not stat.S_ISDIR(parent.st_mode)
+        or parent.st_mode & stat.S_ISVTX
+        or parent.st_uid != os.geteuid()
+    ):
         raise ValueError("Choose a private Cloud session directory")
     if stat.S_IMODE(parent.st_mode) != 0o700:
+        if path.parent.resolve() == Path.home().resolve():
+            raise ValueError(
+                "Store Cloud sessions in a private subdirectory, not directly in the home directory"
+            )
         path.parent.chmod(0o700)
     data = store.model_dump()
     for url, item in store.sessions.items():
         data["sessions"][url]["session_token"] = item.session_token.get_secret_value()
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        tmp = Path(f.name)
-        try:
+    tmp: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+            tmp = Path(f.name)
             os.fchmod(f.fileno(), 0o600)
             f.write(json.dumps(data).encode())
             f.flush()
             os.fsync(f.fileno())
-            os.replace(tmp, path)
-        finally:
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
             tmp.unlink(missing_ok=True)
 
 
@@ -114,10 +139,16 @@ def resolve_auth(
     session_token: str | None = None,
     path: Path | None = None,
 ) -> dict[str, str]:
-    key = api_key or os.getenv("CRUXIBLE_CLOUD_API_KEY")
-    if key:
-        return {"Authorization": f"Bearer {key}"}
-    token = session_token or os.getenv("CRUXIBLE_CLOUD_SESSION_TOKEN")
+    if api_key and session_token:
+        raise ValueError("Choose either api_key or session_token, not both")
+    if api_key:
+        return {"Authorization": f"Bearer {api_key}"}
+    if session_token:
+        return {"X-Cruxible-Session": session_token}
+    env_key = os.getenv("CRUXIBLE_CLOUD_API_KEY")
+    if env_key:
+        return {"Authorization": f"Bearer {env_key}"}
+    token = os.getenv("CRUXIBLE_CLOUD_SESSION_TOKEN")
     if not token:
         session = load_sessions(path).sessions.get(normalize_api_url(api_base_url))
         if session:

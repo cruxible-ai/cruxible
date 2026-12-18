@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import subprocess
 from pathlib import Path
 
@@ -102,10 +101,6 @@ def test_no_retired_world_vocabulary() -> None:
     for path in _tracked_text_files():
         rel = path.relative_to(REPO_ROOT).as_posix()
         text = path.read_text(encoding="utf-8", errors="ignore")
-        if rel == "src/cruxible_core/cloud/snapshot.py":
-            # These two Cloud v1 result types share a suffix with the retired
-            # WorldSnapshot identifier. Keep checking the rest of every line.
-            text = re.sub(r"\b(?:Packed|Unpacked)WorldSnapshot\b", "", text)
         for line_number, line in enumerate(text.splitlines(), start=1):
             if any(term in line for term in banned):
                 offenders.append(f"{rel}:{line_number}:{line.strip()}")

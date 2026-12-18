@@ -8,6 +8,7 @@ import io
 import os
 import re
 import stat
+import sys
 import tarfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -184,11 +185,27 @@ def extract(data: bytes) -> dict[str, bytes]:
 @contextmanager
 def directory(root: int | None, path: str) -> Iterator[int]:
     """Walk each component from a pinned parent, including the state root."""
+    parts = [part for part in Path(path).parts if part != "/"]
+    if (
+        root is None
+        and sys.platform == "darwin"
+        and path.startswith("/")
+        and parts
+        and parts[0] in {"tmp", "var", "etc"}
+    ):
+        top = f"/{parts[0]}"
+        try:
+            top_stat = os.lstat(top)
+            if stat.S_ISLNK(top_stat.st_mode) and os.readlink(top) in {
+                f"private/{parts[0]}",
+                f"/private/{parts[0]}",
+            }:
+                parts = ["private", *parts]
+        except OSError:
+            pass
     fd = os.open("/" if path.startswith("/") else ".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=root)
     try:
-        for part in Path(path).parts:
-            if part == "/":
-                continue
+        for part in parts:
             require(part != "..")
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)

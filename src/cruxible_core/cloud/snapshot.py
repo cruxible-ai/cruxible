@@ -79,7 +79,7 @@ class VerifiedLocalSnapshot:
 
 
 @dataclass(frozen=True)
-class PackedWorldSnapshot:
+class PackedSnapshot:
     archive_bytes: bytes = field(repr=False)
     verified: VerifiedLocalSnapshot
 
@@ -89,7 +89,7 @@ class PackedWorldSnapshot:
 
 
 @dataclass(frozen=True)
-class UnpackedWorldSnapshot:
+class UnpackedSnapshot:
     instance_dir: Path
     verified: VerifiedLocalSnapshot
     notice: str = CUSTODY_NOTICE
@@ -299,13 +299,13 @@ def _replay(
 
 def pack_local_world_snapshot(
     state_root: Path, instance_id: str, *, at: int | str | None = None, out_path: Path | None = None
-) -> PackedWorldSnapshot:
+) -> PackedSnapshot:
     """Export one signed prefix and self-verify it before publishing any bytes."""
     require(re.fullmatch(INSTANCE, instance_id), "Invalid instance ID")
     with (
         _safe_errors(),
         tempfile.TemporaryDirectory() as tmp,
-        directory(None, str(state_root)) as root,
+        directory(None, str(state_root.expanduser())) as root,
     ):
         files = {"trust-root.json": read(root, f"trust/{instance_id}.json")}
         with directory(root, f"instances/{instance_id}") as inst:
@@ -326,7 +326,7 @@ def pack_local_world_snapshot(
     if out_path is not None:
         with out_path.open("xb") as output:
             output.write(data)
-    return PackedWorldSnapshot(data, verified)
+    return PackedSnapshot(data, verified)
 
 
 def verify_world_snapshot_archive(
@@ -338,15 +338,20 @@ def verify_world_snapshot_archive(
     with _safe_errors(), tempfile.TemporaryDirectory() as tmp:
         files = extract(archive_bytes)
         manifest = parse(Manifest, files["manifest.json"])
+        require(parse_datetime(manifest.exported_at) is not None, "Invalid snapshot exported_at")
         reproduced, key = _replay(Path(tmp), files, manifest.instance_id, manifest.exhaust_segments)
-        require(reproduced == manifest, "Snapshot manifest does not reproduce")
+        require(
+            reproduced.model_copy(update={"exported_at": manifest.exported_at}) == manifest,
+            "Snapshot manifest does not reproduce",
+        )
         return VerifiedLocalSnapshot(manifest, actual, digest(files["manifest.json"]), key)
 
 
 def unpack_world_snapshot(
     archive_bytes: bytes, dest_root: Path, *, expected_sha256: str | None = None
-) -> UnpackedWorldSnapshot:
+) -> UnpackedSnapshot:
     """Publish verified offline state with public signer material only."""
+    dest_root = dest_root.expanduser()
     verified = verify_world_snapshot_archive(archive_bytes, expected_sha256=expected_sha256)
     require(
         not dest_root.is_symlink()
@@ -394,4 +399,4 @@ def unpack_world_snapshot(
         )
         (inst / "snapshot-import-receipt.json").write_bytes(canonical_bytes(receipt) + b"\n")
         os.replace(root, dest_root)
-    return UnpackedWorldSnapshot(dest_root / relative, verified)
+    return UnpackedSnapshot(dest_root / relative, verified)

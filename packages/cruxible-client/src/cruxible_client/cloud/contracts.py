@@ -269,7 +269,7 @@ class WorldExportResult(_Response):
 
 class CloudError(_Response):
     error_type: str
-    error_code: str
+    error_code: str | None = None
     message: str
 
 
@@ -279,4 +279,4 @@ class CloudApiError(CoreError):
         self.error_code = error.error_code
         self.status_code = status_code
         self.retry_after = retry_after
-        super().__init__(f"Cloud HTTP {status_code} ({error.error_code})")
+        super().__init__(f"Cloud HTTP {status_code} ({error.error_code or error.error_type})")

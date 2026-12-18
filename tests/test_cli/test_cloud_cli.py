@@ -187,3 +187,71 @@ def test_invalid_spec_is_value_free(runner: CliRunner, tmp_path: Path) -> None:
     assert result.exit_code != 0 and "sensitive" not in result.output
     stdin = runner.invoke(cli, ["deploy", "-"], input=spec.read_text())
     assert stdin.exit_code == result.exit_code and stdin.output == result.output
+
+
+def test_deploy_missing_archive_and_pull_atomic_failure(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    missing = runner.invoke(cli, ["deploy", "--from-snapshot", "./does-not-exist.tar.gz"])
+    assert missing.exit_code != 0
+    assert "Snapshot archive not found" in missing.output
+
+    world(tmp_path)
+    packed = pack_local_world_snapshot(tmp_path, ID, at=1)
+    archive_file = tmp_path / "sample.tar.gz"
+    archive_file.write_bytes(packed.archive_bytes)
+    conflict = runner.invoke(
+        cli, ["deploy", "--from-snapshot", str(archive_file), "--state-root", str(tmp_path)]
+    )
+    assert conflict.exit_code != 0
+    assert "--state-root requires a local instance ID" in conflict.output
+
+    verified = packed.verified
+    gen = verified.manifest.target_generation
+    headers = {
+        "X-Cruxible-" + k: v
+        for k, v in {
+            "Snapshot-Format": verified.manifest.archive_format,
+            "Snapshot-Sha256": packed.archive_sha256,
+            "Snapshot-Manifest-Sha256": verified.manifest_sha256,
+            "Generation-Sequence": "1",
+            "Generation-Git-Oid": gen.git_oid,
+            "Generation-Semantic-Root": gen.semantic_root,
+            "Generation-Root": gen.generation_root,
+            "Request-ID": "req",
+        }.items()
+    }
+    monkeypatch.setattr(
+        "cruxible_core.cli.commands.cloud.CruxibleCloudClient",
+        lambda url, **kw: CruxibleCloudClient(
+            url,
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, headers=headers, content=packed.archive_bytes)
+            ),
+            **kw,
+        ),
+    )
+    unpack_target = tmp_path / "should-not-exist"
+    failed = runner.invoke(
+        cli,
+        [
+            "pull",
+            ID,
+            "--at",
+            " 1 ",
+            "--out",
+            str(tmp_path / "missing-parent" / "out.tar.gz"),
+            "--unpack",
+            str(unpack_target),
+        ],
+    )
+    assert failed.exit_code != 0
+    assert not unpack_target.exists()
+
+    good_out = tmp_path / "good.tar.gz"
+    ok = runner.invoke(
+        cli,
+        ["pull", ID, "--at", " 1 ", "--out", str(good_out), "--unpack", str(unpack_target)],
+    )
+    assert ok.exit_code == 0, ok.output
+    assert good_out.is_file() and (unpack_target / "instances" / ID).is_dir()

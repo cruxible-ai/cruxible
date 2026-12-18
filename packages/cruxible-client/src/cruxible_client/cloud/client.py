@@ -32,11 +32,17 @@ def _error(response: httpx.Response, secrets: list[str]) -> c.CloudApiError:
         error = c.CloudError.model_validate_json(body)
         message = error.message
         for secret in secrets:
-            if secret in error.error_code or secret in error.error_type:
+            if not secret:
+                continue
+            if secret in error.error_type or (
+                error.error_code is not None and secret in error.error_code
+            ):
                 raise ValueError()
             message = message.replace(secret, "[redacted]")
         error = error.model_copy(update={"message": message})
-        if not re.fullmatch("[a-zA-Z0-9_.-]+", error.error_code):
+        if not re.fullmatch("[a-zA-Z0-9_.-]+", error.error_type):
+            raise ValueError()
+        if error.error_code is not None and not re.fullmatch("[a-zA-Z0-9_.-]+", error.error_code):
             raise ValueError()
     except ValueError:
         error = c.CloudError(

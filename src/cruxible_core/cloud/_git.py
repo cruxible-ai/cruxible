@@ -263,9 +263,8 @@ def _inventory(repo: Path) -> None:
             children: list[bytes] = []
             while cursor < offset + int(size):
                 zero = batch.index(b"\0", cursor)
-                mode, name = batch[cursor:zero].split(b" ", 1)
+                mode, _name = batch[cursor:zero].split(b" ", 1)
                 require(mode in (b"40000", b"100644", b"100755"), "Unsafe snapshot tree mode")
-                check_secret(name.decode() + "/", b"")
                 cursor = zero + 1 + len(oid) // 2
                 if mode == b"40000":
                     children.append(batch[zero + 1 : cursor].hex().encode())

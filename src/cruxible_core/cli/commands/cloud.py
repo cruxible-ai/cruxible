@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import sys
 import webbrowser
 from collections.abc import Iterator
@@ -122,10 +123,10 @@ def login(
         elif not status:
 
             def display(grant: DeviceAuthStartResponse) -> None:
-                normalize_api_url(grant.verification_uri)
-                click.echo(f"Open {grant.verification_uri} and enter {grant.user_code}", err=True)
+                uri = normalize_api_url(grant.verification_uri)
+                click.echo(f"Open {uri} and enter {grant.user_code}", err=True)
                 if not (no_browser or as_json):
-                    webbrowser.open(grant.verification_uri)
+                    webbrowser.open(uri)
 
             with CruxibleCloudClient(url) as client:
                 grant = client.complete_device_login(on_code=display, timeout=timeout)
@@ -146,9 +147,21 @@ def login(
 
 
 def _selector(value: str | None) -> int | str | None:
-    if value and value.isdecimal() and len(value) <= 10:
-        return int(value)
-    return value
+    if value is None:
+        return None
+    stripped = value.strip()
+    if re.fullmatch(r"0|[1-9][0-9]{0,9}", stripped):
+        return int(stripped)
+    return stripped
+
+
+def _looks_like_archive_path(source: str) -> bool:
+    return (
+        os.sep in source
+        or (os.altsep is not None and os.altsep in source)
+        or source.startswith((".", "~"))
+        or source.endswith((".tar.gz", ".tgz"))
+    )
 
 
 def _snapshot(
@@ -161,14 +174,18 @@ def _snapshot(
     instance_id: str | None,
 ) -> DeployFromSnapshotRef:
     path = Path(source).expanduser()
-    if path.is_file():
+    if path.is_file() or _looks_like_archive_path(source):
+        if not path.is_file():
+            raise click.ClickException(f"Snapshot archive not found: {source}")
         if at is not None:
             raise click.UsageError("--at requires a local instance ID.")
+        if state_root is not None:
+            raise click.UsageError("--state-root requires a local instance ID.")
         with path.open("rb") as f:
             data = f.read(MAX_ARCHIVE + 1)
         verified = verify_world_snapshot_archive(data)
     else:
-        root = state_root or Path(os.getenv("CRUXIBLE_STATE_ROOT", "~/.cruxible")).expanduser()
+        root = (state_root or Path(os.getenv("CRUXIBLE_STATE_ROOT", "~/.cruxible"))).expanduser()
         packed = pack_local_world_snapshot(root, source, at=_selector(at))
         data = packed.archive_bytes
         verified = packed.verified
@@ -326,19 +343,34 @@ def pull(
                 "Cloud export does not match the requested world and generation."
             )
         name = f"{instance_id}-gen-{gen.sequence}.tar.gz"
-        archive = Path(out or name)
+        archive = Path(out or name).expanduser()
+        unpack_dir = unpack.expanduser() if unpack else None
         if out and (archive.is_dir() or out.endswith(os.sep)):
-            unpack = unpack or archive
+            unpack_dir = unpack_dir or archive
             archive = archive / name
         notice = None
-        if archive.exists():
+        if archive.is_symlink() or archive.exists():
             raise click.ClickException("Archive already exists. Choose a new --out path.")
-        if unpack:
+        if unpack_dir is None:
+            with archive.open("xb") as output:
+                output.write(data)
+        elif unpack_dir == archive.parent:
             notice = unpack_world_snapshot(
-                data, unpack, expected_sha256=result.archive_sha256
+                data, unpack_dir, expected_sha256=result.archive_sha256
             ).notice
-        with archive.open("xb") as output:
-            output.write(data)
+            with archive.open("xb") as output:
+                output.write(data)
+        else:
+            with archive.open("xb") as output:
+                output.write(data)
+            try:
+                notice = unpack_world_snapshot(
+                    data, unpack_dir, expected_sha256=result.archive_sha256
+                ).notice
+            except Exception:
+                archive.unlink(missing_ok=True)
+                raise
+        unpack = unpack_dir
     if as_json:
         click.echo(
             json.dumps(

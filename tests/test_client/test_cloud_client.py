@@ -183,3 +183,50 @@ def test_session_auth_and_safe_errors(monkeypatch: pytest.MonkeyPatch) -> None:
         with pytest.raises(CloudApiError) as exc:
             client.get_snapshot("org", "snap")
         assert exc.value.error.message == "[redacted]"
+
+
+def test_cloud_error_without_error_code_preserves_type_and_message() -> None:
+    def handle(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            json={
+                "error_type": "ControlPlaneAuthenticationError",
+                "message": "Authentication required",
+            },
+        )
+
+    with CruxibleCloudClient(URL, api_key="key", transport=httpx.MockTransport(handle)) as client:
+        with pytest.raises(CloudApiError) as exc:
+            client.get_snapshot("org", "snap")
+        assert exc.value.status_code == 401
+        assert exc.value.error_code is None
+        assert exc.value.error.error_type == "ControlPlaneAuthenticationError"
+        assert exc.value.error.message == "Authentication required"
+        assert "ControlPlaneAuthenticationError" in str(exc.value)
+
+
+def test_session_symlink_loose_mode_and_auth_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_client.cloud.sessions import load_sessions, resolve_auth, save_session
+
+    monkeypatch.setenv("CRUXIBLE_CLOUD_API_KEY", "env-key")
+    assert resolve_auth(URL, session_token="explicit-tok") == {"X-Cruxible-Session": "explicit-tok"}
+    with pytest.raises(ValueError, match="not both"):
+        resolve_auth(URL, api_key="k", session_token="t")
+
+    store_dir = tmp_path / "private"
+    sessions_file = store_dir / "sessions.json"
+    save_session(URL, DeviceSessionGrantResponse.model_validate(GRANT), path=sessions_file)
+    sessions_file.chmod(0o644)
+    with pytest.raises(ValueError, match="0600"):
+        load_sessions(sessions_file)
+    sessions_file.chmod(0o600)
+
+    link_path = tmp_path / "private2" / "sessions.json"
+    link_path.parent.mkdir(mode=0o700)
+    link_path.symlink_to(sessions_file)
+    with pytest.raises(ValueError, match="private regular file"):
+        load_sessions(link_path)
+    with pytest.raises(ValueError, match="private regular file"):
+        save_session(URL, DeviceSessionGrantResponse.model_validate(GRANT), path=link_path)
