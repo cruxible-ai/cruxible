@@ -4255,12 +4255,12 @@ class Cruxible:
 
         return Inbox(self)
 
-    def inbox_ack(self, item_id: str) -> api.InboxDispositionResult:
-        """Acknowledge one Line inbox item.
+    def inbox_ack(self, item_id: str, *, reason: str | None = None) -> api.InboxDispositionResult:
+        """Acknowledge one Line inbox item, optionally recording why.
 
         Next: inspect remaining items with ``cx.inbox().list(status="unread")``.
         """
-        return self.inbox().ack(item_id)
+        return self.inbox().ack(item_id, reason=reason)
 
     def inbox_dismiss(self, item_id: str, *, reason: str) -> api.InboxDispositionResult:
         """Dismiss one Line inbox item with its reason.

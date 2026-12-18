@@ -1788,30 +1788,57 @@ class Tx:
                     self._changes.append(RetireChange(target=view.claim, reason="superseded"))
                     already_retired.add(view.claim)
 
-    def _check_file_citations(self, cited: dict[str, str]) -> None:
+    def _check_file_citations(self, cited: Mapping[str, tuple[str, str | None]]) -> None:
         """Batch only uncached predicates at the transaction's schema coordinate."""
         from cruxible_client.contracts.claim_type_inputs import admits_workspace_file
+        from cruxible_client.contracts.claim_type_structure import (
+            active_claim_role,
+            active_claim_roles,
+        )
+        from cruxible_client.contracts.claim_types import effective_evidence_requirement
 
         if not cited:
             return
-        self._load_accepted_claim_types(cited.values())
-        blocked = {}
-        for name, predicate in cited.items():
+        self._load_accepted_claim_types(predicate for predicate, _ in cited.values())
+        suppress_blocked: dict[str, str] = {}
+        captured_blocked: dict[str, str] = {}
+        for name, (predicate, explicit_role) in cited.items():
             claim_type = self._staged_claim_types.get(predicate) or self._accepted_claim_types.get(
                 predicate
             )
             if claim_type is None:
                 continue
+            requirement = effective_evidence_requirement(claim_type)
+            if requirement == "none":
+                continue
+            effective_role: str | None = explicit_role
+            if effective_role is None:
+                if claim_type.default_role is not None:
+                    effective_role = active_claim_role(claim_type.default_role)
+                else:
+                    active_roles = active_claim_roles(claim_type.permitted_roles)
+                    if len(active_roles) == 1:
+                        effective_role = active_roles[0]
             policy = claim_type.evidence_admission_policy
-            if policy.rules and not admits_workspace_file(policy):
-                blocked[name] = predicate
-        if blocked:
-            fields = ", ".join(f"{name} ({predicate})" for name, predicate in blocked.items())
-            repair = dict.fromkeys(blocked)
-            raise ValueError(
-                f"tx.put() cannot cite workspace_file evidence for {fields}. "
-                f"Suppress the file citation with cite_by_field={repair!r}."
-            )
+            if policy.rules and not admits_workspace_file(policy, claim_role=effective_role):
+                if requirement == "captured":
+                    captured_blocked[name] = predicate
+                else:
+                    suppress_blocked[name] = predicate
+        if suppress_blocked or captured_blocked:
+            all_blocked = {**suppress_blocked, **captured_blocked}
+            fields = ", ".join(f"{name} ({predicate})" for name, predicate in all_blocked.items())
+            parts = [f"tx.put() cannot cite workspace_file evidence for {fields}."]
+            if suppress_blocked:
+                repair = dict.fromkeys(suppress_blocked)
+                parts.append(f"Suppress the file citation with cite_by_field={repair!r}.")
+            if captured_blocked:
+                cap_names = ", ".join(captured_blocked)
+                parts.append(
+                    f"Supply a CaptureEvidence or ContractEvidence override in cite_by_field "
+                    f"for captured field(s) ({cap_names}) instead of a workspace_file citation."
+                )
+            raise ValueError(" ".join(parts))
 
     def put(
         self,
@@ -1896,7 +1923,7 @@ class Tx:
             }
             use_default = not overrides or not citable.issubset(overrides)
             default_evidence = self._resolve_evidence(cite) if use_default else None
-            file_fields = {}
+            file_fields: dict[str, tuple[str, str | None]] = {}
             for name in fields:
                 if name not in citable:
                     continue
@@ -1906,7 +1933,13 @@ class Tx:
                     or (isinstance(item, SectionEvidence) and not item.own_words)
                     for item in (source if isinstance(source, tuple) else (source,))
                 ):
-                    file_fields[name] = fields[name].predicate
+                    preflight_raw_role = (
+                        role if role is not None else fields[name].spec.effective_role
+                    )
+                    preflight_role = (
+                        None if preflight_raw_role == "derivation" else preflight_raw_role
+                    )
+                    file_fields[name] = (fields[name].predicate, preflight_role)
             self._check_file_citations(file_fields)
             pins = _normalize_based_on(
                 based_on,

@@ -808,3 +808,47 @@ def test_disposing_last_item_closes_only_inbox_review(tmp_path: Path, capped: bo
             decided_at=NOW,
         )
     assert bool(_next_items(instance, now=NOW, reason="line_work_pending")) is capped
+
+
+def test_reconcile_admitted_pending_closes_already_disposed_inbox_run(tmp_path: Path) -> None:
+    from cruxible_client.contracts.procedures.line_specs import line_identity_digest
+    from cruxible_client.contracts.temporal import format_datetime
+    from cruxible_core.exhaust.line_dispatch import LineDispatchStore
+    from cruxible_core.service.procedures.line_dispatch import _reconcile_admitted_pending
+    from cruxible_core.service.procedures.line_inbox import service_acknowledge_inbox_item
+    from tests.test_procedures.test_line_obligations_f63 import _next_items
+    from tests.test_procedures.test_procedure_source_runs import _actor
+
+    instance, root, line = inbox_world(tmp_path)
+    run = manual_run(instance, line, at=NOW, root=root)
+    actor = _actor(instance)
+    store = LineDispatchStore(instance)
+    identity = line_identity_digest(line.identity)
+    occurrence = "sha256:" + "2" * 64
+    # Simulate crash after run finished posting inbox items, while dispatch row is still pending.
+    with store.locked() as conn:
+        store.append(
+            conn,
+            "pending",
+            {
+                "line_identity_digest": identity,
+                "line": line.identity.qualified,
+                "occurrence_epoch": line.occurrence_epoch,
+                "occurrence": {"occurrence_id": occurrence, "eligible_at": format_datetime(NOW)},
+            },
+            actor=actor,
+            now=NOW,
+        )
+    for entry in _entries(instance):
+        service_acknowledge_inbox_item(
+            instance, item=entry.envelope.item_id, actor_context=actor, decided_at=NOW
+        )
+    resolved = _reconcile_admitted_pending(
+        instance,
+        store,
+        [(identity, line.occurrence_epoch, occurrence, run.run_id)],
+        actor=actor,
+        now=NOW,
+    )
+    assert resolved[occurrence] == ("reviewed", None)
+    assert not _next_items(instance, now=NOW, reason="line_work_pending")

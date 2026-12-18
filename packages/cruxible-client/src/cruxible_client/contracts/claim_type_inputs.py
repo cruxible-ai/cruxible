@@ -856,18 +856,23 @@ class ClaimTypeFamilyRuleNotAuthored(FormatError):
 WORKSPACE_FILE_FAMILY = "workspace_file"
 
 
-def admits_workspace_file(policy: ClaimEvidenceAdmissionPolicy) -> bool:
+def admits_workspace_file(
+    policy: ClaimEvidenceAdmissionPolicy, *, claim_role: str | None = None
+) -> bool:
     """Whether file quotes can be admitted, including legacy per-source rules.
 
-    The writer resolves source identity, role and binding at submission.
+    When ``claim_role`` is supplied, only rules permitting that Claim role count.
     """
     return any(
-        WORKSPACE_FILE_FAMILY in rule.capture_contract_families
-        or any(
-            item.target.name.startswith(
-                (FOREIGN_SOURCE_CONTRACT_PREFIX, SNAPSHOT_SOURCE_CONTRACT_PREFIX)
+        (claim_role is None or claim_role in rule.claim_roles)
+        and (
+            WORKSPACE_FILE_FAMILY in rule.capture_contract_families
+            or any(
+                item.target.name.startswith(
+                    (FOREIGN_SOURCE_CONTRACT_PREFIX, SNAPSHOT_SOURCE_CONTRACT_PREFIX)
+                )
+                for item in rule.capture_contracts
             )
-            for item in rule.capture_contracts
         )
         for rule in policy.rules
     )

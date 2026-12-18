@@ -150,8 +150,13 @@ def test_the_sdk_lists_reads_and_judges_inbox_items(playbill_http, tmp_path, mon
     assert "reason" not in acked.item.disposition.model_dump(mode="json")
     explained = inbox.ack(first, reason="Reviewed in triage")
     assert explained.recorded and explained.item.disposition.reason == "Reviewed in triage"
-    assert not inbox.ack(first, reason="Reviewed in triage").recorded
-    assert inbox.get(first).recent_dispositions[0].reason == "Reviewed in triage"
+    assert not sdk.inbox_ack(first, reason="Reviewed in triage").recorded
+    re_explained = sdk.inbox_ack(first, reason="Verified on top-level shortcut")
+    assert (
+        re_explained.recorded
+        and re_explained.item.disposition.reason == "Verified on top-level shortcut"
+    )
+    assert inbox.get(first).recent_dispositions[0].reason == "Verified on top-level shortcut"
     dismissed = inbox.dismiss(second, reason="not ours")
     assert dismissed.item.status == "dismissed"
     assert dismissed.item.disposition is not None
@@ -166,6 +171,7 @@ def test_the_sdk_lists_reads_and_judges_inbox_items(playbill_http, tmp_path, mon
 
     assert inbox.list(status="unread").rows == ()
     assert [item.disposition for item in inbox.get(first).recent_dispositions] == [
+        "acknowledged",
         "acknowledged",
         "acknowledged",
     ]

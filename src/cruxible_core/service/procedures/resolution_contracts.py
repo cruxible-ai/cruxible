@@ -368,7 +368,7 @@ def service_resolution_contracts(
         if history.generation_for_oid(hypothesis.coordinate.git_oid) is None:
             raise ExecutionError("hypothesis is outside the requested accepted history")
     read_claim_reference(instance, hypothesis)
-    with instance.bind_accepted_projection(at, allow_historical_build=True) as projection:
+    with instance.historical_read(at), instance.bind_accepted_projection(at) as projection:
         rows = projection.typed.connection.execute(
             "SELECT identity,artifact_digest,path FROM resolution_contracts WHERE "
             "hypothesis_identity=? AND hypothesis_artifact_digest=? ORDER BY identity",

@@ -156,9 +156,9 @@ def _proposal_terminal_obligation(
     return ("proposal_open", entry.status, None)
 
 
-def _inbox_only(state: ProcedureRunStateV2) -> bool:
+def _inbox_only(state: ProcedureRunStateV2, outcome: GateOutcome | None = None) -> bool:
     counts = state.counts
-    gate = state.gate_outcome
+    gate = outcome if outcome is not None else state.gate_outcome
     return (
         state.status == "succeeded"
         and gate is not None
@@ -182,12 +182,15 @@ def _inbox_only(state: ProcedureRunStateV2) -> bool:
 
 def resolve_disposed_inbox_run(
     instance: PlaybillInstance, run_id: str, *, actor: GovernedActorContext, now: datetime
-) -> None:
-    """Close only a successful observe run whose sole review reason was its inbox."""
+) -> bool:
+    """Close only a successful observe run whose sole review reason was its inbox.
+
+    Returns True when this call recorded ``reviewed`` for the run's obligation.
+    """
     from cruxible_core.exhaust.line_inbox import LineInboxStore
 
-    if not dispatch_root(instance).exists() or LineInboxStore(instance).has_unread_posts(run_id):
-        return
+    if not dispatch_root(instance).exists():
+        return False
     store = LineDispatchStore(instance)
     sql = (
         "SELECT line_id,epoch,occurrence_id,gate_code FROM pending WHERE run_id=? "
@@ -197,20 +200,26 @@ def resolve_disposed_inbox_run(
     with store.locked() as conn:
         candidate = conn.execute(sql, (run_id,)).fetchone()
     if candidate is None:
-        return
+        return False
+    # Check unread posts AFTER observing disposition='admitted' so the run is
+    # finalized and cannot emit further post_inbox terminals concurrently.
+    if LineInboxStore(instance).has_unread_posts(run_id):
+        return False
     if candidate[3] != "inbox_review":
         # Records written before the explicit classification need one exact run read.
         if candidate[3] is not None:
-            return
+            return False
         try:
-            if not _inbox_only(service_get_playbill_procedure_run(instance, run_id=run_id)):
-                return
+            run_state = service_get_playbill_procedure_run(instance, run_id=run_id)
+            outcome = run_state.gate_outcome or gate_outcome_for_procedure_run(run_state)
+            if not _inbox_only(run_state, outcome):
+                return False
         except (CruxibleError, OSError, ValueError):
-            return
+            return False
     with store.locked() as conn:
         row = conn.execute(sql, (run_id,)).fetchone()
         if row is None or tuple(row) != tuple(candidate):
-            return
+            return False
         store.append(
             conn,
             "obligation_updated",
@@ -226,6 +235,7 @@ def resolve_disposed_inbox_run(
             actor=actor,
             now=now,
         )
+    return True
 
 
 def _obligation_from_run(
@@ -275,7 +285,7 @@ def _obligation_from_run(
         return (
             "review_required",
             None,
-            "inbox_review" if _inbox_only(run_state) else outcome.code,
+            "inbox_review" if _inbox_only(run_state, outcome) else outcome.code,
             outcome.repair or outcome.message,
             outcome.written_coordinate,
             outcome,
@@ -605,6 +615,11 @@ def _reconcile_admitted_pending(
     with store.locked() as conn:
         for payload in transitions:
             store.append(conn, "admitted", payload, actor=actor, now=now)
+    for payload in transitions:
+        if payload["gate_code"] == "inbox_review" and resolve_disposed_inbox_run(
+            instance, payload["run_id"], actor=actor, now=now
+        ):
+            resolved[payload["occurrence_id"]] = ("reviewed", None)
     return resolved
 
 
@@ -2802,7 +2817,8 @@ def service_dispatch_line(
                     )
             if run_id is not None and gate_code == "inbox_review":
                 # A disposition can race the gap between posting and admission.
-                resolve_disposed_inbox_run(instance, run_id, actor=actor, now=now)
+                if resolve_disposed_inbox_run(instance, run_id, actor=actor, now=now):
+                    obligation_state = "reviewed"
             results.append(
                 LineDispatchItem(
                     occurrence_id=occurrence.occurrence_id,
