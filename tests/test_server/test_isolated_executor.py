@@ -697,3 +697,59 @@ def test_timeout_does_not_accept_a_late_reply(
     assert not store.confirmed("instance", DIGEST, DIGEST)
     with pytest.raises(remote_fence.RemoteRecoveryRequired):
         store.execute(hosted, request)
+
+
+def test_hosted_activation_caps_metadata_before_decoding(
+    hosted: FakeExecutor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_core.providers import cas_code
+    from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
+
+    path = "providers/demo.json"
+    monkeypatch.setattr(cas_code, "parse_provider", lambda *a, **k: pytest.fail("parsed"))
+    with pytest.raises(ProviderLocalRuntimeRefused, match="metadata"):
+        cas_code.candidate_executable_provider_changes(
+            {path: b" " * (cas_code.CAS_LOCK_MAX_BYTES + 1)}, None, member_paths=[path]
+        )
+    assert not hosted.calls
+
+
+def test_recovery_only_reads_unfinished_attempts(
+    hosted: FakeExecutor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    from cruxible_core.providers.remote_fence import RemoteFence
+
+    # Count SQLite VM instructions, including the search for the pending row.
+    # Counting executor calls alone would miss a scan of all finished history.
+    connect = sqlite3.connect
+    work = 0
+
+    def tick() -> int:
+        nonlocal work
+        work += 1
+        return 0
+
+    def counted(path: Path) -> sqlite3.Connection:
+        db = connect(path)
+        db.set_progress_handler(tick, 1)
+        return db
+
+    totals = []
+    for size in (10, 100):
+        folder = tmp_path / str(size)
+        folder.mkdir()
+        fence = RemoteFence(folder)
+        for index in range(size):
+            ticket = attempt().model_copy(update={"idempotency_key": f"sha256:{index:064x}"})
+            fence.reserve(ticket)
+            fence.transition(ticket, "reserved", "terminated", DIGEST)
+        fence.reserve(attempt())
+        work = 0
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", counted)
+            assert not fence.recover_pending()
+        totals.append(work)
+    assert hosted.calls == ["reconcile", "cancel"] * 2
+    assert 0 < totals[1] <= totals[0] * 1.1

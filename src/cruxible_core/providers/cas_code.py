@@ -1868,6 +1868,10 @@ def candidate_executable_provider_changes(
         raw = candidate_tree.get(path)
         if raw is None:
             continue
+        if hosted_server_profile() and len(raw) > CAS_LOCK_MAX_BYTES:
+            raise ProviderLocalRuntimeRefused(
+                "unsupported_backend", "Hosted Provider metadata exceeds the size limit"
+            )
         provider = parse_provider(raw, path=path)
         if not isinstance(provider, NamedProviderBuild):
             continue
@@ -1919,15 +1923,12 @@ def staged_provider_activation(
     if hosted_server_profile():
         # Acceptance is inert even when no executor is installed. The operator
         # checks executable support separately at admission.
-        for path, provider in changed:
+        for _, provider in changed:
             dist = provider.runtime_artifact.distribution
             if not isinstance(dist, (ProviderCasSourcePin, ProviderCasWheelPin)):
                 enforce_customer_code_execution_supported()
                 continue
-            if (
-                hosted_build_class(provider, None) != "customer_cas_isolated"
-                or len(candidate_tree[path]) > CAS_LOCK_MAX_BYTES
-            ):
+            if hosted_build_class(provider, None) != "customer_cas_isolated":
                 raise ProviderLocalRuntimeRefused(
                     "unsupported_backend", "Invalid hosted CAS artifact"
                 )
