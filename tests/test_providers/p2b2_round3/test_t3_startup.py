@@ -291,3 +291,37 @@ def test_startup_recovery_reads_the_boot_id_once_per_fold(
     print(f"OBSERVED: {len(calls)} subprocesses / {elapsed:.2f}s for 200 lease records")
     boot_calls = [item for item in calls if isinstance(item, list) and "sysctl" in item]
     assert len(boot_calls) <= 1
+
+
+def test_boot_probe_failure_with_no_leases_degrades_status_and_can_recover(
+    short_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cruxible_core.providers.provider_process_leases as leases
+    from cruxible_core.runtime.host_api import server_info
+    from cruxible_core.server.app import create_app
+    from cruxible_core.server.credentials import reset_runtime_credential_store
+
+    _server_state(monkeypatch, short_root / "s")
+    reset_runtime_credential_store()
+    manager = get_playbill_manager()
+    probes = 0
+
+    def fail() -> str:
+        nonlocal probes
+        probes += 1
+        raise ProviderLocalRuntimeRefused("provider_process_lease_invalid", "boot identity missing")
+
+    try:
+        with monkeypatch.context() as unavailable:
+            unavailable.setattr(leases, "_current_boot_id", fail)
+            create_app()
+            lane = server_info().provider_lane
+            assert lane.state == "unavailable" and lane.code == "provider_process_lease_invalid"
+            assert lane.detail and "boot identity missing" in lane.detail
+            assert probes == 1
+        manager.recover_provider_runtime()
+        assert server_info().provider_lane.state == "available"
+    finally:
+        manager.clear()
+        reset_runtime_credential_store()

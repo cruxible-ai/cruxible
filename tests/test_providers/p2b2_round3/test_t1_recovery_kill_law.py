@@ -204,6 +204,8 @@ def test_ps_absence_is_a_typed_publish_refusal(
     def missing(*_args: object, **_kwargs: object) -> object:
         raise FileNotFoundError(2, "No such file or directory: 'ps'")
 
+    # Neither the Darwin native probes nor a system command can answer.
+    monkeypatch.setattr(lease_module, "_darwin_libsystem", lambda: None)
     monkeypatch.setattr(lease_module.subprocess, "run", missing)
     monkeypatch.setattr(lease_module.Path, "read_text", lambda *_a, **_k: "")
     with pytest.raises(ProviderLocalRuntimeRefused) as caught:
@@ -431,8 +433,11 @@ def test_two_records_naming_the_same_pid_do_not_double_signal(short_root: Path) 
         _reap(victim)
 
 
-def test_darwin_libproc_fallback_when_ps_raises_permission_error(
-    short_root: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("error", [PermissionError, FileNotFoundError, OSError])
+def test_darwin_libproc_fallback_when_ps_is_unavailable(
+    short_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[OSError],
 ) -> None:
     """Inside Darwin Seatbelt, setuid ps raises EPERM; libproc keeps process fences working."""
 
@@ -445,8 +450,8 @@ def test_darwin_libproc_fallback_when_ps_raises_permission_error(
     real_run = subprocess.run
 
     def deny_ps(cmd: object, *args: object, **kwargs: object) -> object:
-        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "ps":
-            raise PermissionError(1, "Operation not permitted", "ps")
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "/bin/ps":
+            raise error("ps unavailable")
         return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(lease_module.subprocess, "run", deny_ps)
@@ -495,3 +500,24 @@ def test_darwin_libproc_fallback_when_ps_raises_permission_error(
         )
         assert completed.returncode == 0, completed.stderr
         assert "SEATBELT_OK" in completed.stdout
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin KERN_BOOTTIME")
+def test_native_boot_id_matches_existing_leases_without_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = subprocess.check_output(
+        ["/usr/sbin/sysctl", "-n", "kern.boottime"], text=True
+    ).strip()
+    monkeypatch.setenv("PATH", "")
+    with monkeypatch.context() as native:
+
+        def no_child(*args, **kwargs):
+            pytest.fail("native boot probe spawned a child")
+
+        native.setattr(lease_module.subprocess, "run", no_child)
+        assert _current_boot_id() == expected
+    monkeypatch.setattr(lease_module, "_darwin_libsystem", lambda: None)
+    assert _current_boot_id() == expected
+    assert _process_start_time(os.getpid())
+    assert any(row.pid == os.getpid() for row in lease_module._process_rows())
