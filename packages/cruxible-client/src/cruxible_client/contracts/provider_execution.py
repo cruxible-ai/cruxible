@@ -558,7 +558,8 @@ class ProviderInvocationReceipt(_StrictProviderExecutionModel):
             "process_group+descendant_sweep: process-group kill plus deterministic "
             "same-session sweep and best-effort cross-session sweep within the configured "
             "poll interval. in_process: a core built-in ran inside the daemon; an "
-            "invocation a crash interrupts is closed at daemon startup."
+            "invocation a crash interrupts is closed at daemon startup. "
+            "A remote attempt requires executor confirmation of termination."
         )
     )
     secret_references: tuple[ProviderSecretReceiptReference, ...] = ()
