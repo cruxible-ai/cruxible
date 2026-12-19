@@ -5913,7 +5913,12 @@ once the change is active. Registration neither
 grants authority immediately nor sends a private key to the daemon. Other
 non-creator principals may record additional voluntary approvals. `--kind`
 is explicit and may be `ordinary` or `recovery`; the daemon kind is
-instance-owned. Recovery principals cannot approve ordinary Document candidates.
+instance-owned. Only an active recovery principal may replace another client's
+key, including a revoked key. Ordinary principals can rotate their own keys.
+An instance created without recovery can enroll its first recovery principal
+through a governed registration. Ordinary principals cannot add another
+recovery key, replace the configured key or revoke it. Recovery principals
+cannot approve ordinary Document candidates.
 With `--algorithm webauthn-es256-v1`, `principal add` registers a hardware or
 passkey NIST P-256 public key pinned to `--rp-id`, `--origin`, and
 `--credential-id` (with user verification required by default unless

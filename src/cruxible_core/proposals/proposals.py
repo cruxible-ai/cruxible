@@ -5086,6 +5086,7 @@ def _principal_member(context: _MemberContext) -> _MemberVerdict:
         actor_id=context.actor_id,
         allow_daemon_rotation=allow_v7,
         allow_webauthn=allow_v7,
+        replaying_accepted=context.replaying_accepted,
     )
     if lifecycle.action is None:
         return _MemberVerdict(

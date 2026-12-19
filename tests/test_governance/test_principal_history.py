@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from cruxible_client.contracts.attestations import verify_candidate_approvals
 from cruxible_client.contracts.errors import (
     ApprovalIntegrityError,
     PrincipalIntegrityError,
@@ -117,7 +118,7 @@ def test_principal_proposal_refuses_a_public_key_duplicated_from_the_registry(
     )
 
 
-def _cloud_instance(tmp_path: Path):
+def _cloud_instance(tmp_path: Path, *, independent: bool = False):
     managed = tmp_path / "managed"
     owner = generate_client(
         tmp_path,
@@ -146,6 +147,7 @@ def _cloud_instance(tmp_path: Path):
     instance = PlaybillInstance.initialize(
         managed,
         instance_id="inst_principal_history",
+        require_independent_approval=independent,
         client_principals=(
             owner.principal,
             reviewer.principal,
@@ -387,7 +389,9 @@ def test_owner_registration_and_revocation_make_old_reviewer_key_inactive(
         )
 
 
-def test_recovery_label_has_no_retention_or_unconfigured_authority(tmp_path: Path) -> None:
+def test_ordinary_actor_cannot_revoke_recovery_and_unconfigured_key_cannot_act(
+    tmp_path: Path,
+) -> None:
     instance, owner, recovery = _cloud_instance(tmp_path)
     base = instance.accepted_coordinate()
     revoked = recovery.principal.model_copy(update={"status": "revoked"})
@@ -404,7 +408,8 @@ def test_recovery_label_has_no_retention_or_unconfigured_authority(tmp_path: Pat
         candidate_tree=tree,
         timestamp="2026-08-12T17:00:00.000000Z",
     )
-    assert result.candidate is not None
+    assert result.candidate is None
+    assert result.evaluation.diagnostics[0].code == "cruxible.principal.transition_unauthorized"
 
     local_root = tmp_path / "managed-local"
     local_owner = generate_client(
@@ -590,12 +595,129 @@ def test_revoked_key_needs_fresh_material_and_principal_kind_stays_immutable(
         principal_id="third",
         roles=("reviewer",),
     )
+    assert propose("ordinary-rearm", fresh_third.principal).candidate is None
+    assert propose("reuse-key", third.principal, actor=recovery).candidate is None
     instance = _settle_transition(
         instance,
-        actor=owner,
+        actor=recovery,
         approver=reviewer,
         proposed=fresh_third.principal,
         timestamp="2026-08-12T18:02:00.000000Z",
     )
     assert instance._recovered.head.principals.require_active("third") == (fresh_third.principal)
     assert fresh_third.principal.public_key != third.principal.public_key
+
+
+@pytest.mark.parametrize("target", ["reviewer", "recovery", "extra-recovery"])
+def test_ordinary_actor_cannot_rekey_another_or_bypass_recovery(
+    tmp_path: Path, target: str
+) -> None:
+    instance, owner, _ = _cloud_instance(tmp_path)
+    base = instance.accepted_coordinate()
+    proposed = _replacement_key(
+        tmp_path,
+        instance,
+        custody_name="replacement",
+        principal_id=target,
+        roles=("reviewer",) if target == "reviewer" else ("recovery",),
+    )
+    result = instance.proposal_service().submit(
+        actor=AuthenticatedActor(actor_id=owner.principal.principal_id),
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/owner/replace-key",
+            proposed_base_oid=base.git_oid,
+        ),
+        candidate_tree={
+            **instance.tree_at(base.git_oid),
+            f"principals/{target}.json": render_principal(proposed.principal),
+        },
+        timestamp="2026-08-12T19:00:00.000000Z",
+    )
+    assert result.candidate is None
+    assert result.evaluation.diagnostics[0].code == "cruxible.principal.transition_unauthorized"
+    assert instance.accepted_coordinate() == base
+
+
+def test_independent_recovery_needs_an_ordinary_countersignature(tmp_path: Path) -> None:
+    instance, owner, recovery = _cloud_instance(tmp_path, independent=True)
+    base = instance.accepted_coordinate()
+    proposed = _replacement_key(
+        tmp_path,
+        instance,
+        custody_name="replacement",
+        principal_id="reviewer",
+        roles=("reviewer",),
+    )
+    result = instance.proposal_service().submit(
+        actor=AuthenticatedActor(actor_id="recovery"),
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/recovery/reviewer",
+            proposed_base_oid=base.git_oid,
+        ),
+        candidate_tree={
+            **instance.tree_at(base.git_oid),
+            "principals/reviewer.json": render_principal(proposed.principal),
+        },
+        timestamp="2026-08-12T19:00:00.000000Z",
+    )
+    candidate = result.candidate
+    assert candidate is not None
+    proof = _sign(recovery, candidate.candidate_digest, base.semantic_root)
+    with pytest.raises(ApprovalIntegrityError, match="requirement_unsatisfied"):
+        verify_candidate_approvals(
+            candidate,
+            (proof,),
+            principals=instance._recovered.head.principals,
+            creator_principal_id="recovery",
+            purpose="principal-lifecycle",
+        )
+    second = _sign(owner, candidate.candidate_digest, base.semantic_root)
+    assert (
+        len(
+            verify_candidate_approvals(
+                candidate,
+                (second, proof),
+                principals=instance._recovered.head.principals,
+                creator_principal_id="recovery",
+                purpose="principal-lifecycle",
+            )
+        )
+        == 2
+    )
+
+
+def test_pre_guard_recovery_generation_replays_with_identical_coordinate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cruxible_core.governance import principal_lifecycle
+
+    instance, owner, recovery = _cloud_instance(tmp_path)
+    replacement = _replacement_key(
+        tmp_path,
+        instance,
+        custody_name="old",
+        principal_id="reviewer",
+        roles=("reviewer",),
+    )
+    # Construct the old, signed on-disk history under its original rule. Replay
+    # below receives no test override and must reproduce all roots exactly.
+    classify = principal_lifecycle._classify
+
+    def historical(*args, **kwargs):
+        kwargs["replaying_accepted"] = True
+        return classify(*args, **kwargs)
+
+    with monkeypatch.context() as old:
+        old.setattr(principal_lifecycle, "_classify", historical)
+        instance = _settle_transition(
+            instance,
+            actor=owner,
+            approver=recovery,
+            proposed=replacement.principal,
+            timestamp="2026-08-12T19:00:00.000000Z",
+        )
+    before = instance.accepted_coordinate()
+    reopened = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
+    assert reopened.accepted_coordinate() == before
+    assert reopened._recovered.head.principals.require_active("reviewer") == replacement.principal

@@ -7568,9 +7568,9 @@ def rotate_principal(
     """Propose a new key for PRINCIPAL_ID; activation needs your own key's signature.
 
     For `daemon`, the daemon stages a fresh Ed25519 key in managed custody and
-    proposes governed succession without `--key-dir`. For client principals,
-    what the change records depends on who is acting: when you are PRINCIPAL_ID
-    it is a rotation; when another principal proposes it, a recovery.
+    proposes governed succession without `--key-dir`. For ordinary keys,
+    when you are PRINCIPAL_ID the change is a rotation. Replacing another
+    principal's key is a recovery and requires an active recovery principal.
     `principal recover` proposes the same change.
     """
 
@@ -7639,9 +7639,9 @@ def recover_principal(
 ) -> None:
     """Propose a new key for a locked-out or revoked PRINCIPAL_ID, acting as yourself.
 
-    What the change records depends on who is acting: when another principal
-    proposes it, it is a recovery; when you are PRINCIPAL_ID, a rotation. The
-    signature that activates it is yours, never the locked-out principal's.
+    Replacing another principal's key is a recovery and requires an active
+    recovery principal to propose and sign the change. For ordinary keys,
+    when you are PRINCIPAL_ID the change is a rotation.
     `principal rotate` proposes the same change.
     """
 

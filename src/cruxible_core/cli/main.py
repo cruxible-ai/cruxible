@@ -1491,7 +1491,7 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
             "recover": _command(
                 "playbill",
                 "recover_principal",
-                "Propose a new principal key (recovery when another principal acts).",
+                "Replace a lost key as an active recovery principal.",
             ),
             "revoke": _command("playbill", "revoke_principal", "Propose principal revocation."),
         },
