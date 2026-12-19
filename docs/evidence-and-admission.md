@@ -31,7 +31,7 @@ A Claim rests on one or more of these:
   range if it repeats); the Claim commits to those exact bytes rather than line
   numbers, so edits above the passage never cause false drift ([Documents and
   notes](documents-and-notes.md#citing-whats-already-written),
-  [write](cli-reference.md#set-add-retire-rebind-and-write)).
+  [write](cli-reference.md#set-add-retire-rebind-repin-and-write)).
 - **A Capture**: retained bytes recorded under a CaptureContract, typically a
   response that a Procedure fetched from the outside world, or a file it read
   from the workspace or from an upload (a hosted instance's way in for scans and
@@ -46,7 +46,7 @@ stays live and `next` lists it as `claim_dependency_stale`. Inspect the
 upstream change first (`cruxible get ... --detail dependents` or `cruxible get
 CLM-... --detail why`), then revise and re-pin it (`--based-on` again), drop
 its pins (`--clear-based-on`), or retire it; `claim attest` does not refresh
-`based-on` pins ([write](cli-reference.md#set-add-retire-rebind-and-write)).
+`based-on` pins ([write](cli-reference.md#set-add-retire-rebind-repin-and-write)).
 
 `get --detail evidence` shows what a Claim rests on and whether each piece
 counts. Here, a fitment the shop checked and wrote up, and a fitment cited from
@@ -505,10 +505,12 @@ accepted (generation 15, 65a4644294d3)
 A Line can do the re-checking on a schedule; see [Lines and
 automation](lines-and-automation.md).
 
-### What freshness does and does not do in 0.6.0
+<a id="what-freshness-does-and-does-not-do-in-060"></a>
 
-Freshness windows and prediction settlement have known limits in this
-release, and both are being redesigned. What the build does today:
+### Freshness and prediction settlement
+
+An observation can keep a Claim fresh without settling a prediction.
+The two checks use different evidence.
 
 - **Only fields that declare a window age.** `stale_after` applies to the
   fields whose ClaimType sets `evidence_freshness`; a field without one never

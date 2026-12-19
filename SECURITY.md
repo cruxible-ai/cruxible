@@ -2,13 +2,14 @@
 
 ## Supported versions
 
-| Version | Supported |
-|---|---|
-| 0.5.x | Yes |
-| Earlier than 0.5 | No |
+Security fixes ship only on the latest released minor line. Install the
+[latest patch release](https://pypi.org/project/cruxible/) on that line.
+Earlier minor lines receive no security updates.
 
-Security fixes land in the latest 0.5.x release. Earlier lines get no fixes;
-upgrade to the latest release (see [Upgrading](docs/upgrading.md)).
+A newer daemon can still serve instances created with older compiler revisions.
+That compatibility does not extend security support for older software.
+See [Upgrading](docs/upgrading.md) for how to update the software and when to
+adopt a new compiler.
 
 ## Reporting a vulnerability
 

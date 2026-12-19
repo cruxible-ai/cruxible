@@ -7,7 +7,7 @@ Usage:
 The publish workflow refuses to build unless the core package version, the
 ``cruxible-client`` package version, the core dependency pin on that client,
 both packages' ``__version__`` and the MCP registry listing (``server.json``)
-all name the same version. Those
+all name the same version. The console and kits pins must target that minor line. Those
 checks used to live only in the workflow, so the first thing that could see a
 mismatch was a pushed tag: 0.3.1 tagged with the client still at 0.3.0 and the
 publish failed at the gate. This script is the single implementation, invoked by
@@ -35,6 +35,7 @@ _CORE_PYPROJECT = _REPO_ROOT / "pyproject.toml"
 _CLIENT_PYPROJECT = _REPO_ROOT / "packages" / "cruxible-client" / "pyproject.toml"
 _SERVER_JSON = _REPO_ROOT / "server.json"
 _CONSOLE_RELEASE_JSON = _REPO_ROOT / "scripts" / "console_release.json"
+_KITS_RELEASE_JSON = _REPO_ROOT / "scripts" / "kits_release.json"
 _CORE_INIT = _REPO_ROOT / "src" / "cruxible_core" / "__init__.py"
 _CLIENT_INIT = (
     _REPO_ROOT / "packages" / "cruxible-client" / "src" / "cruxible_client" / "__init__.py"
@@ -118,14 +119,8 @@ def _minor_line(version: str) -> str | None:
     return f"{parts[0]}.{parts[1]}"
 
 
-def _console_release_failures(path: Path, core_version: str) -> list[str]:
-    """The pinned console commit must target this release's major.minor line.
-
-    ``scripts/build_console.py`` refuses to bundle a console whose
-    ``api/pin.json`` targets a different minor line. Checking the tracked
-    ``core_minor`` field in ``scripts/console_release.json`` here catches a
-    minor version bump locally (in 50 ms, offline) before anything is tagged.
-    """
+def read_release_pin(path: Path, core_version: str, *, kits: bool = False) -> dict[str, str]:
+    """Validate before using repository or commit as a GitHub Actions output."""
     try:
         pin = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -142,18 +137,29 @@ def _console_release_failures(path: Path, core_version: str) -> list[str]:
     commit = pin.get("commit")
     if not isinstance(commit, str) or not _COMMIT_RE.fullmatch(commit):
         failures.append(f"{path.name} commit must be a 40-character lowercase SHA")
+    if kits and repository != "cruxible-ai/cruxible-kits":
+        failures.append(f"{path.name} repository must be cruxible-ai/cruxible-kits")
     expected_minor = _minor_line(core_version)
     pin_minor = pin.get("core_minor")
     if not isinstance(pin_minor, str) or not _MINOR_RE.fullmatch(pin_minor):
         failures.append(f"{path.name} core_minor must be major.minor (got {pin_minor!r})")
     elif expected_minor is not None and pin_minor != expected_minor:
-        repo_label = repository if isinstance(repository, str) else "cruxible-app"
+        repair = "re-pin cruxible-kits" if kits else f"re-pin {repository} (scripts/pin-openapi.sh)"
         failures.append(
             f"{path.name} core_minor {pin_minor} != cruxible minor {expected_minor}; "
-            f"re-pin {repo_label} (scripts/pin-openapi.sh) against {core_version} "
-            f"and update {path.name}"
+            f"{repair} against {core_version} and update {path.name}"
         )
-    return failures
+    if failures:
+        raise ValueError("\n".join(failures))
+    return pin
+
+
+def kits_release_pin(
+    path: Path = _KITS_RELEASE_JSON, core_pyproject: Path = _CORE_PYPROJECT
+) -> dict[str, str]:
+    return read_release_pin(
+        path, _version(_project_table(core_pyproject), core_pyproject), kits=True
+    )
 
 
 def check_version_lockstep(
@@ -162,6 +168,7 @@ def check_version_lockstep(
     client_pyproject: Path = _CLIENT_PYPROJECT,
     server_json: Path = _SERVER_JSON,
     console_release_json: Path = _CONSOLE_RELEASE_JSON,
+    kits_release_json: Path = _KITS_RELEASE_JSON,
     core_init: Path = _CORE_INIT,
     client_init: Path = _CLIENT_INIT,
     tag: str | None = None,
@@ -206,7 +213,11 @@ def check_version_lockstep(
             failures.append(f"{name}.__version__ {declared} != package version {version}")
 
     failures.extend(_server_listing_failures(server_json, core_version))
-    failures.extend(_console_release_failures(console_release_json, core_version))
+    for path, kits in ((console_release_json, False), (kits_release_json, True)):
+        try:
+            read_release_pin(path, core_version, kits=kits)
+        except ValueError as exc:
+            failures.append(str(exc))
 
     # Only the release workflow knows the tag; locally there is none to check.
     if tag is not None and tag != f"v{core_version}":
@@ -221,6 +232,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--client-pyproject", type=Path, default=_CLIENT_PYPROJECT)
     parser.add_argument("--server-json", type=Path, default=_SERVER_JSON)
     parser.add_argument("--console-release-json", type=Path, default=_CONSOLE_RELEASE_JSON)
+    parser.add_argument("--kits-release-json", type=Path, default=_KITS_RELEASE_JSON)
     parser.add_argument("--core-init", type=Path, default=_CORE_INIT)
     parser.add_argument("--client-init", type=Path, default=_CLIENT_INIT)
     parser.add_argument(
@@ -236,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
             client_pyproject=args.client_pyproject,
             server_json=args.server_json,
             console_release_json=args.console_release_json,
+            kits_release_json=args.kits_release_json,
             core_init=args.core_init,
             client_init=args.client_init,
             tag=args.tag,
@@ -251,8 +264,9 @@ def main(argv: list[str] | None = None) -> int:
 
     core_version = _version(_project_table(args.core_pyproject), args.core_pyproject)
     print(
-        "version lockstep ok: core, client, dependency pin, __version__, server.json and "
-        f"console_release.json all {core_version}"
+        f"version lockstep ok: core, client, dependency pin, __version__ and server.json "
+        f"all {core_version}, console_release.json and kits_release.json "
+        f"on {_minor_line(core_version)}"
     )
     return 0
 

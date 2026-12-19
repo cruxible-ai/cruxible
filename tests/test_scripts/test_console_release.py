@@ -131,3 +131,15 @@ def test_archives_without_a_console_are_refused(tmp_path: Path) -> None:
     with pytest.raises(script.ReleaseRefused, match="carries no console"):
         script.check_wheel(tmp_path / "cruxible-9.9.9-py3-none-any.whl", commit=COMMIT)
     assert script.main(["check", str(tmp_path / "empty")]) == 1
+
+
+def test_release_action_never_bypasses_console_checks() -> None:
+    import yaml
+
+    action = yaml.safe_load((REPO_ROOT / ".github/actions/console-bundle/action.yml").read_text())
+    steps = action["runs"]["steps"]
+    assert action["inputs"]["floating-main"]["default"] == "false"
+    builds = [step["run"] for step in steps if "scripts/build_console.py" in step.get("run", "")]
+    assert len(builds) == 1
+    for bypass in ("--skip-tests", "--skip-install", "--allow-pin-mismatch"):
+        assert bypass not in builds[0]

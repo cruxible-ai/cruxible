@@ -26,7 +26,7 @@ automated pipelines, verified absences, and reachability judgments.
 
 ### What you'll have by the end
 
-- A governed security instance with `security:1.4.0` and its three pinned
+- A governed security instance with `security:1.5.0` and its three pinned
   providers (`cruxible-provider-web`, `security-osv-provider`,
   `security-sarif-provider`), installed in a single reviewed proposal.
 - Automated Lines adopted with zero JSON authoring (`cruxible kit adopt`) that
@@ -43,7 +43,7 @@ automated pipelines, verified absences, and reachability judgments.
 ### What you'll do
 
 1. Install Cruxible, initialize your repo with two-principal cosign, and add
-   `security:1.4.0` from GHCR in one proposal.
+   `security:1.5.0` from GHCR in one proposal.
 2. Inspect the repo with `cruxible kit run security:init-plan` and generate a
    JSON dependency inventory (a CycloneDX SBOM).
 3. Adopt the kit's Lines, Runbooks, and daily Trigger with `cruxible kit adopt`
@@ -61,10 +61,10 @@ Python 3.11+, Git, Linux (x86-64) or macOS (Apple silicon; Windows via WSL2),
 and network access to `ghcr.io`, `pypi.org`, `api.osv.dev`, `www.cisa.gov`,
 and `api.first.org`.
 
-All outputs below were recorded live on
+The examples below adapt a recorded run on
 [pygoat](https://github.com/adeyosemanputra/pygoat), a deliberately vulnerable
-Django application, with Cruxible `0.6.1` and `security:1.4.0`. Long digests
-and run IDs are abbreviated to 12 characters for readability; proposal commands
+Django application, for `security:1.5.0` on Cruxible `0.8.1`. Your proposal
+and run IDs will differ. Substitute the IDs from your own run. Proposal commands
 accept any unambiguous prefix.
 
 ---
@@ -139,7 +139,7 @@ and `kit add --commit`, `kit adopt --yes`, and writes activate without any
 separate reviewer step. [Review and governance](review-and-governance.md)
 covers both setups and how to add a reviewer later.
 
-## Step 2: Install `security:1.4.0` in a single proposal
+## Step 2: Install `security:1.5.0` in a single proposal
 
 A **kit** is a vocabulary and the definitions around it, published to
 `ghcr.io/cruxible-ai/kits` so any instance can install it by name. Preview what
@@ -147,16 +147,16 @@ A **kit** is a vocabulary and the definitions around it, published to
 confirm interactively):
 
 ~~~bash
-cruxible kit add security --dry-run
+cruxible kit add security:1.5.0 --dry-run
 ~~~
 
 <details markdown="1">
-<summary>Example output (previewing 3 providers and 202 definitions)</summary>
+<summary>Example output (previewing 3 providers and 201 definitions)</summary>
 
 ~~~console
-$ cruxible kit add security --dry-run
-security 1.4.0: would_propose (install)
-  provider cruxible-provider-web (cruxible-provider-web 0.7.0): would install (by name from the provider index at exactly 0.7.0, refusing any other build; refused where provider_repository is configured)
+$ cruxible kit add security:1.5.0 --dry-run
+security 1.5.0: would_propose (install)
+  provider cruxible-provider-web (cruxible-provider-web 0.7.2): would install (by name from the provider index at exactly 0.7.2, refusing any other build; refused where provider_repository is configured)
   provider security-osv-provider (security-osv-provider 0.2.0.dev0): would install
   provider security-sarif-provider (security-sarif-provider 0.2.0.dev0): would install
   requires base >= 1.0.0: met (installed 1.0.0)
@@ -178,20 +178,20 @@ Commit it: rerun the same command with --commit --at 962fd893443a
 
 You can also install from a local checkout of the
 [kits repository](https://github.com/cruxible-ai/cruxible-kits) by passing its
-path (`../cruxible-kits/kits/security`) instead of `security`. The **providers** are the packages that fetch and parse sources:
+path (`../cruxible-kits/kits/security`) instead of `security:1.5.0`. The
+**providers** are the packages that fetch and parse sources:
 `security-osv-provider` for dependency-list (SBOM) parsing and OSV
 vulnerability queries, `cruxible-provider-web` for CISA KEV (actively exploited
 catalog) and FIRST EPSS (exploitation-probability scores), and
 `security-sarif-provider` for static-analysis scanner reports (SARIF).
 
-Commit the install. In Cruxible `0.6`, `kit add security --commit` prepares all
-three provider environments and proposes them together with the kit's
-definitions in **one combined proposal**:
+Commit the install. Cruxible prepares all three provider environments and
+proposes them together with the kit's definitions in **one combined proposal**.
 
 ~~~console
-$ cruxible kit add security --commit
-security 1.4.0: proposed (install)
-  provider cruxible-provider-web (cruxible-provider-web 0.7.0): awaiting approval, proposal e52b65fdf3ad (Installation and registration grant no execution permissions. Runtime resources require verification.)
+$ cruxible kit add security:1.5.0 --commit
+security 1.5.0: proposed (install)
+  provider cruxible-provider-web (cruxible-provider-web 0.7.2): awaiting approval, proposal e52b65fdf3ad (Installation and registration grant no execution permissions. Runtime resources require verification.)
   provider security-osv-provider (security-osv-provider 0.2.0.dev0): awaiting approval, proposal e52b65fdf3ad
   provider security-sarif-provider (security-sarif-provider 0.2.0.dev0): awaiting approval, proposal e52b65fdf3ad
   requires base >= 1.0.0: met (installed 1.0.0)
@@ -200,7 +200,7 @@ Proposal: e52b65fdf3ad
 Next: cruxible proposal approve e52b65fdf3ad --signer-id '<SIGNER_ID>' (the approval that completes it activates it)
 ~~~
 
-The reviewer inspects the combined proposal (3 providers plus 202 definitions)
+The reviewer inspects the combined proposal (3 providers, 201 definitions and the kit receipt)
 and approves it in one step (substituting your `PROPOSAL_ID` from above):
 
 ~~~bash
@@ -215,7 +215,7 @@ CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal approve PROPOSAL_ID --yes
 $ CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal review e52b65fdf3ad
 Proposal: sha256:e52b65fdf3ad...
 Candidate: sha256:65496c15468a...
-Why: Install kit security 1.4.0.
+Why: Install kit security 1.5.0.
 Required tier: governed_write; activation: snapshot
 Approval: independent-principal, 1 distinct signer(s)
 Changes: 205 created / 0 revised / 0 retired
@@ -229,10 +229,10 @@ Changes: 205 created / 0 revised / 0 retired
   query-definition: 33 created / 0 revised / 0 retired
   subject-kind: 11 created / 0 revised / 0 retired
 Definitions (205; showing 20):
-  Provider cruxible-provider-web/5a0608f7a357: created
-    package  cruxible-provider-web 0.7.0 (local)
+  Provider cruxible-provider-web/aa60e48719bd: created
+    package  cruxible-provider-web 0.7.2 (local)
 ...
-  Provider security-osv-provider/461d168f6c84: created
+  Provider security-osv-provider/83f50cbac289: created
     package  security-osv-provider 0.2.0.dev0 (local)
 ...
 
@@ -260,10 +260,10 @@ cruxible orient
 $ cruxible kit status
 base 1.0.0 content sha256:07e64748e385...; up to date
   source: bundled
-security 1.4.0 content sha256:486de64a52f3...; up to date
-  source: ghcr.io/cruxible-ai/kits/security@sha256:0002675eee5a...
-  built by owner on inst_8c361a2c971f4571 at a62014d81e76 (claimed)
-  provider cruxible-provider-web (cruxible-provider-web 0.7.0): installed
+security 1.5.0 content sha256:f9ae5fa49c89...; up to date
+  source: ghcr.io/cruxible-ai/kits/security@sha256:04ca0b5bde99...
+  built by owner on inst_068fd20cb5a34464 at df35f427400e (claimed)
+  provider cruxible-provider-web (cruxible-provider-web 0.7.2): installed
   provider security-osv-provider (security-osv-provider 0.2.0.dev0): installed
   provider security-sarif-provider (security-sarif-provider 0.2.0.dev0): installed
   requires base >= 1.0.0: met (installed 1.0.0)
@@ -364,11 +364,11 @@ each.
 The kit installs definitions only. The checks that run on their own (**Lines**,
 their **Mandates**, **Runbooks**, and **Triggers**) are adopted deliberately
 through parameterized recipes so you decide what runs, on which inputs, and
-with what authority. List the four recipes `security:1.4.0` ships:
+with what authority. List the four recipes `security:1.5.0` ships:
 
 ~~~console
 $ cruxible kit adopt security --list
-security 1.4.0: 4 recipe(s)
+security 1.5.0: 4 recipe(s)
 default: The dependency loop's shared backbone: OSV, KEV and EPSS Lines and Mandates, the attention and OSV unkeyed Lines, and the security.start (fans out to every SBOM import Line) and security.maintain Runbooks.
   expires: string, default 90d, ...
   min_epss: string, default 0.1, ...
@@ -388,7 +388,7 @@ checks that `Runbook:security.maintain` is already live):
 
 ~~~console
 $ cruxible kit adopt security --yes
-security:default (1.4.0): 15 member(s)
+security:default (1.5.0): 15 member(s)
 outcome: submitted (awaiting_external_approval)
 intent: AIT-238b9227315b...
 proposal: ca19d3b06256
@@ -423,8 +423,8 @@ Definitions (15):
   Line security.osv-query: created
     procedure    security.osv-query
     authority    settle
-    binding      match -> security-osv-provider/461d168f6c84#osv.match
-    binding      query -> security-osv-provider/461d168f6c84#osv.query
+    binding      match -> security-osv-provider/83f50cbac289#osv.match
+    binding      query -> security-osv-provider/83f50cbac289#osv.query
     parameter    logical_source = osv.dev.query
     acquisition  osv.responses: https://api.osv.dev
     budget       max_capture_bytes=67108864  max_items=50000  max_provider_calls=2  max_wall_clock_microseconds=300000000
@@ -468,7 +468,7 @@ Now adopt the SBOM import Line (`security:sbom`) and the daily schedule Trigger
 
 ~~~console
 $ cruxible kit adopt security:sbom --param name=app --param relative_path=sbom.cdx.json --yes
-security:sbom (1.4.0): 3 member(s)
+security:sbom (1.5.0): 3 member(s)
 outcome: submitted (awaiting_external_approval)
 proposal: e59035ba8690
 next: cruxible proposal approve e59035ba8690 --signer-id reviewer
@@ -478,7 +478,7 @@ Approved sha256:ac12e6ed6828... (sha256:e59035ba8690...) as reviewer
 Activated at 3560b301730e...
 
 $ cruxible kit adopt security:schedule --yes
-security:schedule (1.4.0): 1 member(s)
+security:schedule (1.5.0): 1 member(s)
 outcome: submitted (awaiting_external_approval)
 proposal: 0a3f65f228c0
 next: cruxible proposal approve 0a3f65f228c0 --signer-id reviewer
@@ -511,7 +511,7 @@ Runbook security.start (preview: definitions, and whether each workspace file is
    1  Line:security.sbom-import.app  Procedure:security.sbom-import  (from Procedure:security.sbom-import)
       writes security.occurrence: security.occurrence.osv_package, security.occurrence.scope
       calls  read -> Provider:cruxible-builtin workspace.file  (capability workspace.file@1)
-      calls  derive -> Provider:security-osv-provider/461d168f6c84 sbom.components  (capability security.sbom.components@1)
+      calls  derive -> Provider:security-osv-provider/83f50cbac289 sbom.components  (capability security.sbom.components@1)
       needs  file sbom.cdx.json (json, at most 1 MiB per its CaptureContract, parameter relative_path): present
    2  Line:security.osv-query  Procedure:security.osv-query
       ...
@@ -519,11 +519,11 @@ Runbook security.start (preview: definitions, and whether each workspace file is
         origins https://api.osv.dev
    3  Line:security.kev-triage  Procedure:security.kev-triage
       ...
-      calls  fetch -> Provider:cruxible-provider-web/5a0608f7a357 web.fetch  (capability web.fetch@1)
+      calls  fetch -> Provider:cruxible-provider-web/aa60e48719bd web.fetch  (capability web.fetch@1)
       needs  fetch https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json ...
    4  Line:security.epss-triage  Procedure:security.epss-triage
       ...
-      calls  fetch -> Provider:cruxible-provider-web/5a0608f7a357 web.fetch.pages  (capability web.fetch.pages@1)
+      calls  fetch -> Provider:cruxible-provider-web/aa60e48719bd web.fetch.pages  (capability web.fetch.pages@1)
       needs  fetch https://api.first.org/data/v1/epss ...
    5  Line:security.exposure-attention.unjudged  Procedure:security.exposure-attention.unjudged
       settles nothing; proposes nothing
@@ -876,7 +876,7 @@ npx skills add cruxible-ai/cruxible-kits --skill security-audit
 Or pull the verified kit bundle and copy the skill file directly:
 
 ~~~bash
-cruxible kit pull security --out .cruxible/kits/security
+cruxible kit pull security:1.5.0 --out .cruxible/kits/security
 mkdir -p .claude/skills/security-audit
 cp .cruxible/kits/security/skills/security-audit/SKILL.md .claude/skills/security-audit/SKILL.md
 ~~~

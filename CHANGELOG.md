@@ -7,6 +7,14 @@ that lands it; entries move under a version heading when the release is
 tagged. Work items for these changes live on the active release line in
 the project's own state instance.
 
+### Documentation
+
+- Clarified that only the latest released minor line receives security fixes.
+  Documented the compiler revisions a current daemon can serve and clarified
+  which observations count toward prediction settlement.
+- Updated the data and network inventory for the local console, provider
+  traffic, security kit disclosures and MCP permissions.
+
 ## [0.8.1] - 2026-12-17
 
 ### Added

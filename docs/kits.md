@@ -77,7 +77,7 @@ the approve command, and the kit is installed once that proposal is approved.
 
 A bare kit name (`cruxible kit add security`) resolves to the highest published
 semver release in the kit registry and pins it by manifest digest; add a version
-tag (`cruxible kit add security:1.4.0`) to pin a specific release. For a kit that
+tag (`cruxible kit add security:1.5.0`) to pin a specific release. For a kit that
 is not published to the registry yet, that form refuses `cruxible.kit.not_found`;
 use the folder path.
 
@@ -387,13 +387,13 @@ folder `kit build` wrote, or one `kit pull --out` wrote. A bare registry name
 resolves under `ghcr.io/cruxible-ai/kits` to the highest published semver
 release tag and pins the pulled manifest digest (`security` resolves the newest
 `MAJOR.MINOR.PATCH` release under `ghcr.io/cruxible-ai/kits/security`); append
-a tag (`security:1.4.0`) or digest (`security@sha256:...`) to pin a specific
+a tag (`security:1.5.0`) or digest (`security@sha256:...`) to pin a specific
 release. If no semver release is published there, `kit add` and `kit pull`
 refuse it (`cruxible.kit.not_found`).
 
 ~~~bash
 cruxible kit pull security --out ./security                   # highest published semver release
-cruxible kit pull security:1.4.0 --out ./security-1.4.0       # pin a specific release
+cruxible kit pull security:1.5.0 --out ./security-1.5.0       # pin a specific release
 cruxible kit pull ../cruxible-kits/kits/car-parts --out ./car-parts  # from a local checkout
 ~~~
 
@@ -409,7 +409,7 @@ if the tag later moves.
 cruxible kit add security
 ~~~
 
-KIT is a registry reference (`security`, `security:1.4.0`, or
+KIT is a registry reference (`security`, `security:1.5.0`, or
 `ghcr.io/cruxible-ai/kits/security@sha256:<digest>`), an OCI image layout, or a
 local kit directory (one holding `cruxible-kit.json`, such as a checkout or a
 `kit pull --out` folder).
@@ -1171,4 +1171,4 @@ there never moves to different content.
 ## On MCP
 
 Kit installation, building, status and removal are CLI and Python SDK
-operations (not part of the 16-tool MCP surface). See [MCP tools](mcp-tools.md).
+operations. See [MCP tools](mcp-tools.md) for the agent catalog.

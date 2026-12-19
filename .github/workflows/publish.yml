@@ -7,6 +7,9 @@ on:
 permissions:
   contents: read
 
+env:
+  CRUXIBLE_PROVIDERS_COMMIT: 67eae5f64496f26585622c1ac7d65ee1c2c5208f
+
 jobs:
   verify-versions:
     runs-on: ubuntu-latest
@@ -14,12 +17,28 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # Tag, package version, client version, the core dependency pin on the
-      # client, server.json and scripts/console_release.json's core_minor must
+      # client, server.json and both release pins' core_minor must
       # agree before anything builds or publishes. The check lives in a script
       # (stdlib only, so it runs on this bare checkout) rather than inline here,
       # because scripts/ci_parity.sh and CI run the same script pre-push.
       - name: Verify package versions are locked
         run: python scripts/check_version_lockstep.py --tag "$GITHUB_REF_NAME"
+
+  kits-compat:
+    needs: verify-versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
+      - run: uv python install 3.12
+      - uses: ./.github/actions/kits-compat
+        with:
+          providers-ref: ${{ env.CRUXIBLE_PROVIDERS_COMMIT }}
 
   # Build and verify BOTH distributions (including the pinned console bundle)
   # before either package uploads to PyPI. Nothing carries id-token: write here,
@@ -87,11 +106,11 @@ jobs:
   # PyPI pending publishers must have distinct configurations, so the two
   # packages publish from separate jobs: cruxible-client under the
   # pypi-cruxible-client environment, cruxible with no environment. Both wait
-  # for build-client AND build-cruxible, and skip-existing makes retries after
+  # for both builds and kits-compat, and skip-existing makes retries after
   # a transient mid-release PyPI error idempotent.
   publish-client:
     runs-on: ubuntu-latest
-    needs: [build-client, build-cruxible]
+    needs: [build-client, build-cruxible, kits-compat]
     environment: pypi-cruxible-client
     permissions:
       contents: read

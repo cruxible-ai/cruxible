@@ -60,6 +60,7 @@ from cruxible_client.contracts.canonical import (
 from cruxible_client.contracts.capture_erasure import RecordedCaptureErasure
 from cruxible_client.contracts.captures import (
     AcceptedCaptureContract,
+    CaptureContractAny,
     CaptureContractV1,
     CaptureErasureLookupProtocol,
     CaptureFormatError,
@@ -179,6 +180,7 @@ from cruxible_client.contracts.procedure_runtime_policy import (
 )
 from cruxible_client.contracts.procedures.artifacts import (
     AcceptedProcedure,
+    ProcedureArtifact,
     ProcedureFormatError,
     evaluate_procedure_law,
     historical_procedure_runnability,
@@ -1924,26 +1926,30 @@ class _MemberKind:
     format_code: str = "cruxible.proposal.member_format_invalid"
 
 
+def _require_new_format(kind: str, artifact_tag: str) -> None:
+    from cruxible_client.contracts.laws import (
+        NAMED_PROVIDER_IDENTITY_LAW,
+        NAMED_REFERENCE_FORMATS,
+        NAMED_REFERENCE_SUCCESSOR_FORMATS,
+    )
+
+    if kind in NAMED_REFERENCE_FORMATS:
+        named = NAMED_REFERENCE_FORMATS[kind]
+        if (
+            artifact_tag != named
+            and artifact_tag not in NAMED_REFERENCE_SUCCESSOR_FORMATS.get(kind, ())
+            and not (
+                kind == "provider" and artifact_tag == NAMED_PROVIDER_IDENTITY_LAW.artifact_tag
+            )
+        ):
+            raise FormatError(f"New {kind} artifacts require {named}.")
+
+
 def _installed(context: _MemberContext, artifact_tag: str) -> InstalledAcceptanceLaw:
     if context.historical_law_coordinate is None and not context.rechecking:
-        from cruxible_client.contracts.laws import (
-            NAMED_PROVIDER_IDENTITY_LAW,
-            NAMED_REFERENCE_FORMATS,
-            NAMED_REFERENCE_SUCCESSOR_FORMATS,
-        )
-
         kind = _member_kind(context.path)
-        if kind is not None and kind.name in NAMED_REFERENCE_FORMATS:
-            named = NAMED_REFERENCE_FORMATS[kind.name]
-            if (
-                artifact_tag != named
-                and artifact_tag not in NAMED_REFERENCE_SUCCESSOR_FORMATS.get(kind.name, ())
-                and not (
-                    kind.name == "provider"
-                    and artifact_tag == NAMED_PROVIDER_IDENTITY_LAW.artifact_tag
-                )
-            ):
-                raise FormatError(f"New {kind.name} artifacts require {named}.")
+        if kind is not None:
+            _require_new_format(kind.name, artifact_tag)
             if artifact_tag in {"cruxible-provider-v7", "cruxible-line-v9"}:
                 from cruxible_core.compiler.compiler import admits_revision_75
 
@@ -2086,21 +2092,173 @@ def _candidate_contract_digests(
     return found
 
 
-def _procedure_member(context: _MemberContext) -> _MemberVerdict:
+def _claim_type_role_issue(
+    claim_type: ClaimType, predecessor: ClaimType | None, path: str
+) -> CompilerDiagnostic | None:
+    retired_fields = retired_claim_role_violations(claim_type, predecessor)
+    if not retired_fields:
+        return None
+    return _diagnostic(
+        "cruxible.claim_type.retired_claim_role",
+        "ClaimType "
+        + ", ".join(retired_fields)
+        + " cannot newly author or widen retired Claim role "
+        "'environment_binding'; use active roles (normative, observation, derivation).",
+        path,
+    )
+
+
+def _query_role_issue(query: QueryDefinition, path: str) -> CompilerDiagnostic | None:
+    from cruxible_client.contracts.query.grammar import query_filter_uses_retired_claim_role
+
+    filters = (
+        query.where,
+        *(step.where for step in query.traversal),
+        *(include.where for include in query.includes),
+    )
+    if query.lifecycle.state == "live" and any(
+        query_filter_uses_retired_claim_role(item) for item in filters
+    ):
+        return _diagnostic(
+            "cruxible.query_definition.retired_claim_role",
+            "QueryDefinition compares against retired Claim role "
+            "'environment_binding'; use active roles (normative, observation, "
+            "derivation) in newly authored queries.",
+            path,
+        )
+    return None
+
+
+def _procedure_role_issue(procedure: ProcedureArtifact, path: str) -> CompilerDiagnostic | None:
+    from cruxible_client.contracts.procedures.claims import ClaimsNode
+
+    if procedure.lifecycle.state == "live":
+        for node in procedure.definition.nodes:
+            if isinstance(node, ClaimsNode):
+                for template in node.all_claims():
+                    if template.role == "environment_binding" or (
+                        template.replaces is not None and "environment_binding" in template.replaces
+                    ):
+                        return _diagnostic(
+                            "cruxible.procedure.claims_type_invalid",
+                            "role 'environment_binding' is retired for newly authored "
+                            "Procedure Claim templates",
+                            path,
+                        )
+    return None
+
+
+def _procedure_compiler_issue(
+    procedure: ProcedureArtifact, path: str, compiler: CompilerCoordinate
+) -> CompilerDiagnostic | None:
     from cruxible_core.compiler.compiler import admits_revision_77
 
-    procedure = parse_procedure(context.content, path=context.path)
-    if procedure.definition.graph_format >= 9 and not admits_revision_77(context.current.compiler):
-        return _MemberVerdict(
-            diagnostics=(
-                _diagnostic(
-                    "cruxible.procedure.requires_compiler_upgrade",
-                    "Grouped-target Claims terminals (graph_format 9) require compiler revision "
-                    "77; upgrade this instance before activating this Procedure.",
-                    path=context.path,
-                ),
-            )
+    if procedure.definition.graph_format >= 9 and not admits_revision_77(compiler):
+        return _diagnostic(
+            "cruxible.procedure.requires_compiler_upgrade",
+            "Grouped-target Claims terminals (graph_format 9) require compiler revision "
+            "77; upgrade this instance before activating this Procedure.",
+            path,
         )
+    return None
+
+
+def _capture_contract_issue(
+    contract: CaptureContractAny, path: str, compiler: CompilerCoordinate
+) -> CompilerDiagnostic | None:
+    from cruxible_core.compiler.compiler import admits_revision_76
+
+    if getattr(contract, "shape", None) == "snapshot_source" and not admits_revision_76(compiler):
+        return _diagnostic(
+            "cruxible.source.requires_compiler_upgrade",
+            "Snapshot source CaptureContracts require compiler revision 76; "
+            "run `cruxible compiler upgrade` first.",
+            path,
+        )
+    if contract.artifact_format != "cruxible-capture-contract-v4":
+        raise FormatError("new CaptureContracts require cruxible-capture-contract-v4")
+    return None
+
+
+def _ordered_enum_diagnostic(
+    path: str, compiler: CompilerCoordinate, field_types: tuple[FieldType, ...], *, family: str
+) -> CompilerDiagnostic | None:
+    """An ordered enum is new in compiler revision 74: an earlier head refuses it."""
+
+    from cruxible_client.contracts.shapes import declares_ordered_enum
+    from cruxible_core.compiler.compiler import admits_revision_74
+
+    if admits_revision_74(compiler):
+        return None
+    if not any(declares_ordered_enum(item) for item in field_types):
+        return None
+    return _diagnostic(
+        f"cruxible.{family}.ordered_enum_requires_compiler_upgrade",
+        "An ordered enum needs compiler revision 74; run `cruxible compiler upgrade` first.",
+        path,
+    )
+
+
+def independent_authoring_diagnostics(
+    writes: Mapping[str, bytes], tree: Mapping[str, bytes], compiler: CompilerCoordinate
+) -> tuple[CompilerDiagnostic, ...]:
+    """Check new definitions before a kit can supply its candidate dependencies.
+
+    Only planned writes are new authoring. Never resolve a pin, recheck an unchanged
+    member, or use this subset as a substitute for admission on commit.
+    """
+    from cruxible_client.contracts.shapes import parse_contract
+
+    issues = []
+    for path, content in writes.items():
+        kind = _member_kind(path)
+        if kind is None:
+            continue
+        try:
+            if kind.name == "claim-type":
+                claim_type = parse_claim_type(content, path=path)
+                prior = tree.get(path)
+                issue = _claim_type_role_issue(
+                    claim_type, None if prior is None else parse_claim_type(prior, path=path), path
+                ) or _ordered_enum_diagnostic(
+                    path, compiler, (claim_type.value,), family="claim_type"
+                )
+            elif kind.name == "query-definition":
+                query = parse_query_definition(content, path=path)
+                _require_new_format(kind.name, query.artifact_format)
+                issue = _query_role_issue(query, path)
+            elif kind.name == "procedure":
+                procedure = parse_procedure(content, path=path)
+                _require_new_format(kind.name, procedure.artifact_format)
+                issue = _procedure_compiler_issue(
+                    procedure, path, compiler
+                ) or _procedure_role_issue(procedure, path)
+            elif kind.name == "capture-contract":
+                issue = _capture_contract_issue(
+                    parse_capture_contract(content, path=path), path, compiler
+                )
+            elif kind.name == "contract":
+                contract = parse_contract(content, path=path)
+                issue = _ordered_enum_diagnostic(
+                    path,
+                    compiler,
+                    tuple(field.type for field in contract.fields.values()),
+                    family="contract",
+                )
+            else:
+                continue
+        except (FormatError, ValueError) as exc:
+            issue = _diagnostic(kind.format_code, str(exc), path)
+        if issue is not None:
+            issues.append(issue)
+    return tuple(issues)
+
+
+def _procedure_member(context: _MemberContext) -> _MemberVerdict:
+    procedure = parse_procedure(context.content, path=context.path)
+    issue = _procedure_compiler_issue(procedure, context.path, context.current.compiler)
+    if issue is not None:
+        return _MemberVerdict(diagnostics=(issue,))
     installed = _installed(context, procedure.artifact_format)
 
     predecessor: AcceptedProcedure | None = None
@@ -2136,19 +2294,9 @@ def _procedure_member(context: _MemberContext) -> _MemberVerdict:
                 and not context.rechecking
                 and not context.replaying_accepted
             ):
-                from cruxible_client.contracts.procedures.claims import ClaimsNode
-
-                for node in procedure.definition.nodes:
-                    if isinstance(node, ClaimsNode):
-                        for template in node.all_claims():
-                            if template.role == "environment_binding" or (
-                                template.replaces is not None
-                                and "environment_binding" in template.replaces
-                            ):
-                                raise ValueError(
-                                    "role 'environment_binding' is retired for newly authored "
-                                    "Procedure Claim templates"
-                                )
+                issue = _procedure_role_issue(procedure, context.path)
+                if issue is not None:
+                    return _MemberVerdict(diagnostics=(issue,))
             if context.historical_law_coordinate is None and not context.rechecking:
                 validate_row_references(procedure.definition, lookup)
             validate_claims_templates(procedure.definition, lookup)
@@ -2836,25 +2984,6 @@ def _subject_kind_member(context: _MemberContext) -> _MemberVerdict:
     )
 
 
-def _ordered_enum_diagnostic(
-    context: _MemberContext, field_types: tuple[FieldType, ...], *, family: str
-) -> CompilerDiagnostic | None:
-    """An ordered enum is new in compiler revision 74: an earlier head refuses it."""
-
-    from cruxible_client.contracts.shapes import declares_ordered_enum
-    from cruxible_core.compiler.compiler import admits_revision_74
-
-    if admits_revision_74(context.current.compiler):
-        return None
-    if not any(declares_ordered_enum(item) for item in field_types):
-        return None
-    return _diagnostic(
-        f"cruxible.{family}.ordered_enum_requires_compiler_upgrade",
-        "An ordered enum needs compiler revision 74; run `cruxible compiler upgrade` first.",
-        context.path,
-    )
-
-
 def _contract_member(context: _MemberContext) -> _MemberVerdict:
     """Judge one Contract version: immutable, succeeding exactly, every pin exact.
 
@@ -2890,7 +3019,10 @@ def _contract_member(context: _MemberContext) -> _MemberVerdict:
             )
         )
     ordered = _ordered_enum_diagnostic(
-        context, tuple(field.type for field in contract.fields.values()), family="contract"
+        context.path,
+        context.current.compiler,
+        tuple(field.type for field in contract.fields.values()),
+        family="contract",
     )
     if ordered is not None:
         return _MemberVerdict(diagnostics=(ordered,))
@@ -3121,25 +3253,9 @@ def _query_definition_member(context: _MemberContext) -> _MemberVerdict:
             and not context.rechecking
             and not context.replaying_accepted
         ):
-            from cruxible_client.contracts.query.grammar import query_filter_uses_retired_claim_role
-
-            filters = (
-                query.where,
-                *(step.where for step in query.traversal),
-                *(include.where for include in query.includes),
-            )
-            if any(query_filter_uses_retired_claim_role(item) for item in filters):
-                return _MemberVerdict(
-                    diagnostics=(
-                        _diagnostic(
-                            "cruxible.query_definition.retired_claim_role",
-                            "QueryDefinition compares against retired Claim role "
-                            "'environment_binding'; use active roles (normative, observation, "
-                            "derivation) in newly authored queries.",
-                            path=context.path,
-                        ),
-                    )
-                )
+            issue = _query_role_issue(query, context.path)
+            if issue is not None:
+                return _MemberVerdict(diagnostics=(issue,))
     if law.artifact_digest is None or law.required_tier is None:
         raise ProposalIntegrityError("accepted QueryDefinition law result is incomplete")
     if predecessor is not None and predecessor.artifact_digest != law.artifact_digest:
@@ -3715,30 +3831,10 @@ def _layout_key_problems(context: _MemberContext, layout: Any) -> tuple[str, ...
 
 def _capture_contract_member(context: _MemberContext) -> _MemberVerdict:
     contract = parse_capture_contract(context.content, path=context.path)
-    if (
-        context.historical_law_coordinate is None
-        and not context.rechecking
-        and getattr(contract, "shape", None) == "snapshot_source"
-    ):
-        from cruxible_core.compiler.compiler import admits_revision_76
-
-        if not admits_revision_76(context.current.compiler):
-            return _MemberVerdict(
-                diagnostics=(
-                    _diagnostic(
-                        "cruxible.source.requires_compiler_upgrade",
-                        "Snapshot source CaptureContracts require compiler revision 76; "
-                        "run `cruxible compiler upgrade` first.",
-                        context.path,
-                    ),
-                )
-            )
-    if (
-        context.historical_law_coordinate is None
-        and not context.rechecking
-        and contract.artifact_format != "cruxible-capture-contract-v4"
-    ):
-        raise FormatError("new CaptureContracts require cruxible-capture-contract-v4")
+    if context.historical_law_coordinate is None and not context.rechecking:
+        issue = _capture_contract_issue(contract, context.path, context.current.compiler)
+        if issue is not None:
+            return _MemberVerdict(diagnostics=(issue,))
     predecessor: AcceptedCaptureContract | None = None
     if context.parent_content is not None:
         previous = parse_capture_contract(context.parent_content, path=context.path)
@@ -4576,25 +4672,14 @@ def _claim_type_member(context: _MemberContext) -> _MemberVerdict:
         and not context.rechecking
         and not context.replaying_accepted
     ):
-        retired_fields = retired_claim_role_violations(
-            claim_type,
-            None if predecessor is None else predecessor.claim_type,
+        issue = _claim_type_role_issue(
+            claim_type, None if predecessor is None else predecessor.claim_type, context.path
         )
-        if retired_fields:
-            return _MemberVerdict(
-                diagnostics=(
-                    _diagnostic(
-                        "cruxible.claim_type.retired_claim_role",
-                        "ClaimType "
-                        + ", ".join(retired_fields)
-                        + " cannot newly author or widen retired Claim role "
-                        "'environment_binding'; use active roles (normative, observation, "
-                        "derivation).",
-                        path=context.path,
-                    ),
-                )
-            )
-    ordered = _ordered_enum_diagnostic(context, (claim_type.value,), family="claim_type")
+        if issue is not None:
+            return _MemberVerdict(diagnostics=(issue,))
+    ordered = _ordered_enum_diagnostic(
+        context.path, context.current.compiler, (claim_type.value,), family="claim_type"
+    )
     if ordered is not None:
         return _MemberVerdict(diagnostics=(ordered,))
     if claim_type.lifecycle.state == "live":
@@ -7342,5 +7427,6 @@ __all__ = [
     "deterministic_rebase",
     "deterministic_rebase_v2",
     "evaluate_proposal_tree",
+    "independent_authoring_diagnostics",
     "validate_proposal_tree",
 ]

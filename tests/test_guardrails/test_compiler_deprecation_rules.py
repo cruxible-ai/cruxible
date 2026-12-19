@@ -585,6 +585,15 @@ def test_live_compiler_lifecycle_ledger_policy_and_doc_lockstep() -> None:
     )
     assert not problems, "\n".join(problems)
 
+    # Historical release sections can mention every revision even if the live table drifts.
+    section = UPGRADING_DOC.read_text(encoding="utf-8").split("## Installed compilers\n", 1)[1]
+    section = section.split("\n## ", 1)[0]
+    served = [entry for entry in ledger.entries if entry.digest in installed]
+    current = next(entry for entry in served if entry.digest == CURRENT_COMPILER.rule_digest)
+    assert f"New instances start on revision {current.revision} (`{current.name}`)" in section
+    rows = [line for line in section.splitlines() if re.match(r"^\| \d+", line)]
+    assert rows == [f"| {e.revision} | `{e.name}` | {e.status} |" for e in served]
+
     # Lockstep between client-side PRE_SOURCE_REGISTRY_COMPILER_DIGESTS and ledger rows < 76.
     expected_pre_76 = {
         entry.digest
