@@ -74,7 +74,7 @@ from cruxible_core.service.authoring.documents import AcceptedCoordinate
 from cruxible_core.service.discovery.claim_lines import indexed_claim_lines
 from cruxible_core.storage.capture_metadata import capture_envelope
 from cruxible_core.storage.cas import BodyAccessContext
-from cruxible_core.storage.read_positions import PositionedBodies, positioned_read, read_body
+from cruxible_core.storage.read_positions import positioned_read, read_available_body
 
 COVERAGE_ACCESS_PROFILE_ID = "cruxible.coverage.read"
 COVERAGE_PRINCIPAL = "playbill-coverage"
@@ -199,9 +199,9 @@ def _materialized_wanted_selections(
 ) -> tuple[tuple[str, int, bytes | None], ...]:
     """Resolve retained exact bytes before entering the pure occurrence scanner.
 
-    A missing retained body is an availability condition and selects the
-    exhaustive fallback. A present CAS object that fails its content address is
-    an integrity failure and must never be laundered into that fallback.
+    If retained bytes are missing or damaged, scan the working bytes against
+    the accepted digest and length within the usual budget. Never use damaged
+    material as a needle or ignore disagreement with the accepted commitment.
     """
 
     access = BodyAccessContext(principal_id=COVERAGE_PRINCIPAL, can_read_body=True)
@@ -231,9 +231,7 @@ def _materialized_wanted_selections(
             content: bytes | None = None
             if envelope.commitment.materialization == "cas":
                 try:
-                    if not PositionedBodies(store).verify(digest):
-                        continue
-                    content = read_body(store, digest, access=access)
+                    content = read_available_body(store, digest, access=access)
                 except CasError as exc:
                     raise CoverageCommitmentMaterializationCorrupt(
                         "retained commitment bytes failed CAS verification"

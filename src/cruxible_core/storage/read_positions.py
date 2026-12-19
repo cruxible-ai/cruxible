@@ -223,6 +223,25 @@ def read_body(store: Any, digest: str, *, access: BodyAccessContext) -> bytes:
     return bytes(store.read(digest, access=access))
 
 
+def read_available_body(store: Any, digest: str, *, access: BodyAccessContext) -> bytes | None:
+    """Read optional material, including damage first observed by this byte read.
+
+    The normal CAS read records physical damage for later reads. Only an absent
+    or damaged body can be omitted. Operational and authority failures propagate.
+    """
+
+    from cruxible_core.storage.cas import object_unavailable
+
+    if body_present(store, digest) is False:
+        return None
+    try:
+        return cast(bytes, store.read(digest, access=access))
+    except CasError as exc:
+        if not object_unavailable(exc):
+            raise
+        return None
+
+
 class PositionedBodies:
     """A body store whose presence is the landing log's at the read's position.
 
@@ -288,6 +307,7 @@ __all__ = [
     "recording_identities",
     "unpositioned_operation",
     "current_positions",
+    "read_available_body",
     "read_body",
     "reading_at",
     "read_positions",

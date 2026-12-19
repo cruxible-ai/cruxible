@@ -147,6 +147,12 @@ _OBJECT_UNAVAILABLE_ERRORS = frozenset(
 )
 
 
+def object_unavailable(error: CasError) -> bool:
+    """Only physical object failures, never access, custody or landing-log errors."""
+
+    return str(error) in _OBJECT_UNAVAILABLE_ERRORS
+
+
 class ContentAddressedBodyStore:
     """Managed SHA-256 body store; storing bytes grants no canonical authority.
 
@@ -835,7 +841,7 @@ class ContentAddressedBodyStore:
             content = self._verified_bytes(digest, rehash=True, nonblock=True, note_landings=False)
             state = "present"
         except CasError as exc:
-            if str(exc) not in _OBJECT_UNAVAILABLE_ERRORS:
+            if not object_unavailable(exc):
                 raise
             state = "missing" if str(exc) == "CAS object is missing" else "corrupt"
         if not is_previewing():
