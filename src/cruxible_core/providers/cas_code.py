@@ -130,6 +130,7 @@ from cruxible_core.providers.provider_local_runtime import (
 )
 from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
 from cruxible_core.runtime.execution_policy import (
+    effective_allowed_provider_builds,
     enforce_customer_code_execution_supported,
     hosted_build_class,
     hosted_server_profile,
@@ -1921,12 +1922,22 @@ def staged_provider_activation(
         yield handle
         return
     if hosted_server_profile():
-        # Acceptance is inert even when no executor is installed. The operator
-        # checks executable support separately at admission.
+        # CAS acceptance is inert. Local builds require operator review even
+        # when an isolated executor is available.
+        allowed_builds: frozenset[AllowedProviderBuildKey] | None = None
         for _, provider in changed:
             dist = provider.runtime_artifact.distribution
             if not isinstance(dist, (ProviderCasSourcePin, ProviderCasWheelPin)):
-                enforce_customer_code_execution_supported()
+                if allowed_builds is None:
+                    enforce_customer_code_execution_supported()
+                    runtime = operator() if callable(operator) else operator
+                    config = None if runtime is None else runtime.require_operational_config()
+                    allowed_builds = effective_allowed_provider_builds(config)
+                if hosted_build_class(provider, allowed_builds) != "first_party_local":
+                    raise ProviderLocalRuntimeRefused(
+                        "provider_build_not_allowed",
+                        "Hosted activation requires a reviewed local Provider build",
+                    )
                 continue
             if hosted_build_class(provider, None) != "customer_cas_isolated":
                 raise ProviderLocalRuntimeRefused(

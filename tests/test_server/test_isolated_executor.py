@@ -927,3 +927,51 @@ def test_reviewed_local_package_requires_all_four_pins(hosted: FakeExecutor) -> 
         changed = (*exact[:index], SHA_C, *exact[index + 1 :])
         assert policy.hosted_build_class(provider, frozenset({changed})) == "refused"
     assert not hosted.calls
+
+
+def test_hosted_activation_requires_review_for_local_build(hosted: FakeExecutor) -> None:
+    from types import SimpleNamespace
+
+    from cruxible_core.providers.cas_code import staged_provider_activation
+    from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
+    from cruxible_core.runtime.provider_runtime import (
+        AllowedProviderBuildV1,
+        ProviderRuntimeOperationalConfigV1,
+    )
+    from tests.support.operation_world import build_files, operation_build
+
+    build = operation_build()
+    tree = build_files(build)
+
+    def stage(operator: Any) -> Any:
+        return staged_provider_activation(
+            SimpleNamespace(),
+            operator=operator,
+            candidate_tree=tree,
+            parent_tree=None,
+            member_paths=tuple(tree),
+        )
+
+    runtime = SimpleNamespace(require_operational_config=ProviderRuntimeOperationalConfigV1)
+    for source in (None, runtime, lambda: runtime):
+        with (
+            pytest.raises(ProviderLocalRuntimeRefused, match="provider_build_not_allowed"),
+            stage(source),
+        ):
+            pytest.fail("unreviewed local build reached settlement")
+
+    dist = build.runtime_artifact.distribution
+    local = build.runtime_artifact.local_env
+    assert local is not None
+    reviewed = AllowedProviderBuildV1(
+        package=dist.name,
+        version=dist.version,
+        wheel_sha256=dist.sha256,
+        lock_sha256=local.lock_sha256,
+    )
+    runtime.require_operational_config = lambda: ProviderRuntimeOperationalConfigV1(
+        allowed_provider_builds=(reviewed,)
+    )
+    with stage(lambda: runtime) as staged:
+        assert not staged.registered_digests
+    assert not hosted.calls
