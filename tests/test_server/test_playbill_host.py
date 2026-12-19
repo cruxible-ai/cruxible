@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import sqlite3
 import subprocess
 from collections.abc import Iterator
 from inspect import iscoroutinefunction
@@ -584,6 +585,50 @@ def test_initialization_installs_no_provider_and_writes_no_candidate(
     )
     assert retry == first
     assert _base_kit_only(instance.proposal_evidence().list_admissions())
+
+
+@pytest.mark.parametrize("damage", ("header", "page"))
+def test_startup_rebuilds_physical_history_damage_before_serving_status(
+    host_client: TestClient, tmp_path: Path, damage: str
+) -> None:
+    instance_id = "inst_history_rebuild"
+    owner = _init_owner(tmp_path, instance_id, "history-owner")
+    playbill_api.playbill_init(instance_id, principals=(owner.principal,))
+    manager = get_playbill_manager()
+    instance = manager.get(instance_id)
+    head = instance.accepted_coordinate()
+    with instance.accepted_history_reader() as reader:
+        expected = reader.generation(reader.sequence)
+    history = instance._accepted_history_index
+    path = history.path
+    assert host_client.get("/api/v1/server/info").status_code == 200
+    manager.clear()
+    history.close()
+
+    # Simulate damage between daemon processes, including a non-header page.
+    offset = 0
+    if damage == "page":
+        from contextlib import closing
+
+        with closing(sqlite3.connect(path)) as db:
+            page = db.execute(
+                "SELECT rootpage FROM sqlite_master WHERE name='accepted_generations'"
+            ).fetchone()[0]
+            offset = (page - 1) * db.execute("PRAGMA page_size").fetchone()[0]
+            assert offset > 0
+    with path.open("r+b") as stream:
+        stream.seek(offset)
+        stream.write(b"damaged-page")
+
+    with TestClient(create_app()) as restarted:
+        status = restarted.get("/api/v1/server/info")
+        assert status.status_code == 200, status.text
+        assert status.json()["hosts"][0]["instance_id"] == instance_id
+        reopened = manager.get(instance_id)
+        assert reopened.accepted_coordinate() == head
+        with reopened.accepted_history_reader() as reader:
+            assert reader.generation(reader.sequence) == expected
+        assert _base_kit_only(reopened.proposal_evidence().list_admissions())
 
 
 def test_independent_approval_init_creates_no_provider_proposal(

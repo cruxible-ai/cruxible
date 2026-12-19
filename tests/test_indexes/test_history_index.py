@@ -245,6 +245,39 @@ def test_instance_projection_parity_and_warm_no_history_source_work(seeded, monk
     assert service_list_playbill_proposals(instance).entries
 
 
+def test_startup_keeps_a_healthy_or_busy_history_and_refuses_unsafe_companions(
+    tmp_path, monkeypatch
+):
+    from cruxible_client.contracts.errors import ProjectionIntegrityError
+
+    index = AcceptedHistoryIndex(tmp_path / "history.sqlite3")
+    assert not index.discard_corrupt_file_on_open()
+    assert not index.path.exists()
+    db = sqlite3.connect(index.path)
+    try:
+        db.execute("CREATE TABLE retained (value INTEGER)")
+    finally:
+        db.close()
+    original = index.path.read_bytes()
+    assert not index.discard_corrupt_file_on_open()
+
+    def locked(*args, **kwargs):
+        error = sqlite3.OperationalError("database is locked")
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", locked)
+        with pytest.raises(ProjectionIntegrityError, match="cannot check"):
+            index.discard_corrupt_file_on_open()
+    companion = tmp_path / "history.sqlite3-shm"
+    companion.symlink_to(index.path)
+    with pytest.raises(ProjectionIntegrityError, match="regular files"):
+        index.discard_corrupt_file_on_open()
+    assert companion.is_symlink()
+    assert index.path.read_bytes() == original
+
+
 def test_schema_tampering_and_symlinks_refuse(tmp_path, seeded):
     from cruxible_client.contracts.errors import ProjectionIntegrityError
 

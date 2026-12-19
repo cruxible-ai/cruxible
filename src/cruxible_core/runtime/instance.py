@@ -1248,6 +1248,12 @@ class PlaybillInstance:
             promotion_verifier,
         )
         if not is_previewing():
+            if instance._accepted_history_index.discard_corrupt_file_on_open():
+                _log.warning("rebuilding_corrupt_history_index", instance_id=descriptor.instance_id)
+                # Normal synchronization derives the index from the verified
+                # ledger and checks the head before the daemon can serve it.
+                with instance.accepted_history_reader():
+                    pass
             # Creation's base kit add, when its record says it has not finished
             # (one failed file open otherwise).
             from cruxible_core.kits.base_kit import resume_pending_base_kit

@@ -22,7 +22,7 @@ import threading
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -1778,6 +1778,41 @@ class AcceptedHistoryIndex:
     def close(self) -> None:
         """Close the shared working file and preserve a verified graceful-restart checkpoint."""
         self._finalizer()
+
+    def discard_corrupt_file_on_open(self) -> bool:
+        """Check the shared derived database before opening either component.
+
+        One cold-start pass over SQLite pages: the ledger diff cannot identify
+        a damaged page. Busy, permissions and other I/O failures are no reason
+        to remove a file. Normal reads retain their incremental verification.
+        """
+        with self._lock:
+            if self._connections:
+                raise ProjectionIntegrityError("cannot replace an open history index")
+            stamp = self._file_stamp()
+            if stamp is None:
+                return False
+            companions = tuple(
+                self.path.with_name(self.path.name + suffix)
+                for suffix in ("-shm", "-wal", "-journal")
+            )
+            if any(p.is_symlink() or (p.exists() and not p.is_file()) for p in companions):
+                raise ProjectionIntegrityError("history index companions must be regular files")
+            try:
+                with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+                    if db.execute("PRAGMA quick_check(1)").fetchone() == ("ok",):
+                        return False
+            except sqlite3.DatabaseError as exc:
+                code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+                if code not in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}:
+                    raise ProjectionIntegrityError("cannot check history index on open") from exc
+            if self._file_stamp() != stamp:
+                raise ProjectionIntegrityError("history index changed during startup check")
+            for path in companions:
+                path.unlink(missing_ok=True)
+            self.path.unlink()
+            self.invalidate()
+            return True
 
     def _verification_stamp_path(self) -> Path:
         return self.path.with_name(self.path.name + ".verified.json")
