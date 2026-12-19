@@ -61,13 +61,19 @@ def guest_envelope(
         if result.encoding == "gzip":
             decoder = zlib.decompressobj(wbits=31)
             raw = decoder.decompress(raw, limit + 1)
-            if len(raw) > limit or decoder.unused_data or not decoder.eof:
+            if len(raw) > limit:
+                raise ProviderLocalRuntimeRefused(
+                    "budget_output_size", "Remote output exceeded its bound"
+                )
+            if decoder.unused_data or not decoder.eof:
                 raise ValueError
         _preflight(raw)
         document = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
         envelope = ProviderRuntimeResultEnvelope.model_validate(document)
         if envelope.run_id != run_id:
             raise ValueError
+    except ProviderLocalRuntimeRefused:
+        raise
     except Exception:
         raise ProviderLocalRuntimeRefused(
             "provider_protocol_violation", "Invalid isolated result envelope"

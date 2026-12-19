@@ -130,6 +130,13 @@ class ExecutionPlanRequest(_Contract):
             sorted(set(self.cas_digests))
         ):
             raise ValueError("CAS closure must be sorted, unique and include the distribution")
+        if (
+            isinstance(self.distribution, ProviderCasWheelPin)
+            and self.distribution.offline is not True
+        ):
+            raise ValueError("isolated wheel resolution must be offline")
+        if self.network == "brokered_http" and not self.declared_endpoints:
+            raise ValueError("brokered HTTP requires declared endpoints")
         if self.network == "offline" and self.declared_endpoints:
             raise ValueError("offline plan cannot request egress")
         return self

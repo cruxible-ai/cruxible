@@ -362,6 +362,8 @@ def hosted_build_class(
         or provider.lifecycle.state == "retired"
     ):
         return "refused"
+    if isinstance(dist, ProviderCasWheelPin) and dist.offline is not True:
+        return "refused"
     if isinstance(dist, (ProviderCasSourcePin, ProviderCasWheelPin)):
         if provider.artifact_format == "cruxible-provider-v8" and artifact.local_env is None:
             return "customer_cas_isolated"

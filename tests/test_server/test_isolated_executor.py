@@ -412,12 +412,26 @@ def test_hosted_activation_line_and_replay(
                 }
             )
 
-        with monkeypatch.context() as patch:
-            patch.setattr(hosted, "execute", changed_egress)
-            rejected = cx.accepted_procedure("w3c.remote").run(
-                bindings={"reduce": "remote_ticket#reduce"}
+        def failed_egress(request: ExecutionRequest) -> ExecutionResult:
+            return changed_egress(request).model_copy(update={"failure_code": "budget_wall_clock"})
+
+        def failed_stderr(request: ExecutionRequest) -> ExecutionResult:
+            return execute(request).model_copy(
+                update={"failure_code": "budget_wall_clock", "stderr": b"x"}
             )
-            assert not rejected.succeeded
+
+        for reply, code in (
+            (changed_egress, "undeclared_egress"),
+            (failed_egress, "undeclared_egress"),
+            (failed_stderr, "budget_output_size"),
+        ):
+            with monkeypatch.context() as patch:
+                patch.setattr(hosted, "execute", reply)
+                rejected = cx.accepted_procedure("w3c.remote").run(
+                    bindings={"reduce": "remote_ticket#reduce"}
+                )
+                assert not rejected.succeeded
+                assert rejected.outcome.terminal.code == code
         from cruxible_core.service.procedures.procedure_runs import (
             ProcedureRunRecoveryRequired,
             ProcedureRunRequest,
@@ -560,8 +574,10 @@ def test_guest_limits_before_persistence(case: str) -> None:
         ),
         termination_evidence=DIGEST,
     )
-    with pytest.raises(ProviderLocalRuntimeRefused):
+    with pytest.raises(ProviderLocalRuntimeRefused) as refused:
         guest_envelope(result, run_id="run", limit=85000, stderr_limit=0)
+    if case in ("gzip", "bytes", "stderr"):
+        assert refused.value.code == "budget_output_size"
     with pytest.raises(ValueError):
         ExecutionResult.model_validate(
             {
@@ -671,7 +687,11 @@ def _execution_request(hosted: FakeExecutor) -> ExecutionRequest:
         resource_profile=PROFILE,
         cas_digests=(DIGEST,),
         distribution=ProviderCasWheelPin(
-            name="demo", version="1", filename="demo-1-py3-none-any.whl", sha256=DIGEST
+            name="demo",
+            version="1",
+            filename="demo-1-py3-none-any.whl",
+            sha256=DIGEST,
+            offline=True,
         ),
     )
     bound = hosted.prepare(plan)
@@ -696,6 +716,31 @@ def _execution_request(hosted: FakeExecutor) -> ExecutionRequest:
         context_bytes=b"{}",
         remaining_microseconds=20_000_000,
     )
+
+
+def test_isolated_plan_requires_offline_wheels_and_declared_egress(hosted: FakeExecutor) -> None:
+    from tests.support.operation_world import operation_build
+
+    plan = _execution_request(hosted).binding.plan
+    with pytest.raises(ValueError, match="requires declared endpoints"):
+        ExecutionPlanRequest.model_validate({**plan.model_dump(), "network": "brokered_http"})
+    online = plan.distribution.model_copy(update={"offline": False})
+    with pytest.raises(ValueError, match="must be offline"):
+        ExecutionPlanRequest.model_validate({**plan.model_dump(), "distribution": online})
+
+    build = operation_build()
+
+    def classify(distribution: object) -> str:
+        artifact = build.runtime_artifact.model_copy(
+            update={"distribution": distribution, "local_env": None}
+        )
+        wheel = build.model_copy(
+            update={"runtime_artifact": artifact, "artifact_format": "cruxible-provider-v8"}
+        )
+        return policy.hosted_build_class(wheel, None)
+
+    assert classify(plan.distribution) == "customer_cas_isolated"
+    assert classify(online) == "refused"
 
 
 def test_concurrent_remote_executions(hosted: FakeExecutor, tmp_path: Path) -> None:

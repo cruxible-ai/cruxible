@@ -284,8 +284,6 @@ class IsolatedDispatch:
                 "unsupported_backend", "Invalid isolated request or transfer budget"
             ) from None
         result = self.fence.execute(executor, request)
-        if result.failure_code:
-            raise ProviderLocalRuntimeRefused(result.failure_code, "Isolated execution failed")
         observation = result.egress
         endpoints = bound.plan.declared_endpoints
         declared = tuple(item for item in endpoints if not item.startswith("dynamic:"))
@@ -301,6 +299,12 @@ class IsolatedDispatch:
             or not set(observation.observed_endpoints).issubset(declared)
         ):
             raise ProviderLocalRuntimeRefused("undeclared_egress", "Unverified isolated egress")
+        if len(result.stderr) > min(65536, record.capabilities.max_stderr_bytes):
+            raise ProviderLocalRuntimeRefused(
+                "budget_output_size", "Remote output exceeded its bound"
+            )
+        if result.failure_code:
+            raise ProviderLocalRuntimeRefused(result.failure_code, "Isolated execution failed")
         envelope = guest_envelope(
             result,
             run_id=context.run_id,
