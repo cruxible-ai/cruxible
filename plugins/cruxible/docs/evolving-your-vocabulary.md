@@ -1,4 +1,4 @@
-<!-- Bundled from cruxible 0.8.1 docs/evolving-your-vocabulary.md. -->
+<!-- Bundled from cruxible 0.8.2 docs/evolving-your-vocabulary.md. -->
 
 # Evolving your vocabulary
 

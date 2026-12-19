@@ -7,13 +7,54 @@ that lands it; entries move under a version heading when the release is
 tagged. Work items for these changes live on the active release line in
 the project's own state instance.
 
+## [0.8.2] - 2026-12-19
+
+### Added
+
+- **Cruxible Cloud CLI & portable world snapshots:** added `cruxible login`,
+  `cruxible deploy`, and `cruxible pull --at G` with device-grant session
+  persistence (`~/.cruxible/cloud/sessions.json`), verified portable world
+  snapshot pack/unpack, and `CruxibleCloudClient`.
+- **Bounded daemon event stream, active hooks & multi-harness support:** added
+  the persisted SQLite instance event ring (`GET /api/v1/instances/{id}/events`
+  JSON polling and SSE streaming), `cruxible watch`, `cruxible hook check`,
+  `cruxible hook install --active --harness claude|codex|gemini|antigravity`,
+  and `--format text|gemini|antigravity|cursor|copilot|cline` envelopes on
+  `hook session-start` and `hook check`.
+- **Kit preview & ecosystem compatibility:** added kit preview (`cruxible kit
+  preview`) and cross-repo kit compatibility checks.
+- **Bounded historical projection builds gate:** defaulted evicted historical
+  projection builds to fail closed (`allow_historical_build=False`), requiring
+  explicit `instance.historical_read(coordinate)` opt-in audited by AST
+  guardrails (`test_historical_projection_gate.py`).
+
+### Changed
+
+- **Bundled Console repin & security bump:** pinned `scripts/console_release.json`
+  to `cruxible-ai/cruxible-app` `ec6b79d70be0` (`react-router-dom` `7.18.8`,
+  `vite` `6.4.6`, zero production `pnpm audit` advisories, OpenAPI repinned to
+  `0.8.2`).
+
+### Fixed
+
+- **Evicted-generation `ProcedureRun` OOM & historical read parity:** removed
+  unbounded historical projection rebuilds when loading runs and added explicit
+  `historical_read` scoping to `service_evaluate_playbill_claim_verdict` (`--at`)
+  and `service_playbill_floor_delta`.
+- **SDK, CLI & daemon papercuts:** aligned `tx.put` file-citation preflight
+  policy checks, auto-resolved observe-only `post_inbox` targets, fixed
+  `cruxible server install-service` virtualenv detection, matched
+  `own_words_admits_workspace_file` predicates consistently, and ensured
+  `login`, `deploy`, `pull`, and `hook check` pass the CLI workspace gate.
+
 ### Documentation
 
 - Clarified that only the latest released minor line receives security fixes.
   Documented the compiler revisions a current daemon can serve and clarified
   which observations count toward prediction settlement.
-- Updated the data and network inventory for the local console, provider
-  traffic, security kit disclosures and MCP permissions.
+- Updated the data and network inventory for the local console, Cloud CLI
+  traffic, hook cursors, provider traffic, security kit disclosures and MCP
+  permissions.
 
 ## [0.8.1] - 2026-12-17
 
