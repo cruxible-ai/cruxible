@@ -448,7 +448,7 @@ NOT_RUN: dict[tuple[str, int], str] = {
         "a single-file provider: it imports `cruxible-provider-runtime`, which the "
         "test environment does not pin, and runs only inside the provider harness"
     ),
-    ("cli-reference.md", 5111): (
+    ("cli-reference.md", 5196): (
         "a script `cruxible python --check` type-checks: it imports the generated "
         "`schema` stub, which exists only on the checker's path"
     ),

@@ -82,7 +82,7 @@ def _published_sources(tmp_path, tree, monkeypatch, *, instance=None):
     )
 
     @contextmanager
-    def bind(expected):
+    def bind(expected, **kwargs):
         assert expected == coordinate
         with bind_projection(Path(result.manifest_path), expected=coordinate) as projection:
             yield projection.attach_sources(repository, bodies=instance.body_store(), history=None)

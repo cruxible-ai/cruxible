@@ -62,10 +62,10 @@ def test_selected_pages_equal_single_views_and_bind_once(seeded, monkeypatch):
     binds = 0
     original = seeded.bind_accepted_projection
 
-    def counted(coordinate):
+    def counted(coordinate, **kwargs):
         nonlocal binds
         binds += 1
-        return original(coordinate)
+        return original(coordinate, **kwargs)
 
     monkeypatch.setattr(seeded, "bind_accepted_projection", counted)
     monkeypatch.setattr(seeded, "accepted_history", forbidden)
@@ -514,10 +514,10 @@ def test_batch_read_with_active_attachments_binds_once_and_stays_flat_across_ins
             binds = 0
             orig_bind = reopened.bind_accepted_projection
 
-            def counted_bind(coord):
+            def counted_bind(coord, **kwargs):
                 nonlocal binds
                 binds += 1
-                return orig_bind(coord)
+                return orig_bind(coord, **kwargs)
 
             att_blob_batches = 0
             orig_blobs_at = reopened.blobs_at

@@ -32,9 +32,9 @@ def _count_physical_binds(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     calls: list[str] = []
     original = PlaybillInstance._bind_accepted_projection
 
-    def counting(self: PlaybillInstance, coordinate: Any) -> Any:
+    def counting(self: PlaybillInstance, coordinate: Any, **kwargs: Any) -> Any:
         calls.append(coordinate.git_oid)
-        return original(self, coordinate)
+        return original(self, coordinate, **kwargs)
 
     monkeypatch.setattr(PlaybillInstance, "_bind_accepted_projection", counting)
     return calls

@@ -24,9 +24,9 @@ def _counted_binds(instance: PlaybillInstance, monkeypatch: pytest.MonkeyPatch) 
     binds: list[str] = []
     real = instance._bind_accepted_projection
 
-    def bind(coordinate: Any) -> Any:
+    def bind(coordinate: Any, **kwargs: Any) -> Any:
         binds.append(coordinate.git_oid)
-        return real(coordinate)
+        return real(coordinate, **kwargs)
 
     monkeypatch.setattr(instance, "_bind_accepted_projection", bind)
     return binds
