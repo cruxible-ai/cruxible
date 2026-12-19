@@ -158,6 +158,10 @@ if TYPE_CHECKING:
     from cruxible_client.contracts.canonical import Sha256Value
     from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
     from cruxible_client.contracts.capture_reads import BodyRestricted
+    from cruxible_client.contracts.cas_python_shim import (
+        cas_python_module_name,
+        render_cas_python_shim,
+    )
     from cruxible_client.contracts.change_control import StateCoordinate
     from cruxible_client.contracts.claim_evidence import (
         ClaimsDiagnostic,
@@ -1064,9 +1068,17 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "WorkspaceFloorStatus": ("cruxible_client.contracts.projection", "WorkspaceFloorStatus"),
     "WorkspaceFloorWriteResult": ("cruxible_client.contracts._root", "WorkspaceFloorWriteResult"),
     "canonical_json": ("cruxible_client.contracts.primitives", "canonical_json"),
+    "cas_python_module_name": (
+        "cruxible_client.contracts.cas_python_shim",
+        "cas_python_module_name",
+    ),
     "is_observation_only_claim_type": (
         "cruxible_client.contracts.claim_type_structure",
         "is_observation_only_claim_type",
+    ),
+    "render_cas_python_shim": (
+        "cruxible_client.contracts.cas_python_shim",
+        "render_cas_python_shim",
     ),
 }
 
@@ -1444,7 +1456,9 @@ __all__ = [
     "WorkspaceFloorStatus",
     "WorkspaceFloorWriteResult",
     "canonical_json",
+    "cas_python_module_name",
     "is_observation_only_claim_type",
+    "render_cas_python_shim",
 ]
 
 

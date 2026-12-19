@@ -20,6 +20,8 @@ from cruxible_client.contracts import (
     IsolatedExecutorCapabilities,
     IsolatedExecutorRegistrationV2,
     IsolatedResourceProfile,
+    cas_python_module_name,
+    render_cas_python_shim,
 )
 from cruxible_client.contracts.provider_execution import ProviderEgressObservation
 from cruxible_core.errors import CustomerCodeExecutionUnsupportedError
@@ -127,6 +129,25 @@ def hosted(monkeypatch: pytest.MonkeyPatch) -> FakeExecutor:
     executor = FakeExecutor()
     policy.register_isolated_executor(executor, trusted_plugins={"fake": DIGEST})
     return executor
+
+
+def test_cas_python_shim_exports_match_local_rendering() -> None:
+    from cruxible_client.contracts._provider_shared import PipelineCasBindingMeta
+    from cruxible_core.providers import cas_code
+
+    source = b"def reduce_tickets(feed): return []"
+    digest = "sha256:" + hashlib.sha256(source).hexdigest()
+    binding = PipelineCasBindingMeta(
+        function_name="reduce_tickets",
+        operation_name="reduce",
+        serves=("tickets",),
+        input_contract="tickets.input",
+        output_contract="tickets.output",
+    )
+    assert cas_python_module_name(digest) == cas_code.cas_python_module_name(digest)
+    assert render_cas_python_shim(source, binding=binding) == cas_code.render_cas_python_shim(
+        source, binding=binding
+    )
 
 
 def test_registry(hosted: FakeExecutor, monkeypatch: pytest.MonkeyPatch) -> None:
