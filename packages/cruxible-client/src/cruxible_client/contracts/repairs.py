@@ -154,6 +154,11 @@ DECLARED_HAND_EDIT_CHANGES: Mapping[str, str] = {
     "environment_divergence": "rematerialize_the_provider_environment_against_its_seal",
     # The daemon's Provider lane precondition: its state root is too long for
     # the control sockets and no private runtime directory stands in.
+    "provider_process_lease_invalid": (
+        "Check the daemon's access to the operating-system boot identity, process table "
+        "and private Provider lease directory. Restore access, restart the daemon and "
+        "confirm the Provider lane is available with cruxible server status before retrying."
+    ),
     "provider_runtime_directory_unavailable": (
         "Set XDG_RUNTIME_DIR (Linux) or TMPDIR (macOS) to a short private directory "
         "owned by the daemon user (mode 0700) and restart the daemon, or restart it "

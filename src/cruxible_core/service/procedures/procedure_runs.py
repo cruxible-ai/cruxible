@@ -2399,6 +2399,23 @@ def _unavailable_run_state(stored, *, admission=None) -> ProcedureRunStateV2:  #
     )
 
 
+def _internal_failure_message(final: Mapping[str, Any]) -> str:
+    """Use a typed provider's cause, never a raw unexpected exception string."""
+    message = final.get("failure")
+    if (
+        final.get("failure_code") != "unexpected_exception"
+        and isinstance(message, str)
+        and message
+        and message
+        not in {"Procedure execution failed.", "Procedure integrity verification failed."}
+    ):
+        return message
+    # Older runs carry only the stock message and any conversion detail.
+    return "Provider execution violated an internal integrity contract." + _internal_failure_detail(
+        final.get("failure_details")
+    )
+
+
 def _internal_failure_detail(details: object) -> str:
     """Why an internal failure happened, when its journaled details say so.
 
@@ -3187,8 +3204,7 @@ def _state_from_records(
                     terminal = ProcedureInternalFailure.model_validate(
                         {
                             "code": failure_code,
-                            "message": "Provider execution violated an internal integrity "
-                            "contract." + _internal_failure_detail(final.get("failure_details")),
+                            "message": _internal_failure_message(final),
                             "correlation_id": run_id,
                             "journal_coordinate": _journal_coordinate(final_record),
                         }

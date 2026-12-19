@@ -16,7 +16,10 @@ from cruxible_core.procedures.execution import (
     _capture_conversion_detail,
     _capture_conversion_failure,
 )
-from cruxible_core.service.procedures.procedure_runs import _internal_failure_detail
+from cruxible_core.service.procedures.procedure_runs import (
+    _internal_failure_detail,
+    _internal_failure_message,
+)
 
 SECRET_BYTES = "c2VjcmV0LXBheWxvYWQ="
 
@@ -81,3 +84,14 @@ def test_the_terminal_message_appends_a_journaled_detail_only() -> None:
         [],
     ):
         assert _internal_failure_detail(legacy) == ""
+
+
+def test_internal_failure_keeps_legacy_details_and_never_echoes_raw_exceptions() -> None:
+    legacy = {
+        "failure_code": "provider_protocol_violation",
+        "failure": "Procedure execution failed.",
+        "failure_details": {"detail": "bad coordinate"},
+    }
+    assert _internal_failure_message(legacy).endswith("detail: bad coordinate")
+    unexpected = {"failure_code": "unexpected_exception", "failure": SECRET_BYTES}
+    assert SECRET_BYTES not in _internal_failure_message(unexpected)

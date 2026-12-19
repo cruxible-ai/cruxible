@@ -92,6 +92,29 @@ def test_a_line_binds_its_slot_at_acceptance_and_runs_it(tmp_path):
     assert invoker.contexts[0].operation == "compute"
 
 
+@pytest.mark.parametrize("stage", ["bind_provider", "invoke_provider"])
+def test_line_preserves_internal_provider_failure_and_lease_repair(tmp_path, monkeypatch, stage):
+    from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
+
+    instance = world(tmp_path, operation_build())
+    author_procedure(instance, slotted_spec())
+    author_line(instance)
+    invoker = Invoker()
+
+    def fail(**kwargs):
+        raise ProviderLocalRuntimeRefused(
+            "provider_process_lease_invalid", "the operating-system boot identity is unavailable"
+        )
+
+    monkeypatch.setattr(invoker, stage, fail)
+    state, _ = run_line(instance, invoker=invoker)
+    assert state.status == "internal_failed", state.terminal
+    assert state.terminal.code == "provider_process_lease_invalid"
+    assert "boot identity is unavailable" in state.terminal.message
+    assert "cruxible server status" in state.terminal.repair.hand_edit.required_change
+    assert "boot identity is unavailable" in state.gate_outcome.message
+
+
 # --- helpers -----------------------------------------------------------------
 
 

@@ -2905,9 +2905,12 @@ def _capture_conversion_failure(node_id: str, field: str, exc: BaseException) ->
 
 
 class _InternalFailure(Exception):
-    def __init__(self, code: str, *, details: object | None = None) -> None:
+    def __init__(
+        self, code: str, *, details: object | None = None, message: str | None = None
+    ) -> None:
         super().__init__(code)
         self.code = code
+        self.message = " ".join(message.split())[:_CONVERSION_DETAIL_MAX_CHARS] if message else None
         self.details = normalize_canonical({} if details is None else details)
 
 
@@ -3550,7 +3553,7 @@ class ProcedureExecutor:
             status = "failed"
             failure_code = exc.code
             failure_details = exc.details
-            failure_message = "Procedure execution failed."
+            failure_message = exc.message or "Procedure execution failed."
         except ExecutionError:
             status = "failed"
             failure_code = "unexpected_exception"
@@ -7932,7 +7935,9 @@ class ProcedureExecutor:
                     cause=_provider_failure_cause(outcome, node_id=node_id),
                 ) from exc
             raise _InternalFailure(
-                outcome.code or "provider_protocol_violation", details=outcome.detail
+                outcome.code or "provider_protocol_violation",
+                details=outcome.detail,
+                message=outcome.message,
             ) from exc
         budget = occurrence.budget_translation
         no_budget_message = "No Procedure wall-clock budget remains before Provider spawn."
@@ -8176,7 +8181,9 @@ class ProcedureExecutor:
                     cause=_provider_failure_cause(outcome, node_id=node_id),
                 )
             raise _InternalFailure(
-                outcome.code or "provider_protocol_violation", details=outcome.detail
+                outcome.code or "provider_protocol_violation",
+                details=outcome.detail,
+                message=outcome.message,
             )
         assert output is not None
         if occurrence.occurrence_kind == "call":
