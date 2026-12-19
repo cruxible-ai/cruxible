@@ -297,6 +297,35 @@ def _bound_principal_refusal(credential: RuntimeCredentialRecord) -> PrincipalRe
     return refusal
 
 
+def event_reader_active(context: ResolvedAuthContext | None, instance_id: str) -> bool:
+    """Recheck a long-lived read without retaining the plaintext bearer.
+
+    Rotation retires the original id. The request's context alone cannot tell
+    us that the credential or its bound principal was revoked while waiting.
+    """
+    if context is None:
+        return not is_server_auth_enabled()
+    if context.credential_type == "principal_claim":
+        return (
+            not is_server_auth_enabled()
+            and context.principal_id is not None
+            and principal_refusal(
+                get_playbill_manager().get(instance_id), context.principal_id, configured=True
+            )
+            is None
+        )
+    if context.credential_type != "runtime_credential" or context.credential_id is None:
+        return False
+    record = get_runtime_credential_store().get(context.credential_id)
+    return (
+        record is not None
+        and record.revoked_at is None
+        and record.instance_id == context.instance_scope == instance_id
+        and record.principal_id == context.principal_id
+        and _bound_principal_refusal(record) is None
+    )
+
+
 def _principal_claim_refusal(request: Request) -> PrincipalRefusedError | None:
     """Refuse a principal claim no registry could hold, before it names anyone."""
 

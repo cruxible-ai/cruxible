@@ -3,19 +3,34 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from threading import BoundedSemaphore
 from time import monotonic
 
 from fastapi import APIRouter, Query, Request
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from cruxible_client import contracts
+from cruxible_client.contracts.errors import ReadRefusalError
 from cruxible_core.runtime import playbill_api
 from cruxible_core.runtime.events_hub import EVENT_HUB
+from cruxible_core.server.auth import event_reader_active, get_current_auth_context
 from cruxible_core.server.routes import resolve_server_instance_id
 
 router = APIRouter(prefix="/api/v1", tags=["state"])
 KEEPALIVE_S = 15.0
+# All streams can wake together. Leave workers for unrelated requests.
+_STREAM_SLOTS = BoundedSemaphore(8)
+
+
+class _EventStream(StreamingResponse):
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Also release on a disconnect before the first frame is sent.
+            _STREAM_SLOTS.release()
 
 
 class _Subscription:
@@ -40,7 +55,8 @@ class _Subscription:
             if types
             else None
         )
-        self.streaming = stream or "text/event-stream" in request.headers.get("accept", "").lower()
+        self.streaming = stream
+        self.context = get_current_auth_context()
         if self.streaming:
             last_event_id = request.headers.get("last-event-id")
             if last_event_id:
@@ -67,8 +83,24 @@ class _Subscription:
                     f"data: {self.page.model_dump_json()}\n\n",
                 )
 
+    def refresh(self, *, read: bool) -> bool:
+        if not event_reader_active(self.context, self.instance_id):
+            return False
+        if read:
+            self.read()
+        return True
+
+    def poll(self) -> None:
+        if not self.refresh(read=True):
+            raise ReadRefusalError(
+                "cruxible.events.authorization_lost",
+                "The event reader no longer has access.",
+                http_status=401,
+                repair_line="Reconnect using an active credential and principal.",
+            )
+
     def response(self) -> StreamingResponse:
-        return StreamingResponse(
+        return _EventStream(
             _stream(self),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -81,6 +113,7 @@ async def _stream(sub: _Subscription) -> AsyncIterator[str]:
         for frame in sub.frames:
             yield frame
         sub.frames = ()
+        changed = True
         if not sub.page.has_more:
             if sub.state.stopping:
                 return
@@ -89,10 +122,37 @@ async def _stream(sub: _Subscription) -> AsyncIterator[str]:
             )
             if sub.state.stopping:
                 return
-            if not changed:
-                yield ": keepalive\n\n"
-                continue
-        await run_in_threadpool(sub.read)
+        if not await run_in_threadpool(sub.refresh, read=changed):
+            return
+        if not changed:
+            yield ": keepalive\n\n"
+
+
+def _subscribe(
+    request: Request,
+    instance_id: str,
+    after: str | None,
+    wait: float,
+    limit: int,
+    types: list[str] | None,
+    stream: bool,
+) -> tuple[_Subscription, StreamingResponse | None]:
+    """Reserve before the first read and hand the slot to the stream on success."""
+    streaming = stream or "text/event-stream" in request.headers.get("accept", "").lower()
+    if streaming and not _STREAM_SLOTS.acquire(blocking=False):
+        raise ReadRefusalError(
+            "cruxible.events.busy",
+            "Concurrent event stream limit reached.",
+            http_status=429,
+            repair_line="Close an unused stream or resume with a JSON events request.",
+        )
+    try:
+        sub = _Subscription(request, instance_id, after, wait, limit, types, streaming)
+        return sub, sub.response() if streaming else None
+    except BaseException:
+        if streaming:
+            _STREAM_SLOTS.release()
+        raise
 
 
 @router.get(
@@ -110,11 +170,11 @@ async def read_events(
     stream: bool = Query(False),
 ) -> contracts.InstanceEventsResponseV1 | StreamingResponse:
     """Seed at the current head, or resume after an opaque cursor."""
-    sub = await run_in_threadpool(
-        _Subscription, request, instance_id, after, wait, limit, types, stream
+    sub, response = await run_in_threadpool(
+        _subscribe, request, instance_id, after, wait, limit, types, stream
     )
-    if sub.streaming:
-        return await run_in_threadpool(sub.response)
+    if response is not None:
+        return response
     while (
         not sub.page.events
         and not sub.page.resync_required
@@ -124,5 +184,5 @@ async def read_events(
         await EVENT_HUB.wait_for(sub.instance_id, version=sub.version, timeout=sub.remaining)
         if sub.state.stopping:
             break
-        await run_in_threadpool(sub.read)
+        await run_in_threadpool(sub.poll)
     return sub.page

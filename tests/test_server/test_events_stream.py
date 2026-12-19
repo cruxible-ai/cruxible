@@ -380,3 +380,87 @@ def test_sse_shutdown_during_frame_yield_returns_immediately(playbill_http, monk
             http.app.state.stopping = False
 
     asyncio.run(asyncio.wait_for(consume(), 2.0))
+
+
+@pytest.mark.parametrize(
+    ("action", "wake", "stream"),
+    [
+        ("revoke", True, True),
+        ("rotate", False, True),
+        ("principal", True, True),
+        ("revoke", True, False),
+    ],
+)
+def test_event_wait_rechecks_authority_before_next_page_or_heartbeat(
+    playbill_http, monkeypatch, action, wake, stream
+):
+    from cruxible_core.runtime.permissions import PermissionMode
+    from cruxible_core.server.credentials import get_runtime_credential_store
+    from cruxible_core.server.routes import events as events_route
+    from cruxible_core.service import identity
+
+    http, iid, _ = playbill_http
+    ring = InstanceEventRing.for_instance(get_playbill_manager().get(iid))
+    store = get_runtime_credential_store()
+    created = store.create_credential(
+        instance_id=iid,
+        label="listener",
+        permission_mode=PermissionMode.READ_ONLY,
+        principal_id="reviewer",
+    )
+    monkeypatch.setenv("CRUXIBLE_SERVER_AUTH", "true")
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(events_route, "_STREAM_SLOTS", slots)
+    wakes = 0
+
+    async def change_access(*args, **kwargs):
+        nonlocal wakes
+        wakes += 1
+        assert wakes == 1, "the server continued waiting after revocation"
+        if action == "principal":
+            # Change only the accepted standing. The credential row is still active.
+            monkeypatch.setattr(identity, "principal_standing", lambda *_: "revoked")
+        elif action == "rotate":
+            store.rotate_credential(instance_id=iid, credential_id=created.record.credential_id)
+        else:
+            store.revoke_credential(instance_id=iid, credential_id=created.record.credential_id)
+        if wake:
+            ring.append("proposal_approved")
+        return wake
+
+    monkeypatch.setattr(EVENT_HUB, "wait_for", change_access)
+    response = http.get(
+        f"/api/v1/{iid}/events",
+        params={"stream": stream, "wait": 10, "after": ring.read_after(None).cursor},
+        headers={"Authorization": f"Bearer {created.token}"},
+    )
+    assert wakes == 1
+    if stream:
+        assert response.status_code == 200
+        assert response.text == ": ready\n\n"
+    else:
+        assert response.status_code == 401
+        assert response.json()["error_code"] == "cruxible.events.authorization_lost"
+    assert store.get(created.record.credential_id).revoked_at is not None
+    assert slots.acquire(blocking=False)
+
+
+def test_event_stream_capacity_is_fail_fast_and_bad_cursor_releases_slot(
+    playbill_http, monkeypatch
+):
+    from cruxible_core.server.routes import events as events_route
+
+    http, iid, _ = playbill_http
+    url = f"/api/v1/{iid}/events"
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(events_route, "_STREAM_SLOTS", slots)
+    with slots:
+        for response in (
+            http.get(url, params={"stream": True}),
+            http.get(url, headers={"Accept": "text/event-stream"}),
+        ):
+            assert response.status_code == 429
+            assert response.json()["error_code"] == "cruxible.events.busy"
+        assert http.get(url).status_code == 200
+    assert http.get(url, params={"stream": True, "after": "invalid"}).status_code == 400
+    assert slots.acquire(blocking=False)
