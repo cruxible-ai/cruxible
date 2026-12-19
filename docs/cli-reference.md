@@ -5806,8 +5806,12 @@ value changes and the definitions.
 Each value change is printed as `write` prints it (op, Subject, field, value,
 Claim and verdict), with its role when not normative. Under it come up to
 three citations (`cites CAP-<12 hex> SOURCE#SECTION`, `(own words)` for the
-writer's own words) with the cited text, cut at 600 characters; cited text
-that is exactly the `Why:` line says so instead of repeating it. A citation
+writer's own words) with the cited text, cut at 600 characters. A local working
+selection adds `:proposer_asserted` to the review's `origin` label in JSON.
+The daemon can verify the retained excerpt's bytes. The proposer attests to
+the file origin, which the daemon cannot verify. The underlying citation stays
+unchanged. Cited text that is exactly the `Why:` line says so instead of
+repeating it. A citation
 whose Capture body was erased prints `erased by WHO at WHEN: WHY`; a body
 missing or damaged here prints `unavailable`; a reader without body access sees
 `cited text withheld`. A Procedure item's own reason prints as `because:`.

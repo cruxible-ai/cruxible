@@ -738,7 +738,10 @@ def review_change_lines(
             where += "#" + "/".join(citation.section)
         elif citation.anchor:
             where += "#" + citation.anchor
-        origin = " (own words)" if citation.origin == "self_source" else ""
+        kind, _, qualifier = citation.origin.partition(":")
+        origin = " (own words)" if kind == "self_source" else ""
+        if qualifier == "proposer_asserted":
+            origin += " (proposer-asserted file origin, unverified by daemon)"
         lines.append(f"    cites {citation.capture} {printable(where)}{origin}")
         if citation.erased is not None:
             erased = citation.erased

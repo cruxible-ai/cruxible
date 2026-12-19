@@ -304,6 +304,9 @@ def test_compact_proposal_review_json_on_25_claim_47_dependent_succession(
             assert detail_out["candidate_digest"] == compact_model.candidate_digest
 
             # 5. Candidate-bound approval using the digest from compact --json lands cleanly.
+            # Use the same workspace for signing, even if pytest's temp root
+            # is under the checkout. Reviewer custody is its sibling.
+            monkeypatch.setenv("CRUXIBLE_WORKSPACE", str(workspace))
             approve_res = CliRunner().invoke(
                 cli,
                 [
@@ -481,6 +484,8 @@ def test_proposal_review_hoists_repeated_citations_and_cited_texts(
         resolved = ws_summary.resolve_citations(ch)
         assert len(resolved) == 1 and resolved[0].text == ws_summary.cited_texts[ws_tref]
         assert resolved[0].text_ref is None
+        assert resolved[0].model_dump(mode="json")["origin"] == "independent:proposer_asserted"
+    assert "proposer-asserted file origin, unverified by daemon" in str(ws_summary)
     assert "Shared authoritative policy text" in str(ws_summary)
 
     # Case A2: 2 sibling claims citing distinct files with identical excerpt bytes -> cited_texts.
@@ -518,6 +523,8 @@ def test_proposal_review_hoists_repeated_citations_and_cited_texts(
         assert ch.citation_refs == (cit_key,)
         resolved = cap_summary.resolve_citations(ch)
         assert len(resolved) == 1 and resolved[0].text is not None
+        assert resolved[0].origin == "independent:proposer_asserted"
+    assert "proposer-asserted file origin, unverified by daemon" in str(cap_summary)
     assert "Shared authoritative policy text" in str(cap_summary)
 
     # Case C: single claim with no repeated citation keeps inline text and omits pools.
