@@ -6128,6 +6128,12 @@ accepted logical ledger views (`claims`, `subjects`, `claim_types`,
 per-kind `v_<kind>` views). Exploratory inspection only — raw views are never
 governed pipeline inputs.
 
+Each query can return up to 64 columns and 2 MiB of JSON. SQLite limits a
+single value or encoded record to 256 KiB and a compound SELECT to 16 terms.
+`EXPLAIN` is unavailable. Use `v_<kind>` if the short name conflicts with
+an internal view. The daemon runs up to four SQL requests at once. Retry
+`cruxible.sql.busy` after an active query completes.
+
 `cruxible sql` shares the exact endpoint, authorizer, redaction, row/byte
 limits, and historical `--at` resolution of SDK `cx.sql(...)` and MCP
 `cruxible_sql`. Repeat `--param` for positional `?` placeholders; JSON scalar
