@@ -30,6 +30,7 @@ from cruxible_client.cloud.sessions import (
     remove_session,
     save_session,
 )
+from cruxible_client.contracts.types import TrustRoot
 from cruxible_core.cli.main import handle_errors
 from cruxible_core.cli.payloads import PayloadFile, read_payload_bytes
 from cruxible_core.cloud.snapshot import (
@@ -163,6 +164,10 @@ def _selector(value: str | None) -> int | str | None:
     stripped = value.strip()
     if re.fullmatch(r"0|[1-9][0-9]{0,9}", stripped):
         return int(stripped)
+    if stripped != "head" and not re.fullmatch(r"[a-f0-9]{12,64}|sha256:[a-f0-9]{64}", stripped):
+        raise click.UsageError(
+            "Use --at head, a generation number, a tagged root, or at least 12 hex Git OID digits."
+        )
     return stripped
 
 
@@ -313,6 +318,12 @@ def deploy(
 @_org
 @_key
 @_token
+@click.option(
+    "--expected-sha256", help="Independently obtained archive SHA-256 (hex or sha256:hex)."
+)
+@click.option(
+    "--trust-root", type=PayloadFile(), help="Independently obtained genesis trust root JSON."
+)
 @click.option("--out", help="Archive path. A directory also unpacks the world there.")
 @click.option(
     "--unpack", type=click.Path(file_okay=False, path_type=Path), help="Empty offline state root."
@@ -326,6 +337,8 @@ def pull(
     org: str | None,
     api_key: str | None,
     session_token: str | None,
+    expected_sha256: str | None,
+    trust_root: str | None,
     out: str | None,
     unpack: Path | None,
     as_json: bool,
@@ -334,13 +347,34 @@ def pull(
     with _errors(), redirect_stdout(sys.stderr):
         url, organization = _target(api_url, org)
         selector = _selector(at)
+        if expected_sha256 is not None:
+            pin = expected_sha256.removeprefix("sha256:").lower()
+            if not re.fullmatch("[0-9a-f]{64}", pin):
+                raise click.UsageError("--expected-sha256 requires exactly 64 hex digits.")
+            expected_sha256 = "sha256:" + pin
+        trusted = (
+            TrustRoot.model_validate_json(read_payload_bytes(trust_root))
+            if trust_root is not None
+            else None
+        )
+        if trusted is None and expected_sha256 is None:
+            click.echo(
+                "Warning: unpinned snapshot. The Cloud export supplies its own trust root. "
+                "Use --trust-root or --expected-sha256 from an independent source.",
+                err=True,
+            )
         with _client(url, organization, api_key, session_token) as client:
             result = client.export_world(organization, instance_id, at=selector)
         data = result.archive_bytes
-        verified = verify_world_snapshot_archive(data, expected_sha256=result.archive_sha256)
+        verified = verify_world_snapshot_archive(
+            data,
+            expected_sha256=expected_sha256 or result.archive_sha256,
+            expected_trust_root=trusted,
+        )
         gen = verified.manifest.target_generation
         if (
             verified.instance_id != instance_id
+            or verified.archive_sha256 != result.archive_sha256
             or verified.manifest_sha256 != result.manifest_sha256
             or gen.sequence != result.generation_sequence
             or gen.git_oid != result.generation_git_oid

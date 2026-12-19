@@ -147,8 +147,12 @@ Archives up to 8 MiB travel inline by default. Larger ones are staged first,
 up to 128 MiB. Set `--inline-max-bytes 0` to stage every archive, including
 during a dry run.
 
-`cruxible pull` verifies the archive and signed history before writing. The default
-filename is `<instance_id>-gen-<G>.tar.gz`. For pull and local export,
+`cruxible pull` verifies the archive and signed history before writing. Use
+`--trust-root FILE` with an independently obtained genesis trust root, or
+`--expected-sha256 DIGEST` with the archive SHA-256 (64 hex digits, optionally
+prefixed by `sha256:`). Both pins must match if you supply both. An unpinned
+pull warns because the exporter supplies the trust root and archive hash.
+The default filename is `<instance_id>-gen-<G>.tar.gz`. For pull and local export,
 `--at` accepts a generation number, a unique Git OID prefix of at least 12
 hex digits, a tagged semantic or generation root, or `head` (the default).
 Use an empty directory for `--unpack`. The restored ledger supports offline

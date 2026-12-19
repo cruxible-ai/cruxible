@@ -143,8 +143,26 @@ def test_deploy_pull(runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert runner.invoke(cli, pull).exit_code != 0
     assert not output.exists() and not offline.exists()
     headers["X-Cruxible-Generation-Root"] = gen.generation_root
-    result = runner.invoke(cli, pull)
+    root = tmp_path / "trust" / f"{ID}.json"
+    wrong = tmp_path / "different-root.json"
+    wrong.write_text(json.dumps({**json.loads(root.read_text()), "instance_id": "inst_other"}))
+    for args, message in (
+        (["--expected-sha256", DIGEST], "SHA-256 mismatch"),
+        (["--expected-sha256", "abc"], "64 hex digits"),
+        (["--trust-root", str(wrong)], "trust root does not match"),
+        (["--trust-root", str(root), "--expected-sha256", DIGEST], "SHA-256 mismatch"),
+    ):
+        denied = runner.invoke(cli, [*pull, *args])
+        assert denied.exit_code != 0 and message in denied.output, denied.output
+        assert not output.exists() and not offline.exists()
+    result = runner.invoke(
+        cli, [*pull, "--trust-root", str(root), "--expected-sha256", packed.archive_sha256[7:]]
+    )
     assert result.exit_code == 0, result.output
+    assert "unpinned" not in result.stderr
+    # A malformed digest is refused locally. The three mismatches need the export.
+    assert routes == ["exports"] * 5
+    routes.clear()
     assert json.loads(result.stdout)["generation_sequence"] == 1
     assert output.read_bytes() == packed.archive_bytes and (offline / "instances" / ID).is_dir()
     spec = tmp_path / "deploy.json"
@@ -171,8 +189,6 @@ def test_deploy_pull(runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_pat
             json.loads(result.stdout)["action"] == "validated" and "sensitive" not in result.output
         )
     assert routes == [
-        "exports",
-        "exports",
         "snapshots",
         "deployments",
         "deployments",
@@ -254,6 +270,7 @@ def test_deploy_missing_archive_and_pull_atomic_failure(
         ["pull", ID, "--at", " 1 ", "--out", str(good_out), "--unpack", str(unpack_target)],
     )
     assert ok.exit_code == 0, ok.output
+    assert "unpinned snapshot" in ok.stderr
     assert good_out.is_file() and (unpack_target / "instances" / ID).is_dir()
 
 
@@ -292,3 +309,15 @@ def test_login_confines_verification_to_cloud_origin(
     assert (result.exit_code == 0) == allowed, result.output
     assert (START["user_code"] in result.output) == allowed
     assert opened == (["https://cloud.test/verify"] if opens else [])
+
+
+@pytest.mark.parametrize("selector", ["", "  ", "ab", "0123456789a", "12345678901", "g" * 12])
+def test_pull_rejects_invalid_selectors_before_export(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, selector: str
+) -> None:
+    monkeypatch.setattr(
+        "cruxible_core.cli.commands.cloud.CruxibleCloudClient",
+        lambda *a, **kw: pytest.fail("contacted Cloud for invalid selector"),
+    )
+    result = runner.invoke(cli, ["pull", ID, "--at", selector])
+    assert result.exit_code == 2 and "12 hex" in result.output, result.output

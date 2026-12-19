@@ -330,13 +330,21 @@ def pack_local_world_snapshot(
 
 
 def verify_world_snapshot_archive(
-    archive_bytes: bytes, *, expected_sha256: str | None = None
+    archive_bytes: bytes,
+    *,
+    expected_sha256: str | None = None,
+    expected_trust_root: TrustRoot | None = None,
 ) -> VerifiedLocalSnapshot:
-    """Verify against the supplied trust root. Pin the digest for external provenance."""
+    """Replay signed history after checking any independent archive or genesis pins."""
     actual = digest(archive_bytes)
     require(expected_sha256 is None or actual == expected_sha256, "Snapshot SHA-256 mismatch")
     with _safe_errors(), tempfile.TemporaryDirectory() as tmp:
         files = extract(archive_bytes)
+        if expected_trust_root is not None:
+            require(
+                files["trust-root.json"] == render(expected_trust_root),
+                "Snapshot trust root does not match the supplied trust root",
+            )
         manifest = parse(Manifest, files["manifest.json"])
         require(parse_datetime(manifest.exported_at) is not None, "Invalid snapshot exported_at")
         reproduced, key = _replay(Path(tmp), files, manifest.instance_id, manifest.exhaust_segments)
