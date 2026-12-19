@@ -392,6 +392,16 @@ def test_hosted_activation_line_and_replay(
         assert hosted.requests[-1].run_id == direct.run_id
         execute = hosted.execute
 
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                provider_local_runtime.ProviderSpawnDeadline, "require_remaining", lambda _: 0.5e-6
+            )
+            exhausted = cx.accepted_procedure("w3c.remote").run(
+                bindings={"reduce": "remote_ticket#reduce"}
+            )
+            assert exhausted.outcome.terminal.code == "budget_wall_clock"
+            assert len(hosted.requests) == count + 1
+
         def changed_egress(request: ExecutionRequest) -> ExecutionResult:
             result = execute(request)
             return result.model_copy(
@@ -640,17 +650,11 @@ def test_incompatible_or_unhealthy_executor_refuses_before_prepare(
         assert not executor.calls
 
 
-def test_timeout_does_not_accept_a_late_reply(
-    hosted: FakeExecutor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from queue import Empty
-    from threading import Event
-
+def _execution_request(hosted: FakeExecutor) -> ExecutionRequest:
     from cruxible_client.contracts import ExecutionInput
     from cruxible_client.contracts._provider_shared import ProviderCasWheelPin
     from cruxible_client.contracts.projection import AcceptedCoordinate
     from cruxible_core.providers import remote_fence
-    from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
 
     plan = ExecutionPlanRequest(
         instance_id="instance",
@@ -675,7 +679,7 @@ def test_timeout_does_not_accept_a_late_reply(
     ticket = attempt().model_copy(
         update={"idempotency_key": key, "binding_digest": bound.commitment()}
     )
-    request = ExecutionRequest(
+    return ExecutionRequest(
         attempt=ticket,
         binding=bound,
         run_id="run",
@@ -692,6 +696,86 @@ def test_timeout_does_not_accept_a_late_reply(
         context_bytes=b"{}",
         remaining_microseconds=20_000_000,
     )
+
+
+def test_concurrent_remote_executions(hosted: FakeExecutor, tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from cruxible_core.providers.remote_fence import RemoteFence, remote_key
+
+    request = _execution_request(hosted)
+    start = Barrier(12, timeout=10)
+
+    def run(index: int) -> None:
+        fence = RemoteFence(tmp_path)
+        invocation = f"sha256:{index:064x}"
+        ticket = request.attempt.model_copy(
+            update={
+                "invocation_id": invocation,
+                "attempt_id": invocation,
+                "idempotency_key": remote_key("instance", invocation),
+            }
+        )
+        start.wait()
+        result = fence.execute(hosted, request.model_copy(update={"attempt": ticket}))
+        assert result.attempt == ticket
+        assert fence.confirmed("instance", invocation, ticket.binding_digest)
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        list(pool.map(run, range(12)))
+    assert len(hosted.requests) == 12
+    assert not RemoteFence(tmp_path).recover_pending()
+
+
+@pytest.mark.parametrize("in_worker", [False, True])
+def test_sub_microsecond_launch_budget(
+    hosted: FakeExecutor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_worker: bool
+) -> None:
+    from threading import current_thread, main_thread
+
+    from cruxible_core.providers import remote_fence
+    from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
+
+    request = _execution_request(hosted)
+    expired = 20 - 0.5e-6
+    ticks = iter([0.0, 0.0 if in_worker else expired])
+
+    def clock() -> float:
+        return next(ticks, 0.0) if current_thread() is main_thread() else expired
+
+    monkeypatch.setattr(remote_fence, "monotonic", clock)
+    with pytest.raises(ProviderLocalRuntimeRefused, match="budget_wall_clock"):
+        remote_fence.RemoteFence(tmp_path).execute(hosted, request)
+    assert hosted.calls == ["prepare", "reconcile", "cancel"]
+
+
+def test_worker_exit_signals_owner(
+    hosted: FakeExecutor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_core.providers import remote_fence
+    from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
+
+    def exit_worker(request: ExecutionRequest) -> None:
+        raise SystemExit
+
+    monkeypatch.setattr(hosted, "execute", exit_worker)
+    with pytest.raises(ProviderLocalRuntimeRefused, match="provider_unavailable"):
+        remote_fence.RemoteFence(tmp_path).execute(hosted, _execution_request(hosted))
+    assert hosted.calls == ["prepare", "reconcile", "cancel"]
+
+
+def test_timeout_does_not_accept_a_late_reply(
+    hosted: FakeExecutor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from queue import Empty
+    from threading import Event
+
+    from cruxible_core.providers import remote_fence
+    from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
+
+    request = _execution_request(hosted)
+    bound = request.binding
     store = remote_fence.RemoteFence(tmp_path)
     entered = Event()
     release = Event()
@@ -758,8 +842,8 @@ def test_recovery_only_reads_unfinished_attempts(
         work += 1
         return 0
 
-    def counted(path: Path) -> sqlite3.Connection:
-        db = connect(path)
+    def counted(path: Path, **kwargs: Any) -> sqlite3.Connection:
+        db = connect(path, **kwargs)
         db.set_progress_handler(tick, 1)
         return db
 

@@ -241,6 +241,11 @@ class IsolatedDispatch:
             context.budgets.wall_clock_seconds,
             float(self.profile.timeout_seconds),
         )
+        remaining_microseconds = int(window * 1_000_000)
+        if remaining_microseconds <= 0:
+            raise ProviderLocalRuntimeRefused(
+                "budget_wall_clock", "No wall-clock budget remains for isolated execution"
+            )
         budgets = context.budgets.model_copy(
             update={"output_bytes": output_limit, "wall_clock_seconds": window}
         )
@@ -272,7 +277,7 @@ class IsolatedDispatch:
                 secret_slots=tuple(
                     (slot, versions[ref]) for slot, ref in sorted(plan.slot_bindings.items())
                 ),
-                remaining_microseconds=int(window * 1000000),
+                remaining_microseconds=remaining_microseconds,
             )
         except (KeyError, ValueError):
             raise ProviderLocalRuntimeRefused(
