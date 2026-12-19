@@ -84,6 +84,9 @@ from cruxible_core.providers.provider_runtime_contract import (
 from cruxible_core.providers.runtime_binary_layout import verify_shared_runtime_binary_layout
 from cruxible_core.runtime.execution_policy import (
     enforce_customer_code_execution_supported,
+    hosted_build_class,
+    hosted_server_profile,
+    refuse_hosted_local_code,
 )
 
 _READ_CHUNK = 65_536
@@ -921,6 +924,7 @@ class BoundLocalProviderV1:
     binding: VerifiedProviderBinding
     interpreter_path: Path
     extra_pythonpath: Path | None = None
+    reviewed_local: bool = False
 
 
 _NO_BUDGET_BEFORE_SPAWN = "No Procedure wall-clock budget remains before Provider spawn."
@@ -3330,6 +3334,11 @@ class LocalProviderExecutionDriver:
         allowed_provider_builds: frozenset[AllowedProviderBuildKey] | None = None,
     ) -> BoundLocalProviderV1:
         provider = accepted_provider.provider
+        if (
+            hosted_server_profile()
+            and hosted_build_class(provider, allowed_provider_builds) != "first_party_local"
+        ):
+            refuse_hosted_local_code()
         if not is_runtime_provider(provider):
             if allowed_provider_builds is not None:
                 require_provider_build_allowed_for_runtime(provider, allowed_provider_builds)
@@ -3551,6 +3560,7 @@ class LocalProviderExecutionDriver:
                 declared_endpoints=tuple(sorted(set(endpoints), key=lambda item: item.encode())),
             ),
             interpreter_path=deployment.interpreter_path,
+            reviewed_local=hosted_server_profile() is not None,
         )
 
     def invoke(
@@ -3569,6 +3579,12 @@ class LocalProviderExecutionDriver:
         # run this profile will refuse must not decrypt customer secret material
         # into the daemon on its way to the refusal.
         enforce_customer_code_execution_supported()
+        if hosted_server_profile() and (
+            not binding.reviewed_local
+            or binding.extra_pythonpath is not None
+            or binding.binding.fence_scope != "process_group+descendant_sweep"
+        ):
+            refuse_hosted_local_code()
         require_exact_binding(context, binding.binding)
         unknown_dynamic = tuple(
             endpoint
@@ -3634,6 +3650,7 @@ class LocalProviderExecutionDriver:
                 process_leases=process_leases,
                 deadline=deadline,
                 extra_pythonpath=binding.extra_pythonpath,
+                reviewed_local=binding.reviewed_local,
             )
         _assert_no_secret(process.stdout, secrets, where="provider stdout")
         _assert_no_secret(process.stderr, secrets, where="provider stderr")
@@ -4040,6 +4057,7 @@ def _run_child(
     process_leases: ProviderProcessLeaseStore,
     deadline: ProviderSpawnDeadline | None = None,
     extra_pythonpath: Path | None = None,
+    reviewed_local: bool = False,
 ) -> _ProcessOutcome:
     """Run one child; ``started``/``deadline``/elapsed duration read VALIDITY WINDOW.
 
@@ -4056,6 +4074,8 @@ def _run_child(
     """
 
     enforce_customer_code_execution_supported()
+    if not reviewed_local or extra_pythonpath is not None:
+        refuse_hosted_local_code()
     from cruxible_core.storage.preview_fence import is_previewing
 
     if is_previewing() and not getattr(process_leases, "_ephemeral_preview", False):
@@ -4092,6 +4112,7 @@ def _run_child(
                     process_leases=preview_leases,
                     deadline=deadline,
                     extra_pythonpath=extra_pythonpath,
+                    reviewed_local=reviewed_local,
                 )
             finally:
                 preview_leases.close()

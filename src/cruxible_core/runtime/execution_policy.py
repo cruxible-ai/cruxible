@@ -13,6 +13,7 @@ from cruxible_client.contracts import IsolatedExecutorRegistration
 from cruxible_client.contracts.isolated_execution import (
     ExecutionAttempt,
     ExecutionBinding,
+    ExecutionClass,
     ExecutionPlanRequest,
     ExecutionRequest,
     ExecutionResult,
@@ -278,3 +279,38 @@ def enforce_customer_code_execution_supported(
         raise HostedProfileUnknownError(profile)
     if profile == SHARED_HOSTED_SERVER_PROFILE and not isolated_execution_available(environ):
         raise CustomerCodeExecutionUnsupportedError(_unsupported_detail(environ))
+
+
+def hosted_build_class(
+    provider: object,
+    allowed: frozenset[tuple[str, str, str, str]] | None,
+    *,
+    verified_builtin: bool = False,
+) -> ExecutionClass:
+    """Only the caller of builtin_provider_binding can attest the built-in case."""
+    from cruxible_client.contracts._provider_shared import ProviderCasSourcePin, ProviderCasWheelPin
+    from cruxible_client.contracts.providers import NamedProviderBuild
+
+    if verified_builtin:
+        return "core_builtin"
+    if not isinstance(provider, NamedProviderBuild):
+        return "refused"
+    artifact = provider.runtime_artifact
+    dist = artifact.distribution
+    if (
+        artifact.status != "accepted"
+        or artifact.container is not None
+        or provider.lifecycle.state == "retired"
+    ):
+        return "refused"
+    if isinstance(dist, (ProviderCasSourcePin, ProviderCasWheelPin)):
+        if provider.artifact_format == "cruxible-provider-v8" and artifact.local_env is None:
+            return "customer_cas_isolated"
+        return "refused"
+    if (
+        artifact.local_env
+        and allowed
+        and (dist.name, dist.version, dist.sha256, artifact.local_env.lock_sha256) in allowed
+    ):
+        return "first_party_local"
+    return "refused"

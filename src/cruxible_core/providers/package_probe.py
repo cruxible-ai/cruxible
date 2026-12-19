@@ -47,6 +47,9 @@ def run_package_probe(
     its own operation, in the environment of the build and implementation the
     requirement belongs to.
     """
+    from cruxible_core.runtime.execution_policy import refuse_hosted_local_code
+
+    refuse_hosted_local_code()
     if deployment.installation_verification is None:
         raise ValueError("package probes require a verified installation")
     identifier = "sha256:" + canonical_digest("provider-package-probe-v1", {"id": new_id("probe")})

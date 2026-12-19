@@ -889,7 +889,11 @@ def service_install_provider(
     instance.require_writable()
     enforce_customer_code_execution_supported()
     op_config = _operator_operational_config(operator)
+    from cruxible_core.runtime.execution_policy import hosted_server_profile
+
     allowed_builds = _allowed_builds_from_config(op_config)
+    if hosted_server_profile() and allowed_builds is None:
+        allowed_builds = frozenset()
     if allowed_builds is not None and not allowed_builds:
         _require_allowed_partial(allowed_builds)
     source: str | dict[str, str] | None = None

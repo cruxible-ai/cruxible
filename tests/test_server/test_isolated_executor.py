@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -137,3 +138,45 @@ def test_no_downgrade(hosted: FakeExecutor, change: dict[str, Any]) -> None:
     with pytest.raises(CustomerCodeExecutionUnsupportedError):
         policy.check_resources(hosted.record, "cas_python", PROFILE.model_copy(update=change))
     assert not hosted.calls
+
+
+def test_registered_backend_never_opens_local_doors(
+    hosted: FakeExecutor, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from cruxible_core.providers import cas_code, package_probe
+    from cruxible_core.providers import provider_local_runtime as local
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("hosted CAS entered a local execution path")
+
+    monkeypatch.setattr(local, "_open_secret_channel", forbidden)
+    monkeypatch.setattr(local.subprocess, "Popen", forbidden)
+    monkeypatch.setattr(package_probe, "_run_child", forbidden)
+    absent: Any = None
+    with pytest.raises(CustomerCodeExecutionUnsupportedError):
+        local._run_child(
+            tmp_path,
+            entrypoint="demo",
+            context=b"",
+            budgets=absent,
+            secret_fd=None,
+            invocation_id="test",
+            process_leases=absent,
+        )
+    with pytest.raises(CustomerCodeExecutionUnsupportedError):
+        local.LocalProviderExecutionDriver().invoke(
+            local.BoundLocalProviderV1(absent, tmp_path),
+            absent,
+            secret_plan=absent,
+            secret_resolvers=absent,
+            invocation_id="test",
+            process_leases=absent,
+        )
+    with pytest.raises(CustomerCodeExecutionUnsupportedError):
+        package_probe.run_package_probe(
+            absent, absent, build_digest=DIGEST, implementation_digest=DIGEST, value={}
+        )
+    with pytest.raises(CustomerCodeExecutionUnsupportedError):
+        cas_code.prepare_cas_wheel_deployment(
+            absent, operator=absent, provider=absent, env_pins=absent
+        )

@@ -69,6 +69,7 @@ from cruxible_client.contracts.authoring.models import ProviderCodeAuthoringPayl
 from cruxible_client.contracts.canonical import canonical_digest
 from cruxible_client.contracts.captures import capture_contract_path, parse_capture_contract
 from cruxible_client.contracts.errors import CasError
+from cruxible_client.contracts.isolated_execution import ExecutionInput
 from cruxible_client.contracts.procedures.extract import (
     DeclaredCaptureKind,
     capture_kinds_of,
@@ -128,7 +129,12 @@ from cruxible_core.providers.provider_local_runtime import (
     verify_provider_installation,
 )
 from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
-from cruxible_core.runtime.execution_policy import enforce_customer_code_execution_supported
+from cruxible_core.runtime.execution_policy import (
+    enforce_customer_code_execution_supported,
+    hosted_build_class,
+    hosted_server_profile,
+    refuse_hosted_local_code,
+)
 from cruxible_core.storage.cas import BodyAccessContext
 
 if TYPE_CHECKING:
@@ -1322,7 +1328,7 @@ def cas_python_provider_binding(
     dist = provider.runtime_artifact.distribution
     if not isinstance(dist, ProviderCasSourcePin):
         return None
-    enforce_customer_code_execution_supported()
+    refuse_hosted_local_code()
     require_provider_build_allowed_for_runtime(provider, allowed_provider_builds)
     if provider.runtime_artifact.status != "accepted":
         raise ProviderLocalRuntimeRefused(
@@ -1573,6 +1579,7 @@ def _generate_cas_wheel_lock(
 ) -> Path:
     """Generate a deterministic ``uv.lock`` for a wheel staged without an explicit lockfile."""
 
+    refuse_hosted_local_code()
     wheels_dir = staging_dir / "wheels"
     wheels_dir.mkdir(parents=True, exist_ok=True)
     local_wheel = wheels_dir / wheel_path.name
@@ -1670,7 +1677,7 @@ def prepare_cas_wheel_deployment(
 
     from cruxible_core.runtime.provider_runtime import ProviderDeploymentConfigV1
 
-    enforce_customer_code_execution_supported()
+    refuse_hosted_local_code()
     dist = provider.runtime_artifact.distribution
     assert isinstance(dist, ProviderCasWheelPin)
     eff_extras = (
@@ -1909,7 +1916,24 @@ def staged_provider_activation(
         handle = StagedProviderActivation()
         yield handle
         return
-    enforce_customer_code_execution_supported()
+    if hosted_server_profile():
+        # Acceptance is inert even when no executor is installed. The operator
+        # checks executable support separately at admission.
+        for path, provider in changed:
+            dist = provider.runtime_artifact.distribution
+            if not isinstance(dist, (ProviderCasSourcePin, ProviderCasWheelPin)):
+                enforce_customer_code_execution_supported()
+                continue
+            if (
+                hosted_build_class(provider, None) != "customer_cas_isolated"
+                or len(candidate_tree[path]) > CAS_LOCK_MAX_BYTES
+            ):
+                raise ProviderLocalRuntimeRefused(
+                    "unsupported_backend", "Invalid hosted CAS artifact"
+                )
+            hosted_cas_inputs(provider, instance.body_store())
+        yield StagedProviderActivation()
+        return
     resolved_operator: ProviderRuntimeOperator | None = None
     prepared_wheels: list[tuple[ProviderRuntimeOperator, Any, NamedProviderBuild, str, bytes]] = []
 
@@ -2400,6 +2424,40 @@ def provider_cas_digests(provider: ProviderAny) -> frozenset[str]:
         for dep in dist.dependency_wheels:
             digests.add(dep.sha256)
     return frozenset(digests)
+
+
+def hosted_cas_inputs(provider: NamedProviderBuild, bodies: Any) -> tuple[ExecutionInput, ...]:
+    """Verify the bounded immutable closure without materializing an environment."""
+    digests = sorted(provider_cas_digests(provider))
+    dist = provider.runtime_artifact.distribution
+    if not digests or len(digests) > 128:
+        raise ProviderLocalRuntimeRefused("unsupported_backend", "Invalid CAS closure size")
+    inputs = []
+    total = 0
+    for digest in digests:
+        cap = (
+            CAS_PYTHON_MAX_BYTES if isinstance(dist, ProviderCasSourcePin) else CAS_WHEEL_MAX_BYTES
+        )
+        if isinstance(dist, ProviderCasWheelPin) and digest == dist.lock_sha256:
+            cap = CAS_LOCK_MAX_BYTES
+        identity = bodies.file_identity(digest)
+        if (
+            identity is None
+            or not 0 < identity[2] <= cap
+            or total + identity[2] > CAS_WHEEL_MAX_BYTES
+        ):
+            raise ProviderLocalRuntimeRefused(
+                "artifact_hash_mismatch", "Missing or oversized CAS input"
+            )
+        if bodies.verified_identity(digest) != identity:
+            bodies.read_readonly(digest, access=_CAS_CODE_ACCESS)
+        if bodies.verified_identity(digest) != identity:
+            raise ProviderLocalRuntimeRefused(
+                "artifact_hash_mismatch", "CAS input differs from its pin"
+            )
+        total += identity[2]
+        inputs.append(ExecutionInput(digest=digest, byte_length=identity[2]))
+    return tuple(inputs)
 
 
 def candidate_provider_cas_digests(
