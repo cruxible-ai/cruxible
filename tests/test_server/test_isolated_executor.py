@@ -753,3 +753,21 @@ def test_recovery_only_reads_unfinished_attempts(
         totals.append(work)
     assert hosted.calls == ["reconcile", "cancel"] * 2
     assert 0 < totals[1] <= totals[0] * 1.1
+
+
+def test_reviewed_local_package_requires_all_four_pins(hosted: FakeExecutor) -> None:
+    from tests.test_providers.test_allowed_provider_builds import (
+        SHA_A,
+        SHA_B,
+        SHA_C,
+        _accepted_provider_with_pins,
+    )
+
+    provider = _accepted_provider_with_pins().provider
+    exact = ("cruxible-provider-demo", "0.7.0", SHA_A, SHA_B)
+    assert policy.hosted_build_class(provider, frozenset({exact})) == "first_party_local"
+    assert policy.hosted_build_class(provider, None) == "refused"
+    for index in range(4):
+        changed = (*exact[:index], SHA_C, *exact[index + 1 :])
+        assert policy.hosted_build_class(provider, frozenset({changed})) == "refused"
+    assert not hosted.calls

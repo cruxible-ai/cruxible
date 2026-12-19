@@ -314,11 +314,11 @@ def hosted_build_class(
 ) -> ExecutionClass:
     """Only the caller of builtin_provider_binding can attest the built-in case."""
     from cruxible_client.contracts._provider_shared import ProviderCasSourcePin, ProviderCasWheelPin
-    from cruxible_client.contracts.providers import NamedProviderBuild
+    from cruxible_client.contracts.providers import is_provider_build
 
     if verified_builtin:
         return "core_builtin"
-    if not isinstance(provider, NamedProviderBuild):
+    if not is_provider_build(provider):
         return "refused"
     artifact = provider.runtime_artifact
     dist = artifact.distribution
