@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from typing import Final
+from urllib.parse import urlsplit
 
 from cruxible_client.contracts.errors import FormatError
 
@@ -66,15 +67,15 @@ class LedgerMirrorUnset(FormatError):
         )
 
 
-def validate_mirror_url(value: str) -> str:
+def validate_mirror_url(value: str, *, allow_local: bool = False) -> str:
     """Refuse anything but a plain, credential-free remote a daemon may push to.
 
     An allowlist rather than a deny-list, because a Git remote is not merely an
     address: ``ext::`` hands Git a shell command to run, and a leading dash
     reaches ``git push`` as an option rather than a URL. Both are code execution
     in the daemon, reachable by whoever may write operational configuration.
-    Only four shapes pass -- HTTPS, SSH, an absolute local path, and its
-    ``file://`` spelling -- and each is matched whole.
+    HTTPS and SSH are allowed by default. Allow the local grammar only for
+    reading old descriptors or with a separate daemon destination check.
 
     HTTPS carrying userinfo is refused rather than accepted-and-stripped. A URL
     with a token in it is a secret that has already been written down, and
@@ -93,7 +94,7 @@ def validate_mirror_url(value: str) -> str:
         raise LedgerMirrorUrlInvalid("mirror URL must not begin with an option dash")
     if value.startswith("http://"):
         raise LedgerMirrorUrlInvalid(
-            "mirror URL must be https, ssh, or a local path; plain http would send the "
+            "mirror URL must be https or ssh; plain http would send the "
             "daemon's credential in the clear"
         )
     if _HTTPS_RE.fullmatch(value) is not None:
@@ -102,6 +103,10 @@ def validate_mirror_url(value: str) -> str:
                 "mirror URL must not embed credentials; the daemon reads its token from "
                 f"{LEDGER_MIRROR_CREDENTIAL_ENV}"
             )
+        try:
+            urlsplit(value).port
+        except ValueError:
+            raise LedgerMirrorUrlInvalid("invalid HTTPS mirror port") from None
         return value
     if _SSH_RE.fullmatch(value) is not None or _SCP_RE.fullmatch(value) is not None:
         # Only the USERINFO may not carry a colon. Splitting the whole authority
@@ -115,12 +120,14 @@ def validate_mirror_url(value: str) -> str:
             )
         return value
     if _FILE_RE.fullmatch(value) is not None or _ABSOLUTE_PATH_RE.fullmatch(value) is not None:
+        if not allow_local:
+            raise LedgerMirrorUrlInvalid(
+                "local mirrors are disabled by default; use an HTTPS or SSH remote"
+            )
         if ".." in value.split("/"):
             raise LedgerMirrorUrlInvalid("local mirror path must not traverse upwards")
         return value
-    raise LedgerMirrorUrlInvalid(
-        "mirror URL must be https://, ssh://, user@host:path, file:///path, or an absolute path"
-    )
+    raise LedgerMirrorUrlInvalid("mirror URL must be https://, ssh:// or user@host:path")
 
 
 __all__ = [

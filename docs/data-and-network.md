@@ -136,6 +136,7 @@ redirects. Other operations and provider versions can have different policies.
 - **Registry and mirror credentials.** The client selects
   `CRUXIBLE_REGISTRY_USERNAME` and `CRUXIBLE_REGISTRY_PASSWORD` for the host
   specified by `CRUXIBLE_REGISTRY`. The mirror uses `CRUXIBLE_MIRROR_TOKEN`
+  only for the exact HTTPS repository in `CRUXIBLE_MIRROR_TOKEN_URL`
   (`client:artifacts/registry.py`, `client:contracts/ledger_mirror.py`).
 - **Cloud sessions and API keys.** `cruxible login` saves session tokens in
   `~/.cruxible/cloud/sessions.json` (mode 0600). `CRUXIBLE_CLOUD_API_KEY` and

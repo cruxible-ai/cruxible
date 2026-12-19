@@ -61,10 +61,7 @@ from cruxible_client.contracts.kits import (
     KitRemoveRequest,
     KitStatus,
 )
-from cruxible_client.contracts.ledger_mirror import (
-    LedgerMirrorUnset,
-    validate_mirror_url,
-)
+from cruxible_client.contracts.ledger_mirror import LedgerMirrorUnset
 from cruxible_client.contracts.orient import (
     ORIENT_DEFAULT_LIMIT,
     OrientResult,
@@ -144,7 +141,7 @@ from cruxible_core.exhaust.consumption import (
 from cruxible_core.exhaust.events import InstanceEventRing, emit_event
 from cruxible_core.governance.actor_context import GovernedActorContext
 from cruxible_core.indexes.projection import AcceptedCoordinate
-from cruxible_core.ledger.ledger_mirror import LedgerMirrorStateV1
+from cruxible_core.ledger.ledger_mirror import LedgerMirrorStateV1, mirror_destination
 from cruxible_core.proposals.proposals import AuthenticatedActor
 from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
 from cruxible_core.runtime.execution_policy import (
@@ -547,7 +544,7 @@ def playbill_init(
         # Validated before any state exists. A malformed remote is the operator's
         # typo, and finding it after bootstrap would leave a live instance whose
         # only repair is a verb they have not been told about yet.
-        validate_mirror_url(mirror_url)
+        mirror_destination(mirror_url, state_root=get_registry().state_root)
     # An unbound operator credential (the bootstrap claim) designates the owner:
     # it is the operator, and it acts as no principal. Every other caller must
     # itself be one of the owners it names.
@@ -759,6 +756,7 @@ def playbill_ledger_set_mirror(
     """
 
     check_permission("cruxible_ledger_set_mirror", instance_id=instance_id)
+    mirror_destination(url, state_root=get_registry().state_root)
     with change_entry(dry_run, "irreversible"):
         _require_writer(instance_id)
         instance = get_playbill_manager().get(instance_id)

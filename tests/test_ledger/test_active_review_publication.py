@@ -16,6 +16,8 @@ from tests.test_ledger.test_activation import _sign
 from tests.test_ledger.test_ledger_mirror import WITHDRAWN_AT, _bare_remote, _remote_refs
 from tests.test_proposals.test_proposal_notes import _submit
 
+pytestmark = pytest.mark.usefixtures("local_mirror_root")
+
 
 def _settle(instance, owner, proposal, kind):
     digest = proposal.candidate.candidate_digest

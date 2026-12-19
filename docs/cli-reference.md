@@ -1290,16 +1290,19 @@ as do a preview and `--timeout 0`. A destination change interrupts the old wait.
 A success acknowledges that snapshot at that time, not permanent remote durability.
 Missing local status is rebuilt; it is not ledger authority.
 
-The URL never carries a credential. `https://user:token@host/...` is refused,
-as is plain `http://`, `ext::` and anything whose host or user begins with a
-dash (`ssh://-oProxyCommand@host/x` puts it where the transport reads its own
-arguments); the four
-accepted shapes are `https://`, `ssh://`, `user@host:path` and an absolute local
-path (or its `file:///` spelling). The daemon reads its own token from
-`CRUXIBLE_MIRROR_TOKEN` in its environment and sends it as an HTTP
-Basic `Authorization` header built through Git's environment-config protocol, so
-it appears in no command line, no config file and no error message. SSH and
-local remotes use no token at all: SSH authenticates as the daemon itself.
+Use a credential-free HTTPS or SSH URL, including `user@host:path` for SSH.
+The daemon refuses plaintext HTTP and disables redirects and Git hooks.
+For authenticated HTTPS publication, set both `CRUXIBLE_MIRROR_TOKEN` and
+`CRUXIBLE_MIRROR_TOKEN_URL` in the daemon environment. The latter must match
+the complete HTTPS repository URL exactly, including the port and path. Git
+receives an origin-scoped header only for that URL. SSH uses the daemon's
+own identity.
+
+For local development only, set `CRUXIBLE_LOCAL_MIRROR_ROOT` to an absolute
+directory containing trusted bare repositories. Absolute paths and plain
+`file:///` URLs must resolve inside that directory and outside daemon state.
+Removing the setting disables local publication. You can still clear an old
+binding with `ledger set-mirror --clear`.
 
 Create the remote in the ledger's own object format — `git init --bare
 --object-format=sha1` or `sha256`, matching `cruxible init --object-format` —

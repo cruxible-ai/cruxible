@@ -36,11 +36,13 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Final, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from cruxible_client.contracts.ledger_mirror import (
     LEDGER_MIRROR_CREDENTIAL_ENV,
+    LedgerMirrorUrlInvalid,
     validate_mirror_url,
 )
 
@@ -52,6 +54,50 @@ preimage; a local record of whether the last push succeeded may never widen an
 accepted format. Deleting this file loses nothing but the memory of the last
 attempt, and the next publication rewrites it.
 """
+
+
+LOCAL_MIRROR_ROOT: Final = "CRUXIBLE_LOCAL_MIRROR_ROOT"
+MIRROR_TOKEN_URL: Final = "CRUXIBLE_MIRROR_TOKEN_URL"
+
+
+def mirror_destination(url: str, *, state_root: Path) -> str:
+    """Check operator policy before binding and again before Git opens a transport.
+
+    Local development uses a directory of trusted bare repositories. Pass the
+    resolved path to Git, so there is only one interpretation of a file URL.
+    """
+
+    configured = os.environ.get(LOCAL_MIRROR_ROOT)
+    validate_mirror_url(url, allow_local=bool(configured))
+    if not url.startswith(("/", "file://")):
+        return url
+    if not configured or not Path(configured).is_absolute():
+        raise LedgerMirrorUrlInvalid(f"{LOCAL_MIRROR_ROOT} must be an absolute directory")
+    path = url.removeprefix("file://")
+    if any(char in path for char in "%?#"):
+        raise LedgerMirrorUrlInvalid("local mirrors require a plain filesystem path")
+    try:
+        root = Path(configured).resolve(strict=True)
+        target = Path(path).resolve()
+        protected = state_root.resolve()
+    except (OSError, RuntimeError):
+        raise LedgerMirrorUrlInvalid("cannot resolve local mirror directory") from None
+    if (
+        not root.is_dir()
+        or root == root.parent
+        or not target.is_relative_to(root)
+        or target == root
+    ):
+        raise LedgerMirrorUrlInvalid(f"local mirrors must be inside {LOCAL_MIRROR_ROOT}")
+    if target.is_relative_to(protected) or protected.is_relative_to(target):
+        raise LedgerMirrorUrlInvalid("local mirrors must be outside the daemon state root")
+    # Only a bare repository can be a local target. A missing one can be
+    # repaired later, but Git may not follow a worktree's gitdir redirect.
+    if target.exists() and (
+        not target.is_dir() or (target / ".git").exists() or (target / "commondir").exists()
+    ):
+        raise LedgerMirrorUrlInvalid("a local mirror must be a bare Git repository")
+    return str(target)
 
 
 def mirror_credential_environment(url: str) -> dict[str, str]:
@@ -72,12 +118,16 @@ def mirror_credential_environment(url: str) -> dict[str, str]:
         if value:
             environment[name] = value
     token = os.environ.get(LEDGER_MIRROR_CREDENTIAL_ENV)
-    if token and url.startswith("https://"):
+    # The caller chooses the mirror. Only the operator chooses where the
+    # daemon's credential may go, down to the exact repository.
+    if token and url.startswith("https://") and url == os.environ.get(MIRROR_TOKEN_URL):
+        validate_mirror_url(url)
+        origin = urlsplit(url).netloc
         basic = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
         environment.update(
             {
                 "GIT_CONFIG_COUNT": "1",
-                "GIT_CONFIG_KEY_0": "http.extraHeader",
+                "GIT_CONFIG_KEY_0": f"http.https://{origin}/.extraHeader",
                 "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}",
             }
         )
@@ -105,7 +155,7 @@ class LedgerMirrorStateV1(BaseModel):
     @field_validator("url")
     @classmethod
     def _url(cls, value: str) -> str:
-        return validate_mirror_url(value)
+        return validate_mirror_url(value, allow_local=True)
 
 
 def read_mirror_state(root: Path) -> LedgerMirrorStateV1 | None:
@@ -172,6 +222,7 @@ __all__ = [
     "LedgerMirrorStateV1",
     "clear_mirror_state",
     "mirror_credential_environment",
+    "mirror_destination",
     "mirror_lock",
     "read_mirror_state",
     "write_mirror_state",

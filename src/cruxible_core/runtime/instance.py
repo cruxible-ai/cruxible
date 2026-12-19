@@ -53,7 +53,6 @@ from cruxible_client.contracts.errors import (
     SettlementIntegrityError,
     SigningKeyError,
 )
-from cruxible_client.contracts.ledger_mirror import validate_mirror_url
 from cruxible_client.contracts.principals import (
     PrincipalRegistrySnapshot,
     parse_principal_record,
@@ -183,6 +182,7 @@ from cruxible_core.ledger.ledger_mirror import (
     LedgerMirrorStateV1,
     clear_mirror_state,
     mirror_credential_environment,
+    mirror_destination,
     mirror_lock,
     read_mirror_state,
     write_mirror_state,
@@ -1560,6 +1560,10 @@ class PlaybillInstance:
             / "work-leases.sqlite"
         )
 
+    def _mirror_state_root(self) -> Path:
+        # A standalone instance owns its root. Managed hosts share one state root.
+        return self.root.parent.parent if self.root.parent.name == "instances" else self.root
+
     def ledger_mirror_url(self) -> str | None:
         """Return where this ledger publishes itself, or None if it publishes nowhere."""
 
@@ -1579,7 +1583,7 @@ class PlaybillInstance:
         """
 
         self.require_writable()
-        validated = validate_mirror_url(url)
+        mirror_destination(url, state_root=self._mirror_state_root())
         if is_previewing():
             # R12: the URL is checked and nothing is bound or sent.
             return None
@@ -1588,7 +1592,7 @@ class PlaybillInstance:
         with self._ledger.activation_lock():
             if confirm_head is not None:
                 confirm_head(self._ledger.read_main())
-            self._rewrite_descriptor(mirror_url=validated)
+            self._rewrite_descriptor(mirror_url=url)
         return self.publish_ledger_mirror()
 
     def clear_ledger_mirror(
@@ -1863,6 +1867,7 @@ class PlaybillInstance:
                 detail = self._ledger.push_mirror(
                     state.url,
                     environment=mirror_credential_environment(state.url),
+                    state_root=self._mirror_state_root(),
                     snapshot=snapshot,
                     expected_remote=state.published_refs,
                     previous_attempt=state.attempted_refs,

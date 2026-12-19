@@ -15,7 +15,7 @@ PROPOSAL = "refs/heads/proposals/" + "a" * 64
 
 
 @pytest.fixture(params=("sha1", "sha256"))
-def repos(tmp_path, request):
+def repos(tmp_path, request, local_mirror_root):
     def create(name):
         return GitLedger.initialize(
             tmp_path / name,
@@ -57,6 +57,9 @@ def test_snapshot_is_exact_despite_live_ref_changes(repos, monkeypatch):
         if "ls-remote" in args or "push" in args:
             assert pins(local)
             assert kwargs["timeout"] == git_module.MIRROR_PUSH_TIMEOUT_SECONDS
+            assert "core.hooksPath=/dev/null" in args
+            if "push" in args:
+                assert "--receive-pack=git -c core.hooksPath=/dev/null receive-pack" in args
         return original(args, **kwargs)
 
     monkeypatch.setattr(git_module, "_command", inspect)

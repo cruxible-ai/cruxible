@@ -33,6 +33,9 @@ from tests.test_proposals.test_proposal_notes import _submit
 WITHDRAWN_AT = "2026-08-11T13:00:00.000000Z"
 
 
+pytestmark = pytest.mark.usefixtures("local_mirror_root")
+
+
 def _bare_remote(tmp_path: Path, *, object_format: str, name: str = "mirror.git") -> Path:
     """Create the remote in the ledger's own object format.
 
@@ -75,11 +78,11 @@ def test_a_mirror_url_must_be_a_plain_credential_free_remote() -> None:
         "ssh://git@forge.invalid/team/ledger.git",
         "git@forge.invalid:team/ledger.git",
         "ssh://forge.invalid:22/team/ledger.git",
-        "file:///srv/ledger.git",
-        "/srv/ledger.git",
     ):
         assert validate_mirror_url(accepted) == accepted
     for refused in (
+        "file:///srv/ledger.git",
+        "/srv/ledger.git",
         "ext::sh -c 'curl evil'",
         "--upload-pack=/bin/sh",
         "http://forge.invalid/ledger.git",
@@ -433,3 +436,83 @@ def test_a_stalling_transport_is_killed_at_the_deadline(
     while time.monotonic() < deadline and not marker.exists():
         time.sleep(0.25)
     assert not marker.exists(), "the transport child outlived the push it was spawned for"
+
+
+def test_retained_local_binding_can_be_cleared_after_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance, remote = _mirrored(tmp_path)
+    monkeypatch.delenv("CRUXIBLE_LOCAL_MIRROR_ROOT")
+
+    def no_transport(*args, **kwargs):
+        pytest.fail("disabled transport reached Git")
+
+    monkeypatch.setattr(git_module, "_command", no_transport)
+    for url in (str(remote), remote.as_uri()):
+        with pytest.raises(LedgerMirrorUrlInvalid, match="disabled"):
+            instance.set_ledger_mirror(url)
+        assert "disabled" in (instance._ledger.push_mirror(url) or "")
+    assert instance.clear_ledger_mirror() == str(remote)
+    assert instance.ledger_mirror_url() is None
+
+
+def test_local_mirror_root_excludes_managed_state_and_indirections(tmp_path: Path) -> None:
+    from cruxible_core.ledger.ledger_mirror import mirror_destination
+
+    state = tmp_path / "daemon"
+    managed = state / "instances" / "example" / "ledger.git"
+    managed.mkdir(parents=True)
+    alias = tmp_path / "link.git"
+    alias.symlink_to(managed)
+    nested = tmp_path / "worktree"
+    nested.mkdir()
+    (nested / ".git").touch()
+    for path in (managed, alias, nested, tmp_path.parent / "elsewhere.git"):
+        for url in (str(path), path.as_uri()):
+            with pytest.raises(LedgerMirrorUrlInvalid):
+                mirror_destination(url, state_root=state)
+    allowed = tmp_path / "private.git"
+    assert mirror_destination(allowed.as_uri(), state_root=state) == str(allowed)
+
+
+def test_token_is_sent_only_to_operator_bound_https_repository(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cruxible_core.ledger.ledger_mirror import mirror_credential_environment
+
+    url = "https://forge.invalid:8443/team/private.git"
+    monkeypatch.setenv("CRUXIBLE_MIRROR_TOKEN", "fixture")
+    monkeypatch.delenv("CRUXIBLE_MIRROR_TOKEN_URL", raising=False)
+    assert "GIT_CONFIG_COUNT" not in mirror_credential_environment(url)
+    monkeypatch.setenv("CRUXIBLE_MIRROR_TOKEN_URL", url)
+    env = mirror_credential_environment(url)
+    assert env["GIT_CONFIG_KEY_0"] == "http.https://forge.invalid:8443/.extraHeader"
+    assert env["GIT_CONFIG_VALUE_0"].startswith("Authorization: Basic ")
+    for other in (
+        "https://forge.invalid/team/private.git",
+        "https://other.invalid:8443/team/private.git",
+        "https://forge.invalid:8443/team/other.git",
+        "ssh://git@forge.invalid/team/private.git",
+    ):
+        assert "GIT_CONFIG_COUNT" not in mirror_credential_environment(other)
+
+
+def test_remote_discovery_and_push_both_disable_file_hooks_and_redirects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance, _owner = initialize_local(tmp_path)
+    calls = []
+    original = git_module._command
+
+    def inspect(args, **kwargs):
+        if "ls-remote" in args or "push" in args:
+            calls.append("ls-remote" if "ls-remote" in args else "push")
+            assert "protocol.file.allow=never" in args
+            assert "core.hooksPath=/dev/null" in args
+            assert "http.followRedirects=false" in args
+            return subprocess.CompletedProcess(args, 0, b"", b"")
+        return original(args, **kwargs)
+
+    monkeypatch.setattr(git_module, "_command", inspect)
+    assert instance._ledger.push_mirror("https://example.invalid/team/project.git") is None
+    assert calls == ["ls-remote", "push"]

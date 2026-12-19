@@ -140,6 +140,7 @@ def _bare_mirror(instance, remote: Path) -> None:  # type: ignore[no-untyped-def
     )
 
 
+@pytest.mark.usefixtures("local_mirror_root")
 def test_a_mirror_whose_push_failed_is_behind_until_the_remote_is_restored(
     tmp_path: Path,
 ) -> None:
@@ -162,6 +163,7 @@ def test_a_mirror_whose_push_failed_is_behind_until_the_remote_is_restored(
     assert restored.ledger_mirror.state == "current" and _attention(restored) == ()
 
 
+@pytest.mark.usefixtures("local_mirror_root")
 def test_a_current_mirror_stays_current_for_an_earlier_requested_coordinate(
     tmp_path: Path,
 ) -> None:

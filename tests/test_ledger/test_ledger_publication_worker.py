@@ -19,6 +19,8 @@ from tests.test_ledger.test_activation import _sign
 from tests.test_ledger.test_ledger_mirror import _bare_remote, _mirrored
 from tests.test_proposals.test_proposal_notes import _submit
 
+pytestmark = pytest.mark.usefixtures("local_mirror_root")
+
 
 def _dirty_approval_note(instance, content: bytes = b"publication test\n") -> None:
     # A note-only write moves publication state without moving accepted main.

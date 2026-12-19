@@ -17,7 +17,7 @@ from cruxible_core.ledger.git import GitLedger, _batch_reader, _command_environm
 
 
 @pytest.fixture(params=["sha1", "sha256"])
-def repos(tmp_path, request):
+def repos(tmp_path, request, local_mirror_root):
     key = generate_daemon_key(tmp_path / "credentials")
     signers = tmp_path / "allowed"
     signers.write_bytes(b"daemon " + key.public_key_path.read_bytes())

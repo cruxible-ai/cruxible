@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from cruxible_client.contracts.canonical import CandidateDigest, normalize_manifest_paths
 from cruxible_client.contracts.errors import GitError
+from cruxible_client.contracts.ledger_mirror import LedgerMirrorUrlInvalid
 from cruxible_client.contracts.persistent import MapMutation, PersistentMap
 from cruxible_client.contracts.primitives import new_id
 from cruxible_client.contracts.types import GitObjectFormat
@@ -44,6 +45,7 @@ from cruxible_core.ledger.generation_facts import AcceptingAdmission, parse_acce
 from cruxible_core.ledger.git_objects import PackStore
 from cruxible_core.ledger.git_signing import load_private, sign_commit
 from cruxible_core.ledger.git_signing import verify_commit as verify_signature
+from cruxible_core.ledger.ledger_mirror import mirror_destination
 from cruxible_core.runtime.phase_timing import timed_phase
 from cruxible_core.storage import fsync_directory as _fsync_directory
 
@@ -1032,6 +1034,7 @@ class GitLedger:
         url: str,
         *,
         environment: Mapping[str, str] | None = None,
+        state_root: Path | None = None,
         snapshot: Mapping[str, str] | None = None,
         expected_remote: Mapping[str, str] | None = None,
         previous_attempt: Mapping[str, str] | None = None,
@@ -1049,6 +1052,18 @@ class GitLedger:
         has a deadline; failure never undoes the already durable local ledger.
         """
         try:
+            url = mirror_destination(url, state_root=state_root or self.path)
+            local = url.startswith("/")
+            transport = [
+                "git",
+                f"--git-dir={self.path}",
+                "-c",
+                f"core.hooksPath={os.devnull}",
+                "-c",
+                "protocol.file.allow=always" if local else "protocol.file.allow=never",
+                "-c",
+                "http.followRedirects=false",
+            ]
             desired = self._validate_mirror_snapshot(
                 self.mirror_refs() if snapshot is None else snapshot
             )
@@ -1078,8 +1093,7 @@ class GitLedger:
             with self._retain_mirror_snapshot(desired):
                 result = _command(
                     [
-                        "git",
-                        f"--git-dir={self.path}",
+                        *transport,
                         "ls-remote",
                         "--refs",
                         "--",
@@ -1181,11 +1195,15 @@ class GitLedger:
                     raise GitError("mirror snapshot exceeds the atomic push argument limit")
                 result = _command(
                     [
-                        "git",
-                        f"--git-dir={self.path}",
+                        *transport,
                         "push",
                         "--atomic",
                         "--porcelain",
+                        *(
+                            [f"--receive-pack=git -c core.hooksPath={os.devnull} receive-pack"]
+                            if local
+                            else []
+                        ),
                         *leases,
                         "--",
                         url,
@@ -1201,7 +1219,7 @@ class GitLedger:
                 f"mirror transport did not finish within {MIRROR_PUSH_TIMEOUT_SECONDS:g}s "
                 "and was killed; local state is durable, remote publication is unconfirmed"
             )
-        except (GitError, OSError, UnicodeError) as exc:
+        except (GitError, LedgerMirrorUrlInvalid, OSError, UnicodeError) as exc:
             return str(exc)[:500]
 
     @staticmethod

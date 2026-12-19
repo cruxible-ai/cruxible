@@ -704,6 +704,7 @@ def test_decommissioning_previews_by_default_and_commits_only_with_its_coordinat
     assert done["status"] == "decommissioned"
 
 
+@pytest.mark.usefixtures("local_mirror_root")
 def test_binding_and_publishing_a_ledger_mirror_preview_and_write_nothing(
     playbill_http: tuple[TestClient, str, Path], tmp_path: Path
 ) -> None:

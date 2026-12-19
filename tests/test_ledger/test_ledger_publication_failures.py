@@ -5,6 +5,8 @@ from __future__ import annotations
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
+
 from cruxible_core.ledger.git import GitLedger
 from cruxible_core.runtime import instance as instance_module
 from tests.test_ledger.test_ledger_mirror import _bare_remote, _mirrored
@@ -13,6 +15,8 @@ from tests.test_ledger.test_ledger_publication_worker import (
     _dirty_approval_note,
     _install_gate,
 )
+
+pytestmark = pytest.mark.usefixtures("local_mirror_root")
 
 
 def _join_publisher(instance):
