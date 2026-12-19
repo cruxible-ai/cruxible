@@ -4,15 +4,13 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib.metadata import entry_points
 from threading import RLock
 from typing import Protocol, cast, runtime_checkable
 
-from cruxible_client.contracts import IsolatedExecutorRegistration
+from cruxible_client.contracts import IsolatedExecutorRegistration, isolated_execution
 from cruxible_client.contracts.isolated_execution import (
     ExecutionAttempt,
     ExecutionBinding,
@@ -36,46 +34,10 @@ ISOLATION_BACKEND_NOT_IMPLEMENTED = "isolation backend not implemented"
 ISOLATED_EXECUTOR_ENTRY_POINT_GROUP = "cruxible.isolated_executors"
 Registration = IsolatedExecutorRegistration | IsolatedExecutorRegistrationV2
 
-
-@dataclass
-class _IsolatedCasScope:
-    # Context copies share this cell so closing it also revokes late workers.
-    reader: Callable[[str], bytes] | None
-
-
-_CAS_SCOPE: ContextVar[_IsolatedCasScope | None] = ContextVar("isolated_cas_scope", default=None)
-
-
-def _revoke_isolated_cas_inputs() -> None:
-    scope = _CAS_SCOPE.get()
-    if scope is not None:
-        scope.reader = None
-
-
-@contextmanager
-def _isolated_cas_input_scope(reader: Callable[[str], bytes]) -> Iterator[None]:
-    token = _CAS_SCOPE.set(_IsolatedCasScope(reader))
-    try:
-        yield
-    finally:
-        _revoke_isolated_cas_inputs()
-        _CAS_SCOPE.reset(token)
-
-
-def read_isolated_cas_input(digest: str) -> bytes:
-    """Read one verified CAS input bound to the active isolated prepare or execute call.
-
-    Raise PermissionError outside that call or for an unadmitted digest.
-    Raise ValueError if the admitted body is missing or fails verification.
-    """
-    scope = _CAS_SCOPE.get()
-    reader = scope.reader if scope is not None else None
-    if reader is None:
-        raise PermissionError("No active isolated CAS input scope")
-    content = reader(digest)
-    if scope is None or scope.reader is None:
-        raise PermissionError("Isolated CAS input scope expired")
-    return content
+read_isolated_cas_input = isolated_execution.read_isolated_cas_input
+_isolated_cas_input_scope = isolated_execution._isolated_cas_input_scope
+_revoke_isolated_cas_input_scope = isolated_execution._revoke_isolated_cas_input_scope
+_revoke_isolated_cas_inputs = _revoke_isolated_cas_input_scope
 
 
 @runtime_checkable

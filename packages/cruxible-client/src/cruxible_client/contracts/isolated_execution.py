@@ -1,5 +1,9 @@
 """Typed host/executor protocol. Only the binding contributes to build identity."""
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import Lock
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -267,3 +271,55 @@ class ExecutionResult(_Contract):
         ):
             raise ValueError("child self reports provide attribution only")
         return self
+
+
+class _IsolatedCasScope:
+    # Context copies share this cell so closing it also revokes late workers.
+    def __init__(self, reader: Callable[[str], bytes]) -> None:
+        self.reader: Callable[[str], bytes] | None = reader
+        self.lock = Lock()
+
+    def revoke(self) -> None:
+        with self.lock:
+            self.reader = None
+
+
+_CAS_SCOPE: ContextVar[_IsolatedCasScope | None] = ContextVar("isolated_cas_scope", default=None)
+
+
+def _revoke_isolated_cas_input_scope() -> None:
+    scope = _CAS_SCOPE.get()
+    if scope is not None:
+        scope.revoke()
+
+
+@contextmanager
+def _isolated_cas_input_scope(reader: Callable[[str], bytes]) -> Iterator[None]:
+    scope = _IsolatedCasScope(reader)
+    token = _CAS_SCOPE.set(scope)
+    try:
+        yield
+    finally:
+        scope.revoke()
+        _CAS_SCOPE.reset(token)
+
+
+def read_isolated_cas_input(digest: str) -> bytes:
+    """Read one verified CAS input bound to the active isolated prepare or execute call.
+
+    Raise PermissionError outside that call or for an unadmitted digest.
+    Raise ValueError if the admitted body is missing or fails verification.
+    """
+    scope = _CAS_SCOPE.get()
+    if scope is None:
+        raise PermissionError("No active isolated CAS input scope")
+    with scope.lock:
+        reader = scope.reader
+    if reader is None:
+        raise PermissionError("No active isolated CAS input scope")
+    # Revocation must be able to proceed while the reader is blocked on I/O.
+    content = reader(digest)
+    with scope.lock:
+        if scope.reader is None:
+            raise PermissionError("Isolated CAS input scope expired")
+    return content

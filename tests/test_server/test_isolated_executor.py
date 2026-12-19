@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import subprocess
+import sys
 from contextvars import Context, copy_context
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,7 @@ from cruxible_client.contracts import (
     IsolatedExecutorRegistrationV2,
     IsolatedResourceProfile,
     cas_python_module_name,
+    read_isolated_cas_input,
     render_cas_python_shim,
 )
 from cruxible_client.contracts.provider_execution import ProviderEgressObservation
@@ -149,6 +152,67 @@ def test_cas_python_shim_exports_match_local_rendering() -> None:
     assert render_cas_python_shim(source, binding=binding) == cas_code.render_cas_python_shim(
         source, binding=binding
     )
+
+
+def test_isolated_input_reader_is_client_only() -> None:
+    from cruxible_client.contracts import isolated_execution
+
+    assert read_isolated_cas_input is isolated_execution.read_isolated_cas_input
+    assert read_isolated_cas_input is policy.read_isolated_cas_input
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            """
+import sys
+from cruxible_client.contracts import read_isolated_cas_input
+from cruxible_client.contracts.isolated_execution import read_isolated_cas_input as direct
+
+assert direct is read_isolated_cas_input
+assert not any(name.split(".")[0] == "cruxible_core" for name in sys.modules)
+""",
+        ],
+        check=True,
+    )
+
+
+def test_isolated_input_revoked_during_read() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    started = Event()
+    resume = Event()
+
+    def reader(digest: str) -> bytes:
+        assert digest == DIGEST
+        started.set()
+        assert resume.wait(timeout=5)
+        return b"expired"
+
+    with ThreadPoolExecutor(max_workers=1) as pool, policy._isolated_cas_input_scope(reader):
+        result = pool.submit(copy_context().run, read_isolated_cas_input, DIGEST)
+        try:
+            assert started.wait(timeout=5)
+            policy._revoke_isolated_cas_input_scope()
+        finally:
+            resume.set()
+        with pytest.raises(PermissionError, match="scope expired"):
+            result.result(timeout=5)
+
+
+def test_nested_isolated_input_scope_unwinds_on_exception() -> None:
+    with policy._isolated_cas_input_scope(lambda _: b"outer"):
+        with pytest.raises(RuntimeError, match="inner failed"):
+            with policy._isolated_cas_input_scope(lambda _: b"inner"):
+                inner = copy_context()
+                assert read_isolated_cas_input(DIGEST) == b"inner"
+                raise RuntimeError("inner failed")
+        with pytest.raises(PermissionError, match="No active"):
+            inner.run(read_isolated_cas_input, DIGEST)
+        assert read_isolated_cas_input(DIGEST) == b"outer"
+    with pytest.raises(PermissionError, match="No active"):
+        read_isolated_cas_input(DIGEST)
 
 
 def test_isolated_input_verification_is_readonly(

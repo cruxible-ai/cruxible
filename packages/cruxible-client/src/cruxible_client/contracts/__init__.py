@@ -213,6 +213,7 @@ if TYPE_CHECKING:
         IsolatedExecutorCapabilities,
         IsolatedExecutorRegistrationV2,
         IsolatedResourceProfile,
+        read_isolated_cas_input,
     )
     from cruxible_client.contracts.line_dispatch import (
         LineDispatchItem,
@@ -1076,6 +1077,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "cruxible_client.contracts.claim_type_structure",
         "is_observation_only_claim_type",
     ),
+    "read_isolated_cas_input": (
+        "cruxible_client.contracts.isolated_execution",
+        "read_isolated_cas_input",
+    ),
     "render_cas_python_shim": (
         "cruxible_client.contracts.cas_python_shim",
         "render_cas_python_shim",
@@ -1458,6 +1463,7 @@ __all__ = [
     "canonical_json",
     "cas_python_module_name",
     "is_observation_only_claim_type",
+    "read_isolated_cas_input",
     "render_cas_python_shim",
 ]
 
