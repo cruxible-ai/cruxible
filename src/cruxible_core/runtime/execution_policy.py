@@ -1,28 +1,25 @@
-"""Hosted execution policy gates for customer-supplied code.
-
-Two rulings shape this module (maintainer ruling 2026-09-03):
-
-* The shared profile permits execution only when an isolated executor is
-  actually REGISTERED in this build. Naming a backend in the environment is a
-  claim, not a mechanism: no container executor exists in this tree, so a
-  ``docker`` value used to re-enable spawning the Provider *directly on the
-  host* -- the opposite of what its name promised. The registry below is empty,
-  so the shared profile always refuses, typed, and it begins permitting
-  execution on the day an executor is registered here.
-* An unrecognised, non-empty ``CRUXIBLE_HOSTED_SERVER_PROFILE`` refuses typed
-  instead of being read as "not shared". A profile this build cannot read is a
-  profile whose execution policy it cannot establish, and failing open on a
-  misspelling is the wrong direction for a multi-tenant guard.
-"""
+"""Hosted execution admission and process-local trusted executor registry."""
 
 from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from importlib.metadata import EntryPoint, entry_points
-from typing import Protocol, runtime_checkable
+from dataclasses import dataclass
+from importlib.metadata import entry_points
+from threading import RLock
+from typing import Protocol, cast, runtime_checkable
 
 from cruxible_client.contracts import IsolatedExecutorRegistration
+from cruxible_client.contracts.isolated_execution import (
+    ExecutionAttempt,
+    ExecutionBinding,
+    ExecutionPlanRequest,
+    ExecutionRequest,
+    ExecutionResult,
+    ExecutionStatus,
+    IsolatedExecutorRegistrationV2,
+    IsolatedResourceProfile,
+)
 from cruxible_core.errors import (
     CustomerCodeExecutionUnsupportedError,
     HostedProfileUnknownError,
@@ -30,155 +27,182 @@ from cruxible_core.errors import (
 )
 
 SHARED_HOSTED_SERVER_PROFILE = "shared"
-
-#: Hosted server profiles this build declares. Unset (or empty) is the ordinary
-#: single-tenant runtime and is deliberately not a member: it is the ABSENCE of
-#: a hosted profile, not a profile of its own.
 KNOWN_HOSTED_SERVER_PROFILES = frozenset({SHARED_HOSTED_SERVER_PROFILE})
-
 ISOLATION_BACKEND_NOT_IMPLEMENTED = "isolation backend not implemented"
-
-#: The entry-point group an out-of-tree executor distribution advertises itself
-#: under. Pinned by the Cloud control plane, which ships its executor in the
-#: tenant image: the daemon iterates this group once at start, and a
-#: distribution that is installed but does not advertise here is not registered,
-#: because a backend nothing declares is a backend nothing audited.
 ISOLATED_EXECUTOR_ENTRY_POINT_GROUP = "cruxible.isolated_executors"
+Registration = IsolatedExecutorRegistration | IsolatedExecutorRegistrationV2
 
 
 @runtime_checkable
 class IsolatedExecutor(Protocol):
-    """An executor that can run Provider code away from the daemon's host."""
-
-    def registration(self) -> IsolatedExecutorRegistration:
-        """Return the pinned record this executor is selected and audited by."""
-
-
-#: Isolated executors registered in THIS process. Empty in core on purpose:
-#: there is no container executor in this repository, so no environment value
-#: can make execution under the shared profile isolated. An out-of-tree executor
-#: reaches this registry by advertising itself in the
-#: `cruxible.isolated_executors` entry-point group, which the daemon iterates
-#: once at start (`discover_isolated_executors`); an embedded host may also call
-#: `register_isolated_executor` directly. Either way it is the registration, not
-#: the environment, that turns `CRUXIBLE_HOSTED_ISOLATED_EXECUTION_BACKEND` from
-#: a claim into a selector -- and being installed on the daemon's `sys.path` is
-#: the WHOLE trust boundary: there is no provenance check, allow-list or digest
-#: pin on what a discovered distribution supplies.
-_REGISTERED_ISOLATED_EXECUTORS: dict[str, IsolatedExecutorRegistration] = {}
+    def registration(self) -> IsolatedExecutorRegistrationV2: ...
+    def prepare(self, request: ExecutionPlanRequest) -> ExecutionBinding: ...
+    def execute(self, request: ExecutionRequest) -> ExecutionResult: ...
+    def cancel(self, attempt: ExecutionAttempt) -> ExecutionStatus: ...
+    def reconcile(self, attempt: ExecutionAttempt) -> ExecutionStatus: ...
 
 
-def _refuse_backend_collision(
-    registration: IsolatedExecutorRegistration,
-    *,
-    against: Mapping[str, IsolatedExecutorRegistration],
-) -> None:
-    """One collision law, for the in-process seam and for discovery alike."""
-
-    existing = against.get(registration.backend_id)
-    if existing is not None and existing != registration:
-        raise ValueError(
-            f"isolated executor backend {registration.backend_id!r} is already registered "
-            f"with implementation {existing.implementation_digest}"
-        )
+@dataclass(frozen=True)
+class _Entry:
+    record: Registration
+    executor: IsolatedExecutor | None
 
 
-def register_isolated_executor(executor: IsolatedExecutor) -> IsolatedExecutorRegistration:
-    """Register one isolated executor under its own backend id.
-
-    The record, not the environment, is the evidence: it names the backend id
-    the environment selects and the exact implementation digest that is doing
-    the isolating. Registering a second executor under one backend id is
-    refused rather than silently replacing the first.
-    """
-
-    registration = executor.registration()
-    _refuse_backend_collision(registration, against=_REGISTERED_ISOLATED_EXECUTORS)
-    _REGISTERED_ISOLATED_EXECUTORS[registration.backend_id] = registration
-    return registration
+_REGISTERED_ISOLATED_EXECUTORS: dict[str, _Entry] = {}
+_lock = RLock()
 
 
-def registered_isolated_executors() -> Mapping[str, IsolatedExecutorRegistration]:
-    """Return every isolated executor registered in this process, by backend id."""
+def _entry(executor: object, *, pins: Mapping[str, str] | None = None) -> _Entry:
+    read = getattr(executor, "registration", None)
+    if not callable(read):
+        raise TypeError("missing IsolatedExecutor protocol")
+    record = read()
+    if type(record) not in (IsolatedExecutorRegistration, IsolatedExecutorRegistrationV2):
+        raise TypeError("invalid registration")
+    record = type(record).model_validate_json(record.model_dump_json())
+    if pins is not None and pins.get(record.backend_id) != record.implementation_digest:
+        raise CustomerCodeExecutionUnsupportedError("untrusted executor registration")
+    if isinstance(record, IsolatedExecutorRegistration):
+        return _Entry(record, None)
+    if not all(
+        callable(getattr(executor, name, None))
+        for name in ("prepare", "execute", "cancel", "reconcile")
+    ):
+        raise TypeError("missing IsolatedExecutor protocol")
+    return _Entry(record, cast(IsolatedExecutor, executor))
 
-    return dict(_REGISTERED_ISOLATED_EXECUTORS)
+
+class DuplicateBackendError(CustomerCodeExecutionUnsupportedError, ValueError):
+    """A second owner for one backend is always ambiguous."""
+
+
+def register_isolated_executor(
+    executor: object, *, trusted_plugins: Mapping[str, str] | None = None
+) -> Registration:
+    try:
+        entry = _entry(executor, pins=trusted_plugins)
+    except Exception:
+        raise CustomerCodeExecutionUnsupportedError(
+            "invalid or untrusted isolated executor"
+        ) from None
+    with _lock:
+        key = entry.record.backend_id
+        if key in _REGISTERED_ISOLATED_EXECUTORS:
+            raise DuplicateBackendError("executor backend already registered")
+        _REGISTERED_ISOLATED_EXECUTORS[key] = entry
+    return entry.record
+
+
+def registered_isolated_executors() -> Mapping[str, Registration]:
+    with _lock:
+        return {key: value.record for key, value in _REGISTERED_ISOLATED_EXECUTORS.items()}
 
 
 def discover_isolated_executors(
     *,
     group: str = ISOLATED_EXECUTOR_ENTRY_POINT_GROUP,
-) -> tuple[IsolatedExecutorRegistration, ...]:
-    """Register every isolated executor the installed distributions advertise.
+    trusted_plugins: Mapping[str, str] | None = None,
+) -> tuple[Registration, ...]:
+    """Stage atomically. Pins constrain advertised names before importing plugins.
 
-    Called once at daemon start. Every entry point in the group is loaded and
-    its registration read BEFORE any of them reaches the process registry, so
-    the registry that decides the shared profile's execution policy is built
-    from what is INSTALLED rather than from what an environment variable claims
-    -- and is built whole or not at all. An object that is not an
-    ``IsolatedExecutor``, one whose registration is malformed, and one that
-    collides with a backend id already registered or staged are all the same
-    failure: the daemon refuses to start, typed, naming the entry point, and
-    NOTHING in this group is registered, including the executors whose entry
-    points loaded before it. A partly-registered daemon -- one backend live
-    because it sorted first, its sibling missing because the distribution is
-    broken -- is exactly the state failing closed exists to prevent.
+    Installation remains trusted. A digest supplied by the plugin identifies
+    the implementation and cannot authenticate arbitrary installed code.
     """
+    staged: dict[str, _Entry] = {}
+    with _lock:
+        for point in sorted(entry_points(group=group), key=lambda p: p.name):
+            try:
+                if trusted_plugins is not None and point.name not in trusted_plugins:
+                    raise ValueError
+                loaded = point.load()
+                entry = _entry(
+                    loaded() if isinstance(loaded, type) else loaded, pins=trusted_plugins
+                )
+                key = entry.record.backend_id
+                if trusted_plugins is not None and key != point.name:
+                    raise ValueError
+                if key in staged or key in _REGISTERED_ISOLATED_EXECUTORS:
+                    raise ValueError
+                staged[key] = entry
+            except Exception as exc:
+                raise IsolatedExecutorDiscoveryError(
+                    name=point.name,
+                    entry_point=point.value,
+                    distribution=None if point.dist is None else point.dist.name,
+                    group=group,
+                    detail=f"IsolatedExecutor protocol failed ({type(exc).__name__})",
+                ) from None
+        _REGISTERED_ISOLATED_EXECUTORS.update(staged)
+    return tuple(entry.record for entry in staged.values())
 
-    staged: dict[str, IsolatedExecutorRegistration] = {}
-    ordered: list[IsolatedExecutorRegistration] = []
-    for entry_point in sorted(
-        entry_points(group=group),
-        key=lambda item: item.name.encode("utf-8"),
+
+def selected_executor() -> tuple[IsolatedExecutor, IsolatedExecutorRegistrationV2]:
+    enforce_customer_code_execution_supported()
+    entry = _REGISTERED_ISOLATED_EXECUTORS.get(isolated_execution_backend() or "")
+    if (
+        entry is None
+        or entry.executor is None
+        or not isinstance(entry.record, IsolatedExecutorRegistrationV2)
     ):
-        registration = _staged_registration(entry_point, group=group, staged=staged)
-        staged[registration.backend_id] = registration
-        ordered.append(registration)
-    # Commit. Every refusal above happened before this line, so the registry
-    # never holds a prefix of a discovery that failed.
-    _REGISTERED_ISOLATED_EXECUTORS.update(staged)
-    return tuple(ordered)
+        raise CustomerCodeExecutionUnsupportedError("no callable isolated executor")
+    record = entry.record
+    try:
+        ready = entry.executor.registration() == record and record.healthy
+    except Exception:
+        ready = False
+    if (
+        not ready
+        or not record.protocol_min <= 1 <= record.protocol_max
+        or not record.capabilities.supports_remote_fencing
+    ):
+        raise CustomerCodeExecutionUnsupportedError("executor unavailable or incompatible")
+    return entry.executor, record
 
 
-def _staged_registration(
-    entry_point: EntryPoint,
+def check_resources(
+    record: IsolatedExecutorRegistrationV2,
+    kind: str,
+    profile: IsolatedResourceProfile,
     *,
-    group: str,
-    staged: Mapping[str, IsolatedExecutorRegistration],
-) -> IsolatedExecutorRegistration:
-    """Load one advertised executor and read its registration, or refuse typed."""
+    network: str = "offline",
+) -> None:
+    caps = record.capabilities
+    limit = caps.max_resources
+    if (
+        kind not in caps.artifact_kinds
+        or network not in ("offline", "brokered_http")
+        or (network == "offline" and not caps.supports_offline_only)
+        or (network == "brokered_http" and not caps.supports_brokered_http)
+        or (profile.accelerator_type and not caps.supports_gpu)
+        or any(
+            getattr(profile, k) not in (None, getattr(limit, k))
+            for k in ("accelerator_type", "architecture", "region")
+        )
+        or any(
+            (getattr(profile, k) or 0) > (getattr(limit, k) or 0)
+            for k in (
+                "accelerator_count",
+                "accelerator_memory_mb",
+                "vcpus",
+                "memory_mb",
+                "disk_mb",
+                "timeout_seconds",
+                "max_output_bytes",
+                "max_transfer_bytes",
+            )
+        )
+        or not set(profile.required_capabilities).issubset(caps.capabilities)
+        or profile.max_output_bytes > caps.max_envelope_bytes
+    ):
+        raise CustomerCodeExecutionUnsupportedError("unsupported isolated execution requirements")
 
-    def _refusal(detail: str) -> IsolatedExecutorDiscoveryError:
-        distribution = entry_point.dist
-        return IsolatedExecutorDiscoveryError(
-            name=entry_point.name,
-            entry_point=entry_point.value,
-            distribution=None if distribution is None else distribution.name,
-            group=group,
-            detail=detail,
-        )
 
-    try:
-        loaded = entry_point.load()
-        # An entry point may advertise the executor itself or the class that
-        # builds it; a class is constructed with no arguments, because every
-        # input an executor needs is its own package's business, never the
-        # daemon's.
-        executor = loaded() if isinstance(loaded, type) else loaded
-    except Exception as exc:  # noqa: BLE001 - any load failure is one refusal
-        raise _refusal(f"{type(exc).__name__}: {exc}") from exc
-    if not isinstance(executor, IsolatedExecutor):
-        raise _refusal(
-            f"{type(executor).__name__} does not implement the IsolatedExecutor protocol"
+def refuse_hosted_local_code() -> None:
+    if hosted_server_profile() is not None:
+        enforce_customer_code_execution_supported()
+        raise CustomerCodeExecutionUnsupportedError(
+            "hosted execution requires a reviewed local build"
         )
-    try:
-        registration = executor.registration()
-        _refuse_backend_collision(
-            registration,
-            against={**_REGISTERED_ISOLATED_EXECUTORS, **staged},
-        )
-    except Exception as exc:  # noqa: BLE001 - registration refusals are one refusal
-        raise _refusal(f"{type(exc).__name__}: {exc}") from exc
-    return registration
 
 
 def hosted_server_profile(environ: Mapping[str, str] | None = None) -> str | None:

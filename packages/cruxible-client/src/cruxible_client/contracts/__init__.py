@@ -198,6 +198,18 @@ if TYPE_CHECKING:
         GateOutcomeCause,
         GateOutcomeStatus,
     )
+    from cruxible_client.contracts.isolated_execution import (
+        ExecutionAttempt,
+        ExecutionBinding,
+        ExecutionInput,
+        ExecutionPlanRequest,
+        ExecutionRequest,
+        ExecutionResult,
+        ExecutionStatus,
+        IsolatedExecutorCapabilities,
+        IsolatedExecutorRegistrationV2,
+        IsolatedResourceProfile,
+    )
     from cruxible_client.contracts.line_dispatch import (
         LineDispatchItem,
         LineDispatchRequest,
@@ -633,6 +645,28 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "InvestigationBinding": (
         "cruxible_client.contracts.resolution_contracts",
         "InvestigationBinding",
+    ),
+    "ExecutionAttempt": ("cruxible_client.contracts.isolated_execution", "ExecutionAttempt"),
+    "ExecutionBinding": ("cruxible_client.contracts.isolated_execution", "ExecutionBinding"),
+    "ExecutionInput": ("cruxible_client.contracts.isolated_execution", "ExecutionInput"),
+    "ExecutionPlanRequest": (
+        "cruxible_client.contracts.isolated_execution",
+        "ExecutionPlanRequest",
+    ),
+    "ExecutionRequest": ("cruxible_client.contracts.isolated_execution", "ExecutionRequest"),
+    "ExecutionResult": ("cruxible_client.contracts.isolated_execution", "ExecutionResult"),
+    "ExecutionStatus": ("cruxible_client.contracts.isolated_execution", "ExecutionStatus"),
+    "IsolatedExecutorCapabilities": (
+        "cruxible_client.contracts.isolated_execution",
+        "IsolatedExecutorCapabilities",
+    ),
+    "IsolatedExecutorRegistrationV2": (
+        "cruxible_client.contracts.isolated_execution",
+        "IsolatedExecutorRegistrationV2",
+    ),
+    "IsolatedResourceProfile": (
+        "cruxible_client.contracts.isolated_execution",
+        "IsolatedResourceProfile",
     ),
     "IsolatedExecutorRegistration": (
         "cruxible_client.contracts._root",
@@ -1189,6 +1223,16 @@ __all__ = [
     "InstalledProvider",
     "InstanceDecommissionResult",
     "InvestigationBinding",
+    "ExecutionAttempt",
+    "ExecutionBinding",
+    "ExecutionInput",
+    "ExecutionPlanRequest",
+    "ExecutionRequest",
+    "ExecutionResult",
+    "ExecutionStatus",
+    "IsolatedExecutorCapabilities",
+    "IsolatedExecutorRegistrationV2",
+    "IsolatedResourceProfile",
     "IsolatedExecutorRegistration",
     "LedgerMirror",
     "LedgerMirrorCleared",

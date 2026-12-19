@@ -288,7 +288,7 @@ class ProviderEgressObservation(_StrictProviderExecutionModel):
 #: How a Provider invocation is fenced. A subprocess Provider is a fenced
 #: process group; a core built-in runs in the daemon's own process, holds no
 #: process lease, and is closed at daemon startup if a crash interrupts it.
-ProviderFenceScope = Literal["process_group+descendant_sweep", "in_process"]
+ProviderFenceScope = Literal["process_group+descendant_sweep", "in_process", "remote"]
 
 
 class VerifiedProviderBinding(_StrictProviderExecutionModel):
