@@ -305,6 +305,7 @@ from cruxible_core.providers.provider_outcomes import map_provider_refusal
 from cruxible_core.providers.provider_process_leases import (
     PROVIDER_RUNTIME_DIRECTORY_UNAVAILABLE,
 )
+from cruxible_core.providers.remote_fence import RemoteRecoveryRequired
 from cruxible_core.runtime.instance import PlaybillInstance, accepted_coordinate_at
 from cruxible_core.runtime.permissions import PermissionMode, get_capability_ceiling
 from cruxible_core.runtime.phase_timing import line_run_phase, line_run_timing
@@ -5730,6 +5731,10 @@ def _run_playbill_line_body(
                 ),
                 clock=_DeterministicClock(evaluation_time),
             )
+        except RemoteRecoveryRequired as exc:
+            raise ProcedureRunRecoveryRequired(
+                f"{ProcedureRunRecoveryRequired.code}: {exc}"
+            ) from exc
         except ProcedureBoundaryRefused as exc:
             return _line_refusal_state(
                 accepted,

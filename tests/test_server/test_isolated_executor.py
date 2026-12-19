@@ -383,6 +383,47 @@ def test_hosted_activation_line_and_replay(
         dispatched = dispatch_armed_line(manager, instance_id, arm, now=now)
         assert dispatched and dispatched.items[0].status == "admitted", dispatched
         assert len(hosted.requests) > 2 and hosted.requests[-1].purpose == "run"
+        count = len(hosted.requests)
+        direct = cx.accepted_procedure("w3c.remote").run(
+            bindings={"reduce": "remote_ticket#reduce"}
+        )
+        assert direct.succeeded, direct.outcome.terminal
+        assert len(hosted.requests) == count + 1
+        assert hosted.requests[-1].run_id == direct.run_id
+        from cruxible_core.service.procedures.procedure_runs import (
+            ProcedureRunRecoveryRequired,
+            ProcedureRunRequest,
+            service_get_playbill_procedure_run,
+        )
+
+        def lost(request: ExecutionRequest) -> ExecutionResult:
+            hosted.requests.append(request)
+            raise TimeoutError("private executor detail")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(hosted, "execute", lost)
+            patch.setattr(
+                hosted, "cancel", lambda a: ExecutionStatus(attempt=a, state="outcome_unknown")
+            )
+            with pytest.raises(ProcedureRunRecoveryRequired) as failure:
+                playbill_api.playbill_procedure_run(
+                    instance_id,
+                    "w3c.remote",
+                    request=ProcedureRunRequest(
+                        input={}, bindings={"reduce": "remote_ticket#reduce"}
+                    ),
+                )
+            assert "private executor detail" not in str(failure.value)
+            interrupted = hosted.requests[-1]
+            assert manager.recover_in_process_provider_invocations() == {}
+        assert manager.recover_in_process_provider_invocations() == {
+            instance_id: (interrupted.attempt.invocation_id,)
+        }
+        assert (
+            service_get_playbill_procedure_run(instance, run_id=interrupted.run_id).status
+            == "operational_failed"
+        )
+        assert manager.recover_in_process_provider_invocations() == {}
     finally:
         server.close()
 
@@ -488,3 +529,139 @@ def test_guest_limits_before_persistence(case: str) -> None:
                 ),
             }
         )
+
+
+def test_discovery_checks_configured_names_before_import_and_sanitizes_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from cruxible_core.errors import IsolatedExecutorDiscoveryError
+
+    calls = []
+
+    def broken() -> None:
+        calls.append(True)
+        raise RuntimeError("private diagnostic")
+
+    entry = SimpleNamespace(name="fake", value="example:executor", dist=None, load=broken)
+    monkeypatch.setattr(policy, "entry_points", lambda **kw: [entry])
+    monkeypatch.setattr(policy, "_REGISTERED_ISOLATED_EXECUTORS", {})
+    monkeypatch.setenv("CRUXIBLE_HOSTED_TRUSTED_EXECUTORS", "{}")
+    with pytest.raises(IsolatedExecutorDiscoveryError):
+        policy.discover_isolated_executors()
+    assert not calls
+    monkeypatch.setenv("CRUXIBLE_HOSTED_TRUSTED_EXECUTORS", json.dumps({"fake": DIGEST}))
+    with pytest.raises(IsolatedExecutorDiscoveryError) as error:
+        policy.discover_isolated_executors()
+    assert calls and "private diagnostic" not in str(error.value)
+    assert not policy.registered_isolated_executors()
+
+
+def test_incompatible_or_unhealthy_executor_refuses_before_prepare(
+    monkeypatch: pytest.MonkeyPatch, hosted: FakeExecutor
+) -> None:
+    from cruxible_core.errors import CustomerCodeExecutionUnsupportedError
+
+    for update in (
+        {"healthy": False},
+        {"protocol_min": 2, "protocol_max": 3},
+        {
+            "capabilities": hosted.record.capabilities.model_copy(
+                update={"supports_remote_fencing": False}
+            )
+        },
+    ):
+        executor = FakeExecutor()
+        executor.record = executor.record.model_copy(update=update)
+        monkeypatch.setattr(policy, "_REGISTERED_ISOLATED_EXECUTORS", {})
+        policy.register_isolated_executor(executor)
+        with pytest.raises(CustomerCodeExecutionUnsupportedError):
+            policy.selected_executor()
+        assert not executor.calls
+
+
+def test_timeout_does_not_accept_a_late_reply(
+    hosted: FakeExecutor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from queue import Empty
+    from threading import Event
+
+    from cruxible_client.contracts import ExecutionInput
+    from cruxible_client.contracts._provider_shared import ProviderCasWheelPin
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+    from cruxible_core.providers import remote_fence
+    from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
+
+    plan = ExecutionPlanRequest(
+        instance_id="instance",
+        tenant_id="tenant",
+        artifact_kind="cas_wheel",
+        provider_artifact_digest=DIGEST,
+        implementation_digest=DIGEST,
+        operation_signature_digest=DIGEST,
+        entrypoint="pkg:run",
+        distribution_digest=DIGEST,
+        dependency_closure_digest=DIGEST,
+        effective_policy_digest=DIGEST,
+        network="offline",
+        resource_profile=PROFILE,
+        cas_digests=(DIGEST,),
+        distribution=ProviderCasWheelPin(
+            name="demo", version="1", filename="demo-1-py3-none-any.whl", sha256=DIGEST
+        ),
+    )
+    bound = hosted.prepare(plan)
+    key = remote_fence.remote_key("instance", DIGEST)
+    ticket = attempt().model_copy(
+        update={"idempotency_key": key, "binding_digest": bound.commitment()}
+    )
+    request = ExecutionRequest(
+        attempt=ticket,
+        binding=bound,
+        run_id="run",
+        admission_digest=DIGEST,
+        accepted_coordinate=AcceptedCoordinate(
+            git_oid="a" * 40, semantic_root=DIGEST, generation_root=DIGEST, compiler_digest=DIGEST
+        ),
+        occurrence_path="call/test",
+        call_ordinal=1,
+        purpose="run",
+        effect_class="pure",
+        authorization_ref=DIGEST,
+        inputs=(ExecutionInput(digest=DIGEST, byte_length=1),),
+        context_bytes=b"{}",
+        remaining_microseconds=20_000_000,
+    )
+    store = remote_fence.RemoteFence(tmp_path)
+    entered = Event()
+    release = Event()
+    finished = Event()
+    execute = hosted.execute
+
+    def delayed(request: ExecutionRequest) -> ExecutionResult:
+        entered.set()
+        assert release.wait(5)
+        try:
+            return execute(request)
+        finally:
+            finished.set()
+
+    def timeout(*args: Any, **kwargs: Any) -> None:
+        assert entered.wait(5)
+        assert not store.confirmed("instance", DIGEST, bound.commitment())
+        raise Empty
+
+    monkeypatch.setattr(hosted, "execute", delayed)
+    monkeypatch.setattr(remote_fence.Queue, "get", timeout)
+    try:
+        with pytest.raises(ProviderLocalRuntimeRefused, match="budget_wall_clock"):
+            store.execute(hosted, request)
+        assert hosted.calls == ["prepare", "reconcile", "cancel"]
+    finally:
+        release.set()
+    assert finished.wait(5)
+    assert store.confirmed("instance", DIGEST, bound.commitment())
+    assert not store.confirmed("instance", DIGEST, DIGEST)
+    with pytest.raises(remote_fence.RemoteRecoveryRequired):
+        store.execute(hosted, request)

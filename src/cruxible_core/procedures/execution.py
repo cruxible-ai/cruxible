@@ -374,6 +374,7 @@ from cruxible_core.providers.provider_runtime_contract import (
     ProviderRuntimeRunContext,
     ProviderRuntimeWireError,
 )
+from cruxible_core.providers.remote_fence import RemoteRecoveryRequired
 from cruxible_core.runtime.phase_timing import line_run_phase
 from cruxible_core.storage.capture_envelope_index import ENVELOPE_HEAD, capture_content_key
 from cruxible_core.storage.cas import BodyAccessContext, ContentAddressedBodyStore
@@ -3551,6 +3552,9 @@ class ProcedureExecutor:
             failure_code = exc.code
             failure_details = exc.details
             failure_message = "Procedure execution failed."
+        except RemoteRecoveryRequired:
+            # Recovery owns the open start until the remote fence is confirmed.
+            raise
         except ExecutionError:
             status = "failed"
             failure_code = "unexpected_exception"
