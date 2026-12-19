@@ -33,6 +33,7 @@ from cruxible_client.contracts.captures import (
     ProcedureProducerReceiptProtocol,
     ProviderProducerReceiptResolution,
     VerifiedCaptureMemo,
+    capture_retained_body_digests,
     provider_capture_receipt_matches_occurrence,
 )
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
@@ -163,6 +164,16 @@ class LocalProducerReceiptResolver:
         resolver = self._opened()
         return () if resolver is None else resolver.produced_capture(capture_digest, run_id=run_id)
 
+    def indexed_capture_production(
+        self, capture_digest: str, *, run_id: str
+    ) -> tuple[CaptureProductionRecord, ...]:
+        """Exact positive proof for an uncited Capture, without backfilling on a miss."""
+
+        resolver = self._opened()
+        if resolver is None:
+            return ()
+        return resolver.indexed_capture_production(capture_digest, run_id=run_id)
+
     def recall_verified(self, capture_digest: str) -> VerifiedCaptureMemo | None:
         return self._verified.recall(capture_digest)
 
@@ -176,6 +187,7 @@ class LocalProducerReceiptResolver:
         """
 
         from cruxible_core.evidence.capture_erasures import CaptureErasureStore
+        from cruxible_core.storage.capture_metadata import capture_envelope
 
         if self._erasures is None:
             self._erasures = CaptureErasureStore.reader(
@@ -183,7 +195,22 @@ class LocalProducerReceiptResolver:
                 instance_id=self._instance_id,
                 bodies=self._bodies,
             )
-        return self._erasures.for_bodies(body_digests)
+        # A legacy shared-body erasure must still identify the exact Capture
+        # that authorized it. Its envelope survives the erasure.
+        access = BodyAccessContext(principal_id="capture-verifier", can_read_body=True)
+        verified = {}
+        for body, item in self._erasures.for_bodies(body_digests).items():
+            record = item.record
+            try:
+                source = capture_envelope(self._bodies, record.capture_digest, access=access)
+            except (CruxibleError, ValueError):
+                continue
+            if (
+                source.capture_contract_digest == record.capture_contract_digest
+                and capture_retained_body_digests(source) == record.body_digests
+            ):
+                verified[body] = item
+        return verified
 
 
 #: The verification context the current request owns, with the instance it serves.
@@ -1335,6 +1362,19 @@ class JournalProducerReceiptResolver:
             lambda: self._resolution(digest), run_id=run_id, locators=("receipt:" + digest,)
         )
         return self._resolution(digest)
+
+    def indexed_capture_production(
+        self, capture_digest: str, *, run_id: str
+    ) -> tuple[CaptureProductionRecord, ...]:
+        records = self._journal.index.indexed_capture_proof(
+            self._stream, run_id=run_id, digest=capture_digest
+        )
+        # Keep this positive-only lookup out of the normal verification cache.
+        proof = JournalProducerReceiptResolver(
+            journal=self._journal, instance_id=self._stream.instance_id, bodies=self._bodies
+        )
+        proof._index_records(records)
+        return tuple(proof._productions.get(capture_digest, ()))
 
     def produced_capture(
         self,

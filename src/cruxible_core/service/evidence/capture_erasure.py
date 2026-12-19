@@ -17,8 +17,9 @@ go with it, and reads of that Capture show the same erasure.
 Refused, with the repair: a contract that does not authorize erasure; bytes
 that live in the ledger (a ledger source or ledger materialization), which
 erasing would mean rewriting accepted history and every mirror of it; a
-Capture with no retained body; and a body that is also a citing Claim's exact
-content, which accepted state must keep.
+Capture without accepted provenance or a retained body; and shared objects
+held by governed Documents, Provider code, journals, Capture envelopes or
+another Capture whose contract prohibits erasure.
 
 Cost: the Capture's own envelope and bodies, and the live Claims citing it
 (one indexed range) with each one's citations. Nothing walks the instance.
@@ -26,6 +27,7 @@ Cost: the Capture's own envelope and bodies, and the live Claims citing it
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
@@ -43,18 +45,21 @@ from cruxible_client.contracts.captures import (
     DIRECT_SELF_ASSERTED_CAPTURE_CONTRACT,
     SNAPSHOT_SOURCE_COORDINATE_TYPE,
     CaptureEnvelopeAny,
+    CaptureFormatError,
     capture_components,
     capture_contract_digest,
+    capture_receipt_digest,
     capture_retention_policy,
     foreign_source_capture_contract,
     parse_capture_contract,
     snapshot_source_contract_id,
+    validate_capture_source,
 )
 from cruxible_client.contracts.captures import (
     CaptureContractAny as CaptureContract,
 )
 from cruxible_client.contracts.change_control import StateCoordinate
-from cruxible_client.contracts.errors import CruxibleError
+from cruxible_client.contracts.errors import CruxibleError, JournalIntegrityError
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.public_names import public_name
 from cruxible_client.contracts.repairs import (
@@ -73,9 +78,12 @@ from cruxible_core.evidence.capture_erasures import (
     claims_left_without_evidence,
     retained_body_digests,
 )
+from cruxible_core.exhaust.records import parse_journal_payload
 from cruxible_core.indexes.projection import AcceptedProjectionCoordinate
+from cruxible_core.providers.cas_code import accepted_provider_paths_for_cas_digests
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.service.evidence.capture_reads import _full_capture_digest
+from cruxible_core.storage.capture_envelope_index import ENVELOPE_HEAD
 from cruxible_core.storage.capture_metadata import capture_envelope
 from cruxible_core.storage.cas import BodyAccessContext
 from cruxible_core.storage.read_positions import body_present
@@ -197,9 +205,7 @@ def service_erase_capture(
                 ),
             )
         digest = _full_capture_digest(instance, head, request.capture_digest)
-        envelope, contract, bodies, citing, left = _checked(
-            instance, head, digest, store=store, git_oid=main
-        )
+        envelope, contract, bodies, citing, left = _checked(instance, head, digest, git_oid=main)
         bodies_state = {body: bool(body_present(instance.body_store(), body)) for body in bodies}
         existing = store.for_capture(digest)
         coordinate = StateCoordinate.of(
@@ -358,12 +364,35 @@ def _snapshot_historically_accepted(
     return False
 
 
+def _protected_record(instance: PlaybillInstance, body: str) -> str | None:
+    """Recognize immutable records by their canonical bytes, including uncited ones.
+
+    Classify only the one candidate object. Journal payloads from every stream
+    share a domain tag, so no journal scan or per-stream index is needed.
+    """
+
+    disk = instance.body_store()
+    head = disk.peek(body, len(ENVELOPE_HEAD))
+    if head.startswith(ENVELOPE_HEAD):
+        try:
+            capture_envelope(disk, body, access=_ACCESS)
+        except CaptureFormatError:
+            return None
+        return "Capture envelope"
+    if head.startswith(b'{"payload":'):
+        try:
+            parse_journal_payload(disk.read_readonly(body, access=_ACCESS))
+        except JournalIntegrityError:
+            return None
+        return "journal payload"
+    return None
+
+
 def _checked(
     instance: PlaybillInstance,
     head: AcceptedProjectionCoordinate,
     digest: str,
     *,
-    store: CaptureErasureStore,
     git_oid: str,
 ) -> tuple[CaptureEnvelopeAny, CaptureContract, tuple[str, ...], list[str], list[str]]:
     """The Capture's envelope, authorizing contract, bodies and citing Claims, or a refusal."""
@@ -423,6 +452,31 @@ def _checked(
                 repair_line="Nothing is retained, so nothing can be erased",
                 digest=digest,
             )
+        try:
+            validate_capture_source(envelope, contract)
+        except CaptureFormatError as exc:
+            raise _refuse(
+                "cruxible.capture.erasure_unavailable",
+                f"Capture {digest} does not match its accepted contract: {exc}",
+                repair_line="Pass the digest of an accepted Capture under this contract",
+                digest=digest,
+            ) from None
+        accepted_cap = connection.execute(
+            "SELECT c.contract_digest, c.evidence_commitment_digest, sr.kind, "
+            "sr.source_identity, sr.coordinate_type, sr.selector_type "
+            "FROM captures c JOIN source_references sr ON sr.source_ref_key = c.source_ref_key "
+            "WHERE c.capture_digest=?",
+            (digest,),
+        ).fetchone()
+        source = envelope.source
+        proven_accepted = accepted_cap is not None and tuple(accepted_cap) == (
+            envelope.capture_contract_digest,
+            envelope.commitment.digest,
+            source.kind,
+            getattr(source, "source_identity", None),
+            getattr(source, "coordinate_type", None),
+            getattr(source, "selector_type", None),
+        )
         if (
             isinstance(envelope.source, ExternalSourceReference)
             and envelope.source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE
@@ -444,23 +498,7 @@ def _checked(
                     repair_line="Pass the digest of an accepted snapshot Capture",
                     digest=digest,
                 )
-            accepted_cap = connection.execute(
-                "SELECT c.contract_digest, c.evidence_commitment_digest, c.logical_source_id, "
-                "sr.coordinate_type "
-                "FROM captures c "
-                "JOIN source_references sr ON sr.source_ref_key = c.source_ref_key "
-                "WHERE c.capture_digest=? LIMIT 1",
-                (digest,),
-            ).fetchone()
-            proven_accepted = False
-            if accepted_cap is not None:
-                proven_accepted = (
-                    str(accepted_cap[0]) == envelope.capture_contract_digest
-                    and str(accepted_cap[1]) == envelope.commitment.digest
-                    and str(accepted_cap[2]) == envelope.source.source_identity
-                    and str(accepted_cap[3]) == SNAPSHOT_SOURCE_COORDINATE_TYPE
-                )
-            else:
+            if accepted_cap is None:
                 proven_accepted = _snapshot_historically_accepted(
                     instance,
                     digest=digest,
@@ -469,72 +507,104 @@ def _checked(
                     coord_digest=coord_digest,
                     connection=connection,
                 )
-            if not proven_accepted:
+        elif accepted_cap is None:
+            # An accepted run can also have landed a Capture never cited by a
+            # Claim. Only the daemon journal can attest that exact production.
+            run_id = envelope.run_coordinate.run_id
+            try:
+                records = instance.capture_verification_context().indexed_capture_production(
+                    digest, run_id=run_id
+                )
+            except (CruxibleError, OSError, ValueError, sqlite3.DatabaseError):
+                records = ()
+            proven_accepted = any(
+                record.run_id == run_id
+                and record.capture_digest == digest
+                and record.capture_contract_digest == envelope.capture_contract_digest
+                and record.receipt_digest in (None, capture_receipt_digest(envelope))
+                for record in records
+            )
+        if not proven_accepted:
+            raise _refuse(
+                "cruxible.capture.erasure_unavailable",
+                f"Capture {digest} is not an accepted Capture of this instance",
+                repair_line="Erase only Captures accepted in ledger state or recorded by a run",
+                digest=digest,
+            )
+        provider_paths = accepted_provider_paths_for_cas_digests(instance, head, bodies)
+        for body_digest in bodies:
+            protected = (
+                "Provider code artifact"
+                if body_digest in provider_paths
+                else _protected_record(instance, body_digest)
+            )
+            if protected is not None:
                 raise _refuse(
-                    "cruxible.capture.erasure_unavailable",
-                    f"Capture {digest} is not an accepted snapshot Capture of this instance",
-                    repair_line="Erase only Captures accepted in ledger state",
+                    "cruxible.capture.erasure_prohibited",
+                    f"body {body_digest} is a retained {protected}",
+                    repair_line="Erasure cannot delete records or governed code",
                     digest=digest,
                 )
-            for body_digest in bodies:
-                doc_row = connection.execute(
-                    "SELECT identity FROM documents WHERE body_digest=? LIMIT 1",
-                    (body_digest,),
-                ).fetchone()
-                if doc_row is not None:
+            doc_row = connection.execute(
+                "SELECT identity FROM documents WHERE body_digest=? LIMIT 1",
+                (body_digest,),
+            ).fetchone()
+            if doc_row is not None:
+                raise _refuse(
+                    "cruxible.capture.erasure_prohibited",
+                    f"body {body_digest} is retained by governed Document {doc_row[0]}, "
+                    "whose bytes cannot be erased",
+                    repair_line="Erasure cannot delete bodies held by governed Documents",
+                    digest=digest,
+                )
+            other_caps = connection.execute(
+                "SELECT capture_digest, contract_digest FROM captures "
+                "WHERE evidence_commitment_digest=? AND capture_digest != ? "
+                "UNION "
+                "SELECT capture_digest, contract_digest FROM captures "
+                "WHERE observed_content_digest=? AND capture_digest != ? "
+                "UNION "
+                "SELECT c.capture_digest, c.contract_digest "
+                "FROM source_references sr "
+                "JOIN captures c ON c.source_ref_key = sr.source_ref_key "
+                "WHERE sr.cas_content_digest=? AND c.capture_digest != ? "
+                "UNION "
+                "SELECT c.capture_digest, c.contract_digest "
+                "FROM source_references sr "
+                "JOIN captures c ON c.source_ref_key = sr.source_ref_key "
+                "WHERE sr.external_source_content_digest=? AND c.capture_digest != ?",
+                (
+                    body_digest,
+                    digest,
+                    body_digest,
+                    digest,
+                    body_digest,
+                    digest,
+                    body_digest,
+                    digest,
+                ),
+            ).fetchall()
+            for _other_cap_digest, other_contract_digest in other_caps:
+                other_path = projection.citations.capture_contract_path(str(other_contract_digest))
+                other_contract: CaptureContract | None = _BUILT_IN_CONTRACTS.get(
+                    str(other_contract_digest)
+                )
+                if other_contract is None and other_path is not None:
+                    other_raw = instance.blob_at(git_oid, other_path)
+                    if other_raw is not None:
+                        other_contract = parse_capture_contract(other_raw, path=other_path)
+                if (
+                    other_contract is None
+                    or capture_contract_digest(other_contract).tagged != other_contract_digest
+                    or _erasure_rule(other_contract) != _erasure_rule(contract)
+                ):
                     raise _refuse(
                         "cruxible.capture.erasure_prohibited",
-                        f"body {body_digest} is retained by governed Document {doc_row[0]}, "
-                        "whose bytes cannot be erased",
-                        repair_line="Erasure cannot delete bodies held by governed Documents",
+                        f"body {body_digest} is also retained by an accepted Capture under "
+                        "a contract that prohibits erasure",
+                        repair_line=_PROHIBITED_REPAIR,
                         digest=digest,
                     )
-                other_caps = connection.execute(
-                    "SELECT capture_digest, contract_digest FROM captures "
-                    "WHERE evidence_commitment_digest=? AND capture_digest != ? "
-                    "UNION "
-                    "SELECT capture_digest, contract_digest FROM captures "
-                    "WHERE observed_content_digest=? AND capture_digest != ? "
-                    "UNION "
-                    "SELECT c.capture_digest, c.contract_digest "
-                    "FROM source_references sr "
-                    "JOIN captures c ON c.source_ref_key = sr.source_ref_key "
-                    "WHERE sr.cas_content_digest=? AND c.capture_digest != ? "
-                    "UNION "
-                    "SELECT c.capture_digest, c.contract_digest "
-                    "FROM source_references sr "
-                    "JOIN captures c ON c.source_ref_key = sr.source_ref_key "
-                    "WHERE sr.external_source_content_digest=? AND c.capture_digest != ?",
-                    (
-                        body_digest,
-                        digest,
-                        body_digest,
-                        digest,
-                        body_digest,
-                        digest,
-                        body_digest,
-                        digest,
-                    ),
-                ).fetchall()
-                for _other_cap_digest, other_contract_digest in other_caps:
-                    other_path = projection.citations.capture_contract_path(
-                        str(other_contract_digest)
-                    )
-                    other_contract: CaptureContract | None = _BUILT_IN_CONTRACTS.get(
-                        str(other_contract_digest)
-                    )
-                    if other_contract is None and other_path is not None:
-                        other_raw = instance.blob_at(git_oid, other_path)
-                        if other_raw is not None:
-                            other_contract = parse_capture_contract(other_raw, path=other_path)
-                    if other_contract is None or _erasure_rule(other_contract) is None:
-                        raise _refuse(
-                            "cruxible.capture.erasure_prohibited",
-                            f"body {body_digest} is also retained by an accepted Capture under "
-                            "a contract that prohibits erasure",
-                            repair_line=_PROHIBITED_REPAIR,
-                            digest=digest,
-                        )
         citing = citing_live_claims(connection, digest)
         left = claims_left_without_evidence(instance, connection, citing, erasing=frozenset(bodies))
     return envelope, contract, bodies, citing, left

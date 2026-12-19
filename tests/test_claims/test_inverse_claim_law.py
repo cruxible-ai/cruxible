@@ -238,6 +238,7 @@ class _World:
         extra_contracts: tuple[Any, ...] = (),
         erasure_records: Any = None,
         erasure_contract: Any = None,
+        replaying_accepted: bool = True,
     ) -> ClaimLawResult:
         shell = _shell()
         contract = COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT
@@ -276,7 +277,7 @@ class _World:
             law_digest="sha256:" + "ab" * 32,
             evaluation_time=OBSERVED_AT,
             claim_type_v7_semantics=True,
-            require_new_citation_proof=False,
+            require_new_citation_proof=not replaying_accepted,
             claim_rebind=True,
             allow_claim_type_retirement_shape_exemption=retirement_shape_exemption,
             erasure_records=erasure_records,
@@ -576,7 +577,7 @@ def _body(claim: Any) -> str:
     return str(body)
 
 
-def test_an_erasure_of_a_shared_body_counts_for_every_capture_holding_it(world: _World) -> None:
+def test_legacy_shared_body_erasure_replays_but_cannot_authorize_a_new_write(world: _World) -> None:
     claim_type = _claim_type()
     positive = world.claim(claim_type, LiteralClaimObject(value="alice"), value="alice")
     assert world.judge(positive, claim_type).verdict == "accepted"
@@ -592,8 +593,36 @@ def test_an_erasure_of_a_shared_body_counts_for_every_capture_holding_it(world: 
         retirement, claim_type, predecessor=accepted, erasure_records=_naming(body)
     )
     assert _code(stranded) == "cruxible.claim.capture_unverified"
-    # The record names the body, not this Capture: it still counts, and only under
-    # the erasing contract's own authority.
+    # An accepted judgment made under the former shared-body rule still replays.
+    live = world.judge(
+        retirement,
+        claim_type,
+        predecessor=accepted,
+        extra_contracts=(erasable,),
+        erasure_records=_naming(body, other),
+        replaying_accepted=False,
+    )
+    assert _code(live) == "cruxible.claim.capture_unverified"
+    # Even in recovery, a record naming the very same Capture must have its authority.
+    mismatched = other.model_copy(
+        update={
+            "record": other.record.model_copy(
+                update={"capture_digest": positive.backing.capture_digests[0]}
+            )
+        }
+    )
+    assert (
+        _code(
+            world.judge(
+                retirement,
+                claim_type,
+                predecessor=accepted,
+                extra_contracts=(erasable,),
+                erasure_records=_naming(body, mismatched),
+            )
+        )
+        == "cruxible.claim.capture_unverified"
+    )
     retired = world.judge(
         retirement,
         claim_type,

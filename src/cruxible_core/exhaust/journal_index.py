@@ -2062,6 +2062,35 @@ class JournalIndex:
                     present.add(kind)
             return frozenset(present)
 
+    def indexed_capture_proof(
+        self, stream: JournalStreamIdentityV1, *, run_id: str, digest: str
+    ) -> tuple[StoredProcedureJournalRecordV1, ...]:
+        """Read an already indexed proof for erasure, failing closed on a miss.
+
+        Writers record locators at append. An untrusted digest must not trigger a
+        journal catch-up or a full preview backup. Only a positive match counts,
+        re-read from the retained journal. Missing indexes can be repaired first.
+        """
+
+        with _LOCK:
+            if self.path.is_symlink() or not self.path.is_file():
+                return ()
+            wal = Path(f"{self.path}-wal")
+            active = wal.exists() and wal.stat().st_size > 0
+            if active and not Path(f"{self.path}-shm").exists():
+                return ()
+            mode = "mode=ro" if active else "mode=ro&immutable=1"
+            conn = sqlite3.connect(f"{self.path.resolve().as_uri()}?{mode}", uri=True)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("BEGIN")
+                if conn.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
+                    return ()
+                rows = _cited_rows(conn, _key(stream), run_id, ("capture:" + digest,))
+                return tuple(self.read_row(row) for row in rows)
+            finally:
+                conn.close()
+
     def located_records(
         self,
         stream: JournalStreamIdentityV1,

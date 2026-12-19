@@ -643,6 +643,12 @@ and the declaration is fixed for that contract. Give a source that may capture
 secrets such a contract before it runs; anything captured under another
 contract keeps its bytes (`cruxible.capture.erasure_prohibited`).
 
+An accepted citation or the daemon's own production record must identify the
+Capture. Uploading an envelope alone does not authorize erasure. Cruxible
+also preserves a body shared with a governed Document, Provider code, a
+Capture envelope, a journal payload or a Capture whose contract forbids
+erasure.
+
 Erasing can't be undone, so it previews first and names the Claims it affects:
 
 ~~~text

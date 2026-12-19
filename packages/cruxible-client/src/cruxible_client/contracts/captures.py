@@ -4399,6 +4399,73 @@ def _memo_answers(
     )
 
 
+def validate_capture_source(envelope: CaptureEnvelopeAny, contract: CaptureContractAny) -> bool:
+    """Check the source and materialization pins without requiring retained bytes.
+
+    Erasure and verification must agree even after a previous erasure. Return
+    whether this is the coordinator's special located self-source form.
+    """
+
+    # Own words located in a workspace file: the coordinator contract's one
+    # external form. Its source kind, replayability, logical source and schemas
+    # are the located form's own law, not the contract's CAS profile; its
+    # retained bytes are still verified below like any external material.
+    located_self_source = is_coordinator_self_source_contract(
+        contract
+    ) and coordinator_location_valid(envelope)
+    if not located_self_source and envelope.source.kind not in contract_source_kinds(contract):
+        raise CaptureFormatError("Capture source kind is not permitted by its contract")
+    if envelope.commitment.materialization not in contract_materialization_modes(contract):
+        raise CaptureFormatError("Capture materialization is not permitted by its contract")
+    if isinstance(envelope.source, ExternalSourceReference):
+        if not located_self_source:
+            if isinstance(
+                contract, CaptureContract | NamedCaptureContract
+            ) and envelope.source.replayability != (
+                "exact" if contract.replay == "exact" else "attested_only"
+            ):
+                raise CaptureFormatError("Capture replayability differs from its CaptureContract")
+            if (
+                isinstance(contract, CaptureContractV1)
+                and envelope.source.source_identity not in contract.logical_source_identities
+            ):
+                raise CaptureFormatError("Capture logical source is not declared by its contract")
+            if contract == DIRECT_SELF_ASSERTED_CAPTURE_CONTRACT:
+                schemas = (
+                    envelope.source.coordinate_type,
+                    envelope.source.selector_type,
+                )
+                if schemas not in {
+                    ("authenticated-request-v1", "direct-claim-source-v1"),
+                    (DIRECT_EXTERNAL_COORDINATE_TYPE, DIRECT_EXTERNAL_SELECTOR_TYPE),
+                }:
+                    raise CaptureFormatError("direct Capture source schemas are not registered")
+                if schemas == (DIRECT_EXTERNAL_COORDINATE_TYPE, DIRECT_EXTERNAL_SELECTOR_TYPE):
+                    coordinate = envelope.source.coordinate
+                    selector = envelope.source.selector
+                    if not isinstance(coordinate, dict) or not isinstance(selector, dict):
+                        raise CaptureFormatError("direct external selection metadata is malformed")
+                    if (
+                        coordinate.get("source_coordinate_type")
+                        not in (DIRECT_EXTERNAL_COORDINATE_TYPES)
+                        or selector.get("source_selector_type")
+                        not in DIRECT_EXTERNAL_SELECTOR_TYPES
+                    ):
+                        raise CaptureFormatError(
+                            "direct external selection schema is not registered"
+                        )
+                    claim_id = selector.get("claim_id")
+                    if not isinstance(claim_id, str) or not claim_id.startswith("CLM-"):
+                        raise CaptureFormatError("direct external selection has no Claim identity")
+            elif envelope.source.coordinate_type not in {
+                pin.target.name for pin in capture_components(contract).coordinate_schema_pins
+            } or envelope.source.selector_type not in {
+                pin.target.name for pin in capture_components(contract).selector_schema_pins
+            }:
+                raise CaptureFormatError("external Capture source schemas are not exactly pinned")
+    return located_self_source
+
+
 def _verify_capture_once(
     digest: str,
     *,
@@ -4601,63 +4668,8 @@ def _verify_capture_once(
             or resolved_receipt.capture_contract_digest != envelope.capture_contract_digest
         ):
             raise CaptureFormatError("procedure Capture producer receipt does not correspond")
-    # Own words located in a workspace file: the coordinator contract's one
-    # external form. Its source kind, replayability, logical source and schemas
-    # are the located form's own law, not the contract's CAS profile; its
-    # retained bytes are still verified below like any external material.
-    located_self_source = is_coordinator_self_source_contract(
-        contract
-    ) and coordinator_location_valid(envelope)
-    if not located_self_source and envelope.source.kind not in contract_source_kinds(contract):
-        raise CaptureFormatError("Capture source kind is not permitted by its contract")
-    if envelope.commitment.materialization not in contract_materialization_modes(contract):
-        raise CaptureFormatError("Capture materialization is not permitted by its contract")
+    located_self_source = validate_capture_source(envelope, contract)
     if isinstance(envelope.source, ExternalSourceReference):
-        if not located_self_source:
-            if isinstance(
-                contract, CaptureContract | NamedCaptureContract
-            ) and envelope.source.replayability != (
-                "exact" if contract.replay == "exact" else "attested_only"
-            ):
-                raise CaptureFormatError("Capture replayability differs from its CaptureContract")
-            if (
-                isinstance(contract, CaptureContractV1)
-                and envelope.source.source_identity not in contract.logical_source_identities
-            ):
-                raise CaptureFormatError("Capture logical source is not declared by its contract")
-            if contract == DIRECT_SELF_ASSERTED_CAPTURE_CONTRACT:
-                schemas = (
-                    envelope.source.coordinate_type,
-                    envelope.source.selector_type,
-                )
-                if schemas not in {
-                    ("authenticated-request-v1", "direct-claim-source-v1"),
-                    (DIRECT_EXTERNAL_COORDINATE_TYPE, DIRECT_EXTERNAL_SELECTOR_TYPE),
-                }:
-                    raise CaptureFormatError("direct Capture source schemas are not registered")
-                if schemas == (DIRECT_EXTERNAL_COORDINATE_TYPE, DIRECT_EXTERNAL_SELECTOR_TYPE):
-                    coordinate = envelope.source.coordinate
-                    selector = envelope.source.selector
-                    if not isinstance(coordinate, dict) or not isinstance(selector, dict):
-                        raise CaptureFormatError("direct external selection metadata is malformed")
-                    if (
-                        coordinate.get("source_coordinate_type")
-                        not in (DIRECT_EXTERNAL_COORDINATE_TYPES)
-                        or selector.get("source_selector_type")
-                        not in DIRECT_EXTERNAL_SELECTOR_TYPES
-                    ):
-                        raise CaptureFormatError(
-                            "direct external selection schema is not registered"
-                        )
-                    claim_id = selector.get("claim_id")
-                    if not isinstance(claim_id, str) or not claim_id.startswith("CLM-"):
-                        raise CaptureFormatError("direct external selection has no Claim identity")
-            elif envelope.source.coordinate_type not in {
-                pin.target.name for pin in capture_components(contract).coordinate_schema_pins
-            } or envelope.source.selector_type not in {
-                pin.target.name for pin in capture_components(contract).selector_schema_pins
-            }:
-                raise CaptureFormatError("external Capture source schemas are not exactly pinned")
         material_digest: str | None = None
         material_len: int | None = None
         if (

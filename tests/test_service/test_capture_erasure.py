@@ -914,3 +914,140 @@ def test_r2_captures_with_prefix_stays_bounded_under_repeated_erasures(
     res_both_p, _ = _measure_prefix_steps(preview=True)
     res_both_n, _ = _measure_prefix_steps(preview=False)
     assert res_both_p == res_both_n == (repeated_cap, second_cap)
+
+
+def test_uncited_capture_needs_exact_daemon_production(
+    world: ErasureWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_core.exhaust.journal_index import JournalIndex
+    from tests.support.capture_erasure_world import rescan
+
+    fresh = rescan(world)
+    monkeypatch.setattr(
+        JournalIndex, "_open_preview_memory", lambda *a: pytest.fail("copied the journal")
+    )
+    assert _erase(world, capture=fresh).status == "would_erase"
+    monkeypatch.setattr(JournalIndex, "indexed_capture_proof", lambda *a, **kw: ())
+    with pytest.raises(CaptureEraseRefusedError) as refused:
+        _erase(world, capture=fresh)
+    assert refused.value.error_code == "cruxible.capture.erasure_unavailable"
+    assert not _records(world)
+
+
+def test_non_snapshot_capture_cannot_erase_a_document(world: ErasureWorld) -> None:
+    from cruxible_client.contracts.documents import (
+        DocumentLifecycle,
+        DocumentShell,
+        document_path,
+        render_document,
+    )
+    from tests.core_support._candidate_support import submit_member_candidate
+    from tests.core_support._knowledge_loop_support import accept_proposal
+
+    doc = DocumentShell(
+        identity="document:shared-doc",
+        document_kind="policy",
+        title="Retained record",
+        media_type="text/plain",
+        body_digest=world.body,
+        governance_scope=("project.work_item",),
+        lifecycle=DocumentLifecycle(revision=1),
+    )
+    inspection = submit_member_candidate(
+        world.instance,
+        members={document_path("shared-doc"): render_document(doc)},
+        actor_id="owner",
+        proposal_name="shared-doc",
+        proposal_family="document",
+        timestamp="2026-12-02T12:00:00.000000Z",
+    )
+    accept_proposal(world.instance, world.owner, inspection)
+    with pytest.raises(CaptureEraseRefusedError, match="Document") as refused:
+        _erase(world)
+    assert refused.value.error_code == "cruxible.capture.erasure_prohibited"
+    assert world.instance.body_store().verify(world.body)
+
+
+@pytest.mark.parametrize("label", ("Capture envelope", "journal payload"))
+def test_erasure_preserves_immutable_records(world: ErasureWorld, label: str) -> None:
+    from cruxible_core.exhaust.records import journal_payload_bytes
+    from tests.support.capture_erasure_world import run_source
+
+    store = world.instance.body_store()
+    data = (
+        store.read(world.capture, access=READ)
+        if label == "Capture envelope"
+        else journal_payload_bytes({"record": "retained"})
+    )
+    (world.root / "data/osv-advisory.json").write_bytes(data)
+    capture = run_source(world.instance, world.root)
+    with pytest.raises(CaptureEraseRefusedError, match=label):
+        _erase(world, capture=capture)
+    assert store.verify(store.digest_bytes(data).tagged)
+    assert not _records(world)
+
+
+def test_erasure_respects_provider_ownership(
+    world: ErasureWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_core.service.evidence import capture_erasure
+
+    monkeypatch.setattr(
+        capture_erasure,
+        "accepted_provider_paths_for_cas_digests",
+        lambda instance, head, bodies: {world.body: frozenset({"providers/sample.json"})},
+    )
+    with pytest.raises(CaptureEraseRefusedError, match="Provider code"):
+        _erase(world)
+    assert not _records(world)
+
+
+def test_shared_body_replay_needs_the_verified_captures_own_authority(
+    world: ErasureWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cruxible_client.contracts.captures import (
+        AcceptedCaptureContract,
+        capture_contract_digest,
+        parse_capture_envelope,
+    )
+    from cruxible_client.contracts.claims import _governed_erasures
+    from tests.core_support._light_capture_support import file_contract
+    from tests.test_procedures.test_procedure_source_runs import world_layout
+
+    def accepted(contract):
+        return AcceptedCaptureContract(
+            path=capture_contract_path(contract.identity.name),
+            contract=contract,
+            artifact_digest=capture_contract_digest(contract).tagged,
+        )
+
+    authorized = accepted(world_layout(world.contract))
+    prohibited = accepted(file_contract(name="test.permanent"))
+    contracts = {item.artifact_digest: [item] for item in (authorized, prohibited)}
+    envelope = parse_capture_envelope(world.instance.body_store().read(world.capture, access=READ))
+    _erase(world, dry_run=False, at=_erase(world).coordinate.digest)
+    recorded = CaptureErasureStore(world.instance).for_bodies
+    for owner, expected in ((authorized, {world.body}), (prohibited, set())):
+        assert (
+            _governed_erasures(
+                envelope.model_copy(update={"capture_contract_digest": owner.artifact_digest}),
+                records=recorded,
+                contracts_for_digest=contracts.__getitem__,
+                erasure_contract=None,
+            )
+            == expected
+        )
+
+    resolver = world.instance.capture_verification_context()
+    actual = recorded((world.body,))[world.body]
+    assert resolver.body_erasures((world.body,)) == {world.body: actual}
+    wrong = actual.model_copy(
+        update={
+            "record": actual.record.model_copy(
+                update={"capture_contract_digest": prohibited.artifact_digest}
+            )
+        }
+    )
+    monkeypatch.setattr(CaptureErasureStore, "for_bodies", lambda *_: {world.body: wrong})
+    assert resolver.body_erasures((world.body,)) == {}
