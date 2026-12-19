@@ -787,6 +787,7 @@ def _check_events(
     ),
 )
 @click.option("--json", "output_json", is_flag=True)
+@handle_errors
 def hook_check(
     directory: Path | None,
     cursor_file: Path | None,

@@ -116,7 +116,9 @@ def test_the_delta_is_the_same_cold_warm_and_coalesced(history: dict[str, Any]) 
     assert warm == cold
     # An index advanced from an old generation in one coalesced step agrees too.
     instance.floor_current_memo.clear()
-    advance_floor_index(instance, _head(instance, 1))
+    old = instance.coordinate_for_oid(_head(instance, 1).git_oid)
+    with instance.historical_read(old):
+        advance_floor_index(instance, old)
     coalesced = [_delta(instance, base=base) for base in range(head + 1)]
     assert coalesced == warm
     assert len({delta.delta_digest for delta in warm}) == head + 1

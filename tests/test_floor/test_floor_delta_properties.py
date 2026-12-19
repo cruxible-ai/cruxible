@@ -577,7 +577,9 @@ def test_deltas_are_the_same_cold_warm_and_coalesced(world: dict[str, Any]) -> N
     instance.floor_current_memo.clear()
     cold = every()
     instance.floor_current_memo.clear()
-    advance_floor_index(instance, _coordinate(instance, 2))
+    coord_2 = instance.coordinate_for_oid(_coordinate(instance, 2).git_oid)
+    with instance.historical_read(coord_2):
+        advance_floor_index(instance, coord_2)
     advance_floor_index(instance)
     coalesced = every()
     assert warm == cold == coalesced

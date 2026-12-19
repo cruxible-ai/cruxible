@@ -30,6 +30,7 @@ from cruxible_client.cloud.sessions import (
     remove_session,
     save_session,
 )
+from cruxible_core.cli.main import handle_errors
 from cruxible_core.cli.payloads import PayloadFile, read_payload_bytes
 from cruxible_core.cloud.snapshot import (
     pack_local_world_snapshot,
@@ -104,6 +105,7 @@ def _client(
 @click.option("--status", is_flag=True, help="Show stored session metadata.")
 @click.option("--logout", is_flag=True, help="Forget this API's local session.")
 @_json
+@handle_errors
 def login(
     api_url: str | None,
     org: str | None,
@@ -222,6 +224,7 @@ def _snapshot(
 @click.option("--rationale")
 @click.option("--principal")
 @_json
+@handle_errors
 def deploy(
     spec_file: str | None,
     api_url: str | None,
@@ -306,6 +309,7 @@ def deploy(
     "--unpack", type=click.Path(file_okay=False, path_type=Path), help="Empty offline state root."
 )
 @_json
+@handle_errors
 def pull(
     instance_id: str,
     at: str | None,
