@@ -19,6 +19,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import IntEnum
+from typing import TYPE_CHECKING
 
 import structlog
 
@@ -28,6 +29,9 @@ from cruxible_core.errors import (
     InstanceScopeError,
     PermissionDeniedError,
 )
+
+if TYPE_CHECKING:
+    from cruxible_client.contracts.candidates import CandidateRecord
 
 # ---------------------------------------------------------------------------
 # Safe stderr default for structlog — never write to stdout (MCP stdio)
@@ -474,6 +478,25 @@ def check_permission(
             mode=current.name,
             instance_id=instance_id,
         )
+
+
+def changes_instance_policy(candidate: CandidateRecord) -> bool:
+    """Live transport authority for policies, independent of historical law evidence."""
+    from cruxible_client.contracts.approval_policy import APPROVAL_POLICY_PATH
+    from cruxible_client.contracts.procedure_runtime_policy import PROCEDURE_RUNTIME_POLICY_PATH
+
+    return any(
+        member.path in (APPROVAL_POLICY_PATH, PROCEDURE_RUNTIME_POLICY_PATH)
+        for member in candidate.members
+    )
+
+
+def check_policy_change(
+    operation: str, *, instance_id: str, candidate: CandidateRecord | None
+) -> None:
+    """Require ADMIN before readmitting or activating either singleton policy."""
+    if candidate is not None and changes_instance_policy(candidate):
+        check_permission(operation, instance_id=instance_id, required_override=PermissionMode.ADMIN)
 
 
 def require_unscoped_operator(operation: str) -> None:

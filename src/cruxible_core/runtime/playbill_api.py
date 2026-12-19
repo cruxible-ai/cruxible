@@ -1975,7 +1975,20 @@ def _write_outcome(instance_id: str, request: WriteRequest) -> WriteOutcome:
 def playbill_write(instance_id: str, *, request: WriteRequest) -> WriteOutcome:
     """Apply definitions, document edits, and value changes as one atomic change set."""
 
-    check_permission("cruxible_write", instance_id=instance_id)
+    from cruxible_client.contracts.authoring.inputs import (
+        ApprovalPolicyInput,
+        ProcedureRuntimePolicyInput,
+    )
+
+    policy = any(
+        isinstance(item, (ApprovalPolicyInput, ProcedureRuntimePolicyInput))
+        for item in request.definitions
+    )
+    check_permission(
+        "cruxible_write",
+        instance_id=instance_id,
+        required_override=PermissionMode.ADMIN if policy else None,
+    )
     return _write_outcome(instance_id, request)
 
 

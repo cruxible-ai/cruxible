@@ -5803,6 +5803,11 @@ candidate digests, the originating Line, `Why:` (the change set's rationale),
 the required tier and approvals, findings, counts per Subject kind, then the
 value changes and the definitions.
 
+Changing the approval policy or Procedure runtime policy requires ADMIN to
+author, readmit, and activate. Review displays `[ADMIN REQUIRED]` for these
+changes. An eligible graph-write reviewer can still sign a current candidate.
+An administrator must activate it under the approvals required by its parent.
+
 Each value change is printed as `write` prints it (op, Subject, field, value,
 Claim and verdict), with its role when not normative. Under it come up to
 three citations (`cites CAP-<12 hex> SOURCE#SECTION`, `(own words)` for the

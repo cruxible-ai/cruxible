@@ -54,7 +54,7 @@ from cruxible_core.proposals.proposals import (
     ProposalWithdrawalRecord,
 )
 from cruxible_core.runtime.instance import PlaybillInstance
-from cruxible_core.runtime.permissions import PermissionMode
+from cruxible_core.runtime.permissions import PermissionMode, check_policy_change
 from cruxible_core.service.authoring.documents import (
     AcceptedCoordinate,
     ProposalInspection,
@@ -1658,6 +1658,11 @@ def _readmit(
         raise ProposalReadmitNotAuthor(proposal_id, author=source.admission.actor_id)
     from cruxible_core.service.proposals.recompile import recompiled_successor
 
+    check_policy_change(
+        "cruxible_proposal_readmit",
+        instance_id=instance.descriptor.instance_id,
+        candidate=source.candidate,
+    )
     successor = recompiled_successor(instance, source)
     if successor.admission.proposal_id != source.admission.proposal_id:
         status = service_playbill_proposal_status(

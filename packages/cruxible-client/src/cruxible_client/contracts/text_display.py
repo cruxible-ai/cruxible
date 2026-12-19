@@ -1028,10 +1028,7 @@ def render_review_summary(
         f"Required tier: {review.required_tier}{tier_badge}; activation: {review.activation_policy}"
     )
     if review.requires_admin:
-        lines.append(
-            "Admin gate: executable Provider code changes require ADMIN activation "
-            "(requires_admin=True)"
-        )
+        lines.append("An administrator must activate this proposal.")
     for requirement in review.approval_requirements:
         lines.append(
             f"Approval: {requirement.role}, "

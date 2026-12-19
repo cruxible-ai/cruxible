@@ -693,6 +693,7 @@ def service_review_playbill_proposal(
         )
     )
     from cruxible_core.providers.cas_code import build_reviewed_provider_code_diffs
+    from cruxible_core.runtime.permissions import changes_instance_policy
 
     provider_and_line_paths = tuple(
         member.path
@@ -784,7 +785,7 @@ def service_review_playbill_proposal(
             admission=proposal.admission,
             members=reviewed_members,
         ),
-        requires_admin=requires_admin,
+        requires_admin=requires_admin or changes_instance_policy(candidate),
         code_diffs=code_diffs,
     )
 

@@ -4049,9 +4049,14 @@ class PlaybillInstance:
         """
 
         self.require_writable()
-        if any(member.artifact_kind == "compiler-upgrade" for member in candidate.members):
-            from cruxible_core.runtime.permissions import check_permission
+        from cruxible_core.runtime.permissions import check_permission, check_policy_change
 
+        check_policy_change(
+            "cruxible_proposal_activate",
+            instance_id=self.descriptor.instance_id,
+            candidate=candidate,
+        )
+        if any(member.artifact_kind == "compiler-upgrade" for member in candidate.members):
             check_permission("cruxible_compiler_upgrade", instance_id=self.descriptor.instance_id)
         return prepare_generation(
             self._ledger,

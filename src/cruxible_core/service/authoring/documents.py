@@ -702,8 +702,15 @@ def _service_submit_playbill_approval_inner(
                 cand_blobs, base_blobs, member_paths=provider_paths
             )
         )
+    from cruxible_core.runtime.permissions import (
+        PermissionMode,
+        changes_instance_policy,
+        get_current_mode,
+    )
+
     effective_may_activate = (
         may_activate
+        and (not changes_instance_policy(candidate) or get_current_mode() >= PermissionMode.ADMIN)
         and (may_activate_compiler_upgrade if needs_compiler_upgrade else True)
         and (may_activate_provider_code if needs_provider_code_admin else True)
     )
@@ -1222,6 +1229,8 @@ def _activate_candidate(
             f"{ProposalActivationRequestInvalid.error_code}: proposal_id must be a "
             "canonical sha256 digest"
         ) from exc
+    from cruxible_core.runtime.permissions import check_policy_change
+
     evidence = instance.proposal_evidence()
     evaluation_at_entry = evidence.read_evaluation(proposal_id)
     if evaluation_at_entry.evaluated_base_oid != instance.accepted_coordinate().git_oid:
@@ -1230,6 +1239,11 @@ def _activate_candidate(
         # Its own acceptance moved the head past its base: already settled, not stale.
         refuse_accepted(instance, proposal_id, evaluation_at_entry.candidate_digest)
         proposal, candidate = _candidate_for_proposal(instance, proposal_id)
+        check_policy_change(
+            "cruxible_proposal_activate",
+            instance_id=instance.descriptor.instance_id,
+            candidate=candidate,
+        )
         _refuse_stale_paths(instance, proposal)
         if mandate_digest is None and not _delegated(proposal):
             # Landing it at the head would withdraw it and readmit it: activation
@@ -1295,6 +1309,11 @@ def _activate_candidate(
         candidate_tree = instance.proposal_tree(
             evaluation.evaluated_tree_oid, base_oid=base.git_oid, proposal_id=proposal_id
         )
+    check_policy_change(
+        "cruxible_proposal_activate",
+        instance_id=instance.descriptor.instance_id,
+        candidate=candidate,
+    )
     if candidate.candidate.parent_semantic_root != base.semantic_root:
         raise SettlementIntegrityError("candidate parent root differs from evaluated base")
     _refuse_unmet_kit_requires(instance, candidate, candidate_tree)
@@ -1521,10 +1540,16 @@ def _recompile_for_review(
     repair ``proposal reject``: only the author can make the change again, and
     a rejection with a reason tells them why. Activation keeps ``ProposalStale``.
     """
+    from cruxible_core.runtime.permissions import check_policy_change
     from cruxible_core.service.kits import refuse_unmet_kit_requires_at
     from cruxible_core.service.proposals.proposals import readmit_refused
     from cruxible_core.service.proposals.recompile import lowering_origin, recompile_proposal
 
+    check_policy_change(
+        "cruxible_proposal_readmit",
+        instance_id=instance.descriptor.instance_id,
+        candidate=source.candidate,
+    )
     if source.candidate is not None and source.evaluation.evaluated_tree_oid is not None:
         # A kit change's requirements are rechecked against the head it would land on.
         tree_oid = source.evaluation.evaluated_tree_oid
