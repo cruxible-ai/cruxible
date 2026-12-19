@@ -24,7 +24,7 @@ from cruxible_client.contracts.provider_execution import (
 from cruxible_client.contracts.provider_operations import operation_signature_digest
 from cruxible_client.contracts.provider_registration import DeclaredOperation
 from cruxible_client.contracts.providers import AcceptedProvider, NamedProviderBuild
-from cruxible_core.providers.cas_code import hosted_cas_inputs
+from cruxible_core.providers.cas_code import hosted_cas_input_reader, hosted_cas_inputs
 from cruxible_core.providers.guest_output import guest_envelope
 from cruxible_core.providers.provider_local_runtime import (
     ProviderDriverOutcomeV1,
@@ -36,10 +36,12 @@ from cruxible_core.providers.provider_process_leases import ProviderLocalRuntime
 from cruxible_core.providers.provider_runtime_contract import ProviderRuntimeRunContext
 from cruxible_core.providers.remote_fence import RemoteFence, remote_key
 from cruxible_core.runtime.execution_policy import (
+    _isolated_cas_input_scope,
     check_resources,
     hosted_build_class,
     selected_executor,
 )
+from cruxible_core.storage.cas import ContentAddressedBodyStore
 from cruxible_core.storage.preview_fence import is_previewing
 
 DEFAULT_PROFILE = IsolatedResourceProfile(
@@ -62,6 +64,7 @@ def prepare_remote(
     implementation: str,
     profile: IsolatedResourceProfile,
     instance_id: str,
+    bodies: ContentAddressedBodyStore,
 ) -> tuple[ExecutionBinding, VerifiedProviderBinding]:
     provider = accepted.provider
     if (
@@ -86,7 +89,7 @@ def prepare_remote(
     network: Literal["offline", "brokered_http"] = "brokered_http" if endpoints else "offline"
     executor, record = selected_executor()
     check_resources(record, dist.materialization_source, profile, network=network)
-    from cruxible_core.providers.cas_code import provider_cas_digests
+    inputs = hosted_cas_inputs(provider, bodies)
 
     plan = ExecutionPlanRequest(
         instance_id=instance_id,
@@ -106,10 +109,12 @@ def prepare_remote(
         resource_profile=profile,
         network=network,
         declared_endpoints=endpoints,
-        cas_digests=tuple(sorted(provider_cas_digests(provider))),
+        cas_digests=tuple(item.digest for item in inputs),
     )
     try:
-        binding = ExecutionBinding.model_validate_json(executor.prepare(plan).model_dump_json())
+        with _isolated_cas_input_scope(hosted_cas_input_reader(bodies, inputs)):
+            prepared = executor.prepare(plan)
+        binding = ExecutionBinding.model_validate_json(prepared.model_dump_json())
         if (binding.plan, binding.backend_id, binding.executor_digest) != (
             plan,
             record.backend_id,
@@ -172,6 +177,7 @@ class IsolatedDispatch:
             occurrence.implementation_digest,
             self.profile,
             self.instance.descriptor.instance_id,
+            self.instance.body_store(),
         )
         if verified != occurrence.local_execution:
             raise ProviderLocalRuntimeRefused(
@@ -209,7 +215,8 @@ class IsolatedDispatch:
         check_resources(record, bound.plan.artifact_kind, self.profile, network=bound.plan.network)
         provider = self.providers[occurrence.provider_artifact_digest].provider
         assert isinstance(provider, NamedProviderBuild)
-        inputs = hosted_cas_inputs(provider, self.instance.body_store())
+        bodies = self.instance.body_store()
+        inputs = hosted_cas_inputs(provider, bodies)
         coords = context.coordinates
         instance_id = self.instance.descriptor.instance_id
         purpose: Literal["run", "replay"] = "replay" if is_previewing() else "run"
@@ -283,7 +290,8 @@ class IsolatedDispatch:
             raise ProviderLocalRuntimeRefused(
                 "unsupported_backend", "Invalid isolated request or transfer budget"
             ) from None
-        result = self.fence.execute(executor, request)
+        with _isolated_cas_input_scope(hosted_cas_input_reader(bodies, request.inputs)):
+            result = self.fence.execute(executor, request)
         observation = result.egress
         endpoints = bound.plan.declared_endpoints
         declared = tuple(item for item in endpoints if not item.startswith("dynamic:"))

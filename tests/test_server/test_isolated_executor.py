@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from contextvars import Context, copy_context
 from pathlib import Path
 from typing import Any
 
@@ -150,6 +151,31 @@ def test_cas_python_shim_exports_match_local_rendering() -> None:
     )
 
 
+def test_isolated_input_verification_is_readonly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_client.contracts import ExecutionInput
+    from cruxible_core.providers.cas_code import hosted_cas_input_reader
+    from cruxible_core.storage.cas import ContentAddressedBodyStore
+    from cruxible_core.storage.preview_fence import previewing
+
+    bodies = ContentAddressedBodyStore(tmp_path)
+    digest = bodies.store(b"source").digest
+    inputs = (ExecutionInput(digest=digest, byte_length=6),)
+    path = bodies._path(digest)
+    path.unlink()
+    path.write_bytes(b"broken")
+    monkeypatch.setattr(bodies.landings, "note", lambda *a, **kw: pytest.fail("landing changed"))
+    with previewing(), policy._isolated_cas_input_scope(hosted_cas_input_reader(bodies, inputs)):
+        with pytest.raises(ValueError, match="verification failed"):
+            policy.read_isolated_cas_input(digest)
+        assert path.read_bytes() == b"broken"
+    path.unlink()
+    with policy._isolated_cas_input_scope(hosted_cas_input_reader(bodies, inputs)):
+        with pytest.raises(ValueError, match="Missing or resized"):
+            policy.read_isolated_cas_input(digest)
+
+
 def test_registry(hosted: FakeExecutor, monkeypatch: pytest.MonkeyPatch) -> None:
     assert policy.selected_executor() == (hosted, hosted.record)
     with pytest.raises(CustomerCodeExecutionUnsupportedError):
@@ -224,7 +250,7 @@ def test_registered_backend_never_opens_local_doors(
         )
 
 
-def _wheel_input(instance: Any, definitions: list[Any]) -> Any:
+def _wheel_input(instance: Any, definitions: list[Any]) -> tuple[Any, bytes]:
     """Build only the metadata needed by the inert in-memory wheel inspector."""
     from io import BytesIO
     from zipfile import ZipFile
@@ -276,7 +302,7 @@ def _wheel_input(instance: Any, definitions: list[Any]) -> Any:
         source_digest=digest.digest,
         filename="remote_ticket-0.1.0-py3-none-any.whl",
         offline=True,
-    )
+    ), buf.getvalue()
 
 
 @pytest.mark.parametrize("wheel", [False, True])
@@ -284,6 +310,7 @@ def test_hosted_activation_line_and_replay(
     wheel: bool, hosted: FakeExecutor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from datetime import UTC, datetime, timedelta
+    from threading import current_thread
 
     from cruxible_client.contracts.authoring.inputs import (
         CaptureContractInput,
@@ -299,6 +326,7 @@ def test_hosted_activation_line_and_replay(
     from cruxible_core.runtime.permissions import PermissionMode, request_permission_scope
     from cruxible_core.runtime.playbill_manager import get_playbill_manager
     from cruxible_core.service.procedures.line_dispatch import armed_work
+    from cruxible_core.storage.preview_fence import is_previewing
     from tests.test_procedures.test_line_arming import _match
     from tests.test_providers.test_single_proposal_pipeline_code import (
         W3CTicket,
@@ -345,8 +373,36 @@ def test_hosted_activation_line_and_replay(
         )
 
         hosted.record_set = defs[-1].pipeline_binding.record_sets[0]
+        instance = get_playbill_manager().get(instance_id)
+        expected = source
         if wheel:
-            defs[-1] = _wheel_input(get_playbill_manager().get(instance_id), defs)
+            defs[-1], expected = _wheel_input(instance, defs)
+        unrelated = instance.body_store().store(b"other provider").digest
+        scopes: list[Context] = []
+        reads: set[tuple[str, bool]] = set()
+        prepare = hosted.prepare
+        run = hosted.execute
+
+        def check_input(stage: str, plan: ExecutionPlanRequest) -> None:
+            assert unrelated not in plan.cas_digests
+            with pytest.raises(PermissionError, match="Unadmitted"):
+                policy.read_isolated_cas_input(unrelated)
+            assert policy.read_isolated_cas_input(plan.distribution.sha256) == expected
+            scopes.append(copy_context())
+            reads.add((stage, is_previewing()))
+
+        def prepare_with_input(plan: ExecutionPlanRequest) -> ExecutionBinding:
+            check_input("prepare", plan)
+            return prepare(plan)
+
+        def execute_with_input(request: ExecutionRequest) -> ExecutionResult:
+            assert current_thread().daemon
+            assert is_previewing() == (request.purpose == "replay")
+            check_input("execute", request.binding.plan)
+            return run(request)
+
+        monkeypatch.setattr(hosted, "prepare", prepare_with_input)
+        monkeypatch.setattr(hosted, "execute", execute_with_input)
         defs.append(
             TriggerInput(
                 kind="trigger",
@@ -392,6 +448,15 @@ def test_hosted_activation_line_and_replay(
         assert len(hosted.calls) == calls
         assert cx.replay(result.run_id).matched
         original, replay = hosted.requests
+        assert reads == {
+            (stage, preview) for stage in ("prepare", "execute") for preview in (False, True)
+        }
+        digest = original.binding.plan.distribution.sha256
+        with pytest.raises(PermissionError, match="No active"):
+            policy.read_isolated_cas_input(digest)
+        for scope in scopes:
+            with pytest.raises(PermissionError, match="No active"):
+                scope.run(policy.read_isolated_cas_input, digest)
         assert replay.purpose == "replay" and not replay.secret_slots
         assert original.binding == replay.binding and original.attempt != replay.attempt
         assert ExecutionRequest.model_validate_json(original.model_dump_json()) == original
@@ -849,9 +914,12 @@ def test_timeout_does_not_accept_a_late_reply(
     execute = hosted.execute
 
     def delayed(request: ExecutionRequest) -> ExecutionResult:
+        assert policy.read_isolated_cas_input(DIGEST) == b"x"
         entered.set()
         assert release.wait(5)
         try:
+            with pytest.raises(PermissionError):
+                policy.read_isolated_cas_input(DIGEST)
             return execute(request)
         finally:
             finished.set()
@@ -861,15 +929,27 @@ def test_timeout_does_not_accept_a_late_reply(
         assert not store.confirmed("instance", DIGEST, bound.commitment())
         raise Empty
 
+    reconcile = hosted.reconcile
+
+    def check_recovery(ticket: ExecutionAttempt) -> ExecutionStatus:
+        with pytest.raises(PermissionError):
+            policy.read_isolated_cas_input(DIGEST)
+        return reconcile(ticket)
+
     monkeypatch.setattr(hosted, "execute", delayed)
+    monkeypatch.setattr(hosted, "reconcile", check_recovery)
     monkeypatch.setattr(remote_fence.Queue, "get", timeout)
     try:
-        with pytest.raises(ProviderLocalRuntimeRefused, match="budget_wall_clock"):
+        with (
+            policy._isolated_cas_input_scope(lambda _: b"x"),
+            pytest.raises(ProviderLocalRuntimeRefused, match="budget_wall_clock"),
+        ):
             store.execute(hosted, request)
         assert hosted.calls == ["prepare", "reconcile", "cancel"]
     finally:
         release.set()
     assert finished.wait(5)
+    assert hosted.calls[-1] == "execute"
     assert store.confirmed("instance", DIGEST, bound.commitment())
     assert not store.confirmed("instance", DIGEST, DIGEST)
     with pytest.raises(remote_fence.RemoteRecoveryRequired):

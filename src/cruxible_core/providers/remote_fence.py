@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -21,7 +22,11 @@ from cruxible_client.contracts.isolated_execution import (
     ExecutionStatus,
 )
 from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
-from cruxible_core.runtime.execution_policy import IsolatedExecutor, selected_executor
+from cruxible_core.runtime.execution_policy import (
+    IsolatedExecutor,
+    _revoke_isolated_cas_inputs,
+    selected_executor,
+)
 
 
 def remote_key(instance_id: str, invocation_id: str, replay_nonce: str | None = None) -> str:
@@ -213,13 +218,15 @@ class RemoteFence:
                 # A plugin exiting its worker still owes the owner a fence decision.
                 outcome = _LaunchFailure.UNAVAILABLE
             finally:
+                _revoke_isolated_cas_inputs()
                 answers.put(outcome)
 
         self.transition(attempt, "creating", "running")
         try:
             if int((deadline - monotonic()) * 1_000_000) <= 0:
                 raise Empty
-            Thread(target=launch, daemon=True).start()
+            ctx = contextvars.copy_context()
+            Thread(target=ctx.run, args=(launch,), daemon=True).start()
             result = answers.get(timeout=max(0, deadline - monotonic()))
             if result is _LaunchFailure.EXPIRED or monotonic() >= deadline:
                 raise Empty
@@ -233,6 +240,7 @@ class RemoteFence:
             # Invalid proof is uncertainty, never permission to close the start.
             result = ExecutionResult.model_validate(result.model_dump(mode="python"))
         except Exception as exc:
+            _revoke_isolated_cas_inputs()
             self.recover(ExecutionStatus(attempt=attempt, state="running"))
             code = "budget_wall_clock" if isinstance(exc, Empty) else "provider_unavailable"
             raise ProviderLocalRuntimeRefused(

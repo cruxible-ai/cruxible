@@ -555,7 +555,7 @@ class ProviderRuntimeOperatorProtocol(Protocol):
         implementation_digest: str,
         *,
         eligible_environment_pin_keys: tuple[str, ...],
-        instance_id: str | None = None,
+        instance: PlaybillInstance | None = None,
     ) -> VerifiedProviderBinding: ...
 
     def admit_secret_plan(
@@ -1746,7 +1746,7 @@ def _provider_nodes(
 def _plan_external_occurrences(
     accepted_procedure: AcceptedProcedure,
     *,
-    instance_id: str | None = None,
+    instance: PlaybillInstance,
     providers: Mapping[str, AcceptedProvider],
     provider_runtime_operator: ProviderRuntimeOperatorProtocol | None,
     runtime_policy: ProcedureRuntimePolicy,
@@ -1816,7 +1816,7 @@ def _plan_external_occurrences(
             operation,
             implementation.implementation_digest,
             eligible_environment_pin_keys=eligible,
-            **({"instance_id": instance_id} if hosted_server_profile() else {}),
+            **({"instance": instance} if hosted_server_profile() else {}),
         )
         if binding.secrets:
             if pre_admitted_secret_plans and slot in pre_admitted_secret_plans:
@@ -1900,7 +1900,7 @@ def _line_external_occurrences(
     accepted_line: AcceptedLineSpec,
     accepted_procedure: AcceptedProcedure,
     *,
-    instance_id: str | None = None,
+    instance: PlaybillInstance,
     providers: Mapping[str, AcceptedProvider],
     provider_runtime_operator: ProviderRuntimeOperatorProtocol | None,
     runtime_policy: ProcedureRuntimePolicy,
@@ -1916,7 +1916,7 @@ def _line_external_occurrences(
     )
     return _plan_external_occurrences(
         accepted_procedure,
-        instance_id=instance_id,
+        instance=instance,
         providers=providers,
         provider_runtime_operator=provider_runtime_operator,
         runtime_policy=runtime_policy,
@@ -3748,7 +3748,7 @@ def _plan_direct_external_run(
         )
         external_occurrences = _plan_external_occurrences(
             accepted,
-            instance_id=instance.descriptor.instance_id,
+            instance=instance,
             providers=providers,
             provider_runtime_operator=provider_runtime_operator,
             runtime_policy=runtime_policy,
@@ -5330,7 +5330,7 @@ def _run_playbill_line_body(
         external_occurrences = _line_external_occurrences(
             accepted_line,
             accepted,
-            instance_id=instance.descriptor.instance_id,
+            instance=instance,
             providers=providers,
             provider_runtime_operator=provider_runtime_operator,
             runtime_policy=runtime_policy,

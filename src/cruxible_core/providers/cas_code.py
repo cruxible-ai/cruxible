@@ -131,7 +131,7 @@ from cruxible_core.runtime.execution_policy import (
     hosted_server_profile,
     refuse_hosted_local_code,
 )
-from cruxible_core.storage.cas import BodyAccessContext
+from cruxible_core.storage.cas import BodyAccessContext, ContentAddressedBodyStore
 
 if TYPE_CHECKING:
     from cruxible_core.runtime.instance import PlaybillInstance
@@ -2204,7 +2204,12 @@ def hosted_cas_inputs(provider: NamedProviderBuild, bodies: Any) -> tuple[Execut
                 "artifact_hash_mismatch", "Missing or oversized CAS input"
             )
         if bodies.verified_identity(digest) != identity:
-            bodies.read_readonly(digest, access=_CAS_CODE_ACCESS)
+            try:
+                bodies.read_readonly(digest, access=_CAS_CODE_ACCESS)
+            except (CasError, OSError):
+                raise ProviderLocalRuntimeRefused(
+                    "artifact_hash_mismatch", "CAS input differs from its pin"
+                ) from None
         if bodies.verified_identity(digest) != identity:
             raise ProviderLocalRuntimeRefused(
                 "artifact_hash_mismatch", "CAS input differs from its pin"
@@ -2212,6 +2217,30 @@ def hosted_cas_inputs(provider: NamedProviderBuild, bodies: Any) -> tuple[Execut
         total += identity[2]
         inputs.append(ExecutionInput(digest=digest, byte_length=identity[2]))
     return tuple(inputs)
+
+
+def hosted_cas_input_reader(
+    bodies: ContentAddressedBodyStore, inputs: tuple[ExecutionInput, ...]
+) -> Callable[[str], bytes]:
+    """Limit reads to the exact digests and bounded lengths from hosted_cas_inputs."""
+    lengths = {item.digest: item.byte_length for item in inputs}
+
+    def read(digest: str) -> bytes:
+        if type(digest) is not str or digest not in lengths:
+            raise PermissionError("Unadmitted isolated CAS input")
+        try:
+            identity = bodies.file_identity(digest)
+            if identity is None or identity[2] != lengths[digest]:
+                raise ValueError("Missing or resized isolated CAS input")
+            # read_readonly checks SHA-256 against the pin and never records landings.
+            content = bodies.read_readonly(digest, access=_CAS_CODE_ACCESS)
+        except (CasError, OSError):
+            raise ValueError("Isolated CAS input verification failed") from None
+        if len(content) != lengths[digest] or bodies.verified_identity(digest) != identity:
+            raise ValueError("Isolated CAS input changed during verification")
+        return content
+
+    return read
 
 
 def candidate_provider_cas_digests(

@@ -950,7 +950,7 @@ class ProviderRuntimeOperator:
         implementation_digest: str,
         *,
         eligible_environment_pin_keys: tuple[str, ...],
-        instance_id: str | None = None,
+        instance: PlaybillInstance | None = None,
     ) -> VerifiedProviderBinding:
         """Resolve one bound operation against operator-owned deployments.
 
@@ -968,7 +968,7 @@ class ProviderRuntimeOperator:
             allowed_builds = self.config.allowed_provider_build_keys()
         if hosted_server_profile():
             kind = hosted_build_class(accepted_provider.provider, allowed_builds)
-            if kind == "customer_cas_isolated" and instance_id:
+            if kind == "customer_cas_isolated" and instance is not None:
                 from cruxible_core.providers.isolated_runtime import DEFAULT_PROFILE, prepare_remote
 
                 return prepare_remote(
@@ -976,7 +976,8 @@ class ProviderRuntimeOperator:
                     operation,
                     implementation_digest,
                     self.config.isolated_resources or DEFAULT_PROFILE,
-                    instance_id,
+                    instance.descriptor.instance_id,
+                    instance.body_store(),
                 )[1]
             if kind != "first_party_local":
                 raise ProviderLocalRuntimeRefused(
