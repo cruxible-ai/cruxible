@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import zlib
 
 from cruxible_client.contracts.isolated_execution import ExecutionResult
 from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
 from cruxible_core.providers.provider_runtime_contract import (
     ProviderRuntimeResultEnvelope,
-    parse_provider_runtime_result,
 )
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("ambiguous guest object")
+    return fields
 
 
 def _preflight(raw: bytes) -> None:
@@ -57,7 +64,8 @@ def guest_envelope(
             if len(raw) > limit or decoder.unused_data or not decoder.eof:
                 raise ValueError
         _preflight(raw)
-        envelope = parse_provider_runtime_result(raw)
+        document = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+        envelope = ProviderRuntimeResultEnvelope.model_validate(document)
         if envelope.run_id != run_id:
             raise ValueError
     except Exception:

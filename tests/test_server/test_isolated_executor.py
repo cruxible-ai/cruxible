@@ -102,10 +102,10 @@ class FakeExecutor:
             attempt=request.attempt,
             envelope=raw,
             envelope_digest="sha256:" + hashlib.sha256(raw).hexdigest(),
-            cpu_microseconds=2,
+            cpu_microseconds=2 if request.purpose == "run" else 101,
             peak_memory_bytes=32,
             started_at_us=1,
-            finished_at_us=3,
+            finished_at_us=3 if request.purpose == "run" else 120,
             egress=ProviderEgressObservation(observer_backend="fake", observer_grade="conformance"),
             termination_evidence=DIGEST,
         )
@@ -390,6 +390,24 @@ def test_hosted_activation_line_and_replay(
         assert direct.succeeded, direct.outcome.terminal
         assert len(hosted.requests) == count + 1
         assert hosted.requests[-1].run_id == direct.run_id
+        execute = hosted.execute
+
+        def changed_egress(request: ExecutionRequest) -> ExecutionResult:
+            result = execute(request)
+            return result.model_copy(
+                update={
+                    "egress": result.egress.model_copy(
+                        update={"declared_endpoints": ("unexpected",)}
+                    )
+                }
+            )
+
+        with monkeypatch.context() as patch:
+            patch.setattr(hosted, "execute", changed_egress)
+            rejected = cx.accepted_procedure("w3c.remote").run(
+                bindings={"reduce": "remote_ticket#reduce"}
+            )
+            assert not rejected.succeeded
         from cruxible_core.service.procedures.procedure_runs import (
             ProcedureRunRecoveryRequired,
             ProcedureRunRequest,
@@ -483,7 +501,19 @@ def test_unconfirmed_termination_remains_pending(
 
 @pytest.mark.parametrize(
     "case",
-    ["depth", "collection", "bytes", "invalid", "gzip", "stderr", "digest", "trailing", "trace"],
+    [
+        "depth",
+        "collection",
+        "bytes",
+        "invalid",
+        "duplicate",
+        "nonfinite",
+        "gzip",
+        "stderr",
+        "digest",
+        "trailing",
+        "trace",
+    ],
 )
 def test_guest_limits_before_persistence(case: str) -> None:
     import gzip
@@ -496,6 +526,8 @@ def test_guest_limits_before_persistence(case: str) -> None:
         "depth": b"[" * 49 + b"]" * 49,
         "collection": b"[" + b"0," * 16400 + b"0]",
         "invalid": b"!",
+        "duplicate": b'1,"a":2',
+        "nonfinite": b"NaN",
     }.get(case, b"0") + b"}}"
     if case == "trace":
         raw = raw[:-1] + b',"trace":{"events":[' + b"{ }," * 16400 + b"{}]}}"

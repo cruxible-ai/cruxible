@@ -282,13 +282,18 @@ class IsolatedDispatch:
         if result.failure_code:
             raise ProviderLocalRuntimeRefused(result.failure_code, "Isolated execution failed")
         observation = result.egress
+        endpoints = bound.plan.declared_endpoints
+        declared = tuple(item for item in endpoints if not item.startswith("dynamic:"))
+        dynamic = tuple(item for item in endpoints if item.startswith("dynamic:"))
         if (
             observation.observer_grade not in record.capabilities.evidence_grades
             or (
                 observation.observer_grade == "conformance"
                 and observation.observer_backend != record.backend_id
             )
-            or not set(observation.observed_endpoints).issubset(bound.plan.declared_endpoints)
+            or observation.declared_endpoints != declared
+            or observation.dynamic_endpoint_forms != dynamic
+            or not set(observation.observed_endpoints).issubset(declared)
         ):
             raise ProviderLocalRuntimeRefused("undeclared_egress", "Unverified isolated egress")
         envelope = guest_envelope(
