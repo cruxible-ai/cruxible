@@ -127,7 +127,7 @@ def test_the_unknown_profile_refusal_maps_to_a_typed_403_and_a_typed_client_erro
 
     assert status == 403
     assert body.error_type == "HostedProfileUnknownError"
-    assert body.error_code == "hosted_profile_unknown"
+    assert body.error_code == "cruxible.host.hosted_profile_unknown"
     reconstructed = response_to_error(status, body)
     assert isinstance(reconstructed, ClientRefusal)
     assert reconstructed.profile == "shared-pool"
@@ -211,7 +211,7 @@ def test_the_refusal_maps_to_a_typed_403_and_a_typed_client_error() -> None:
 
     assert status == 403
     assert body.error_type == "CustomerCodeExecutionUnsupportedError"
-    assert body.error_code == "customer_code_execution_unsupported"
+    assert body.error_code == "cruxible.host.customer_code_execution_unsupported"
     assert isinstance(response_to_error(status, body), ClientRefusal)
 
 

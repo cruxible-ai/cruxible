@@ -184,7 +184,7 @@ def set_current_operation_id(operation_id: str) -> None:
 def _unauthorized_response(
     message: str = "Unauthorized",
     *,
-    error_code: str | None = None,
+    error_code: str = "cruxible.auth.authorization_invalid",
     repair: RepairOperation | None = None,
 ) -> JSONResponse:
     return JSONResponse(
@@ -345,7 +345,7 @@ def _unauthorized_request_response(
     request: Request,
     message: str = "Unauthorized",
     *,
-    error_code: str | None = None,
+    error_code: str = "cruxible.auth.authorization_invalid",
     repair: RepairOperation | None = None,
 ) -> JSONResponse:
     response = _unauthorized_response(message, error_code=error_code, repair=repair)
@@ -370,6 +370,7 @@ def _forbidden_origin_response(request: Request) -> JSONResponse:
         status_code=403,
         content=ErrorResponse(
             error_type="OriginNotAllowedError",
+            error_code="cruxible.auth.origin_not_allowed",
             message="Cross-origin browser requests are not allowed",
         ).model_dump(mode="json"),
     )
@@ -594,7 +595,11 @@ async def token_auth_middleware(
                 )
 
     if bearer_token is None and auth_enabled:
-        return _unauthorized_request_response(request, MISSING_BEARER_CREDENTIAL_MESSAGE)
+        return _unauthorized_request_response(
+            request,
+            MISSING_BEARER_CREDENTIAL_MESSAGE,
+            error_code="cruxible.auth.credential_missing",
+        )
     claim_refusal = _principal_claim_refusal(request)
     if claim_refusal is not None:
         return _identity_refusal_response(request, claim_refusal)
@@ -636,7 +641,9 @@ async def token_auth_middleware(
     requested = request.headers.get(EFFECTIVE_PERMISSION_MODE_HEADER)
     requested_mode = _requested_permission_ceiling(requested)
     if requested is not None and requested_mode is None:
-        return _unauthorized_request_response(request)
+        return _unauthorized_request_response(
+            request, error_code="cruxible.auth.permission_ceiling_invalid"
+        )
 
     effective_mode: PermissionMode | None = None
     if resolved_context is not None and resolved_context.effective_permission_mode is not None:

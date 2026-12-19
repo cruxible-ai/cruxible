@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from cruxible_core.runtime.permissions import reset_permissions
 from cruxible_core.server.app import create_app
+from cruxible_core.server.auth import EFFECTIVE_PERMISSION_MODE_HEADER
 from cruxible_core.server.credentials import reset_runtime_credential_store
 from cruxible_core.server.registry import reset_registry
 
@@ -90,6 +91,8 @@ def test_database_errors_do_not_leak_schema(
 
     assert response.status_code == status
     assert response.json()["message"] == public_message
+    if status == 409:
+        assert response.json()["error_code"] == "cruxible.database.constraint_violation"
     assert "secret_" not in response.text
     logs = capture_structlog.getvalue()
     assert log_event in logs
@@ -106,6 +109,7 @@ def test_cross_origin_browser_requests_are_rejected_before_playbill_handlers(
     )
     assert response.status_code == 403
     assert response.json()["error_type"] == "OriginNotAllowedError"
+    assert response.json()["error_code"] == "cruxible.auth.origin_not_allowed"
 
 
 def test_no_origin_json_cli_request_remains_allowed(secure_client: TestClient) -> None:
@@ -124,6 +128,7 @@ def test_no_origin_non_json_mutation_is_rejected(secure_client: TestClient) -> N
     )
     assert response.status_code == 403
     assert response.json()["error_type"] == "OriginNotAllowedError"
+    assert response.json()["error_code"] == "cruxible.auth.origin_not_allowed"
 
 
 def test_allowlisted_origin_passes_the_origin_gate(
@@ -142,3 +147,48 @@ def test_allowlisted_origin_passes_the_origin_gate(
         headers={"Origin": "https://console.example.com"},
     )
     assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize(
+    ("headers", "auth", "expected"),
+    [
+        ({}, True, "cruxible.auth.credential_missing"),
+        ({"Authorization": "Bearer "}, True, "cruxible.auth.authorization_invalid"),
+        ({"Authorization": "malformed"}, True, "cruxible.auth.authorization_invalid"),
+        (
+            {EFFECTIVE_PERMISSION_MODE_HEADER: "invalid"},
+            False,
+            "cruxible.auth.permission_ceiling_invalid",
+        ),
+    ],
+)
+def test_authentication_refusals_are_machine_readable(
+    secure_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str],
+    auth: bool,
+    expected: str,
+) -> None:
+    if auth:
+        monkeypatch.setenv("CRUXIBLE_SERVER_AUTH", "true")
+    response = secure_client.get("/api/v1/server/info", headers=headers)
+    assert response.status_code == 401
+    assert response.json()["error_code"] == expected
+
+
+def test_request_validation_has_a_dotted_code(secure_client: TestClient) -> None:
+    response = secure_client.post("/api/v1/runtime/instances", json={"bogus": 1})
+    assert response.status_code == 422
+    assert response.json()["error_code"] == "cruxible.request.invalid"
+
+
+def test_routing_refusals_carry_codes_and_preserve_the_allow_header(
+    secure_client: TestClient,
+) -> None:
+    missing = secure_client.get("/api/v1/does-not-exist")
+    assert missing.status_code == 404
+    assert missing.json()["error_code"] == "cruxible.request.not_found"
+    method = secure_client.post("/api/v1/server/info")
+    assert method.status_code == 405
+    assert method.json()["error_code"] == "cruxible.request.method_not_allowed"
+    assert "GET" in method.headers["allow"]

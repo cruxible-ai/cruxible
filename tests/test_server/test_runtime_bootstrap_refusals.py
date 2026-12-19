@@ -118,11 +118,11 @@ def test_each_refusal_is_a_401_with_its_code_and_repair(code: str, operation: st
     )
 
     assert status == 401
-    assert body.error_code == code
+    assert body.error_code == f"cruxible.{code}"
     assert body.repair == RepairOperation(operation=operation, arguments={"instance_id": "inst_a"})
     client_error = response_to_error(status, body)
     assert isinstance(client_error, ClientAuthenticationError)
-    assert getattr(client_error, "error_code") == code
+    assert getattr(client_error, "error_code") == body.error_code
     assert str(client_error).startswith(f"{code}: ")
 
 

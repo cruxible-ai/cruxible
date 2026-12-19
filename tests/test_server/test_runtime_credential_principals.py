@@ -60,7 +60,7 @@ def test_an_admin_token_alone_cannot_mint_in_another_principals_name(
         )
         assert refused.status_code == 403  # type: ignore[attr-defined]
         body = refused.json()  # type: ignore[attr-defined]
-        assert body["error_code"] == "runtime_credential.principal_authority_required"
+        assert body["error_code"] == "cruxible.runtime_credential.principal_authority_required"
         assert (
             "cruxible credential mint --principal-id reviewer --key-dir '<DIR>' "
             "--mode governed_write" in body["message"]
@@ -105,7 +105,7 @@ def test_the_principals_signed_consent_mints_once_and_the_credential_acts_as_it(
     assert credential["credential"]["principal_id"] == "reviewer"
     assert credential["credential"]["label"] == "reviewer agent"
     assert replayed.status_code == 409  # type: ignore[attr-defined]
-    assert replayed.json()["error_code"] == "runtime_credential.principal_proof_replayed"  # type: ignore[attr-defined]
+    assert replayed.json()["error_code"] == "cruxible.runtime_credential.principal_proof_replayed"  # type: ignore[attr-defined]
 
     who = client.get(
         f"/api/v1/{instance_id}/whoami",
@@ -166,7 +166,7 @@ def test_a_consent_signed_by_another_key_or_for_other_terms_is_refused(
         assert refused.status_code == 403  # type: ignore[attr-defined]
         assert (
             refused.json()["error_code"]  # type: ignore[attr-defined]
-            == "runtime_credential.principal_proof_invalid"
+            == "cruxible.runtime_credential.principal_proof_invalid"
         )
 
 
@@ -281,7 +281,7 @@ def test_a_recovery_principal_never_holds_a_credential(
 
     assert refused.status_code == 403  # type: ignore[attr-defined]
     body = refused.json()  # type: ignore[attr-defined]
-    assert body["error_code"] == "runtime_credential.principal_not_ordinary"
+    assert body["error_code"] == "cruxible.runtime_credential.principal_not_ordinary"
     assert body["repair"] == {
         "operation": "cruxible.orient",
         "arguments": {"section": "principals"},
@@ -378,7 +378,7 @@ def test_minting_on_an_auth_off_daemon_refuses_without_latching_auth(
 
     assert refused.status_code == 409
     body = refused.json()
-    assert body["error_code"] == "runtime_credential.auth_off"
+    assert body["error_code"] == "cruxible.runtime_credential.auth_off"
     assert "cruxible server start --auth" in body["message"]
     assert body["repair"] == {"operation": "server.start", "arguments": {"auth": True}}
     store = get_runtime_credential_store()
@@ -461,7 +461,7 @@ def test_rotating_a_bound_credential_needs_its_principals_authority(
         assert refused.status_code == 403, refused.text  # type: ignore[attr-defined]
         assert (
             refused.json()["error_code"]  # type: ignore[attr-defined]
-            == "runtime_credential.principal_authority_required"
+            == "cruxible.runtime_credential.principal_authority_required"
         )
         assert "token" not in refused.text or refused.json().get("token") is None  # type: ignore[attr-defined]
         # Repaired by signing this rotation, never by minting a second credential

@@ -88,6 +88,8 @@ def test_surviving_errors_round_trip_with_status_and_context(
     restored = client_errors.response_to_error(status, body)
 
     assert status == expected_status
+    assert body.error_code and body.error_code.startswith("cruxible.")
+    assert getattr(restored, "error_code", None) == body.error_code
     assert type(restored) is expected_type
     for name, value in attrs.items():
         assert getattr(restored, name) == value
@@ -153,7 +155,7 @@ def test_proposal_integrity_split_reaches_the_http_surface(
     assert response.json()["error_type"] == type(error).__name__
 
 
-def test_non_insertion_code_attribute_does_not_widen_the_error_envelope() -> None:
+def test_request_fault_with_a_domain_code_uses_it_in_the_error_envelope() -> None:
     error = ClaimTypeMigrationIncomplete(
         "cruxible.claim_type.migration_incomplete: missing dependent"
     )
@@ -161,7 +163,7 @@ def test_non_insertion_code_attribute_does_not_widen_the_error_envelope() -> Non
     status, body = error_to_response(error)
 
     assert status == 400
-    assert "error_code" not in body.model_dump(mode="json", exclude_none=True)
+    assert body.error_code == "cruxible.claim_type.migration_incomplete"
 
 
 def test_capability_ceiling_denial_message_survives_round_trip() -> None:

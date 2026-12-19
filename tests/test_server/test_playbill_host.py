@@ -398,7 +398,7 @@ def test_transport_credentials_do_not_initialize_playbill_or_a_legacy_graph(
         json={"principal_id": "automation", "permission_mode": "governed_write"},
     )
     assert credential.status_code == 409, credential.text
-    assert credential.json()["error_code"] == "runtime_credential.auth_off"
+    assert credential.json()["error_code"] == "cruxible.runtime_credential.auth_off"
     assert not Path(record.location).exists()
 
     uninitialized = host_client.get(f"/api/v1/{instance_id}/head")
@@ -1513,7 +1513,7 @@ def test_a_daemon_allocates_more_than_one_host_per_bootstrap_secret(
         headers=bootstrap_headers,
     )
     assert reclaimed.status_code == 401, reclaimed.text
-    assert reclaimed.json()["error_code"] == "runtime_bootstrap.secret_already_claimed"
+    assert reclaimed.json()["error_code"] == "cruxible.runtime_bootstrap.secret_already_claimed"
 
 
 def test_an_instance_scoped_credential_creating_a_host_is_told_what_to_present(

@@ -240,7 +240,7 @@ def test_a_relay_or_replacement_without_the_secret_cannot_sign(operator_daemon) 
 
     for refused in (forged, moved):
         assert refused.status_code == 401, refused.text
-        assert refused.json()["error_code"] == "runtime_bootstrap.operator_mac_invalid"
+        assert refused.json()["error_code"] == "cruxible.runtime_bootstrap.operator_mac_invalid"
 
 
 def test_a_replayed_or_stale_request_is_refused(operator_daemon) -> None:
@@ -253,9 +253,9 @@ def test_a_replayed_or_stale_request_is_refused(operator_daemon) -> None:
 
     assert first.status_code == 200, first.text
     assert replayed.status_code == 401
-    assert replayed.json()["error_code"] == "runtime_bootstrap.operator_mac_replayed"
+    assert replayed.json()["error_code"] == "cruxible.runtime_bootstrap.operator_mac_replayed"
     assert stale.status_code == 401
-    assert stale.json()["error_code"] == "runtime_bootstrap.operator_mac_stale"
+    assert stale.json()["error_code"] == "cruxible.runtime_bootstrap.operator_mac_stale"
 
 
 def test_a_request_signed_for_the_previous_boot_is_refused_after_restart(
@@ -273,7 +273,7 @@ def test_a_request_signed_for_the_previous_boot_is_refused_after_restart(
     fresh = operator_daemon.get(INFO, headers=_signed_headers("the-secret", "GET", INFO))
 
     assert replayed.status_code == 401
-    assert replayed.json()["error_code"] == "runtime_bootstrap.operator_mac_boot_changed"
+    assert replayed.json()["error_code"] == "cruxible.runtime_bootstrap.operator_mac_boot_changed"
     assert fresh.status_code == 200, fresh.text
 
 
@@ -369,7 +369,8 @@ def test_a_daemon_that_replaced_the_original_cannot_verify_the_fallback(
 
     assert (
         "operator_mac_invalid" in str(refused.value)
-        or getattr(refused.value, "error_code", None) == "runtime_bootstrap.operator_mac_invalid"
+        or getattr(refused.value, "error_code", None)
+        == "cruxible.runtime_bootstrap.operator_mac_invalid"
     )
 
 
