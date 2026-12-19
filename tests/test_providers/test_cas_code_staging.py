@@ -735,6 +735,57 @@ def test_shared_ast_validator_resolves_type_checking_and_refuses_dynamic_loading
             validate_client_cas_python_source(src, filename="dyn.py", function_name="reduce_rows")
 
 
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "rows.__subclasses__",
+        "{rows.__loader__: _}",
+        "{'__import__': found, **rest}",
+        "rows.__loader__()",
+        "object(__subclasses__=value)",
+        "[{'value': (rows.__loader__ | rows.__spec__) as item}, *rest]",
+    ],
+)
+def test_client_and_daemon_check_match_pattern_expressions(pattern: str) -> None:
+    from cruxible_client.authoring.pipeline import PipelineError
+    from cruxible_client.authoring.pipeline_staging import validate_client_cas_python_source
+
+    src = (
+        "def reduce_rows(rows):\n    match rows:\n"
+        f"        case {pattern}:\n            return rows\n"
+    ).encode()
+    with pytest.raises(RequestRefusedError) as error:
+        validate_cas_python_source(
+            src, expected_digest=_sha256(src), filename="pattern.py", function_name="reduce_rows"
+        )
+    assert error.value.error_code == "cruxible.provider.dynamic_loading_disallowed"
+    with pytest.raises(PipelineError, match=r"\.whl"):
+        validate_client_cas_python_source(src, filename="pattern.py", function_name="reduce_rows")
+
+
+def test_match_patterns_preserve_ordinary_bindings_and_type_only_guards() -> None:
+    from cruxible_client.authoring.pipeline_staging import validate_client_cas_python_source
+
+    src = b"""from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    match example:
+        case example.__loader__:
+            pass
+def reduce_rows(rows):
+    match rows:
+        case [{"kind": "a" | "b", "n": int() as n}, *rest] if n:
+            return rest
+    return rows
+"""
+    validate_cas_python_source(
+        src, expected_digest=_sha256(src), filename="pattern.py", function_name="reduce_rows"
+    )
+    assert (
+        validate_client_cas_python_source(src, filename="pattern.py", function_name="reduce_rows")
+        == "reduce_rows"
+    )
+
+
 def test_in_memory_wheel_inspection_performs_zero_disk_extraction_and_enforces_bounds(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
