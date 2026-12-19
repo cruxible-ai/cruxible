@@ -229,6 +229,10 @@ def test_a_change_to_what_it_touches_makes_it_stale_and_names_the_path(
         _approve(instance, reviewer, source_id)
     assert refused.value.reason == "changed_since_base"
     assert expected in str(refused.value)
+    with pytest.raises(ProposalStale) as activation:
+        service_activate_playbill_proposal(instance, proposal_id=source_id, activated_by="reviewer")
+    assert activation.value.reason == "changed_since_base"
+    assert expected in str(activation.value)
     assert instance.proposal_evidence().read_withdrawal(source_id) is None
 
 

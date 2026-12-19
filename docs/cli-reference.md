@@ -5554,12 +5554,16 @@ A proposal behind the head is stale only when the head changed what it touches
 since its base (`stale_paths`, above). A path the head now holds exactly as the
 proposal proposes it is no conflict: two pending writes that cite the same new
 file each carry its CaptureContract, and the second stays open when the first
-lands. Otherwise `proposal approve` and
-`proposal activate` land the same change set at the head: its own bytes are
+lands. Overlapping changes require the author's explicit `proposal readmit`.
+The daemon verifies the original signature before an approval can supersede
+its source. When recompilation changes members, the successor needs fresh
+review even if its policy requires no signatures. For an unchanged set,
+`proposal approve` and `proposal activate` can land it at the head. Its bytes are
 readmitted there under its author (the admission's `readmits` link names the
 source, proposed at its base, and the head it landed at), the source closes as
 superseded, and the result is the typed `cruxible-proposal-recompiled-v1` with
-`members_identical: true`. Activation counts approvals first: an unapproved
+`members_identical: true`. Before landing a non-stale change, activation
+counts approvals. An unapproved
 proposal refuses `cruxible.approval.requirement_unsatisfied` (naming the
 eligible signers, repair `proposal approve`) before anything is landed,
 readmitted or withdrawn, whether its base moved or not. An approval signs

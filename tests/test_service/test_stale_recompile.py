@@ -4,7 +4,12 @@ from pathlib import Path
 
 import pytest
 
-from cruxible_client.contracts.errors import ProposalStale, SettlementIntegrityError
+from cruxible_client.contracts.errors import (
+    ApprovalIntegrityError,
+    ProposalIntegrityError,
+    ProposalStale,
+    SettlementIntegrityError,
+)
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.recompilation import ProposalRecompiled
 from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
@@ -31,9 +36,8 @@ from tests.test_ledger.test_activation_handoff import _arguments, _proposal
 from tests.test_service.test_write_verbs import _set, _write
 
 
-@pytest.mark.parametrize("operation", ["activate", "readmit"])
-def test_stale_write_is_fresh_lowering_at_head_and_replays(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+def test_stale_write_requires_author_readmit_and_replays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The head moves with another Subject's title; this is about a stale write,
     # so any moved base counts as stale here (a merely moved one lands by bytes).
@@ -63,19 +67,23 @@ def test_stale_write_is_fresh_lowering_at_head_and_replays(
                 intent=intent.model_copy(update={"base_coordinate": head}),
                 actor=AuthenticatedActor(actor_id="owner"),
             )
-        if operation == "activate":
-            activated = service_activate_playbill_proposal(
+        admissions = instance.proposal_evidence().list_admissions()
+        with pytest.raises(ProposalStale) as refusal:
+            service_activate_playbill_proposal(
                 instance, proposal_id=source.admission.proposal_id, activated_by="owner"
             )
-        else:
-            readmitted = service_readmit_playbill_proposal(
-                instance, proposal_id=source.admission.proposal_id, actor_id="owner"
-            )
-            activated = service_activate_playbill_proposal(
-                instance,
-                proposal_id=readmitted.proposal.proposal.admission.proposal_id,
-                activated_by="owner",
-            )
+        assert refusal.value.reason == "changed_since_base"
+        assert instance.proposal_evidence().list_admissions() == admissions
+        assert instance.proposal_evidence().read_withdrawal(source.admission.proposal_id) is None
+        assert AcceptedCoordinate.from_internal(instance.accepted_coordinate()) == head
+        readmitted = service_readmit_playbill_proposal(
+            instance, proposal_id=source.admission.proposal_id, actor_id="owner"
+        )
+        activated = service_activate_playbill_proposal(
+            instance,
+            proposal_id=readmitted.proposal.proposal.admission.proposal_id,
+            activated_by="owner",
+        )
     assert activated.status == "accepted" and activated.proposal_id != source.admission.proposal_id
     successor = _proposal_result(instance, activated.proposal_id)
     assert oracle.evaluation is not None and oracle.evaluation.candidate is not None
@@ -95,7 +103,7 @@ def test_approving_behind_the_head_lands_a_new_pending_id_without_recording_old_
     The approval lands the same change set at the head (identical members) as a
     new candidate, which the approver signs; the stale signature is not kept.
     """
-    instance, _ = seed_write_surface(tmp_path, self_approval=False)
+    instance, owner = seed_write_surface(tmp_path, self_approval=False)
     reviewer = client_material(tmp_path, instance)
     pending = _write(instance, _set(f"{KIND}/wi-1", "title", "review this"))
     assert pending.proposal is not None
@@ -120,6 +128,45 @@ def test_approving_behind_the_head_lands_a_new_pending_id_without_recording_old_
         activate_when_complete=True,
         may_activate=True,
     )
+    evidence = instance.proposal_evidence()
+    admissions = evidence.list_admissions()
+    head = instance.accepted_coordinate()
+    for rejected, error, message in (
+        (
+            signed.attestation.model_copy(
+                update={"payload_digest": proposal.candidate.candidate_digest}
+            ),
+            ProposalIntegrityError,
+            "payload differs",
+        ),
+        (
+            signed.attestation.model_copy(update={"sig": "00" * 64}),
+            ApprovalIntegrityError,
+            "signature does not verify",
+        ),
+        (
+            _sign(
+                owner,
+                source.candidate.candidate_digest,
+                source.candidate.candidate.parent_semantic_root,
+            ).attestation,
+            ApprovalIntegrityError,
+            "creator_forbidden",
+        ),
+    ):
+        with pytest.raises(error, match=message):
+            service_submit_playbill_approval(
+                instance,
+                proposal_id=source.admission.proposal_id,
+                attestation=rejected,
+                authenticated_submitter="reviewer",
+                activate_when_complete=True,
+                may_activate=True,
+            )
+        assert evidence.list_admissions() == admissions
+        assert evidence.read_withdrawal(source.admission.proposal_id) is None
+        assert evidence.read_approvals(source.candidate.candidate_digest) == ()
+        assert instance.accepted_coordinate() == head
     result = service_submit_playbill_approval(
         instance,
         proposal_id=source.admission.proposal_id,
@@ -322,3 +369,51 @@ def test_stale_approve_lands_no_approval_candidate_when_permitted(
         assert isinstance(result, ProposalRecompiled)
         assert result.status == "ready_to_activate"
         assert instance.accepted_coordinate() == before
+
+
+@pytest.mark.parametrize("operation", ["approve", "activate"])
+def test_changed_successor_requires_review_even_without_approval_requirements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    from cruxible_core.service.authoring import documents
+
+    instance, owner = seed_write_surface(tmp_path)
+    pending = _write(instance, _set(f"{KIND}/wi-1", "title", "review first"), accept="never")
+    assert pending.proposal is not None
+    source = _proposal_result(instance, pending.proposal.proposal_id)
+    assert source.candidate is not None
+    signed = _sign(
+        owner, source.candidate.candidate_digest, instance.accepted_coordinate().semantic_root
+    )
+    assert _write(instance, _set(f"{KIND}/wi-2", "title", "move head")).status == "accepted"
+    head = instance.accepted_coordinate()
+    recompile = documents._recompile_for_review
+
+    def changed(*args, **kwargs):  # type: ignore[no-untyped-def]
+        successor = recompile(*args, **kwargs)
+        assert successor is not None and successor.status == "ready_to_activate"
+        return successor.model_copy(update={"members_identical": False})
+
+    monkeypatch.setattr(documents, "_recompile_for_review", changed)
+    if operation == "approve":
+        result = service_submit_playbill_approval(
+            instance,
+            proposal_id=source.admission.proposal_id,
+            attestation=signed.attestation,
+            authenticated_submitter="owner",
+            activate_when_complete=True,
+            may_activate=True,
+        )
+    else:
+        result = service_activate_playbill_proposal(
+            instance, proposal_id=source.admission.proposal_id, activated_by="owner"
+        )
+    assert isinstance(result, ProposalRecompiled) and not result.members_identical
+    assert instance.accepted_coordinate() == head
+    assert result.proposal_id is not None
+    assert (
+        service_activate_playbill_proposal(
+            instance, proposal_id=result.proposal_id, activated_by="owner"
+        ).status
+        == "accepted"
+    )

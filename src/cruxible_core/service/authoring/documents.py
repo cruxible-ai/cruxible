@@ -520,64 +520,15 @@ def _service_submit_playbill_approval_inner(
 ) -> ApprovalReceipt | ActivationReceipt | ProposalRecompiled:
     proposal, candidate = _candidate_for_proposal(instance, proposal_id)
     canonical_proposal_id = str(proposal.admission.proposal_id)
-    if proposal.evaluation.evaluated_base_oid != instance.accepted_coordinate().git_oid:
-        from cruxible_core.service.proposals.staleness import (
-            render_stale_paths,
-            stale_paths_at_head,
-        )
-
+    moved = proposal.evaluation.evaluated_base_oid != instance.accepted_coordinate().git_oid
+    if moved:
         # Approving an accepted proposal again would store a signature that
         # settles nothing; its acceptance is what moved the head past its base.
         refuse_accepted(instance, proposal_id, candidate.candidate_digest)
 
-        # Stale only when history changed what it touches since its base: then
-        # it awaits its author's readmit, and no approval settles it. Otherwise
-        # the approval lands the same change set at the head.
-        stale_paths = stale_paths_at_head(instance, proposal)
-        if stale_paths:
-            raise ProposalStale(
-                proposal_id,
-                reason="changed_since_base",
-                detail="changed at the head since its base: " + render_stale_paths(stale_paths),
-            )
-        recompiled = _recompile_for_review(
-            instance,
-            proposal,
-            approver=proposal.admission.actor_id != authenticated_submitter,
-            triggered_by=authenticated_submitter,
-            workspace_observation=workspace_observation,
-            request_id=request_id,
-        )
-        if recompiled is not None:
-            if (
-                reviewed_candidate_digest is not None
-                and recompiled.proposal_id is not None
-                and recompiled.candidate_digest is not None
-            ):
-                raise ReviewedCandidateChanged(
-                    proposal_id,
-                    reviewed_candidate_digest=reviewed_candidate_digest,
-                    current_proposal_id=recompiled.proposal_id,
-                    current_candidate_digest=recompiled.candidate_digest,
-                    members_identical=recompiled.members_identical,
-                )
-            if (
-                recompiled.status == "ready_to_activate"
-                and recompiled.proposal_id is not None
-                and activate_when_complete
-                and may_activate
-            ):
-                return service_activate_playbill_proposal(
-                    instance,
-                    proposal_id=recompiled.proposal_id,
-                    activated_by=authenticated_submitter,
-                    may_activate_provider_code=may_activate_provider_code,
-                    operator=operator,
-                    workspace_observation=workspace_observation,
-                    _same_request_observation_receipt=obs_token,
-                    _same_request_id=request_id,
-                )
-            return recompiled
+        _refuse_stale_paths(instance, proposal)
+    # A landing can supersede the source. Verify against the original candidate
+    # and its signing registry before making any change, even if the head moved.
     if reviewed_candidate_digest not in (None, candidate.candidate_digest):
         raise ReviewedCandidateChanged(
             proposal_id,
@@ -612,6 +563,46 @@ def _service_submit_playbill_approval_inner(
         principals=signing_generation.principals,
         purpose="principal-lifecycle" if principal_lifecycle else "ordinary-artifact",
     )
+    if moved:
+        recompiled = _recompile_for_review(
+            instance,
+            proposal,
+            approver=proposal.admission.actor_id != authenticated_submitter,
+            triggered_by=authenticated_submitter,
+            workspace_observation=workspace_observation,
+            request_id=request_id,
+        )
+        if recompiled is not None:
+            if (
+                reviewed_candidate_digest is not None
+                and recompiled.proposal_id is not None
+                and recompiled.candidate_digest is not None
+            ):
+                raise ReviewedCandidateChanged(
+                    proposal_id,
+                    reviewed_candidate_digest=reviewed_candidate_digest,
+                    current_proposal_id=recompiled.proposal_id,
+                    current_candidate_digest=recompiled.candidate_digest,
+                    members_identical=recompiled.members_identical,
+                )
+            if (
+                recompiled.status == "ready_to_activate"
+                and recompiled.members_identical is True
+                and recompiled.proposal_id is not None
+                and activate_when_complete
+                and may_activate
+            ):
+                return service_activate_playbill_proposal(
+                    instance,
+                    proposal_id=recompiled.proposal_id,
+                    activated_by=authenticated_submitter,
+                    may_activate_provider_code=may_activate_provider_code,
+                    operator=operator,
+                    workspace_observation=workspace_observation,
+                    _same_request_observation_receipt=obs_token,
+                    _same_request_id=request_id,
+                )
+            return recompiled
     link = proposal.admission.readmits
     readmits = None if link is None else link.source_proposal_id
     from cruxible_core.service.authoring.repin import (
@@ -900,6 +891,19 @@ def activation_not_permitted_detail(proposal_id: str) -> str:
     )
 
 
+def _refuse_stale_paths(instance: PlaybillInstance, proposal: ProposalResult) -> None:
+    """An overlapping change always requires the author's explicit readmission."""
+    from cruxible_core.service.proposals.staleness import render_stale_paths, stale_paths_at_head
+
+    stale_paths = stale_paths_at_head(instance, proposal)
+    if stale_paths:
+        raise ProposalStale(
+            proposal.admission.proposal_id,
+            reason="changed_since_base",
+            detail="changed at the head since its base: " + render_stale_paths(stale_paths),
+        )
+
+
 def land_for_signer(
     instance: PlaybillInstance,
     proposal_id: str,
@@ -920,19 +924,12 @@ def land_for_signer(
 
     from cruxible_client.contracts.errors import ProposalReadmitAlreadyAccepted
     from cruxible_core.service.authoring.repin import observation_receipt_from_payload
-    from cruxible_core.service.proposals.staleness import render_stale_paths, stale_paths_at_head
 
     obs_token = observation_receipt_from_payload(workspace_observation)
     request_id = secrets.token_hex(8)
     try:
         proposal, _candidate = _candidate_for_proposal(instance, proposal_id)
-        stale_paths = stale_paths_at_head(instance, proposal)
-        if stale_paths:
-            raise ProposalStale(
-                proposal_id,
-                reason="changed_since_base",
-                detail="changed at the head since its base: " + render_stale_paths(stale_paths),
-            )
+        _refuse_stale_paths(instance, proposal)
         from cruxible_core.service.proposals.proposals import cannot_rebase, readmit_refused
         from cruxible_core.service.proposals.recompile import lowering_origin
 
@@ -1233,6 +1230,7 @@ def _activate_candidate(
         # Its own acceptance moved the head past its base: already settled, not stale.
         refuse_accepted(instance, proposal_id, evaluation_at_entry.candidate_digest)
         proposal, candidate = _candidate_for_proposal(instance, proposal_id)
+        _refuse_stale_paths(instance, proposal)
         if mandate_digest is None and not _delegated(proposal):
             # Landing it at the head would withdraw it and readmit it: activation
             # changes nothing about a proposal that may not settle yet.
@@ -1245,21 +1243,9 @@ def _activate_candidate(
             request_id=_same_request_id,
         )
         if recompiled is None:
-            from cruxible_core.service.proposals.staleness import (
-                render_stale_paths,
-                stale_paths_at_head,
-            )
-
-            stale_paths = stale_paths_at_head(instance, proposal)
-            if stale_paths:
-                raise ProposalStale(
-                    proposal_id,
-                    reason="changed_since_base",
-                    detail="changed at the head since its base: " + render_stale_paths(stale_paths),
-                )
             raise ProposalStale(proposal_id)
-        if recompiled.proposal_id is None:
-            return recompiled  # already live at the head: answered, nothing to activate
+        if recompiled.proposal_id is None or recompiled.members_identical is not True:
+            return recompiled  # Already live, or the new bytes need review.
         if recompiled.status == "pending_review" and mandate_digest is None:
             return recompiled
         # An ordinary no-approval candidate can land in this same call. The
@@ -1671,17 +1657,16 @@ def _land_exact_bytes_for_review(
     instance: PlaybillInstance, source: ProposalResult, *, triggered_by: str | None = None
 ) -> ProposalRecompiled | None:
     """Land a moved proposal at the head by its own bytes, when nothing it touches
-    changed since its base; None when something did (it stays stale).
+    changed since its base. A newly overlapping change must not fall through
+    to recompile retained input.
     """
     from cruxible_core.service.proposals.proposals import land_exact_bytes
     from cruxible_core.service.proposals.recompile import _changed_members
-    from cruxible_core.service.proposals.staleness import (
-        candidate_accepted,
-        stale_paths_at_head,
-    )
+    from cruxible_core.service.proposals.staleness import candidate_accepted
 
-    if source.candidate is None or stale_paths_at_head(instance, source):
+    if source.candidate is None:
         return None
+    _refuse_stale_paths(instance, source)
     if candidate_accepted(instance, source.candidate.candidate_digest):
         return None  # accepted itself: nothing is left to land
     # Checked first: a landing the head refuses publishes nothing.
