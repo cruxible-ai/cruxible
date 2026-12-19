@@ -60,6 +60,11 @@ arguments it takes, so a misspelled argument never runs with defaults:
 cruxible.mcp.argument_unknown: tool 'cruxible_get' takes no argument 'detials'; its arguments: instance_id, ref, detail, range, at, evaluation_time, limit, cursor, field
 ~~~
 
+**Results.** `tools/list` advertises compact object schemas with the required
+top-level fields and the warning variants for `cruxible_write`. The adapter
+keeps the full result models for validation. Clients receive both structured
+content and a text rendering.
+
 ## The daemon
 
 Every tool runs on a Cruxible daemon; the MCP server is a client of it and never

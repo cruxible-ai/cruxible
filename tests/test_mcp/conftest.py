@@ -76,8 +76,6 @@ def daemon_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[di
         "other": base / "h" / "other",
         "config": base / "config",
     }
-    paths["folder"].mkdir(parents=True)
-    paths["other"].mkdir(parents=True)
     for name in (
         "CRUXIBLE_PRINCIPAL_ID",
         "CRUXIBLE_PRINCIPAL_KEY",
@@ -95,6 +93,10 @@ def daemon_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[di
         "GIT_WORK_TREE",
     ):
         monkeypatch.delenv(name, raising=False)
+    # Each project has its own custody boundary. The scratch config and keys
+    # must be outside both, including for an in-checkout pytest temp root.
+    for folder in ("folder", "other"):
+        subprocess.run(["git", "init", "-q", str(paths[folder])], check=True)
     monkeypatch.setenv("CRUXIBLE_NO_AUTOSTART", "1")
     monkeypatch.setenv("HOME", str(paths["home"]))
     monkeypatch.setenv("CRUXIBLE_STATE_ROOT", str(paths["state"]))
