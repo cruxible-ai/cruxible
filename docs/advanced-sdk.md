@@ -1184,7 +1184,7 @@ Creates a governed proposal for an independent resolution contract over an alrea
 
 **Conditions and effects:** Does not approve or accept the proposal.
 
-Settlement has known limits in 0.5.0; see [freshness in 0.5.0](evidence-and-admission.md#what-freshness-does-and-does-not-do-in-060).
+For the observations that count toward settlement, see [freshness and prediction settlement](evidence-and-admission.md#freshness-and-prediction-settlement).
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -1211,7 +1211,7 @@ Evaluates and records settlement for a prediction named by contract name or boun
 
 **Conditions and effects:** terminal_run_id and terminal_record_digest must be supplied together. Missing/non-Boolean outcome refuses; procedure success alone is not settlement.
 
-An observation counts at the time its Claim version was accepted, or at that version's own per-Claim re-check observed by the window's close; the identical bytes and row sets that keep a Claim fresh do not settle a prediction. See [freshness in 0.5.0](evidence-and-admission.md#what-freshness-does-and-does-not-do-in-060).
+An observation counts at the time its Claim version was accepted, or at that version's own per-Claim re-check observed by the window's close; the identical bytes and row sets that keep a Claim fresh do not settle a prediction. See [freshness and prediction settlement](evidence-and-admission.md#freshness-and-prediction-settlement).
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -1279,7 +1279,7 @@ Scans the attached workspace and reads actionable work with explicit access prof
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `expiring_within` | `None` (seven days) | A `cruxible_client.advanced.Duration`: how far ahead expiring evidence counts. Only fields that set `stale_after` expire; see [freshness in 0.5.0](evidence-and-admission.md#what-freshness-does-and-does-not-do-in-060). |
+| `expiring_within` | `None` (seven days) | A `cruxible_client.advanced.Duration`: how far ahead expiring evidence counts. Only fields that set `stale_after` expire; see [freshness and prediction settlement](evidence-and-admission.md#freshness-and-prediction-settlement). |
 | `include_claimed` | `False` | When `True`, include items currently held by active work leases alongside their `lease` metadata. |
 | `skip_workspace_scan` | `False` | When `True`, skip local floor and source observations for fast follow-up polls. |
 
@@ -3148,7 +3148,7 @@ block's one query backing, and `repin(..., dry_run=True)` returns the stamp it
 would write and writes nothing. The marker grammar is in the CLI
 reference under "Projection block markers"; projection block repin, sync,
 and detach run through the CLI and Python SDK (`cruxible block ...` and
-`cx.block.*`), not the 16-tool MCP surface.
+`cx.block.*`).
 
 <a id="api-projectionblocks"></a>
 

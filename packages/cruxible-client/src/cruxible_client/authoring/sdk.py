@@ -4255,12 +4255,12 @@ class Cruxible:
 
         return Inbox(self)
 
-    def inbox_ack(self, item_id: str) -> api.InboxDispositionResult:
-        """Acknowledge one Line inbox item.
+    def inbox_ack(self, item_id: str, *, reason: str | None = None) -> api.InboxDispositionResult:
+        """Acknowledge one Line inbox item, optionally recording why.
 
         Next: inspect remaining items with ``cx.inbox().list(status="unread")``.
         """
-        return self.inbox().ack(item_id)
+        return self.inbox().ack(item_id, reason=reason)
 
     def inbox_dismiss(self, item_id: str, *, reason: str) -> api.InboxDispositionResult:
         """Dismiss one Line inbox item with its reason.
@@ -4283,7 +4283,7 @@ class Cruxible:
         @overload
         def get(
             self,
-            ref: str | TypedRef,
+            ref: str | TypedRef | ClaimView,
             subject_id: None = None,
             *,
             detail: GetDetail | Literal["proof-full", "proof_full", "full"] = "summary",
@@ -4294,7 +4294,7 @@ class Cruxible:
 
     def get(
         self,
-        ref: str | TypedRef | type[Any],
+        ref: str | TypedRef | ClaimView | type[Any],
         subject_id: str | Any | None = None,
         *,
         detail: GetDetail | Literal["proof-full", "proof_full", "full"] = "summary",
@@ -4304,7 +4304,7 @@ class Cruxible:
     ) -> Any:
         """Read one thing by reference, resolved directly by the daemon.
 
-        ``ref`` is a typed ref or any string form an agent sees: ``CLM-…`` or a
+        ``ref`` is a ClaimView, a typed ref or any string form an agent sees: ``CLM-…`` or a
         unique prefix, ``kind/id``, a predicate, ``ClaimType:``/``Document:``/
         ``Procedure:``/``query:``/``CaptureContract:<name>``, an artifact path,
         a proposal id, or an operational reference: ``Line:<name>`` (or the
@@ -4353,6 +4353,8 @@ class Cruxible:
 
         from cruxible_client.authoring.schema import Subject as _SubjectBase
 
+        if isinstance(ref, ClaimView):
+            ref = ref.claim
         if isinstance(ref, type) and issubclass(ref, _SubjectBase):
             if subject_id is None:
                 raise TypeError(f"cx.get({ref.__name__}, id) requires a subject id or Ref")
@@ -6145,10 +6147,10 @@ class Inbox:
         cx = self._playbill
         return cx._client.get_inbox_item(cx._instance_id, item_id)
 
-    def ack(self, item_id: str) -> api.InboxDispositionResult:
+    def ack(self, item_id: str, *, reason: str | None = None) -> api.InboxDispositionResult:
         """Acknowledge an item: seen, and owed nothing further. Next: ``inbox.list()``."""
         cx = self._playbill
-        return cx._client.ack_inbox_item(cx._instance_id, item_id)
+        return cx._client.ack_inbox_item(cx._instance_id, item_id, reason=reason)
 
     def dismiss(self, item_id: str, *, reason: str) -> api.InboxDispositionResult:
         """Dismiss an item, recording why it needs nothing. Next: ``inbox.list()``."""

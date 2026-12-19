@@ -197,6 +197,7 @@ def test_export_writes_every_definition_so_it_lowers_back_to_its_digest(world) -
     assert item.fields["state"].enum == STATE
     assert item.fields["blocks"].link == "dev.item" and item.fields["blocks"].many is True
     assert parsed.kinds["dev.note"].minted is True
+    from cruxible_client.contracts.claim_type_inputs import own_words_admits_workspace_file
     from cruxible_client.contracts.claim_types import (
         ClaimPrecedence,
         retired_claim_role_violations,
@@ -212,7 +213,8 @@ def test_export_writes_every_definition_so_it_lowers_back_to_its_digest(world) -
             )
             assert claim_type_digest(lowered_over) == claim_type_digest(accepted), name
             # Applying to a fresh instance reproduces active-role ClaimTypes identically and
-            # adopts the 0.8.0 active 3-role precedence for historical genesis types.
+            # adopts the 0.8.0 active 3-role precedence plus 0.8.2 workspace_file admission
+            # on direct own-words rules for historical genesis types.
             lowered_fresh = lower_entry(f"{kind}.{name}", field, None).model_copy(
                 update={"lifecycle": accepted.lifecycle}
             )
@@ -223,6 +225,14 @@ def test_export_writes_every_definition_so_it_lowers_back_to_its_digest(world) -
                 accepted.model_copy(update={"precedence": ClaimPrecedence()})
                 if retired_fields == {"precedence"}
                 else accepted
+            )
+            expected_fresh = expected_fresh.model_copy(
+                update={
+                    "evidence_admission_policy": own_words_admits_workspace_file(
+                        expected_fresh.evidence_admission_policy,
+                        evidence_requirement=expected_fresh.evidence_requirement,
+                    )
+                }
             )
             assert claim_type_digest(lowered_fresh) == claim_type_digest(expected_fresh), name
     # The same vocabulary writes the same bytes; an unedited file plans nothing.

@@ -151,7 +151,7 @@ def test_multigen_at_isolation_head_retained_and_evicted(tmp_path: Path) -> None
     assert len(evicted_pairs) == 6
     for idx, (label, coord) in enumerate((evicted_pairs[0], evicted_pairs[-1])):
         assert _title_at(instance, at=coord.git_oid) == [label]
-        with instance.bind_accepted_projection(coord) as handle:
+        with instance.bind_accepted_projection(coord, allow_historical_build=True) as handle:
             ephemeral_dir = handle.manifest_path.parent
             assert ephemeral_dir.name.startswith(".stage-ephemeral-")
             assert handle.manifest.logical_digest == _cold_digest(

@@ -34,10 +34,13 @@ def _command_modules() -> list[ModuleType]:
     # stdio MCP entry that registry launchers reach through ``cruxible mcp``,
     # `cruxible console` (the read-only console listener), `cruxible python`
     # (the SDK script runner and checker), `cruxible skills` (the bundled agent
-    # skills), `cruxible hook` (the coding-agent session hook), and their shared
+    # skills), `cruxible hook` (the coding-agent session hook), Cloud, and their shared
     # formatting/dispatch helper.
     assert {module.__name__.rsplit(".", 1)[-1] for module in modules} == {
         "_common",
+        "_event_cursor",
+        "cloud",
+        "watch",
         "console",
         "context",
         "credentials",
@@ -168,8 +171,9 @@ def test_every_command_defined_in_the_commands_package_is_reachable() -> None:
     # and `claim-type propose` (-10). 0.8.0 W4A-3 added `sql` (+1).
     # 0.8.0 W3C-2 added `pipeline plan|test|stage|replay` (+4).
     # 0.8.0 W4C added `lease claim|renew|release|policy` (+4) and `source landings` (+1).
-    assert len(leaf_claims) == 137, (
-        f"expected 137 Cruxible/host leaf commands, found {len(leaf_claims)}"
+    # 0.8.2 Cloud adds login, deploy and pull (+3); active hooks add hook check and watch (+2).
+    assert len(leaf_claims) == 142, (
+        f"expected 142 Cruxible/host leaf commands, found {len(leaf_claims)}"
     )
 
     reachable = set(leaf_claims)
@@ -260,6 +264,7 @@ def test_root_help_groups_all_commands_without_other_section() -> None:
         "Everyday Commands:",
         "Governance & Provenance:",
         "Automation & Vocabulary:",
+        "Cruxible Cloud:",
         "Server, Clients & Admin:",
     ):
         assert heading in shown.output

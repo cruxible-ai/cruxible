@@ -135,6 +135,7 @@ RUNTIME_OPERATION_PERMISSIONS: dict[str, PermissionMode] = {
     # A Runbook run gates each step as its own Line run or action fire does.
     "cruxible_runbook_run": PermissionMode.READ_ONLY,
     "cruxible_runbook_preview": PermissionMode.READ_ONLY,
+    "cruxible_events": PermissionMode.READ_ONLY,
     "cruxible_inbox_list": PermissionMode.READ_ONLY,
     "cruxible_inbox_get": PermissionMode.READ_ONLY,
     "cruxible_inbox_link": PermissionMode.GOVERNED_WRITE,

@@ -246,6 +246,12 @@ def _record(
         now=decided_at,
         coordinate=AcceptedCoordinate.from_internal(instance.accepted_coordinate()),
     )
+    from cruxible_core.service.procedures.line_dispatch import resolve_disposed_inbox_run
+
+    # Never hold the inbox lock while appending a dispatch transition. A
+    # repeated decision also retries a previously interrupted reconciliation.
+    for run_id in store.producing_runs(envelope):
+        resolve_disposed_inbox_run(instance, run_id, actor=actor_context, now=decided_at)
     return InboxDispositionResult(item=_compact_envelope(envelope), recorded=recorded)
 
 
@@ -253,13 +259,16 @@ def service_acknowledge_inbox_item(
     instance: PlaybillInstance,
     *,
     item: str,
+    reason: str | None = None,
     actor_context: GovernedActorContext,
     decided_at: datetime,
 ) -> InboxDispositionResult:
     return _record(
         instance,
         item=item,
-        disposition=InboxAcknowledged(actor_id=actor_context.actor_id, decided_at=decided_at),
+        disposition=InboxAcknowledged(
+            actor_id=actor_context.actor_id, decided_at=decided_at, reason=reason
+        ),
         actor_context=actor_context,
         decided_at=decided_at,
     )

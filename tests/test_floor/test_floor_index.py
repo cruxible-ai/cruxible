@@ -140,7 +140,9 @@ def _cold(instance: PlaybillInstance, generation: int | None = None) -> FloorRen
         return advance_floor_index(instance)
     with instance.accepted_history_reader() as history:
         oid = history.generation(generation).git_oid
-    return advance_floor_index(instance, instance.coordinate_for_oid(oid))
+    coordinate = instance.coordinate_for_oid(oid)
+    with instance.historical_read(coordinate):
+        return advance_floor_index(instance, coordinate)
 
 
 def _bytes(render: FloorRender) -> dict[str, tuple[bytes, int]]:

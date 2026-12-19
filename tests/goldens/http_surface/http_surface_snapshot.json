@@ -65,6 +65,9 @@
   "/api/v1/{instance_id}/duplicates": {
     "POST": "DuplicatesAuditResult"
   },
+  "/api/v1/{instance_id}/events": {
+    "GET": "InstanceEventsResponseV1"
+  },
   "/api/v1/{instance_id}/files/check": {
     "POST": "FileCheckResult"
   },

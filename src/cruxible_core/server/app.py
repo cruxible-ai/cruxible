@@ -66,6 +66,7 @@ from cruxible_core.server.request_logging import (
     configure_request_logging,
 )
 from cruxible_core.server.restart import PROCESS_BOOT_ID
+from cruxible_core.server.routes.events import router as events_router
 from cruxible_core.server.routes.hosted_instances import router as hosted_instances_router
 from cruxible_core.server.routes.instances import router as instances_router
 from cruxible_core.server.routes.playbill import router as playbill_router
@@ -186,6 +187,7 @@ def create_app() -> FastAPI:
         # audit trail and does not use FastAPI's native OTel wrapper.
         app_kwargs["telemetry"] = {"tracing": False, "metrics": False, "logs": False}
     app = _HTTPRequestContextApp(**app_kwargs)
+    app.state.stopping = False
     # Added first, so it sits inside the auth middleware: a part body is bounded
     # after the caller is authenticated and before FastAPI buffers it.
     app.add_middleware(UploadPartBodyLimit)
@@ -344,6 +346,7 @@ def create_app() -> FastAPI:
         hosted_instances_router,
         runtime_credentials_router,
         playbill_router,
+        events_router,
     ):
         _public_route_names(router.routes)
         app.include_router(router)
@@ -832,12 +835,21 @@ def _serve(resolved_socket: str | None, *, bootstrap_secret_file: Path | None = 
     if lane_warning is not None:
         print(f"Warning: {lane_warning}", file=sys.stderr)
 
+    class DaemonServer(uvicorn.Server):
+        async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+            # Lifespan teardown is too late: uvicorn first drains active requests.
+            from cruxible_core.runtime.events_hub import EVENT_HUB
+
+            app.state.stopping = True
+            EVENT_HUB.wake_all()
+            await super().shutdown(sockets)
+
     if resolved_socket:
         socket_file = Path(resolved_socket)
         sock = bind_private_unix_socket(socket_file)
         try:
             with _sigterm_unwinds():
-                uvicorn.run(app, fd=sock.fileno(), access_log=False)
+                DaemonServer(uvicorn.Config(app, fd=sock.fileno(), access_log=False)).run()
         finally:
             sock.close()
             socket_file.unlink(missing_ok=True)
@@ -845,4 +857,6 @@ def _serve(resolved_socket: str | None, *, bootstrap_secret_file: Path | None = 
 
     resolved_host = os.environ.get("CRUXIBLE_HOST", "127.0.0.1")
     resolved_port = int(os.environ.get("CRUXIBLE_PORT", "8100"))
-    uvicorn.run(app, host=resolved_host, port=resolved_port, access_log=False)
+    DaemonServer(
+        uvicorn.Config(app, host=resolved_host, port=resolved_port, access_log=False)
+    ).run()

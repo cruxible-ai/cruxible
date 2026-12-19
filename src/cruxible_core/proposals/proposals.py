@@ -6831,6 +6831,7 @@ class ProposalService:
         workspace_advertiser: Callable[[], WorkspaceAdvertisement] | None = None,
         require_writable: Callable[[], None] | None = None,
         ledger_publisher: Callable[[], object] | None = None,
+        on_submitted: Callable[[str, str], None] | None = None,
         tree_state_provider: TreeStateProvider | None = None,
         accepted_tree_provider: Callable[[str], Mapping[str, bytes]] | None = None,
         claim_law_provider: ClaimLawEvidenceProvider | None = None,
@@ -6865,6 +6866,7 @@ class ProposalService:
         self._require_writable = require_writable or (lambda: None)
         # Publication, not persistence: called after the last ledger write of a
         # submission, and by contract it never raises.
+        self._on_submitted = on_submitted
         self._ledger_publisher = ledger_publisher or (lambda: None)
         self.claim_law_provider = claim_law_provider
         self.attestation_principal_provider = attestation_principal_provider
@@ -7362,6 +7364,12 @@ class ProposalService:
         # Every byte this submission writes is durable, and the integrity proof
         # above has passed. Publishing here rather than earlier means the mirror
         # is only ever asked to carry a proposal the daemon has already kept.
+        if (
+            outcome.candidate is not None
+            and self._on_submitted
+            and proposal_id not in before.admissions
+        ):
+            self._on_submitted(proposal_id, actor.actor_id)
         self._ledger_publisher()
         if self.workspace_advertiser is None:
             advertisement = NOT_ATTACHED_ADVERTISEMENT

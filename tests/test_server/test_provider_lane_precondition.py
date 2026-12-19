@@ -147,8 +147,28 @@ def test_server_start_warns_naming_the_cause_and_repair_then_serves(
     monkeypatch.delenv("CRUXIBLE_SERVER_SOCKET", raising=False)
     monkeypatch.delenv("CRUXIBLE_MODE", raising=False)
     monkeypatch.setenv("CRUXIBLE_RUNTIME_BOOTSTRAP_SECRET", "bootstrap-secret")
+
+    class _FakeConfig:
+        def __init__(self, app: object, **kwargs: object) -> None:
+            self.app = app
+            self.kwargs = kwargs
+
+    class _FakeServer:
+        def __init__(self, config: _FakeConfig) -> None:
+            self.config = config
+
+        def run(self) -> None:
+            served.update(self.config.kwargs)
+
+        async def shutdown(self, sockets: object = None) -> None:
+            return None
+
     monkeypatch.setitem(
-        sys.modules, "uvicorn", SimpleNamespace(run=lambda *_a, **kw: served.update(kw))
+        sys.modules,
+        "uvicorn",
+        SimpleNamespace(
+            run=lambda *_a, **kw: served.update(kw), Config=_FakeConfig, Server=_FakeServer
+        ),
     )
 
     server_app.run_server(host="127.0.0.1", port=8127, auth=True)

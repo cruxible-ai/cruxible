@@ -96,7 +96,8 @@ def service_playbill_floor_delta(
         generation_root=head.generation_root,
         compiler_digest=head.compiler_digest,
     )
-    render = floor_render_at(instance, coordinate)
+    with instance.historical_read(coordinate):
+        render = floor_render_at(instance, coordinate)
     accepted = render.inputs.coordinate
     payload: dict[str, object] = {
         "renderer": render.renderer,

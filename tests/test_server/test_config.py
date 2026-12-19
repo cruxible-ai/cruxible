@@ -5,6 +5,7 @@ from __future__ import annotations
 import faulthandler
 import sqlite3
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,6 +33,25 @@ from cruxible_core.server.credentials import (
     reset_runtime_credential_store,
 )
 from cruxible_core.server.registry import get_registry, reset_registry
+
+
+def _fake_uvicorn(run_fn: Callable[..., object]) -> SimpleNamespace:
+    class _FakeConfig:
+        def __init__(self, app: object, **kwargs: object) -> None:
+            self.app = app
+            self.kwargs = kwargs
+
+    class _FakeServer:
+        def __init__(self, config: _FakeConfig) -> None:
+            self.config = config
+
+        def run(self) -> None:
+            run_fn(self.config.app, **self.config.kwargs)
+
+        async def shutdown(self, sockets: object = None) -> None:
+            return None
+
+    return SimpleNamespace(run=run_fn, Config=_FakeConfig, Server=_FakeServer)
 
 
 def test_default_tcp_without_auth_refuses_with_the_opt_in_repair() -> None:
@@ -64,7 +84,7 @@ def test_run_server_refuses_invalid_capability_ceiling_before_uvicorn(
 
     monkeypatch.setenv("CRUXIBLE_STATE_ROOT", str(tmp_path / "server-state"))
     monkeypatch.setenv("CRUXIBLE_MODE", "superuser")
-    monkeypatch.setitem(sys.modules, "uvicorn", SimpleNamespace(run=capture_run))
+    monkeypatch.setitem(sys.modules, "uvicorn", _fake_uvicorn(capture_run))
     reset_permissions()
 
     try:
@@ -322,7 +342,7 @@ def test_run_server_reaches_uvicorn_for_valid_public_bind(
     monkeypatch.setenv("CRUXIBLE_RUNTIME_BOOTSTRAP_SECRET", "bootstrap-secret")
     monkeypatch.delenv("CRUXIBLE_SERVER_TOKEN", raising=False)
     monkeypatch.delenv("CRUXIBLE_SERVER_SOCKET", raising=False)
-    monkeypatch.setitem(sys.modules, "uvicorn", SimpleNamespace(run=capture_run))
+    monkeypatch.setitem(sys.modules, "uvicorn", _fake_uvicorn(capture_run))
 
     try:
         server_app.run_server()
@@ -359,7 +379,7 @@ def test_run_server_warns_for_volatile_state_dir_and_instance_location(
     monkeypatch.setenv("CRUXIBLE_SERVER_AUTH", "true")
     monkeypatch.setenv("CRUXIBLE_RUNTIME_BOOTSTRAP_SECRET", "bootstrap-secret")
     monkeypatch.delenv("CRUXIBLE_SERVER_SOCKET", raising=False)
-    monkeypatch.setitem(sys.modules, "uvicorn", SimpleNamespace(run=capture_run))
+    monkeypatch.setitem(sys.modules, "uvicorn", _fake_uvicorn(capture_run))
 
     try:
         server_app.run_server()
@@ -400,7 +420,7 @@ def test_run_server_reaches_uvicorn_with_stored_runtime_credentials(
     monkeypatch.setenv("CRUXIBLE_SERVER_AUTH", "true")
     monkeypatch.delenv("CRUXIBLE_SERVER_TOKEN", raising=False)
     monkeypatch.delenv("CRUXIBLE_SERVER_SOCKET", raising=False)
-    monkeypatch.setitem(sys.modules, "uvicorn", SimpleNamespace(run=capture_run))
+    monkeypatch.setitem(sys.modules, "uvicorn", _fake_uvicorn(capture_run))
 
     try:
         server_app.run_server()
@@ -454,7 +474,7 @@ def test_run_server_reaches_uvicorn_with_runtime_bootstrap_secret(
     monkeypatch.setenv("CRUXIBLE_RUNTIME_BOOTSTRAP_SECRET", "bootstrap-secret")
     monkeypatch.delenv("CRUXIBLE_SERVER_TOKEN", raising=False)
     monkeypatch.delenv("CRUXIBLE_SERVER_SOCKET", raising=False)
-    monkeypatch.setitem(sys.modules, "uvicorn", SimpleNamespace(run=capture_run))
+    monkeypatch.setitem(sys.modules, "uvicorn", _fake_uvicorn(capture_run))
 
     try:
         server_app.run_server()
@@ -527,7 +547,7 @@ def test_socket_daemon_without_auth_says_so_in_one_line_and_tcp_refuses(
     monkeypatch.setitem(
         sys.modules,
         "uvicorn",
-        SimpleNamespace(run=lambda *_args, **kwargs: served.append(kwargs["fd"])),
+        _fake_uvicorn(lambda *_args, **kwargs: served.append(kwargs["fd"])),
     )
     reset_registry()
     reset_runtime_credential_store()
@@ -556,9 +576,7 @@ def test_run_server_auth_flag_sets_the_env_form(
     monkeypatch.setenv("CRUXIBLE_PORT", "1")
     monkeypatch.delenv("CRUXIBLE_SERVER_SOCKET", raising=False)
     monkeypatch.setenv("CRUXIBLE_RUNTIME_BOOTSTRAP_SECRET", "bootstrap-secret")
-    monkeypatch.setitem(
-        sys.modules, "uvicorn", SimpleNamespace(run=lambda *_a, **kw: called.update(kw))
-    )
+    monkeypatch.setitem(sys.modules, "uvicorn", _fake_uvicorn(lambda *_a, **kw: called.update(kw)))
     reset_registry()
     reset_runtime_credential_store()
     try:

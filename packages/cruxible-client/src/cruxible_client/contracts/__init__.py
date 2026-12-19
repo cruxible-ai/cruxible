@@ -187,6 +187,11 @@ if TYPE_CHECKING:
         QueryResultRecord,
     )
     from cruxible_client.contracts.compiler_upgrade import CompilerUpgradeNotice
+    from cruxible_client.contracts.events import (
+        InstanceEventsResponseV1,
+        InstanceEventType,
+        InstanceEventV1,
+    )
     from cruxible_client.contracts.floor import FloorDelta
     from cruxible_client.contracts.gate_outcome import (
         GateOutcome,
@@ -217,6 +222,7 @@ if TYPE_CHECKING:
         INBOX_RUN_ITEM_CAP_MAX,
         INBOX_RUN_MAX_BYTES,
         InboxAcknowledged,
+        InboxAckRequest,
         InboxDismissed,
         InboxDismissRequest,
         InboxDisposition,
@@ -598,7 +604,11 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "INBOX_RUN_ITEM_CAP_MAX": ("cruxible_client.contracts.line_inbox", "INBOX_RUN_ITEM_CAP_MAX"),
     "INBOX_RUN_MAX_BYTES": ("cruxible_client.contracts.line_inbox", "INBOX_RUN_MAX_BYTES"),
+    "InstanceEventType": ("cruxible_client.contracts.events", "InstanceEventType"),
+    "InstanceEventV1": ("cruxible_client.contracts.events", "InstanceEventV1"),
+    "InstanceEventsResponseV1": ("cruxible_client.contracts.events", "InstanceEventsResponseV1"),
     "InboxAcknowledged": ("cruxible_client.contracts.line_inbox", "InboxAcknowledged"),
+    "InboxAckRequest": ("cruxible_client.contracts.line_inbox", "InboxAckRequest"),
     "InboxDismissRequest": ("cruxible_client.contracts.line_inbox", "InboxDismissRequest"),
     "InboxDismissed": ("cruxible_client.contracts.line_inbox", "InboxDismissed"),
     "InboxDisposition": ("cruxible_client.contracts.line_inbox", "InboxDisposition"),
@@ -1152,7 +1162,11 @@ __all__ = [
     "INBOX_RUN_ITEM_CAP_DEFAULT",
     "INBOX_RUN_ITEM_CAP_MAX",
     "INBOX_RUN_MAX_BYTES",
+    "InstanceEventType",
+    "InstanceEventV1",
+    "InstanceEventsResponseV1",
     "InboxAcknowledged",
+    "InboxAckRequest",
     "InboxDismissRequest",
     "InboxDismissed",
     "InboxDisposition",

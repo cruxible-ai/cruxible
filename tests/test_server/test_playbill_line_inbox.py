@@ -147,6 +147,16 @@ def test_the_sdk_lists_reads_and_judges_inbox_items(playbill_http, tmp_path, mon
     acked = inbox.ack(first)
     assert acked.recorded and acked.item.status == "acknowledged"
     assert not inbox.ack(first).recorded
+    assert "reason" not in acked.item.disposition.model_dump(mode="json")
+    explained = inbox.ack(first, reason="Reviewed in triage")
+    assert explained.recorded and explained.item.disposition.reason == "Reviewed in triage"
+    assert not sdk.inbox_ack(first, reason="Reviewed in triage").recorded
+    re_explained = sdk.inbox_ack(first, reason="Verified on top-level shortcut")
+    assert (
+        re_explained.recorded
+        and re_explained.item.disposition.reason == "Verified on top-level shortcut"
+    )
+    assert inbox.get(first).recent_dispositions[0].reason == "Verified on top-level shortcut"
     dismissed = inbox.dismiss(second, reason="not ours")
     assert dismissed.item.status == "dismissed"
     assert dismissed.item.disposition is not None
@@ -160,7 +170,11 @@ def test_the_sdk_lists_reads_and_judges_inbox_items(playbill_http, tmp_path, mon
     assert linked.item.disposition.target.proposal_id == proposals[0].proposal_id  # type: ignore[union-attr]
 
     assert inbox.list(status="unread").rows == ()
-    assert [item.disposition for item in inbox.get(first).recent_dispositions] == ["acknowledged"]
+    assert [item.disposition for item in inbox.get(first).recent_dispositions] == [
+        "acknowledged",
+        "acknowledged",
+        "acknowledged",
+    ]
 
 
 def test_refusals_name_the_list_repair(playbill_http, tmp_path, monkeypatch):
@@ -205,7 +219,9 @@ def test_the_cli_lists_and_judges_inbox_items(playbill_http, tmp_path, monkeypat
     assert got.exit_code == 0, got.output
     assert items[0] in got.output and '"cve"' in got.output
 
-    assert runner.invoke(commands.inbox_group, ["ack", items[0]]).exit_code == 0
+    ack = runner.invoke(commands.inbox_group, ["ack", items[0], "--reason", "checked", "--json"])
+    assert ack.exit_code == 0, ack.output
+    assert json.loads(ack.stdout)["item"]["disposition"]["reason"] == "checked"
     dismissed = runner.invoke(commands.inbox_group, ["dismiss", items[1], "--reason", "noise"])
     assert dismissed.exit_code == 0 and "dismissed" in dismissed.output
     both = runner.invoke(

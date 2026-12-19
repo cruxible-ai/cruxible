@@ -515,41 +515,42 @@ def service_export_playbill_floor(
         raise ValueError(f"unsupported floor export part(s): {', '.join(unknown)}")
     parts = tuple(sorted(set(include)))
 
-    render = floor_render_at(instance, coordinate)
-    if "discovery" not in parts:
-        # The index's own manifest and checksums, carried from the render before.
-        return {
-            MANIFEST_PATH: render.manifest_content(),
-            CHECKSUMS_PATH: render.checksums_content(),
-            **{path: render.files[path][0] for path in render.inventory},
+    with instance.historical_read(coordinate):
+        render = floor_render_at(instance, coordinate)
+        if "discovery" not in parts:
+            # The index's own manifest and checksums, carried from the render before.
+            return {
+                MANIFEST_PATH: render.manifest_content(),
+                CHECKSUMS_PATH: render.checksums_content(),
+                **{path: render.files[path][0] for path in render.inventory},
+            }
+        files = dict(render.files)
+        # The index's files carry their digests; only the cards are hashed here.
+        inventory = {
+            path: (*render.digests[path], changed) for path, (_content, changed) in files.items()
         }
-    files = dict(render.files)
-    # The index's files carry their digests; only the cards are hashed here.
-    inventory = {
-        path: (*render.digests[path], changed) for path, (_content, changed) in files.items()
-    }
-    for path, content in _discovery_files(
-        instance,
-        coordinate=coordinate,
-        accepted=accepted,
-        access=body_access,
-        external_readers=external_readers,
-    ).items():
-        files[path] = (content, render.generation)
-        inventory[path] = (_content_digest(content), len(content), render.generation)
-    checksums = build_floor_checksums(inventory, generation=render.generation)
-    manifest = build_floor_manifest(
-        renderer=render.renderer,
-        coordinate=render.inputs.coordinate,
-        generation=render.generation,
-        notes_digest=render.notes_digest,
-        files=checksums,
-    )
-    return {
-        MANIFEST_PATH: render_floor_manifest(manifest),
-        CHECKSUMS_PATH: render_floor_checksums(checksums),
-        **{item.path: files[item.path][0] for item in checksums.files},
-    }
+        for path, content in _discovery_files(
+            instance,
+            coordinate=coordinate,
+            accepted=accepted,
+            access=body_access,
+            external_readers=external_readers,
+        ).items():
+            files[path] = (content, render.generation)
+            inventory[path] = (_content_digest(content), len(content), render.generation)
+        checksums = build_floor_checksums(inventory, generation=render.generation)
+        manifest = build_floor_manifest(
+            renderer=render.renderer,
+            coordinate=render.inputs.coordinate,
+            generation=render.generation,
+            notes_digest=render.notes_digest,
+            files=checksums,
+        )
+        return {
+            MANIFEST_PATH: render_floor_manifest(manifest),
+            CHECKSUMS_PATH: render_floor_checksums(checksums),
+            **{item.path: files[item.path][0] for item in checksums.files},
+        }
 
 
 __all__ = [

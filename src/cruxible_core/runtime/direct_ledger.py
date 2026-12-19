@@ -3512,7 +3512,8 @@ def run_with_direct_ledger_fallback(
     effective_access = access or NO_RESTRICTED_ACCESS
     with scoped_body_access(effective_access), collect_direct_ledger_notices() as notices:
         if not needs_historical_rebuild(instance, coordinate):
-            return operation(), tuple(notices)
+            with instance.historical_read(coordinate):
+                return operation(), tuple(notices)
         budget = instance.historical_projections.budget
         scope = _resolve_scope_for_coordinate(instance, coordinate, scope_factory())
         if budget.prefer_direct_ledger:
@@ -3541,7 +3542,8 @@ def run_with_direct_ledger_fallback(
             except (_NeedsCompleteBacklinksError, _NeedsCompleteCitationNeighborsError):
                 pass
         try:
-            return operation(), tuple(notices)
+            with instance.historical_read(coordinate):
+                return operation(), tuple(notices)
         except ReadRefusalError as exc:
             if exc.error_code not in FALLBACK_ELIGIBLE_ERROR_CODES:
                 raise

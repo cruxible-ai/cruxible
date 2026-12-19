@@ -56,6 +56,7 @@ from cruxible_client.contracts.workspace_advertisement import (
 )
 from cruxible_core.documents.projection_documents import DocumentProjectionView
 from cruxible_core.errors import PermissionDeniedError, RequestRefusedError
+from cruxible_core.exhaust.events import emit_event
 from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProjectionCoordinate
 from cruxible_core.ledger.generation_facts import AcceptingAdmission
 from cruxible_core.proposals.prepared_evaluation import SettlementHandoff, SubmittedProposal
@@ -655,6 +656,9 @@ def _service_submit_playbill_approval_inner(
             )
             affected = grouped.oids_for_candidate(candidate.candidate_digest)
             previous_notes = grouped.validate_and_snapshot(instance._ledger, affected)
+            already_signed = evidence.has_approval_file(
+                candidate.candidate_digest, attestation.signer_id
+            )
             if inherited_members:
                 # Hold the leaf coverage-observation barrier across the canonical
                 # epoch bump and approval write so no coverage receipt can be
@@ -665,6 +669,13 @@ def _service_submit_playbill_approval_inner(
             else:
                 evidence.write_approval(candidate.candidate_digest, submission)
             grouped.publish(instance._ledger, affected, previous=previous_notes)
+    if not already_signed:
+        emit_event(
+            instance,
+            "proposal_approved",
+            proposal_id=canonical_proposal_id,
+            actor_principal_id=attestation.signer_id,
+        )
     outstanding = outstanding_approvals(
         evidence.read_approvals(candidate.candidate_digest),
         candidate,

@@ -153,7 +153,7 @@ def test_narrow_point_read_serves_evicted_claim_without_projection_build(
         budget=HistoricalProjectionBudget(cache_max_bytes=0)
     )
     instance.set_historical_projection_coordinator(oracle_mgr)
-    with instance.bind_accepted_projection(evicted):
+    with instance.bind_accepted_projection(evicted, allow_historical_build=True):
         projected = service_playbill_get(
             instance,
             request=GetRequest(ref=claim_id, detail="evidence", at=evicted.git_oid),
@@ -281,7 +281,7 @@ def test_evicted_claim_evidence_rationale_with_and_without_attachment_builds_no_
             budget=HistoricalProjectionBudget(cache_max_bytes=0)
         )
         instance.set_historical_projection_coordinator(oracle_mgr)
-        with instance.bind_accepted_projection(coord):
+        with instance.bind_accepted_projection(coord, allow_historical_build=True):
             projected = service_playbill_get(
                 instance,
                 request=GetRequest(ref=claim_id, detail="evidence", at=coord.git_oid),
@@ -991,7 +991,7 @@ def test_direct_ledger_shares_coordinator_build_slot_admission_and_memory_temp_s
 
         # Ephemeral projection acquisition ALSO sees the slot occupied by the direct-ledger build.
         with pytest.raises(ReadRefusalError) as proj_busy:
-            with instance.bind_accepted_projection(evicted):
+            with instance.bind_accepted_projection(evicted, allow_historical_build=True):
                 pass
         assert proj_busy.value.error_code == "cruxible.read.historical_build_busy"
 
@@ -1840,7 +1840,7 @@ def test_default_production_routing_18_cold_t19_lookups_two_sizes_zero_builds_o1
         # Now build a genuine MVCC reference projection on evicted and verify 100% parity
         # across all 18 lookups (values, coordinates, proofs, citations, attestations).
         ref_before = instance.historical_projections.stats()
-        with instance.bind_accepted_projection(evicted):
+        with instance.bind_accepted_projection(evicted, allow_historical_build=True):
             ref_mid = instance.historical_projections.stats()
             assert ref_mid.builds_started - ref_before.builds_started == 1
             for name, fn in lookups:
@@ -1989,7 +1989,7 @@ def test_default_production_routing_pairs_c14_attachments_sql_and_oversized_refu
     )
     p_after = p_inst.historical_projections.stats()
     assert p_after.builds_started - p_before.builds_started == 0
-    with p_inst.bind_accepted_projection(p_evicted):
+    with p_inst.bind_accepted_projection(p_evicted, allow_historical_build=True):
         m_sum = service_playbill_get(
             p_inst,
             request=GetRequest(
@@ -2124,7 +2124,7 @@ def test_default_production_routing_pairs_c14_attachments_sql_and_oversized_refu
     assert isinstance(d_att_ev.evidence, GetEvidence)
     assert len(d_att_ev.evidence.captures) == 2
 
-    with a_inst.bind_accepted_projection(a_evicted):
+    with a_inst.bind_accepted_projection(a_evicted, allow_historical_build=True):
         m_att_ev = service_playbill_get(
             a_inst,
             request=GetRequest(
@@ -2537,7 +2537,7 @@ def test_prior_history_checkpoint_rebuilds_attachment_and_nested_claim_object_li
         assert isinstance(d_ev.evidence, GetEvidence)
         assert len(d_ev.evidence.captures) == 2
 
-        with reopened.bind_accepted_projection(evicted):
+        with reopened.bind_accepted_projection(evicted, allow_historical_build=True):
             m_ev = service_playbill_get(
                 reopened,
                 request=GetRequest(
@@ -2723,7 +2723,7 @@ def test_default_routing_retired_id_shadowed_by_live_alias_and_key_with_incoming
     assert d_key_card.ref == new_ref
     assert [row["subject"] for row in d_shadow_query.rows] == [new_ref]
 
-    with inst.bind_accepted_projection(evicted):
+    with inst.bind_accepted_projection(evicted, allow_historical_build=True):
         m_shadow_card = service_playbill_get(
             inst,
             request=GetRequest(
@@ -2831,7 +2831,7 @@ def test_default_routing_exact_query_with_subject_id_eq_and_ne_matches_mvcc(
     assert after.builds_started - before.builds_started == 0
     assert d_unknown.value.error_code == "cruxible.query.unknown_ref"
 
-    with instance.bind_accepted_projection(evicted):
+    with instance.bind_accepted_projection(evicted, allow_historical_build=True):
         m_match = service_playbill_query(
             instance,
             request=QueryRequest(
@@ -3015,7 +3015,7 @@ def test_narrow_direct_ledger_enforces_attachment_law_integrity_and_live_freshne
         )
         after = inst.historical_projections.stats()
         assert after.builds_started - before.builds_started == 0
-        with inst.bind_accepted_projection(evicted):
+        with inst.bind_accepted_projection(evicted, allow_historical_build=True):
             m_res = service_playbill_get(
                 inst,
                 request=GetRequest(
@@ -3074,7 +3074,7 @@ def test_narrow_direct_ledger_enforces_attachment_law_integrity_and_live_freshne
                 ),
                 access=access,
             )
-        with inst.bind_accepted_projection(evicted):
+        with inst.bind_accepted_projection(evicted, allow_historical_build=True):
             with pytest.raises(ProposalIntegrityError, match="no law evidence"):
                 service_playbill_get(
                     inst,
@@ -3119,7 +3119,7 @@ def test_narrow_direct_ledger_enforces_attachment_law_integrity_and_live_freshne
                 ),
                 access=access,
             )
-        with inst.bind_accepted_projection(evicted):
+        with inst.bind_accepted_projection(evicted, allow_historical_build=True):
             with pytest.raises(ProposalIntegrityError, match="evidence_freshness_invalid"):
                 service_playbill_get(
                     inst,
@@ -3423,7 +3423,7 @@ def test_partial_direct_ledger_never_pollutes_shared_query_vocabulary_memo(
             # While the partial direct-ledger reader is active, shared memo MUST remain empty!
             assert inst.query_vocabulary_memo.get(vocab_key) is None
             # Concurrent complete MVCC reader populates full vocabulary including `legacy.orphan`.
-            with inst.bind_accepted_projection(evicted):
+            with inst.historical_read(evicted):
                 full_vocab = orig_load_vocab(inst, evicted)
             assert orphan_kind in full_vocab.kinds
             assert KIND in full_vocab.kinds
@@ -3535,7 +3535,7 @@ def test_default_routing_undotted_subject_kind_json_ids_zero_builds_and_mvcc_par
     )
     assert sk_res.kind == "subject_kind"
 
-    with inst.bind_accepted_projection(evicted):
+    with inst.bind_accepted_projection(evicted, allow_historical_build=True):
         mvcc_results = [
             service_playbill_get(
                 inst,
@@ -3617,7 +3617,7 @@ def test_default_routing_subject_summary_preserves_changed_since_cited_from_unre
     assert isinstance(d_card_c.card, GetSubjectCard)
     assert len(d_card_c.card.notes) == 1
     assert d_card_c.card.notes[0].drift == "changed_since_cited"
-    with c_inst.bind_accepted_projection(c_evicted):
+    with c_inst.bind_accepted_projection(c_evicted, allow_historical_build=True):
         m_card_c = service_playbill_get(
             c_inst,
             request=GetRequest(
@@ -3695,7 +3695,7 @@ def test_default_routing_subject_summary_preserves_changed_since_cited_from_unre
     assert isinstance(d_card_n.card, GetSubjectCard)
     assert len(d_card_n.card.notes) == 1
     assert d_card_n.card.notes[0].drift == "changed_since_cited"
-    with n_inst.bind_accepted_projection(n_evicted):
+    with n_inst.bind_accepted_projection(n_evicted, allow_historical_build=True):
         m_card_n = service_playbill_get(
             n_inst,
             request=GetRequest(
@@ -3808,7 +3808,7 @@ def test_narrow_direct_ledger_resolves_c14_access_before_reading_capture_envelop
     assert len(d_ev.evidence.captures) == 1
     assert d_ev.evidence.captures[0].passage is None
     assert d_ev.evidence.captures[0].byte_length is None
-    with inst.bind_accepted_projection(evicted):
+    with inst.bind_accepted_projection(evicted, allow_historical_build=True):
         m_ev = service_playbill_get(
             inst,
             request=GetRequest(
@@ -4211,7 +4211,7 @@ def test_raw_artifact_get_documents_path_succeeds_under_preferred_direct_and_tem
     fixed_time = "2026-12-13T00:00:00Z"
 
     # Reference MVCC result on evicted coordinate.
-    with inst.bind_accepted_projection(evicted):
+    with inst.bind_accepted_projection(evicted, allow_historical_build=True):
         mvcc_doc = service_playbill_get(
             inst,
             request=GetRequest(
@@ -4449,7 +4449,7 @@ def test_direct_ledger_hint_key_conflict_resolution_scales_linearly_across_two_s
                 )
         after = inst.historical_projections.stats()
         assert after.builds_started - before.builds_started == 0
-        with inst.bind_accepted_projection(evicted):
+        with inst.bind_accepted_projection(evicted, allow_historical_build=True):
             with pytest.raises(ReadRefusalError) as mvcc_exc:
                 service_playbill_get(
                     inst,
@@ -4604,7 +4604,7 @@ def test_narrow_direct_ledger_resolves_recursive_provider_closure(
     assert prov_b.identity.qualified in direct_providers
 
     # Compare against MVCC's accepted_claim_providers: both collapse leaf -> root into 1 source!
-    with inst.bind_accepted_projection(evicted):
+    with inst.historical_read(evicted):
         mvcc_providers = accepted_claim_providers(inst, coordinate=evicted)
         mvcc_verdict = evaluate_claim_verdict(
             claim_statement_digest="sha256:" + "a" * 64,

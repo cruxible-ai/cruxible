@@ -24,7 +24,7 @@ before enabling them.
 | `cruxible instance` | Managed config-authority instances | Decommissions a daemon-hosted instance |
 | `cruxible query` | Ran a named query from the config | Runs a compact or named query over accepted state |
 | `cruxible procedure` | Listed, showed, ran and withdrew config procedures | Runs and measures governed Procedures; `cruxible get Procedure:NAME` reads one |
-| `cruxible_init` (MCP) | Initialized or reloaded a config instance | Makes the workspace folder an instance over the local daemon socket, as `cruxible init` does |
+| `cruxible_init` (MCP) | Initialized or reloaded a config instance | Removed from MCP. Run `cruxible init` in the CLI |
 | `cruxible_query` (MCP) | Ran a named query | Runs a compact or named query over accepted state |
 | `.cruxible/` in a project | The 0.3 instance directory (`instance.json`, `state.db`) | The workspace directory (workspace config, file catalog, floor, block stamps); a worktree whose `.cruxible/` holds a 0.3 instance is refused until it moves aside, and so is one whose `.cruxible/` is, lies inside or holds the daemon state root (`~/.cruxible` or `CRUXIBLE_STATE_ROOT`) |
 
@@ -205,6 +205,40 @@ compiler, so reads and proofs at them are unchanged. The instance descriptor
 keeps its genesis compiler; inspection reports the active compiler from
 accepted history.
 
+## Installed compilers
+
+New instances start on revision 79 (`pipeline-code-staging`). The daemon
+can upgrade any earlier revision in the table directly to this default.
+You can update the software for security fixes while keeping your instance
+on its recorded compiler. See the [security policy](https://github.com/cruxible-ai/cruxible/blob/main/SECURITY.md#supported-versions).
+
+| Revision | Compiler | Status |
+|---|---|---|
+| 73 | `retiring-query-traversal` | active |
+| 74 | `based-on-observation-carry` | active |
+| 75 | `provider-credentials` | active |
+| 76 | `source-registry` | active |
+| 77 | `grouped-claims-terminal` | active |
+| 78 | `merkle-node-v2` | active |
+| 79 | `pipeline-code-staging` | active |
+
+## Compiler deprecation notice policy
+
+Shipped compiler revisions follow a minimum two-minor deprecation notice window
+before retirement (`dd-compiler-deprecation-window-2-minors-2026-12-07`):
+
+- No revision is removed in a patch release (`deprecated_in` and
+  `removal_version` never share `(major, minor)`).
+- Every retirement goes through an explicit `deprecated` state first (unless a
+  recorded security override decision applies), carrying a decision ID, an
+  entry in `DEPRECATION_REGISTRY` and `DEPRECATIONS.md`, and a `cruxible next`
+  notice path.
+- Pre-1.0 (`0.x`), `removal_version` must be at least two minor releases after
+  `deprecated_in` (`removal_minor - deprecated_minor >= 2`, or crossing into
+  `1.0.0+` with documented notice). Post-1.0 (`1.x+`), retirement requires a
+  major version bump (`removal_major > deprecated_major`) with at least two
+  minor releases of notice.
+
 ## Compilers in 0.8.0
 
 The 0.8.x line writes compiler revision 79 (`pipeline-code-staging`) at genesis and
@@ -247,36 +281,12 @@ genesis and installed three revisions added for 0.7.0:
 - Revision 77 (`grouped-claims-terminal`): admits atomic
   grouped-target Claims terminals (`graph_format=9`) preserving graph rule R5.
 
-It also serves revisions 73 (`retiring-query-traversal`, 0.5.x) and 74
-(`based-on-observation-carry`, 0.6.x), along with direct one-way upgrade edges
-from every served prior revision (`73`, `74`, `75`, `76`, and `77`) to revision 78
-(plus historical intermediate edges so earlier upgrades replay cleanly).
-Existing 0.5.x, 0.6.x, and pre-revision-77 instances keep working for all
-pre-existing read and write operations under their recorded compiler revision
-without being forced to upgrade; only explicitly opting into a newer revision's
-capability requires `cruxible compiler upgrade`. On instances below revision
+The 0.7.x line also served revisions 73 (`retiring-query-traversal`, 0.5.x)
+and 74 (`based-on-observation-carry`, 0.6.x). Existing instances kept their
+recorded compiler until an explicit upgrade. On instances below revision
 76, workspace-file citations and note writes skip automatic governed source
 registration and keep recording newly cited or created files in local
 `.cruxible/files.yaml`.
-
-### Compiler deprecation notice policy
-
-Shipped compiler revisions follow a minimum two-minor deprecation notice window
-before retirement (`dd-compiler-deprecation-window-2-minors-2026-12-07`):
-
-- No revision is removed in a patch release (`deprecated_in` and
-  `removal_version` never share `(major, minor)`).
-- Every retirement goes through an explicit `deprecated` state first (unless a
-  recorded security override decision applies), carrying a decision ID, an
-  entry in `DEPRECATION_REGISTRY` and `DEPRECATIONS.md`, and a `cruxible next`
-  notice path.
-- Pre-1.0 (`0.x`), `removal_version` must be at least two minor releases after
-  `deprecated_in` (`removal_minor - deprecated_minor >= 2`, or crossing into
-  `1.0.0+` with documented notice). Post-1.0 (`1.x+`), retirement requires a
-  major version bump (`removal_major > deprecated_major`) with at least two
-  minor releases of notice.
-- All revisions currently served (`73` through `77`) are `active`; none are
-  deprecated yet.
 
 ## Compilers in 0.6.0
 
@@ -329,7 +339,7 @@ updated.
 
 | Change | Where |
 |---|---|
-| `based-on` pins: `set`/`add --based-on`, `write --based-on`, `based_on` in the SDK, MCP and write files, naming a `CLM-...` id or `kind/id#field` (revision 74) | [write](cli-reference.md#set-add-retire-rebind-and-write) |
+| `based-on` pins: `set`/`add --based-on`, `write --based-on`, `based_on` in the SDK, MCP and write files, naming a `CLM-...` id or `kind/id#field` (revision 74) | [write](cli-reference.md#set-add-retire-rebind-repin-and-write) |
 | Observation settle kept across a pure, non-widening build move (revision 74) | [above](#provider-moves-and-observation-settle) |
 | `cruxible provider publish FILE [--move]`: a provider from one file of `@derive` functions, built on the client with `cruxible-provider-runtime` 0.6.0 or later; `provider install --move` | [Lines and automation](lines-and-automation.md#a-pure-provider-in-one-file) |
 | A pure operation's output committed as a `procedure_output` Capture | [Evidence and admission](evidence-and-admission.md#define-captured-evidence) |

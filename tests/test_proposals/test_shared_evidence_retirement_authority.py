@@ -405,12 +405,13 @@ def _assert_coordinate_readback(
     exp_30day = T_SHARED + timedelta(days=30)
 
     # Historical coordinate: 1-day attachment MUST still be live citing shared Capture.
-    hist_atts_1 = active_claim_evidence_attachments(instance, coord_before, claim_1day_id)
-    assert [p for p, _a in hist_atts_1] == [att_1day_path]
-    assert hist_atts_1[0][1].backing.capture_digests == (shared_capture_digest,)
-    hist_atts_30 = active_claim_evidence_attachments(instance, coord_before, claim_30day_id)
-    assert [p for p, _a in hist_atts_30] == [att_30day_path]
-    assert hist_atts_30[0][1].backing.capture_digests == (shared_capture_digest,)
+    with instance.historical_read(coord_before):
+        hist_atts_1 = active_claim_evidence_attachments(instance, coord_before, claim_1day_id)
+        assert [p for p, _a in hist_atts_1] == [att_1day_path]
+        assert hist_atts_1[0][1].backing.capture_digests == (shared_capture_digest,)
+        hist_atts_30 = active_claim_evidence_attachments(instance, coord_before, claim_30day_id)
+        assert [p for p, _a in hist_atts_30] == [att_30day_path]
+        assert hist_atts_30[0][1].backing.capture_digests == (shared_capture_digest,)
 
     hist_v1_day0 = service_evaluate_playbill_claim_verdict(
         instance,

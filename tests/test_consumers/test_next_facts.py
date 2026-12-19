@@ -1346,9 +1346,9 @@ def test_a_catch_up_binds_the_accepted_projection_once_however_many_claims_it_de
     binds = Counter()
     bind = PlaybillInstance._bind_accepted_projection
 
-    def counted(self, coordinate):  # type: ignore[no-untyped-def]
+    def counted(self, coordinate, **kwargs):  # type: ignore[no-untyped-def]
         binds["binds"] += 1
-        return bind(self, coordinate)
+        return bind(self, coordinate, **kwargs)
 
     measured = {}
     with patch.object(PlaybillInstance, "_bind_accepted_projection", counted):

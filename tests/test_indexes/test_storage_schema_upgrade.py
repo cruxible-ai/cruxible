@@ -192,7 +192,7 @@ def test_an_obsolete_derived_schema_refuses_and_current_coordinates_rebuild(tmp_
             projection.typed.envelope(subject.identity.qualified).identity
             == subject.identity.qualified
         )
-    with reopened.bind_accepted_projection(genesis) as projection:
+    with reopened.bind_accepted_projection(genesis, allow_historical_build=True) as projection:
         assert projection.manifest.storage_schema_version == current
         tables = {
             str(row[0])
@@ -362,9 +362,10 @@ def test_physical_v51_to_v52_projection_rebuild_serves_new_indexes(tmp_path: Pat
     head_later = _slot_claims_for_value_at(
         reopened, head, wi1_path, labels_info.predicate, labels_info, "later"
     )
-    hist_later = _slot_claims_for_value_at(
-        reopened, hist_coord, wi1_path, labels_info.predicate, labels_info, "later"
-    )
+    with reopened.historical_read(hist_coord):
+        hist_later = _slot_claims_for_value_at(
+            reopened, hist_coord, wi1_path, labels_info.predicate, labels_info, "later"
+        )
     assert head_blocked is not None and len(head_blocked) == 1
     assert head_later == ()
     assert hist_later is not None and len(hist_later) == 1

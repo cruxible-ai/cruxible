@@ -47,6 +47,25 @@ class _Socket:
         pass
 
 
+def _fake_uvicorn() -> SimpleNamespace:
+    class _FakeConfig:
+        def __init__(self, app: object, **kwargs: object) -> None:
+            self.app = app
+            self.kwargs = kwargs
+
+    class _FakeServer:
+        def __init__(self, config: _FakeConfig) -> None:
+            self.config = config
+
+        def run(self) -> None:
+            return None
+
+        async def shutdown(self, sockets: object = None) -> None:
+            return None
+
+    return SimpleNamespace(run=lambda *_a, **_k: None, Config=_FakeConfig, Server=_FakeServer)
+
+
 def _start_socket_daemon(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **kwargs: Any) -> Path:
     state_root = tmp_path / "state"
     socket = tmp_path / "run" / "d.sock"
@@ -57,7 +76,7 @@ def _start_socket_daemon(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **kwar
     monkeypatch.setenv("CRUXIBLE_RUNTIME_BOOTSTRAP_SECRET", "")
     monkeypatch.setattr(server_app, "prepare_socket_directory", lambda _directory: None)
     monkeypatch.setattr(server_app, "bind_private_unix_socket", lambda _path: _Socket())
-    monkeypatch.setitem(sys.modules, "uvicorn", SimpleNamespace(run=lambda *_a, **_k: None))
+    monkeypatch.setitem(sys.modules, "uvicorn", _fake_uvicorn())
     reset_registry()
     reset_runtime_credential_store()
     try:
@@ -477,7 +496,7 @@ def test_no_start_path_prints_or_logs_the_secret(
         monkeypatch.delenv("CRUXIBLE_SERVER_SOCKET", raising=False)
     monkeypatch.setattr(server_app, "prepare_socket_directory", lambda _directory: None)
     monkeypatch.setattr(server_app, "bind_private_unix_socket", lambda _path: _Socket())
-    monkeypatch.setitem(sys.modules, "uvicorn", SimpleNamespace(run=lambda *_a, **_k: None))
+    monkeypatch.setitem(sys.modules, "uvicorn", _fake_uvicorn())
     reset_registry()
     reset_runtime_credential_store()
     try:

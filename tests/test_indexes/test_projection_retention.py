@@ -101,7 +101,7 @@ def test_an_evicted_coordinate_rebuilds_when_bound_and_is_evicted_again(tmp_path
     instance.evict_projection_pieces()
     assert behind.git_oid not in _manifest_oids(instance)
     assert _history_oids(instance)[head - 1] in _manifest_oids(instance)
-    with instance.bind_accepted_projection(behind) as projection:
+    with instance.bind_accepted_projection(behind, allow_historical_build=True) as projection:
         assert projection.accepted.git_oid == behind.git_oid
         ephemeral_dir = projection.manifest_path.parent
         assert ephemeral_dir.name.startswith(".stage-ephemeral-")
@@ -155,7 +155,7 @@ def test_open_evicts_past_retention_and_an_evicted_base_rebuilds_when_read(
     assert reopened.accepted_coordinate() == instance.accepted_coordinate()
     assert _manifest_oids(reopened) == {oids[-2], oids[-1]}
     assert _pieces(reopened) == _referenced_pieces(reopened)
-    with reopened.bind_accepted_projection(behind) as projection:
+    with reopened.bind_accepted_projection(behind, allow_historical_build=True) as projection:
         assert projection.accepted.git_oid == behind.git_oid
 
 
@@ -225,7 +225,7 @@ def test_a_bind_holds_its_piece_and_one_evicted_before_its_hold_rebuilds(
         return bind_mvcc(*args, **kwargs)
 
     monkeypatch.setattr(mvcc_module, "bind_mvcc_generation", evict_first)
-    with instance.bind_accepted_projection(behind) as projection:
+    with instance.bind_accepted_projection(behind, allow_historical_build=True) as projection:
         assert evicted == [True]
         assert projection.accepted.git_oid == behind.git_oid
         ephemeral_dir = projection.manifest_path.parent
@@ -402,7 +402,7 @@ def test_a_manifest_evicted_before_its_hold_rebinds_by_rebuilding(
             return read_bytes(path)
 
         monkeypatch.setattr(Path, "read_bytes", evicting_read)
-    with instance.bind_accepted_projection(behind) as projection:
+    with instance.bind_accepted_projection(behind, allow_historical_build=True) as projection:
         assert evicted == [True]
         assert projection.accepted.git_oid == behind.git_oid
         ephemeral_dir = projection.manifest_path.parent
@@ -495,13 +495,15 @@ def test_a_manifest_read_that_found_it_evicted_rebinds_even_once_rebuilt(
             except FileNotFoundError as gone:
                 # Another reader binds the evicted coordinate (ephemeral rebuild)
                 # before this read's failure is classified; the read still retries.
-                with instance.bind_accepted_projection(behind) as rebuilt:
+                with instance.bind_accepted_projection(
+                    behind, allow_historical_build=True
+                ) as rebuilt:
                     assert rebuilt.accepted.git_oid == behind.git_oid
                 raise gone
         return read_bytes(path)
 
     monkeypatch.setattr(Path, "read_bytes", evicted_then_rebuilt)
-    with instance.bind_accepted_projection(behind) as projection:
+    with instance.bind_accepted_projection(behind, allow_historical_build=True) as projection:
         assert interleaved == [True]
         assert projection.accepted.git_oid == behind.git_oid
 
@@ -629,3 +631,18 @@ def test_released_pieces_with_cutoff_preserves_newer_entries(tmp_path: Path) -> 
     assert mvcc_module.released_mvcc_manifests(directory, through=4) == {}
     assert mvcc_module.released_mvcc_manifests(directory, through=5) == {newer.name: 5}
     assert mvcc_module.released_mvcc_manifests(directory) == {}
+
+
+def test_write_checks_an_explicit_evicted_read_coordinate(tmp_path: Path) -> None:
+    instance, _ = seed_write_surface(tmp_path)
+    instance.retention = RetentionSettings(generations=2)
+    early = instance.accepted_coordinate()
+    for title in ("later", "latest", "current"):
+        _write(instance, _set(WI1, "title", title))
+    instance.evict_projection_pieces()
+    assert early.git_oid not in _manifest_oids(instance)
+    _write(
+        instance,
+        {"op": "add", "subject": WI1, "field": "labels", "value": "urgent"},
+        at=early.git_oid,
+    )

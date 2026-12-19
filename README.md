@@ -278,8 +278,8 @@ Use `cruxible hook install` to give Claude Code context at session start.
   and `next` (`--delta`). Write with `set` and `write`. Manage pipelines with
   `pipeline plan|test|stage|replay`. Grep YAML in `.cruxible/floor/`.
 - **[MCP](docs/mcp-tools.md)** · Configure your client to run `uvx cruxible mcp`
-  for a focused 16-tool surface (`orient`, `query`, `sql`, `get`, `backlinks`,
-  `next`, `write`, `proposal_*`, `inbox_*`, `whoami`, `server_info`).
+  for queries, evidence inspection, work leases, writes, proposal review,
+  inbox management and identity checks.
 - **[Agent Skills](skills/)** · Install offline with `cruxible skills install`
   or use `npx skills add cruxible-ai/cruxible`.
 

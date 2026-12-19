@@ -1336,7 +1336,9 @@ def _replay_measured_run(
                 )
     coordinate = accepted_coordinate_at(instance, grain.state.bound_coordinate)
     try:
-        with instance.bind_accepted_projection(coordinate) as projection:
+        with instance.bind_accepted_projection(
+            coordinate, allow_historical_build=True
+        ) as projection:
 
             def exact(identity: ArtifactIdentity, digest: str) -> tuple[object, str] | None:
                 row = projection.typed.envelope(identity.qualified)

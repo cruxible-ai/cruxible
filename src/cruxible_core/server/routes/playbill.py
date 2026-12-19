@@ -1146,8 +1146,12 @@ def get_inbox_item(instance_id: str, item_id: str) -> contracts.InboxItem:
 
 
 @router.post("/{instance_id}/inbox/{item_id}/ack", response_model=contracts.InboxDispositionResult)
-def ack_inbox_item(instance_id: str, item_id: str) -> contracts.InboxDispositionResult:
-    return playbill_api.playbill_inbox_ack(resolve_server_instance_id(instance_id), item_id)
+def ack_inbox_item(
+    instance_id: str, item_id: str, req: contracts.InboxAckRequest | None = None
+) -> contracts.InboxDispositionResult:
+    return playbill_api.playbill_inbox_ack(
+        resolve_server_instance_id(instance_id), item_id, reason=None if req is None else req.reason
+    )
 
 
 @router.post(

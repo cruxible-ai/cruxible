@@ -10,6 +10,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+from importlib import metadata
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Literal
@@ -56,6 +57,10 @@ class ServiceInstallConfigV1(BaseModel):
 
 
 def resolved_cruxible_executable() -> Path:
+    # Do not resolve the interpreter symlink: it identifies the active venv.
+    sibling = Path(sys.executable).parent / "cruxible"
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return sibling.resolve(strict=True)
     found = shutil.which("cruxible")
     if found is None:
         raise ConfigError("cruxible executable is not on PATH; activate the installation first")
@@ -63,6 +68,21 @@ def resolved_cruxible_executable() -> Path:
     if not executable.is_file() or not os.access(executable, os.X_OK):
         raise ConfigError(f"recorded cruxible executable is not executable: {executable}")
     return executable
+
+
+def editable_installation() -> bool:
+    """PEP 610 identifies editable installs even with a site-packages import hook."""
+    import cruxible_core
+
+    try:
+        direct_url = metadata.distribution("cruxible").read_text("direct_url.json")
+        if direct_url:
+            origin = json.loads(direct_url)
+            if isinstance(origin, dict) and isinstance(info := origin.get("dir_info"), dict):
+                return info.get("editable") is True
+    except (metadata.PackageNotFoundError, OSError, ValueError):
+        pass
+    return not {"site-packages", "dist-packages"}.intersection(Path(cruxible_core.__file__).parts)
 
 
 def service_destination(platform: str, *, home: Path | None = None) -> Path:

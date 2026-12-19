@@ -229,9 +229,28 @@ def test_run_server_serves_the_owner_only_socket_by_descriptor(
         seen["mode"] = stat.S_IMODE(socket_file.stat().st_mode)
         seen["dir_mode"] = stat.S_IMODE(socket_file.parent.stat().st_mode)
 
+    class _FakeConfig:
+        def __init__(self, app: object, **kwargs: object) -> None:
+            self.app = app
+            self.kwargs = kwargs
+
+    class _FakeServer:
+        def __init__(self, config: _FakeConfig) -> None:
+            self.config = config
+
+        def run(self) -> None:
+            capture_run(self.config.app, **self.config.kwargs)
+
+        async def shutdown(self, sockets: object = None) -> None:
+            return None
+
     monkeypatch.setenv("CRUXIBLE_STATE_ROOT", str(tmp_path / "server-state"))
     monkeypatch.delenv("CRUXIBLE_SERVER_AUTH", raising=False)
-    monkeypatch.setitem(sys.modules, "uvicorn", SimpleNamespace(run=capture_run))
+    monkeypatch.setitem(
+        sys.modules,
+        "uvicorn",
+        SimpleNamespace(run=capture_run, Config=_FakeConfig, Server=_FakeServer),
+    )
     reset_runtime_credential_store()
     reset_registry()
     try:
@@ -254,8 +273,28 @@ def test_run_server_refuses_a_shared_socket_directory_before_uvicorn(
     called: list[object] = []
     monkeypatch.setenv("CRUXIBLE_STATE_ROOT", str(tmp_path / "server-state"))
     monkeypatch.delenv("CRUXIBLE_SERVER_AUTH", raising=False)
+
+    class _FakeConfig:
+        def __init__(self, app: object, **kwargs: object) -> None:
+            self.app = app
+            self.kwargs = kwargs
+
+    class _FakeServer:
+        def __init__(self, config: _FakeConfig) -> None:
+            self.config = config
+
+        def run(self) -> None:
+            called.append(self.config.kwargs)
+
+        async def shutdown(self, sockets: object = None) -> None:
+            return None
+
     monkeypatch.setitem(
-        sys.modules, "uvicorn", SimpleNamespace(run=lambda *a, **k: called.append(k))
+        sys.modules,
+        "uvicorn",
+        SimpleNamespace(
+            run=lambda *a, **k: called.append(k), Config=_FakeConfig, Server=_FakeServer
+        ),
     )
     reset_runtime_credential_store()
     reset_registry()

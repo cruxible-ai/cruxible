@@ -46,8 +46,8 @@ was selected, and entering one workspace never retargets another.
 When none of these names a daemon, the CLI uses the one answering at
 `<CRUXIBLE_STATE_ROOT>/run/daemon.sock` (the socket the MCP adapter finds or
 starts), reported as `transport=state_root`. It never starts a daemon itself.
-Commands run in server mode: the CLI sends each one to that daemon, which holds
-the state; with no daemon, a command refuses and says how to start one
+For daemon commands, the CLI sends each request to the daemon that holds
+the state. With no daemon, the command refuses and says how to start one
 (`cruxible server start --socket <state root>/run/daemon.sock`).
 
 `--principal-id` (or `CRUXIBLE_PRINCIPAL_ID`) names the principal this process
@@ -112,6 +112,45 @@ cursors, and `body store -`. One command reads stdin for one argument; a second
 `-` is refused. Real artifacts stay files: signed source
 bundles, kit and provider lock files, key directories, cited workspace files
 and block pages.
+
+## login, deploy and pull
+
+These commands use the Cloud API directly. They ignore daemon options and
+workspace bindings. On first login, supply the API origin and organization
+with flags or set `CRUXIBLE_CLOUD_API_URL` and `CRUXIBLE_CLOUD_ORG_ID`.
+
+~~~bash
+cruxible login --api-url https://api.example.org --org org_example --no-browser
+cruxible login --status
+cruxible deploy world.json --dry-run
+cruxible deploy --from-snapshot inst_example --state-root ./state --at 2 --dry-run
+cruxible pull inst_example --at 2 --out world.tar.gz --unpack ./offline
+git --git-dir=./offline/instances/inst_example/ledger.git log --oneline main
+cruxible login --logout
+~~~
+
+Open the displayed URL and enter the short code. With `--json`, instructions
+go to stderr and the browser stays closed. Login saves a session per API in
+`~/.cruxible/cloud/sessions.json` (mode `0600`). The last login selects the
+default API. Logout forgets the local session for the selected API. Deploy
+and pull use `CRUXIBLE_CLOUD_API_KEY` first, then
+`CRUXIBLE_CLOUD_SESSION_TOKEN`, then the stored session.
+
+Deploy accepts a JSON file or `-` for stdin. Use `--principal` to select a
+bound principal. A snapshot creates a world with the original instance ID.
+Supply an archive file or a local instance ID. A local export reads
+`CRUXIBLE_STATE_ROOT` (default `~/.cruxible`) unless `--state-root` is set.
+Archives up to 8 MiB travel inline by default. Larger ones are staged first,
+up to 128 MiB. Set `--inline-max-bytes 0` to stage every archive, including
+during a dry run.
+
+`cruxible pull` verifies the archive and signed history before writing. The default
+filename is `<instance_id>-gen-<G>.tar.gz`. For pull and local export,
+`--at` accepts a generation number, a unique Git OID prefix of at least 12
+hex digits, a tagged semantic or generation root, or `head` (the default).
+Use an empty directory for `--unpack`. The restored ledger supports offline
+inspection. Serving it requires separate custody of the matching daemon
+signing key. The archive contains no private keys.
 
 ## context
 
@@ -785,13 +824,18 @@ or remembered context.
 
 ```text
 cruxible hook session-start [--dir DIR] [--timeout SECONDS] [--quiet-when-clean]
-cruxible hook install [--settings PATH] [--command TEXT] [--print] [--json]
+                            [--format text|gemini|antigravity|cursor|copilot|cline]
+cruxible hook check [--directory DIR] [--cursor-file PATH] [--timeout SECONDS]
+                    [--format text|gemini|antigravity|cursor|copilot|cline] [--json]
+cruxible hook install [--harness claude|codex|gemini|antigravity] [--active]
+                      [--settings PATH] [--command TEXT] [--print] [--json]
 ```
 
 `session-start` is a coding-agent `SessionStart` hook. It reads `next` for the
-instance the folder (or `DIR`) is attached to, through a daemon that already
-answers (the binding's transport, the environment or remembered context, else
-the default socket). When the queue holds drifted citations
+instance the folder (or `DIR`, or `cwd`/`workspacePaths`/`workspaceRoots` from
+stdin JSON when using a non-text `--format`) is attached to, through a daemon
+that already answers (the binding's transport, the environment or remembered
+context, else the default socket). When the queue holds drifted citations
 (`citation_drifted`), stale dependencies (`claim_dependency_stale`), unread
 inbox items (`line_inbox_unread`, counted by item) or proposals awaiting review
 (`proposal_awaiting_approval`, `proposal_awaiting_activation`), it prints a
@@ -803,18 +847,60 @@ proposal only a reviewer can approve. When the queue holds none of those, it
 reads `orient` and prints one quiet orientation line naming the attached
 instance, accepted claim count, and live Subject kinds so a new session knows
 Cruxible tracks this workspace; pass `--quiet-when-clean` to print nothing on a
-clean queue. It always prints nothing and exits 0 when no workspace is
-attached, when no daemon answers, on any error, or when the read takes longer
-than `--timeout` (default 8 seconds). It never starts a daemon and never
-writes. Like `skills`, it reads no root options; `CRUXIBLE_ENV_FILE` is
-honored.
+clean queue. `--format` wraps the message (or emits a harness-valid empty JSON
+no-op when silent, offline, or timed out) for harnesses that require structured
+JSON on stdout (`gemini`, `antigravity`, `cursor`, `copilot`, or `cline`);
+`text` (the default) prints raw text for Claude Code and Codex CLI and prints
+nothing when silent. It always exits 0 when no workspace is attached, when no
+daemon answers, on any error, or when the read takes longer than `--timeout`
+(default 8 seconds). It never starts a daemon and never writes. Like `skills`,
+it reads no root options; `CRUXIBLE_ENV_FILE` is honored.
 
-`install` adds `cruxible hook session-start` (or `--command`) as a
-`SessionStart` hook in a Claude Code settings file, `.claude/settings.json`
-under the current directory unless `--settings` names another, keeping every
-other setting and hook. A file that already runs the command is left
-unchanged; a file that is not a JSON object is refused, never overwritten.
-`--print` prints the JSON snippet and writes nothing.
+`install` adds `cruxible hook session-start` (or `--command`) to a coding-agent
+harness settings file, keeping every other setting and hook:
+
+- `--harness claude` (default): `.claude/settings.json` (`SessionStart`, plus `UserPromptSubmit` with `--active`).
+- `--harness codex`: `.codex/hooks.json` (`SessionStart`, plus `UserPromptSubmit` with `--active`; approve project hooks once via `/hooks` in Codex).
+- `--harness gemini`: `.gemini/settings.json` (`SessionStart`, plus `BeforeAgent` with `--active`, using `--format gemini` and `timeout: 15000` ms).
+- `--harness antigravity`: `.agents/hooks.json` under the `"cruxible"` key (`SessionStart`, plus `PreInvocation` with `--active`, using `--format antigravity`).
+
+Pass `--settings` to target another file path. A file that already runs the
+command is left unchanged; a file that is not a JSON object is refused, never
+overwritten. `--print` prints the harness JSON snippet and writes nothing.
+
+With `--active`, installation also registers `cruxible hook check` (with
+`--format` when required by the harness). The first check saves the current
+cursor silently under `~/.cruxible/hook-cursors/` for this instance and
+workspace. Later checks report new events once, or stay silent (or emit the
+harness's empty JSON no-op under `--format`) when nothing changed, on errors,
+or on timeout (default 5 seconds). Under `--format antigravity`, `check` reads
+stdin JSON and exits silently when `invocationNum > 0` so it only checks once
+per turn. Use `--json` (cannot be combined with a non-text `--format`) to
+receive a raw page of events instead of a summary.
+
+## watch
+
+```text
+cruxible watch [--on TYPE]... [--exec CMD] [--after CURSOR] [--cursor-file PATH]
+               [--once] [--json] [--reconnect-delay SECONDS]
+```
+
+Watch starts at the current head and prints one line per event. Use `--json`
+for JSON lines. Filter by `generation_accepted`, `proposal_submitted`,
+`proposal_approved`, `proposal_rejected` (including withdrawals),
+`proposal_activated`, `inbox_added`, or `next_changed`.
+
+For example, `cruxible watch --on proposal_approved --once` waits for the next
+approval. Use `--exec CMD` to run a local shell command for each match. It
+receives event JSON on stdin and the variables `CRUXIBLE_EVENT_TYPE`,
+`CRUXIBLE_EVENT_CURSOR`, `CRUXIBLE_EVENT_SEQ`, `CRUXIBLE_INSTANCE_ID`,
+`CRUXIBLE_PROPOSAL_ID` and `CRUXIBLE_GENERATION_GIT_OID`. An unsuccessful
+command logs its exit status and watching continues unless you used `--once`.
+
+Watch reconnects with the last cursor. Use `--cursor-file` to resume across
+runs or `--after` to override the saved cursor. Notifications are best effort.
+If a cursor has expired or the daemon rebuilt the event log, watch warns and
+resumes from the current head. Run `cruxible next` to refresh your view.
 
 ## console
 
@@ -1667,8 +1753,7 @@ definition. A missing file, a path outside the workspace, a hidden or reserved
 kit path, or the automation template's own path refuses
 `cruxible.kit.file_refused` with its repair, before the build runs.
 
-Kit build, status, add, and remove are CLI, HTTP, and SDK operations (not part
-of the 16-tool MCP surface). HTTP:
+Kit build, status, add, and remove are CLI, HTTP, and SDK operations. HTTP endpoints include
 `POST /{instance}/kits/build`, `GET /{instance}/kits`,
 `POST /{instance}/kits` and `POST /{instance}/kits/remove`.
 SDK: `read_kit_directory`, `write_kit_directory`, `stage_kit_providers`,
@@ -3839,8 +3924,8 @@ backing was the Claim it states would be a source block projected as its own
 projection, the overlap the two kinds never allow.
 
 Projection block operations (`block repin`, `block sync`, `block detach`,
-`block depublish`) run through the CLI and Python SDK (they are not part of the
-16-tool MCP surface; MCP `next` renders CLI fallback commands for block repairs).
+`block depublish`) run through the CLI and Python SDK.
+MCP `next` renders CLI fallback commands for block repairs.
 Detaching is `block detach`: its preview
 reports what the edit would change and is pinned to the pages' bytes, and a
 commit with `at` refuses if a page changed since. When no block can be detached

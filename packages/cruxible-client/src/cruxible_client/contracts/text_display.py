@@ -1442,7 +1442,11 @@ def next_claim_about(item: NextItem) -> str | None:
             return shown
         return f"{shown}; +{rest} more: cruxible proposal review {item.subject_identity}"
     predicate = item.detail.get("predicate") if isinstance(item.detail, dict) else None
-    subject = next((ref for ref in item.related_identities if ref.startswith("subjects/")), None)
+    subject = item.detail.get("subject") if isinstance(item.detail, dict) else None
+    if not isinstance(subject, str) or not subject.startswith("subjects/"):
+        subject = next(
+            (ref for ref in item.related_identities if ref.startswith("subjects/")), None
+        )
     if not isinstance(predicate, str) or subject is None:
         return None
     subject_name = subject.removeprefix("subjects/").removesuffix(".json")
@@ -1595,6 +1599,9 @@ def next_lines(
         ):
             lines.append(f"  {line}")
         lines.append(f"  repair: {next_repair_hint(item.repair)}")
+        command = item.detail.get("repair_command") if isinstance(item.detail, dict) else None
+        if isinstance(command, str) and command.strip() and command.strip() != item.repair.command:
+            lines.append(f"  command: {command.strip()}")
         for alternative in item.repair.alternatives:
             lines.append(f"  or: {next_repair_hint(alternative)}")
         operands = dict.fromkeys(

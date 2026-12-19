@@ -52,6 +52,7 @@ from cruxible_core.server.service_install import (
     build_service_config,
     current_service_platform,
     durable_credentials_available,
+    editable_installation,
     install_service,
     load_service_config,
     render_service,
@@ -661,6 +662,13 @@ def server_install_service_cmd(
             "service_install.tcp_requires_auth: a TCP daemon refuses to start without auth, "
             "so this service would never come up; repair: rerun install-service with "
             "--socket PATH, or with --auth"
+        )
+    if editable_installation():
+        click.echo(
+            f"Warning: {config.executable} uses an editable checkout. Moving or deleting "
+            "the worktree can break the installed service. Use a permanent installation "
+            "for unattended startup.",
+            err=True,
         )
     if print_only:
         click.echo(render_service(config).decode("utf-8"), nl=False)

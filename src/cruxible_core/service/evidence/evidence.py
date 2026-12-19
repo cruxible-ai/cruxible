@@ -1597,16 +1597,20 @@ def service_evaluate_playbill_claim_verdict(
     # Only a caller's shared batch context amortizes whole-coordinate reads.
     batched = read_context is not None
     read_context = read_context or ClaimVerdictReadContext(instance, coordinate)
-    evaluated = evaluate_claim_verdict_context(
-        instance,
-        coordinate=coordinate,
-        claim_identity=claim_identity,
-        evaluation_time=evaluation_time,
-        read_context=read_context,
-        batched=batched,
-        external_readers=external_readers,
-        time_boundaries=time_boundaries,
-    )
+    from contextlib import nullcontext
+
+    scope = instance.historical_read(coordinate) if at is not None else nullcontext()
+    with scope:
+        evaluated = evaluate_claim_verdict_context(
+            instance,
+            coordinate=coordinate,
+            claim_identity=claim_identity,
+            evaluation_time=evaluation_time,
+            read_context=read_context,
+            batched=batched,
+            external_readers=external_readers,
+            time_boundaries=time_boundaries,
+        )
     return PlaybillClaimVerdictQuery(
         coordinate=AcceptedCoordinate.from_internal(coordinate),
         claim_identity=evaluated.accepted.claim.identity.qualified,

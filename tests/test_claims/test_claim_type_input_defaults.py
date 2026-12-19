@@ -855,7 +855,9 @@ def test_inferred_kind_lint_does_one_indexed_lookup_at_two_sizes(
         return sources.get(identity)
 
     projection = SimpleNamespace(typed=SimpleNamespace(source=source, envelopes=lambda **_: ()))
-    monkeypatch.setattr(instance, "bind_accepted_projection", lambda _: nullcontext(projection))
+    monkeypatch.setattr(
+        instance, "bind_accepted_projection", lambda *_a, **_kw: nullcontext(projection)
+    )
     lint = lint_claim_type_input(
         instance,
         ClaimTypeInputRecord(
