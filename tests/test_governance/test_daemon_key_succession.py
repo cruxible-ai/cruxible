@@ -8,7 +8,6 @@ import struct
 from pathlib import Path
 
 import pytest
-from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
@@ -63,6 +62,7 @@ from cruxible_core.service.authoring.documents import (
 )
 from cruxible_core.service.proposals.review import service_prepare_playbill_approval
 from cruxible_core.storage.cas import BodyAccessContext
+from tests.test_governance._webauthn import sign_es256
 
 _TS = "2026-12-12T16:00:00.000000Z"
 
@@ -106,10 +106,7 @@ def _sign_webauthn_approval(
         },
         separators=(",", ":"),
     ).encode("utf-8")
-    sig = private_key.sign(
-        auth_data + hashlib.sha256(client_data_raw).digest(),
-        ec.ECDSA(hashes.SHA256()),
-    )
+    sig = sign_es256(private_key, auth_data + hashlib.sha256(client_data_raw).digest())
     return ApprovalAttestationV2(
         signer_id=statement.signer_id,
         signing_semantic_root=statement.signing_semantic_root,

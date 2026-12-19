@@ -561,6 +561,7 @@ def _service_submit_playbill_approval_inner(
         submission,
         candidate=candidate.candidate,
         principals=signing_generation.principals,
+        require_low_s=True,
         purpose="principal-lifecycle" if principal_lifecycle else "ordinary-artifact",
     )
     if moved:

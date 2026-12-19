@@ -5924,7 +5924,9 @@ passkey NIST P-256 public key pinned to `--rp-id`, `--origin`, and
 `--credential-id` (with user verification required by default unless
 `--no-user-verification` is explicitly governed); no private key enters the CLI
 or daemon, and approval/credential-mint assertions verify offline against the
-governed principal record. `principal rotate daemon --name NAME` asks the
+governed principal record. New WebAuthn approvals require a low-S P-256
+signature in canonical DER. Clients must submit this form. Historical
+approvals verify against their original bytes. `principal rotate daemon --name NAME` asks the
 daemon to stage a fresh Ed25519 signing key inside managed custody (never
 client `--key-dir`) and submit a governed `principals/daemon.json` succession
 proposal; once approved and activated, the rotation generation is signed by the
