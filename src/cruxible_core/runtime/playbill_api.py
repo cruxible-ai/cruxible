@@ -148,6 +148,7 @@ from cruxible_core.ledger.ledger_mirror import LedgerMirrorStateV1
 from cruxible_core.proposals.proposals import AuthenticatedActor
 from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
 from cruxible_core.runtime.execution_policy import (
+    effective_allowed_provider_builds,
     enforce_customer_code_execution_supported,
 )
 from cruxible_core.runtime.host_api import attach_workspace, attachable_workspace
@@ -963,8 +964,8 @@ def playbill_kit_add(instance_id: str, request: KitAddRequest) -> KitChangeResul
     manager = get_playbill_manager()
     operator = manager.provider_runtime_operator()
     try:
-        allowed_provider_builds = (
-            operator.require_operational_config().allowed_provider_build_keys()
+        allowed_provider_builds = effective_allowed_provider_builds(
+            operator.require_operational_config()
         )
     except ProviderLocalRuntimeRefused:
         from cruxible_core.service.procedures.provider_installation import _refuse_unavailable_lane

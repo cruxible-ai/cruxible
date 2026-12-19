@@ -306,6 +306,22 @@ def enforce_customer_code_execution_supported(
         raise CustomerCodeExecutionUnsupportedError(_unsupported_detail(environ))
 
 
+def effective_allowed_provider_builds(
+    config: object | None,
+) -> frozenset[tuple[str, str, str, str]] | None:
+    """An omitted local build list is unrestricted only outside hosted profiles."""
+    keys = getattr(config, "allowed_provider_build_keys", None)
+    allowed: frozenset[tuple[str, str, str, str]] | None
+    if callable(keys):
+        allowed = keys()
+    else:
+        raw = getattr(config, "allowed_provider_builds", None)
+        allowed = None if raw is None else frozenset(item.key() for item in raw)
+    if allowed is None and hosted_server_profile():
+        return frozenset()
+    return allowed
+
+
 def hosted_build_class(
     provider: object,
     allowed: frozenset[tuple[str, str, str, str]] | None,
