@@ -255,3 +255,40 @@ def test_deploy_missing_archive_and_pull_atomic_failure(
     )
     assert ok.exit_code == 0, ok.output
     assert good_out.is_file() and (unpack_target / "instances" / ID).is_dir()
+
+
+@pytest.mark.parametrize(
+    ("api", "uri", "allowed", "opens"),
+    [
+        (URL, "https://cloud.test:443/verify", True, True),
+        (URL, "https://other.test/verify", False, False),
+        (URL, "https://cloud.test:444/verify", False, False),
+        (URL, "http://cloud.test/verify", False, False),
+        ("http://localhost:8000", "http://localhost:8000/verify", True, False),
+    ],
+)
+def test_login_confines_verification_to_cloud_origin(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    api: str,
+    uri: str,
+    allowed: bool,
+    opens: bool,
+) -> None:
+    opened: list[str] = []
+
+    def handle(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/token"):
+            assert allowed
+            return httpx.Response(200, json=GRANT)
+        return httpx.Response(200, json={**START, "verification_uri": uri, "interval": 1})
+
+    monkeypatch.setattr(
+        "cruxible_core.cli.commands.cloud.CruxibleCloudClient",
+        lambda url: CruxibleCloudClient(url, transport=httpx.MockTransport(handle)),
+    )
+    monkeypatch.setattr("webbrowser.open", opened.append)
+    result = runner.invoke(cli, ["login", "--api-url", api])
+    assert (result.exit_code == 0) == allowed, result.output
+    assert (START["user_code"] in result.output) == allowed
+    assert opened == (["https://cloud.test/verify"] if opens else [])

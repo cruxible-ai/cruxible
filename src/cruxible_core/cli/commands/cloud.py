@@ -126,8 +126,17 @@ def login(
 
             def display(grant: DeviceAuthStartResponse) -> None:
                 uri = normalize_api_url(grant.verification_uri)
+                target, api = httpx.URL(uri), httpx.URL(url)
+                if (target.scheme, target.raw_host, target.port) != (
+                    api.scheme,
+                    api.raw_host,
+                    api.port,
+                ):
+                    raise click.ClickException(
+                        "Device verification URL must match the configured Cloud API origin."
+                    )
                 click.echo(f"Open {uri} and enter {grant.user_code}", err=True)
-                if not (no_browser or as_json):
+                if target.scheme == "https" and not (no_browser or as_json):
                     webbrowser.open(uri)
 
             with CruxibleCloudClient(url) as client:

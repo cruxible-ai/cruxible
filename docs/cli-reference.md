@@ -129,7 +129,10 @@ git --git-dir=./offline/instances/inst_example/ledger.git log --oneline main
 cruxible login --logout
 ~~~
 
-Open the displayed URL and enter the short code. With `--json`, instructions
+Use HTTPS for the Cloud API. HTTP is allowed for loopback testing only.
+Login checks that the verification URL has the same origin as the API and
+opens a browser only for HTTPS. Open the displayed URL and enter the short
+code. With `--json`, instructions
 go to stderr and the browser stays closed. Login saves a session per API in
 `~/.cruxible/cloud/sessions.json` (mode `0600`). The last login selects the
 default API. Logout forgets the local session for the selected API. Deploy
