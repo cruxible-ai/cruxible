@@ -590,11 +590,39 @@ def test_discovery_checks_configured_names_before_import_and_sanitizes_failures(
     assert not policy.registered_isolated_executors()
 
 
+def _assert_unavailable(environ: dict[str, str] | None = None) -> None:
+    assert not policy.isolated_execution_available(environ)
+    assert not policy.customer_code_execution_supported(environ)
+    assert not policy.provider_lane_applicable(environ)
+    with pytest.raises(CustomerCodeExecutionUnsupportedError):
+        policy.enforce_customer_code_execution_supported(environ)
+    with pytest.raises(CustomerCodeExecutionUnsupportedError):
+        policy.selected_executor(environ)
+
+
+def test_executor_trust_and_live_registration(
+    hosted: FakeExecutor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = {
+        "CRUXIBLE_HOSTED_SERVER_PROFILE": "shared",
+        "CRUXIBLE_HOSTED_ISOLATED_EXECUTION_BACKEND": "fake",
+        "CRUXIBLE_HOSTED_TRUSTED_EXECUTORS": json.dumps({"fake": "sha256:" + "b" * 64}),
+    }
+    _assert_unavailable(env)
+    assert policy.isolated_execution_available()
+    hosted.record = hosted.record.model_copy(update={"protocol_max": 2})
+    _assert_unavailable()
+
+    def unavailable() -> None:
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(hosted, "registration", unavailable)
+    _assert_unavailable()
+
+
 def test_incompatible_or_unhealthy_executor_refuses_before_prepare(
     monkeypatch: pytest.MonkeyPatch, hosted: FakeExecutor
 ) -> None:
-    from cruxible_core.errors import CustomerCodeExecutionUnsupportedError
-
     for update in (
         {"healthy": False},
         {"protocol_min": 2, "protocol_max": 3},
@@ -608,8 +636,7 @@ def test_incompatible_or_unhealthy_executor_refuses_before_prepare(
         executor.record = executor.record.model_copy(update=update)
         monkeypatch.setattr(policy, "_REGISTERED_ISOLATED_EXECUTORS", {})
         policy.register_isolated_executor(executor)
-        with pytest.raises(CustomerCodeExecutionUnsupportedError):
-            policy.selected_executor()
+        _assert_unavailable()
         assert not executor.calls
 
 

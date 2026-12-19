@@ -78,9 +78,11 @@ class DuplicateBackendError(CustomerCodeExecutionUnsupportedError, ValueError):
     """A second owner for one backend is always ambiguous."""
 
 
-def _configured_pins(pins: Mapping[str, str] | None) -> Mapping[str, str] | None:
+def _configured_pins(
+    pins: Mapping[str, str] | None, *, environ: Mapping[str, str] | None = None
+) -> Mapping[str, str] | None:
     """Optional daemon configuration maps advertised backend names to SHA-256 pins."""
-    raw = os.getenv("CRUXIBLE_HOSTED_TRUSTED_EXECUTORS")
+    raw = (os.environ if environ is None else environ).get("CRUXIBLE_HOSTED_TRUSTED_EXECUTORS")
     if raw is None:
         return pins
     try:
@@ -131,58 +133,73 @@ def discover_isolated_executors(
     the implementation and cannot authenticate arbitrary installed code.
     """
     trusted_plugins = _configured_pins(trusted_plugins)
-    staged: dict[str, _Entry] = {}
-    with _lock:
-        for point in sorted(entry_points(group=group), key=lambda p: p.name):
-            try:
-                if trusted_plugins is not None and point.name not in trusted_plugins:
-                    raise ValueError
-                loaded = point.load()
-                entry = _entry(
-                    loaded() if isinstance(loaded, type) else loaded, pins=trusted_plugins
-                )
+    candidates = []
+    points = sorted(entry_points(group=group), key=lambda p: p.name)
+    try:
+        for point in points:
+            if trusted_plugins is not None and point.name not in trusted_plugins:
+                raise ValueError
+            loaded = point.load()
+            entry = _entry(loaded() if isinstance(loaded, type) else loaded, pins=trusted_plugins)
+            if trusted_plugins is not None and entry.record.backend_id != point.name:
+                raise ValueError
+            candidates.append((point, entry))
+        staged: dict[str, _Entry] = {}
+        with _lock:
+            for point, entry in candidates:
                 key = entry.record.backend_id
-                if trusted_plugins is not None and key != point.name:
-                    raise ValueError
                 if key in staged or key in _REGISTERED_ISOLATED_EXECUTORS:
                     raise ValueError
                 staged[key] = entry
-            except Exception as exc:
-                raise IsolatedExecutorDiscoveryError(
-                    name=point.name,
-                    entry_point=point.value,
-                    distribution=None if point.dist is None else point.dist.name,
-                    group=group,
-                    detail=f"IsolatedExecutor protocol failed ({type(exc).__name__})",
-                ) from None
-        _REGISTERED_ISOLATED_EXECUTORS.update(staged)
+            _REGISTERED_ISOLATED_EXECUTORS.update(staged)
+    except Exception as exc:
+        raise IsolatedExecutorDiscoveryError(
+            name=point.name,
+            entry_point=point.value,
+            distribution=None if point.dist is None else point.dist.name,
+            group=group,
+            detail=f"IsolatedExecutor protocol failed ({type(exc).__name__})",
+        ) from None
     return tuple(entry.record for entry in staged.values())
 
 
-def selected_executor() -> tuple[IsolatedExecutor, IsolatedExecutorRegistrationV2]:
-    enforce_customer_code_execution_supported()
-    entry = _REGISTERED_ISOLATED_EXECUTORS.get(isolated_execution_backend() or "")
-    if (
-        entry is None
-        or entry.executor is None
-        or not isinstance(entry.record, IsolatedExecutorRegistrationV2)
-    ):
-        raise CustomerCodeExecutionUnsupportedError("no callable isolated executor")
+def _ready_entry(environ: Mapping[str, str] | None) -> _Entry:
+    backend = isolated_execution_backend(environ)
+    with _lock:
+        entry = _REGISTERED_ISOLATED_EXECUTORS.get(backend or "")
+    if entry is None:
+        raise CustomerCodeExecutionUnsupportedError(_unsupported_detail(environ))
     record = entry.record
-    pins = _configured_pins(None)
+    pins = _configured_pins(None, environ=environ)
     if pins is not None and pins.get(record.backend_id) != record.implementation_digest:
         raise CustomerCodeExecutionUnsupportedError("untrusted isolated executor")
+    if isinstance(record, IsolatedExecutorRegistration):
+        return entry
     try:
-        ready = entry.executor.registration() == record and record.healthy
+        ready = (
+            entry.executor is not None
+            and record.healthy
+            and record.protocol_min <= 1 <= record.protocol_max
+            and record.capabilities.supports_remote_fencing
+            and entry.executor.registration() == record
+        )
     except Exception:
         ready = False
-    if (
-        not ready
-        or not record.protocol_min <= 1 <= record.protocol_max
-        or not record.capabilities.supports_remote_fencing
-    ):
+    if not ready:
         raise CustomerCodeExecutionUnsupportedError("executor unavailable or incompatible")
-    return entry.executor, record
+    return entry
+
+
+def selected_executor(
+    environ: Mapping[str, str] | None = None,
+) -> tuple[IsolatedExecutor, IsolatedExecutorRegistrationV2]:
+    profile = hosted_server_profile(environ)
+    if profile and profile not in KNOWN_HOSTED_SERVER_PROFILES:
+        raise HostedProfileUnknownError(profile)
+    entry = _ready_entry(environ)
+    if entry.executor is None or not isinstance(entry.record, IsolatedExecutorRegistrationV2):
+        raise CustomerCodeExecutionUnsupportedError("no callable isolated executor")
+    return entry.executor, entry.record
 
 
 def check_resources(
@@ -246,9 +263,12 @@ def isolated_execution_backend(environ: Mapping[str, str] | None = None) -> str 
 
 
 def isolated_execution_available(environ: Mapping[str, str] | None = None) -> bool:
-    """Return whether a REGISTERED isolated executor is selected and available."""
-    backend = isolated_execution_backend(environ)
-    return backend is not None and backend in registered_isolated_executors()
+    """Check configured trust and readiness, including the live V2 registration."""
+    try:
+        _ready_entry(environ)
+    except CustomerCodeExecutionUnsupportedError:
+        return False
+    return True
 
 
 def _unsupported_detail(environ: Mapping[str, str] | None = None) -> str:
@@ -277,10 +297,8 @@ def customer_code_execution_supported(environ: Mapping[str, str] | None = None) 
 def provider_lane_applicable(environ: Mapping[str, str] | None = None) -> bool:
     """Whether the Provider lane is part of this deployment's surface at all.
 
-    Distinct from "the lane is healthy". A shared hosted profile with no
-    registered isolated executor cannot run Provider code and will not until one
-    is registered here -- so reporting that lane as available, and then refusing
-    every run, is a health field saying the opposite of what it means.
+    A shared hosted profile requires a trusted, ready executor before
+    reporting that the Provider lane can run.
 
     A profile this build cannot read stays applicable: that is a
     misconfiguration to be refused typed at the spawn, not an absence to be
@@ -302,8 +320,8 @@ def enforce_customer_code_execution_supported(
         return
     if profile not in KNOWN_HOSTED_SERVER_PROFILES:
         raise HostedProfileUnknownError(profile)
-    if profile == SHARED_HOSTED_SERVER_PROFILE and not isolated_execution_available(environ):
-        raise CustomerCodeExecutionUnsupportedError(_unsupported_detail(environ))
+    if profile == SHARED_HOSTED_SERVER_PROFILE:
+        _ready_entry(environ)
 
 
 def effective_allowed_provider_builds(
