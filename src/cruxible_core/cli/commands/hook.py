@@ -30,7 +30,8 @@ import os
 import shlex
 import sys
 import threading
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,7 +40,7 @@ from typing import TYPE_CHECKING, Any
 import click
 
 from cruxible_core.cli.commands._common import _emit_json
-from cruxible_core.cli.commands._event_cursor import load_cursor, save_cursor
+from cruxible_core.cli.commands._event_cursor import cursor_lock, load_cursor, save_cursor
 from cruxible_core.cli.main import handle_errors
 
 if TYPE_CHECKING:
@@ -736,8 +737,10 @@ def hook_install(
 
 
 def _check_events(
-    directory: Path | None, cursor_file: Path | None
-) -> tuple[Path, InstanceEventsResponseV1] | None:
+    directory: Path | None,
+    cursor_file: Path | None,
+    publish: Callable[[Path, InstanceEventsResponseV1], None],
+) -> None:
     from cruxible_client.authoring.env_file import apply_env_file
     from cruxible_client.errors import DataValidationError
     from cruxible_client.transport.http import CruxibleClient
@@ -746,29 +749,31 @@ def _check_events(
     apply_env_file(None)
     target = attention_target((directory or Path.cwd()).resolve())
     if target is None:
-        return None
+        return
     if cursor_file is None:
         key = hashlib.sha256(f"{target.instance_id}{target.workspace}".encode()).hexdigest()[:16]
         cursor_file = Path.home() / ".cruxible" / "hook-cursors" / f"{key}.json"
-    try:
-        after = load_cursor(cursor_file)
-    except (ValueError, json.JSONDecodeError):
-        after = None
-    with CruxibleClient(
-        base_url=target.server_url,
-        socket_path=target.server_socket,
-        token=get_runtime_bearer_token(),
-        principal_id=target.principal_id,
-        permission_ceiling="read_only",
-    ) as client:
+    with cursor_lock(cursor_file):
         try:
-            page = client.read_events(target.instance_id, after=after, wait=0)
-        except DataValidationError:
-            if after is None:
-                raise
+            after = load_cursor(cursor_file)
+        except (ValueError, json.JSONDecodeError):
             after = None
-            page = client.read_events(target.instance_id, after=None, wait=0)
-    return (cursor_file, page) if page.cursor != after or page.resync_required else None
+        with CruxibleClient(
+            base_url=target.server_url,
+            socket_path=target.server_socket,
+            token=get_runtime_bearer_token(),
+            principal_id=target.principal_id,
+            permission_ceiling="read_only",
+        ) as client:
+            try:
+                page = client.read_events(target.instance_id, after=after, wait=0)
+            except DataValidationError:
+                if after is None:
+                    raise
+                after = None
+                page = client.read_events(target.instance_id, after=None, wait=0)
+        if page.cursor != after or page.resync_required:
+            publish(cursor_file, page)
 
 
 @hook_group.command("check")
@@ -815,13 +820,21 @@ def hook_check(
             return
 
     resolved_dir = directory or _cwd_from_stdin(stdin_payload)
-    outcome: list[tuple[Path, InstanceEventsResponseV1]] = []
+    outcome: list[InstanceEventsResponseV1] = []
+    deadline = time.monotonic() + timeout
+    publishing = threading.Lock()
+
+    def publish(path: Path, page: InstanceEventsResponseV1) -> None:
+        # The directory lock is still held. A late read must never advance
+        # the cursor past an unreported event.
+        with publishing:
+            if time.monotonic() < deadline:
+                save_cursor(path, page.cursor)
+                outcome.append(page)
 
     def work() -> None:
         try:
-            result = _check_events(resolved_dir, cursor_file)
-            if result:
-                outcome.append(result)
+            _check_events(resolved_dir, cursor_file, publish)
         except Exception:
             return  # Never interrupt the host.
 
@@ -829,12 +842,13 @@ def hook_check(
         thread = threading.Thread(target=work, daemon=True, name="cruxible-hook-check")
         thread.start()
         thread.join(timeout)
-        if thread.is_alive() or not outcome:
+        # Finish any on-time publication already in progress before deciding
+        # whether the hook is silent.
+        with publishing:
+            page = outcome[0] if outcome else None
+        if page is None:
             _emit_silent()
             return
-        # A late worker must never advance a cursor past an unreported event.
-        path, page = outcome[0]
-        save_cursor(path, page.cursor)
         if page.resync_required:
             message = "events missed since last check"
         elif page.events:
