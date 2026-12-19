@@ -342,15 +342,19 @@ class ProcedureSurfaceError(CruxibleError):
     """A served Procedure/Line surface refusal the caller can repair.
 
     Every subclass is a REQUEST fault, never a daemon fault, so the served
-    envelope carries a 4xx status. ``error_code`` names the closed vocabulary
-    member the refusal belongs to, so the envelope carries the same code a
-    refusal detail would and the repair resolves out of the served catalog
-    instead of a class name.
+    envelope carries a 4xx status. The wire code defaults to the dotted
+    surface code. Closed admission vocabularies keep their own keys for
+    resolving a repair and for replaying recorded outcomes.
     """
 
     code = "cruxible.procedure.refused"
     error_code: str | None = None
     http_status = 400
+
+    def __init__(self, message: str) -> None:
+        if self.error_code is None:
+            self.error_code = self.code
+        super().__init__(message)
 
 
 class ProcedureNotFound(ProcedureSurfaceError):
@@ -400,7 +404,7 @@ class ProcedureRunRecoveryRequired(ProcedureSurfaceError):
 
 class LineRunNotAccepted(ProcedureSurfaceError):
     code = "cruxible.line.run.line_not_accepted"
-    error_code = "line_not_accepted"
+    repair = served_repair_for_refusal("line_not_accepted")
     http_status = 404
 
 
@@ -408,7 +412,6 @@ class LineNeverEnabled(ProcedureSurfaceError):
     """A Line read found no enablement, current or past."""
 
     code = "cruxible.line.never_enabled"
-    error_code = "cruxible.line.never_enabled"
     http_status = 404
 
     def __init__(self, line: str) -> None:
@@ -423,7 +426,6 @@ class LineMandateRequired(ProcedureSurfaceError):
     """Enabling a Line that can propose or settle when no mandate covers it."""
 
     code = "cruxible.line.mandate_required"
-    error_code = "line_mandate_required"
     http_status = 409
 
     def __init__(self, line: str, procedure: str) -> None:
@@ -525,12 +527,12 @@ def require_line_mandate(
 
 class LineRunIdentityMismatch(ProcedureSurfaceError):
     code = "cruxible.line.run.line_identity_mismatch"
-    error_code = "line_identity_mismatch"
+    repair = served_repair_for_refusal("line_identity_mismatch")
 
 
 class LineRunEvaluationInstantSkewed(ProcedureSurfaceError):
     code = "cruxible.line.run.evaluation_instant_skewed"
-    error_code = "evaluation_instant_skewed"
+    repair = served_repair_for_refusal("evaluation_instant_skewed")
 
 
 class ProcedureNextOperationV1(_StrictProcedureSurfaceModel):

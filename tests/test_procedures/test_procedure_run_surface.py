@@ -585,7 +585,7 @@ def test_a_caller_cannot_walk_the_cadence_by_advancing_the_claimed_instant(
             trigger_fire=procedure_run_service.TriggerFire(trigger="hourly"),
         )
     assert "daemon clock skew bound" in str(caught.value)
-    assert caught.value.error_code == "evaluation_instant_skewed"
+    assert caught.value.error_code == "cruxible.line.run.evaluation_instant_skewed"
 
     # An assertion inside the bound is admitted, and the instant the occurrence
     # is derived from is the daemon's, not the caller's.
