@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +38,7 @@ PROFILE = IsolatedResourceProfile(
 
 class FakeExecutor:
     def __init__(self) -> None:
+        self.record_set = "ticket"
         self.calls: list[str] = []
         self.requests: list[ExecutionRequest] = []
         self.record = IsolatedExecutorRegistrationV2(
@@ -72,11 +75,29 @@ class FakeExecutor:
     def execute(self, request: ExecutionRequest) -> ExecutionResult:
         self.calls.append("execute")
         self.requests.append(request)
-        raw = (
-            b'{"protocol_version":"2.0","status":"ok","run_id":"'
-            + request.run_id.encode()
-            + b'","output":{"rows":[]}}'
-        )
+        dist = request.binding.plan.distribution
+        key = dist.binding.record_sets[0] if hasattr(dist, "binding") else self.record_set
+        body = json.dumps({key: [{"id": "t-1", "status": "closed"}]}).encode()
+        capture = {
+            "source_identity": "derived",
+            "coordinate_type": "derived-v1",
+            "coordinate": {},
+            "selector_type": "whole-document-v1",
+            "selector": {},
+            "replayability": "exact",
+            "content_base64": base64.b64encode(body).decode(),
+            "byte_length": len(body),
+            "bytes_digest": "sha256:" + hashlib.sha256(body).hexdigest(),
+            "observed_at": "2026-12-14T00:00:00Z",
+        }
+        raw = json.dumps(
+            {
+                "protocol_version": "2.0",
+                "status": "ok",
+                "run_id": request.run_id,
+                "output": {"reduced": capture},
+            }
+        ).encode()
         return ExecutionResult(
             attempt=request.attempt,
             envelope=raw,
@@ -179,4 +200,291 @@ def test_registered_backend_never_opens_local_doors(
     with pytest.raises(CustomerCodeExecutionUnsupportedError):
         cas_code.prepare_cas_wheel_deployment(
             absent, operator=absent, provider=absent, env_pins=absent
+        )
+
+
+def _wheel_input(instance: Any, definitions: list[Any]) -> Any:
+    """Build only the metadata needed by the inert in-memory wheel inspector."""
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from cruxible_client.contracts.authoring.inputs import ProviderCodeInput, lower_authoring_input
+    from cruxible_client.contracts.capture_contract_inputs import lower_capture_contract_input
+    from cruxible_client.contracts.captures import render_capture_contract
+    from cruxible_core.authoring.lowering import _render_contract_member
+    from cruxible_core.providers.cas_code import build_cas_python_provider
+
+    tree = instance.tree_at(instance.accepted_coordinate().git_oid)
+    for item in definitions:
+        if item.kind == "contract":
+            path, content, _ = _render_contract_member(lower_authoring_input(item), tree=tree)
+            tree[path] = content
+        elif item.kind == "capture_contract":
+            cc = item.capture_contract
+            tree[f"capture-contracts/{cc.name}.json"] = render_capture_contract(
+                lower_capture_contract_input(cc)
+            )
+    provider = build_cas_python_provider(
+        lower_authoring_input(definitions[-1]), bodies=instance.body_store(), tree=tree
+    )
+    manifest = provider.runtime_artifact.manifest.model_dump_json().encode()
+    registration = {
+        "schema_version": 3,
+        "manifest": {
+            "path": "manifest.json",
+            "digest": "sha256:" + hashlib.sha256(manifest).hexdigest(),
+        },
+        "operations": [op.model_dump(mode="json", by_alias=True) for op in provider.operations],
+        "declares": provider.declares.model_dump(mode="json", by_alias=True),
+    }
+    buf = BytesIO()
+    with ZipFile(buf, "w") as z:
+        z.writestr("remote_ticket/registration.json", json.dumps(registration))
+        z.writestr("remote_ticket/manifest.json", manifest)
+        z.writestr("remote_ticket/__init__.py", "raise RuntimeError('local')")
+        info = "remote_ticket-0.1.0.dist-info"
+        z.writestr(f"{info}/METADATA", "Name: remote-ticket\nVersion: 0.1.0\n")
+        z.writestr(
+            f"{info}/entry_points.txt",
+            f"[cruxible.providers]\nreduce = {provider.operations[0].entrypoint}\n",
+        )
+    digest = instance.body_store().store(buf.getvalue())
+    return ProviderCodeInput(
+        provider_name="remote_ticket",
+        artifact_kind="cas_wheel",
+        source_digest=digest.digest,
+        filename="remote_ticket-0.1.0-py3-none-any.whl",
+        offline=True,
+    )
+
+
+@pytest.mark.parametrize("wheel", [False, True])
+def test_hosted_activation_line_and_replay(
+    wheel: bool, hosted: FakeExecutor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from cruxible_client.contracts.authoring.inputs import (
+        CaptureContractInput,
+        CaptureContractInputRecord,
+        TriggerInput,
+    )
+    from cruxible_client.contracts.triggers import CadenceSchedule
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.errors import PermissionDeniedError
+    from cruxible_core.providers import cas_code, package_probe, provider_local_runtime
+    from cruxible_core.runtime import host_api, playbill_api
+    from cruxible_core.runtime.line_arms import dispatch_armed_line
+    from cruxible_core.runtime.permissions import PermissionMode, request_permission_scope
+    from cruxible_core.runtime.playbill_manager import get_playbill_manager
+    from cruxible_core.service.procedures.line_dispatch import armed_work
+    from tests.test_procedures.test_line_arming import _match
+    from tests.test_providers.test_single_proposal_pipeline_code import (
+        W3CTicket,
+        _build_cas_python_bundle,
+    )
+    from tests.test_server.conftest import _fresh_playbill_http
+    from tests.test_server.test_w3c2_replay_and_from_run import _make_sdk
+
+    server = _fresh_playbill_http(tmp_path / "server", monkeypatch)
+    client, instance_id, _ = next(server)
+    try:
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        (workspace / "feed.json").write_text("{}")
+        host_api.attach_workspace(instance_id, str(workspace))
+        get_playbill_manager().consumer_runner.close()
+        operator = get_playbill_manager().provider_runtime_operator()
+        monkeypatch.setattr(
+            operator,
+            "config",
+            operator.config.model_copy(
+                update={"workspace_allowed_roots": (str(workspace.resolve()),)}
+            ),
+        )
+        cx = _make_sdk(client, instance_id, workspace)
+        with cx.tx(because="Seed pipeline schema") as seed:
+            seed.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="w3c.feed_raw", shape="http_response", grade="observed"
+                    ),
+                )
+            )
+            seed.schema(W3CTicket)
+        source = b"raise RuntimeError('local')\ndef reduce_tickets(feed):\n    return []\n"
+        cx._client.store_body(instance_id, source)
+        defs = _build_cas_python_bundle(
+            cx,
+            provider_name="remote_ticket",
+            proc_name="w3c.remote",
+            line_name="w3c.line",
+            source_bytes=source,
+        )
+
+        hosted.record_set = defs[-1].pipeline_binding.record_sets[0]
+        if wheel:
+            defs[-1] = _wheel_input(get_playbill_manager().get(instance_id), defs)
+        defs.append(
+            TriggerInput(
+                kind="trigger",
+                name="w3c.ticker",
+                schedule=CadenceSchedule(interval_seconds=60),
+                line_name="w3c.line",
+            )
+        )
+
+        def forbidden(*args: Any, **kwargs: Any) -> None:
+            pytest.fail("customer code reached local execution")
+
+        for module, method in [
+            (cas_code, "resolve_shared_cas_runtime_interpreter"),
+            (cas_code, "prepare_cas_wheel_deployment"),
+            (cas_code, "_generate_cas_wheel_lock"),
+            (package_probe, "_run_child"),
+            (provider_local_runtime, "_run_child"),
+            (provider_local_runtime, "_open_secret_channel"),
+        ]:
+            monkeypatch.setattr(module, method, forbidden)
+        with request_permission_scope(PermissionMode.GOVERNED_WRITE):
+            proposed = playbill_api.playbill_write(
+                instance_id,
+                request=WriteRequest(definitions=defs, because="Stage isolated pipeline"),
+            )
+        assert proposed.proposal is not None, proposed
+        assert (
+            playbill_api.playbill_activate(instance_id, proposed.proposal.proposal_id).status
+            == "accepted"
+        )
+        assert not hosted.calls
+        cx.line("w3c.line").enable()
+        result = cx.line("w3c.line").run()
+        assert result.succeeded, (hosted.calls, result.outcome.terminal)
+        assert hosted.requests[-1].purpose == "run"
+        calls = len(hosted.calls)
+        with (
+            request_permission_scope(PermissionMode.READ_ONLY),
+            pytest.raises(PermissionDeniedError),
+        ):
+            playbill_api.playbill_procedure_run_replay(instance_id, result.run_id)
+        assert len(hosted.calls) == calls
+        assert cx.replay(result.run_id).matched
+        original, replay = hosted.requests
+        assert replay.purpose == "replay" and not replay.secret_slots
+        assert original.binding == replay.binding and original.attempt != replay.attempt
+        assert ExecutionRequest.model_validate_json(original.model_dump_json()) == original
+        manager = get_playbill_manager()
+        instance = manager.get(instance_id)
+        now = datetime.now(UTC) + timedelta(seconds=61)
+        _match(instance, now - timedelta(seconds=61), manager.consumer_runner.daemon_id)
+        _match(instance, now, manager.consumer_runner.daemon_id)
+        arm = armed_work(instance, now=now)[0]
+        dispatched = dispatch_armed_line(manager, instance_id, arm, now=now)
+        assert dispatched and dispatched.items[0].status == "admitted", dispatched
+        assert len(hosted.requests) > 2 and hosted.requests[-1].purpose == "run"
+    finally:
+        server.close()
+
+
+def attempt() -> ExecutionAttempt:
+    return ExecutionAttempt(
+        tenant_id="tenant",
+        instance_id="instance",
+        backend_id="fake",
+        executor_digest=DIGEST,
+        invocation_id=DIGEST,
+        attempt_id=DIGEST,
+        binding_digest=DIGEST,
+        idempotency_key=DIGEST,
+    )
+
+
+@pytest.mark.parametrize(
+    "state", ["creating", "running", "stopping", "outcome_unknown", "recovery_required"]
+)
+def test_restart_fences_duplicate_and_late_results(
+    state: Any, hosted: FakeExecutor, tmp_path: Path
+) -> None:
+    from cruxible_core.providers.remote_fence import RemoteFence, RemoteRecoveryRequired
+
+    start = RemoteFence(tmp_path)
+    ticket = attempt()
+    start.reserve(ticket)
+    start.transition(ticket, "reserved", state)
+    restarted = RemoteFence(tmp_path)
+    assert not restarted.recover_pending()
+    assert hosted.calls == ["reconcile", "cancel"]
+    with pytest.raises(RemoteRecoveryRequired):
+        start.transition(ticket, "running", "terminated", DIGEST)
+    with pytest.raises(RemoteRecoveryRequired):
+        restarted.reserve(ticket)
+    assert not restarted.recover_pending()
+    assert hosted.calls == ["reconcile", "cancel"]
+
+
+def test_unconfirmed_termination_remains_pending(
+    hosted: FakeExecutor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_core.providers.remote_fence import RemoteFence
+
+    fence = RemoteFence(tmp_path)
+    ticket = attempt()
+    fence.reserve(ticket)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            hosted, "cancel", lambda a: ExecutionStatus(attempt=a, state="outcome_unknown")
+        )
+        assert fence.recover_pending() == {("instance", DIGEST)}
+    assert not RemoteFence(tmp_path).recover_pending()
+    assert hosted.calls == ["reconcile", "reconcile", "cancel"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["depth", "collection", "bytes", "invalid", "gzip", "stderr", "digest", "trailing", "trace"],
+)
+def test_guest_limits_before_persistence(case: str) -> None:
+    import gzip
+
+    from cruxible_core.providers.guest_output import guest_envelope
+    from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
+
+    raw = b'{"protocol_version":"2.0","status":"ok","run_id":"run","output":{"a":'
+    raw += {
+        "depth": b"[" * 49 + b"]" * 49,
+        "collection": b"[" + b"0," * 16400 + b"0]",
+        "invalid": b"!",
+    }.get(case, b"0") + b"}}"
+    if case == "trace":
+        raw = raw[:-1] + b',"trace":{"events":[' + b"{ }," * 16400 + b"{}]}}"
+    if case in ("gzip", "bytes"):
+        raw += b" " * 100000
+    if case in ("gzip", "trailing"):
+        raw = gzip.compress(raw) + (b"more" if case == "trailing" else b"")
+    result = ExecutionResult(
+        attempt=attempt(),
+        envelope=raw,
+        envelope_digest=DIGEST if case == "digest" else "sha256:" + hashlib.sha256(raw).hexdigest(),
+        encoding="gzip" if case in ("gzip", "trailing") else "identity",
+        stderr=b"discard" if case == "stderr" else b"",
+        cpu_microseconds=0,
+        peak_memory_bytes=0,
+        started_at_us=0,
+        finished_at_us=1,
+        egress=ProviderEgressObservation(
+            observer_backend="child-self-report", observer_grade="attribution"
+        ),
+        termination_evidence=DIGEST,
+    )
+    with pytest.raises(ProviderLocalRuntimeRefused):
+        guest_envelope(result, run_id="run", limit=85000, stderr_limit=0)
+    with pytest.raises(ValueError):
+        ExecutionResult.model_validate(
+            {
+                **result.model_dump(),
+                "egress": ProviderEgressObservation(
+                    observer_backend="child-self-report", observer_grade="conformance"
+                ),
+            }
         )

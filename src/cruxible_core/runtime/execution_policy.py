@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -77,11 +78,31 @@ class DuplicateBackendError(CustomerCodeExecutionUnsupportedError, ValueError):
     """A second owner for one backend is always ambiguous."""
 
 
+def _configured_pins(pins: Mapping[str, str] | None) -> Mapping[str, str] | None:
+    """Optional daemon configuration maps advertised backend names to SHA-256 pins."""
+    raw = os.getenv("CRUXIBLE_HOSTED_TRUSTED_EXECUTORS")
+    if raw is None:
+        return pins
+    try:
+        configured = json.loads(raw)
+        if not isinstance(configured, dict) or any(
+            not isinstance(value, str) for value in configured.values()
+        ):
+            raise ValueError
+    except ValueError:
+        raise CustomerCodeExecutionUnsupportedError(
+            "invalid trusted executor configuration"
+        ) from None
+    return {
+        name: value for name, value in configured.items() if pins is None or pins.get(name) == value
+    }
+
+
 def register_isolated_executor(
     executor: object, *, trusted_plugins: Mapping[str, str] | None = None
 ) -> Registration:
     try:
-        entry = _entry(executor, pins=trusted_plugins)
+        entry = _entry(executor, pins=_configured_pins(trusted_plugins))
     except Exception:
         raise CustomerCodeExecutionUnsupportedError(
             "invalid or untrusted isolated executor"
@@ -109,6 +130,7 @@ def discover_isolated_executors(
     Installation remains trusted. A digest supplied by the plugin identifies
     the implementation and cannot authenticate arbitrary installed code.
     """
+    trusted_plugins = _configured_pins(trusted_plugins)
     staged: dict[str, _Entry] = {}
     with _lock:
         for point in sorted(entry_points(group=group), key=lambda p: p.name):
@@ -147,6 +169,9 @@ def selected_executor() -> tuple[IsolatedExecutor, IsolatedExecutorRegistrationV
     ):
         raise CustomerCodeExecutionUnsupportedError("no callable isolated executor")
     record = entry.record
+    pins = _configured_pins(None)
+    if pins is not None and pins.get(record.backend_id) != record.implementation_digest:
+        raise CustomerCodeExecutionUnsupportedError("untrusted isolated executor")
     try:
         ready = entry.executor.registration() == record and record.healthy
     except Exception:
@@ -208,14 +233,14 @@ def refuse_hosted_local_code() -> None:
 
 def hosted_server_profile(environ: Mapping[str, str] | None = None) -> str | None:
     """Return the configured hosted server profile, normalized, or None."""
-    env = environ or os.environ
+    env = os.environ if environ is None else environ
     profile = env.get("CRUXIBLE_HOSTED_SERVER_PROFILE", "").strip().lower()
     return profile or None
 
 
 def isolated_execution_backend(environ: Mapping[str, str] | None = None) -> str | None:
     """Return the configured isolated execution backend, normalized for comparison."""
-    env = environ or os.environ
+    env = os.environ if environ is None else environ
     backend = env.get("CRUXIBLE_HOSTED_ISOLATED_EXECUTION_BACKEND", "").strip().lower()
     return backend or None
 

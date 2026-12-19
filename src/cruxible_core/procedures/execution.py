@@ -7994,6 +7994,15 @@ class ProcedureExecutor:
                     "accepted_coordinate": admission.accepted_coordinate.model_dump(mode="json"),
                     "occurrence_path": occurrence.occurrence_path,
                     "invocation_id": invocation_id,
+                    **(
+                        {
+                            "admission_digest": admission.admission_binding_digest,
+                            "call_ordinal": state.provider_calls,
+                            "authorization_ref": admission.admission_binding_digest,
+                        }
+                        if occurrence.local_execution.fence_scope == "remote"
+                        else {}
+                    ),
                     "evaluation_time": format_datetime(admission.occurrence_evaluation_time),
                 },
                 input=provider_input,
@@ -8054,6 +8063,8 @@ class ProcedureExecutor:
                 observer_backend=(
                     "core.in-process"
                     if occurrence.local_execution.fence_scope == "in_process"
+                    else "core.remote"
+                    if occurrence.local_execution.fence_scope == "remote"
                     else "child-self-report"
                 ),
                 observer_grade="attribution",

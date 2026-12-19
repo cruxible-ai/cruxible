@@ -714,8 +714,16 @@ def prepare_provider_package(
     index_urls: tuple[str, ...],
     offline: bool = False,
     env_pins: ExitStack | None = None,
+    allowed_builds: frozenset[tuple[str, str, str, str]] | None = None,
 ) -> PreparedProviderPackage:
+    from cruxible_core.runtime.execution_policy import (
+        hosted_server_profile,
+        refuse_hosted_local_code,
+    )
+
     enforce_customer_code_execution_supported()
+    if not allowed_builds:
+        refuse_hosted_local_code()
     backend = toolchain("backends")
     package = resolve_provider_package(
         wheel=wheel,
@@ -725,6 +733,13 @@ def prepare_provider_package(
         offline=offline,
     )
     pin, document, lock, resolved = package.pin, package.document, package.lock, package.resolved
+    if hosted_server_profile() and (
+        pin.name,
+        pin.version,
+        pin.artifact_id,
+        lock.lock_sha256,
+    ) not in (allowed_builds or ()):
+        refuse_hosted_local_code()
     materialization = package.materialization
     distribution = ProviderLocalDistributionPin(
         name=pin.name,

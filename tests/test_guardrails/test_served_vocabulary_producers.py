@@ -111,7 +111,6 @@ INTERNAL_FAILURE_WITHOUT_PRODUCTION_PRODUCER = frozenset(
     {
         "provider_refusal_taxonomy_unknown",
         "unknown_manifest_field",
-        "manifest_divergence",
         # Produced only by the outcome map's translation of a code the bound
         # operation does not declare (provider_outcomes.map_operation_refusal).
         "undeclared_refusal",

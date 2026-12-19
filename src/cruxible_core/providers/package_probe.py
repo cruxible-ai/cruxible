@@ -39,6 +39,7 @@ def run_package_probe(
     build_digest: str,
     implementation_digest: str,
     value: dict[str, Any],
+    reviewed_local: bool = False,
 ) -> dict[str, Any]:
     """Run one package probe child: a runtime-resource readiness probe.
 
@@ -49,7 +50,8 @@ def run_package_probe(
     """
     from cruxible_core.runtime.execution_policy import refuse_hosted_local_code
 
-    refuse_hosted_local_code()
+    if not reviewed_local:
+        refuse_hosted_local_code()
     if deployment.installation_verification is None:
         raise ValueError("package probes require a verified installation")
     identifier = "sha256:" + canonical_digest("provider-package-probe-v1", {"id": new_id("probe")})
@@ -77,6 +79,7 @@ def run_package_probe(
         secret_fd=None,
         invocation_id=identifier,
         process_leases=leases,
+        reviewed_local=reviewed_local,
     )
     result = parse_provider_runtime_result(outcome.stdout)
     if result.run_id != identifier or result.status != "ok" or not isinstance(result.output, dict):

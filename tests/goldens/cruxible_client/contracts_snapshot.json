@@ -31196,6 +31196,17 @@
                 "title": "Dependency Closure Digest",
                 "type": "string"
               },
+              "distribution": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ProviderCasSourcePin"
+                  },
+                  {
+                    "$ref": "#/$defs/ProviderCasWheelPin"
+                  }
+                ],
+                "title": "Distribution"
+              },
               "distribution_digest": {
                 "pattern": "^sha256:[0-9a-f]{64}$",
                 "title": "Distribution Digest",
@@ -31215,6 +31226,12 @@
               "implementation_digest": {
                 "pattern": "^sha256:[0-9a-f]{64}$",
                 "title": "Implementation Digest",
+                "type": "string"
+              },
+              "instance_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Instance Id",
                 "type": "string"
               },
               "network": {
@@ -31243,9 +31260,18 @@
                 "default": "execution-plan-request-v1",
                 "title": "Tag",
                 "type": "string"
+              },
+              "tenant_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Tenant Id",
+                "type": "string"
               }
             },
             "required": [
+              "instance_id",
+              "tenant_id",
+              "distribution",
               "artifact_kind",
               "provider_artifact_digest",
               "implementation_digest",
@@ -31396,6 +31422,476 @@
               "max_transfer_bytes"
             ],
             "title": "IsolatedResourceProfile",
+            "type": "object"
+          },
+          "PipelineCasBindingMeta": {
+            "additionalProperties": false,
+            "description": "Deterministic pipeline-to-reducer binding metadata pinned by a CAS Python Provider.",
+            "properties": {
+              "absorbable_refusals": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Absorbable Refusals",
+                "type": "array"
+              },
+              "capture_inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Capture Inputs",
+                "type": "array"
+              },
+              "description": {
+                "default": "",
+                "title": "Description",
+                "type": "string"
+              },
+              "file_input_schemas": {
+                "additionalProperties": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "title": "File Input Schemas",
+                "type": "object"
+              },
+              "function_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Function Name",
+                "type": "string"
+              },
+              "input_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Input Contract",
+                "type": "string"
+              },
+              "item_holds": {
+                "default": false,
+                "title": "Item Holds",
+                "type": "boolean"
+              },
+              "observed_at_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At Field"
+              },
+              "operation_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Operation Name",
+                "type": "string"
+              },
+              "optional_files": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Optional Files",
+                "type": "array"
+              },
+              "out_capture_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": "reduced",
+                "title": "Out Capture Field"
+              },
+              "output_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Output Contract",
+                "type": "string"
+              },
+              "record_sets": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Record Sets",
+                "type": "array"
+              },
+              "refusals": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Refusals",
+                "type": "object"
+              },
+              "serves": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "title": "Serves",
+                "type": "array"
+              },
+              "step_bindings": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/PipelineCasStepBindingMeta"
+                },
+                "title": "Step Bindings",
+                "type": "array"
+              },
+              "steps": {
+                "default": [],
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "type": "array"
+                },
+                "title": "Steps",
+                "type": "array"
+              }
+            },
+            "required": [
+              "function_name",
+              "operation_name",
+              "serves",
+              "input_contract",
+              "output_contract"
+            ],
+            "title": "PipelineCasBindingMeta",
+            "type": "object"
+          },
+          "PipelineCasStepBindingMeta": {
+            "additionalProperties": false,
+            "description": "Per-step operation binding for a composable multi-step CAS Python pipeline.",
+            "properties": {
+              "absorbable_refusals": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Absorbable Refusals",
+                "type": "array"
+              },
+              "capture_inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Capture Inputs",
+                "type": "array"
+              },
+              "description": {
+                "default": "",
+                "title": "Description",
+                "type": "string"
+              },
+              "file_input_schemas": {
+                "additionalProperties": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "title": "File Input Schemas",
+                "type": "object"
+              },
+              "function_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Function Name",
+                "type": "string"
+              },
+              "input_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Input Contract",
+                "type": "string"
+              },
+              "is_intermediate": {
+                "default": false,
+                "title": "Is Intermediate",
+                "type": "boolean"
+              },
+              "item_holds": {
+                "default": false,
+                "title": "Item Holds",
+                "type": "boolean"
+              },
+              "observed_at_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At Field"
+              },
+              "operation_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Operation Name",
+                "type": "string"
+              },
+              "optional_files": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Optional Files",
+                "type": "array"
+              },
+              "out_capture_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": "reduced",
+                "title": "Out Capture Field"
+              },
+              "output_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Output Contract",
+                "type": "string"
+              },
+              "record_sets": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Record Sets",
+                "type": "array"
+              },
+              "refusals": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Refusals",
+                "type": "object"
+              },
+              "serves": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "title": "Serves",
+                "type": "array"
+              },
+              "step_capture_inputs": {
+                "default": [],
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  ],
+                  "type": "array"
+                },
+                "title": "Step Capture Inputs",
+                "type": "array"
+              },
+              "step_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Step Name",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step_name",
+              "function_name",
+              "operation_name",
+              "serves",
+              "input_contract",
+              "output_contract"
+            ],
+            "title": "PipelineCasStepBindingMeta",
+            "type": "object"
+          },
+          "ProviderCasSourcePin": {
+            "additionalProperties": false,
+            "description": "Single-file pure-Python stdlib source stored in instance CAS, executed in shared runtime.",
+            "properties": {
+              "binding": {
+                "$ref": "#/$defs/PipelineCasBindingMeta"
+              },
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "materialization_source": {
+                "const": "cas_python",
+                "default": "cas_python",
+                "title": "Materialization Source",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256",
+              "binding"
+            ],
+            "title": "ProviderCasSourcePin",
+            "type": "object"
+          },
+          "ProviderCasWheelDependencyPin": {
+            "additionalProperties": false,
+            "description": "One dependency wheel stored in instance CAS alongside a staged provider wheel.",
+            "properties": {
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256"
+            ],
+            "title": "ProviderCasWheelDependencyPin",
+            "type": "object"
+          },
+          "ProviderCasWheelPin": {
+            "additionalProperties": false,
+            "description": "Inert wheel stored in instance CAS, materialized atomically only at ADMIN activation.",
+            "properties": {
+              "dependency_wheels": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/ProviderCasWheelDependencyPin"
+                },
+                "title": "Dependency Wheels",
+                "type": "array"
+              },
+              "extras": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Extras",
+                "type": "array"
+              },
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "lock_sha256": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Lock Sha256"
+              },
+              "materialization_source": {
+                "const": "cas_wheel",
+                "default": "cas_wheel",
+                "title": "Materialization Source",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "offline": {
+                "default": false,
+                "title": "Offline",
+                "type": "boolean"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "source_sha256": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Sha256"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256"
+            ],
+            "title": "ProviderCasWheelPin",
             "type": "object"
           }
         },
@@ -31617,6 +32113,23 @@
             "type": "string"
           }
         },
+        "distribution": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "distribution",
+          "required": true,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProviderCasSourcePin"
+              },
+              {
+                "$ref": "#/$defs/ProviderCasWheelPin"
+              }
+            ],
+            "title": "Distribution"
+          }
+        },
         "distribution_digest": {
           "has_default": false,
           "has_default_factory": false,
@@ -31659,6 +32172,18 @@
           "schema": {
             "pattern": "^sha256:[0-9a-f]{64}$",
             "title": "Implementation Digest",
+            "type": "string"
+          }
+        },
+        "instance_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "instance_id",
+          "required": true,
+          "schema": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Instance Id",
             "type": "string"
           }
         },
@@ -31718,6 +32243,18 @@
             "const": "execution-plan-request-v1",
             "default": "execution-plan-request-v1",
             "title": "Tag",
+            "type": "string"
+          }
+        },
+        "tenant_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "tenant_id",
+          "required": true,
+          "schema": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Tenant Id",
             "type": "string"
           }
         }
@@ -31860,6 +32397,476 @@
             ],
             "title": "IsolatedResourceProfile",
             "type": "object"
+          },
+          "PipelineCasBindingMeta": {
+            "additionalProperties": false,
+            "description": "Deterministic pipeline-to-reducer binding metadata pinned by a CAS Python Provider.",
+            "properties": {
+              "absorbable_refusals": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Absorbable Refusals",
+                "type": "array"
+              },
+              "capture_inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Capture Inputs",
+                "type": "array"
+              },
+              "description": {
+                "default": "",
+                "title": "Description",
+                "type": "string"
+              },
+              "file_input_schemas": {
+                "additionalProperties": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "title": "File Input Schemas",
+                "type": "object"
+              },
+              "function_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Function Name",
+                "type": "string"
+              },
+              "input_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Input Contract",
+                "type": "string"
+              },
+              "item_holds": {
+                "default": false,
+                "title": "Item Holds",
+                "type": "boolean"
+              },
+              "observed_at_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At Field"
+              },
+              "operation_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Operation Name",
+                "type": "string"
+              },
+              "optional_files": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Optional Files",
+                "type": "array"
+              },
+              "out_capture_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": "reduced",
+                "title": "Out Capture Field"
+              },
+              "output_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Output Contract",
+                "type": "string"
+              },
+              "record_sets": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Record Sets",
+                "type": "array"
+              },
+              "refusals": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Refusals",
+                "type": "object"
+              },
+              "serves": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "title": "Serves",
+                "type": "array"
+              },
+              "step_bindings": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/PipelineCasStepBindingMeta"
+                },
+                "title": "Step Bindings",
+                "type": "array"
+              },
+              "steps": {
+                "default": [],
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "type": "array"
+                },
+                "title": "Steps",
+                "type": "array"
+              }
+            },
+            "required": [
+              "function_name",
+              "operation_name",
+              "serves",
+              "input_contract",
+              "output_contract"
+            ],
+            "title": "PipelineCasBindingMeta",
+            "type": "object"
+          },
+          "PipelineCasStepBindingMeta": {
+            "additionalProperties": false,
+            "description": "Per-step operation binding for a composable multi-step CAS Python pipeline.",
+            "properties": {
+              "absorbable_refusals": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Absorbable Refusals",
+                "type": "array"
+              },
+              "capture_inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Capture Inputs",
+                "type": "array"
+              },
+              "description": {
+                "default": "",
+                "title": "Description",
+                "type": "string"
+              },
+              "file_input_schemas": {
+                "additionalProperties": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "title": "File Input Schemas",
+                "type": "object"
+              },
+              "function_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Function Name",
+                "type": "string"
+              },
+              "input_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Input Contract",
+                "type": "string"
+              },
+              "is_intermediate": {
+                "default": false,
+                "title": "Is Intermediate",
+                "type": "boolean"
+              },
+              "item_holds": {
+                "default": false,
+                "title": "Item Holds",
+                "type": "boolean"
+              },
+              "observed_at_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At Field"
+              },
+              "operation_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Operation Name",
+                "type": "string"
+              },
+              "optional_files": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Optional Files",
+                "type": "array"
+              },
+              "out_capture_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": "reduced",
+                "title": "Out Capture Field"
+              },
+              "output_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Output Contract",
+                "type": "string"
+              },
+              "record_sets": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Record Sets",
+                "type": "array"
+              },
+              "refusals": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Refusals",
+                "type": "object"
+              },
+              "serves": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "title": "Serves",
+                "type": "array"
+              },
+              "step_capture_inputs": {
+                "default": [],
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  ],
+                  "type": "array"
+                },
+                "title": "Step Capture Inputs",
+                "type": "array"
+              },
+              "step_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Step Name",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step_name",
+              "function_name",
+              "operation_name",
+              "serves",
+              "input_contract",
+              "output_contract"
+            ],
+            "title": "PipelineCasStepBindingMeta",
+            "type": "object"
+          },
+          "ProviderCasSourcePin": {
+            "additionalProperties": false,
+            "description": "Single-file pure-Python stdlib source stored in instance CAS, executed in shared runtime.",
+            "properties": {
+              "binding": {
+                "$ref": "#/$defs/PipelineCasBindingMeta"
+              },
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "materialization_source": {
+                "const": "cas_python",
+                "default": "cas_python",
+                "title": "Materialization Source",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256",
+              "binding"
+            ],
+            "title": "ProviderCasSourcePin",
+            "type": "object"
+          },
+          "ProviderCasWheelDependencyPin": {
+            "additionalProperties": false,
+            "description": "One dependency wheel stored in instance CAS alongside a staged provider wheel.",
+            "properties": {
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256"
+            ],
+            "title": "ProviderCasWheelDependencyPin",
+            "type": "object"
+          },
+          "ProviderCasWheelPin": {
+            "additionalProperties": false,
+            "description": "Inert wheel stored in instance CAS, materialized atomically only at ADMIN activation.",
+            "properties": {
+              "dependency_wheels": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/ProviderCasWheelDependencyPin"
+                },
+                "title": "Dependency Wheels",
+                "type": "array"
+              },
+              "extras": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Extras",
+                "type": "array"
+              },
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "lock_sha256": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Lock Sha256"
+              },
+              "materialization_source": {
+                "const": "cas_wheel",
+                "default": "cas_wheel",
+                "title": "Materialization Source",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "offline": {
+                "default": false,
+                "title": "Offline",
+                "type": "boolean"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "source_sha256": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Sha256"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256"
+            ],
+            "title": "ProviderCasWheelPin",
+            "type": "object"
           }
         },
         "additionalProperties": false,
@@ -31897,6 +32904,17 @@
             "title": "Dependency Closure Digest",
             "type": "string"
           },
+          "distribution": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProviderCasSourcePin"
+              },
+              {
+                "$ref": "#/$defs/ProviderCasWheelPin"
+              }
+            ],
+            "title": "Distribution"
+          },
           "distribution_digest": {
             "pattern": "^sha256:[0-9a-f]{64}$",
             "title": "Distribution Digest",
@@ -31916,6 +32934,12 @@
           "implementation_digest": {
             "pattern": "^sha256:[0-9a-f]{64}$",
             "title": "Implementation Digest",
+            "type": "string"
+          },
+          "instance_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Instance Id",
             "type": "string"
           },
           "network": {
@@ -31944,9 +32968,18 @@
             "default": "execution-plan-request-v1",
             "title": "Tag",
             "type": "string"
+          },
+          "tenant_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Tenant Id",
+            "type": "string"
           }
         },
         "required": [
+          "instance_id",
+          "tenant_id",
+          "distribution",
           "artifact_kind",
           "provider_artifact_digest",
           "implementation_digest",
@@ -31966,14 +32999,17 @@
         "artifact_kind",
         "cas_digests",
         "dependency_closure_digest",
+        "distribution",
         "distribution_digest",
         "effective_policy_digest",
         "entrypoint",
         "implementation_digest",
+        "instance_id",
         "network",
         "operation_signature_digest",
         "provider_artifact_digest",
-        "resource_profile"
+        "resource_profile",
+        "tenant_id"
       ]
     },
     "ExecutionRequest": {
@@ -32418,6 +33454,17 @@
                 "title": "Dependency Closure Digest",
                 "type": "string"
               },
+              "distribution": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ProviderCasSourcePin"
+                  },
+                  {
+                    "$ref": "#/$defs/ProviderCasWheelPin"
+                  }
+                ],
+                "title": "Distribution"
+              },
               "distribution_digest": {
                 "pattern": "^sha256:[0-9a-f]{64}$",
                 "title": "Distribution Digest",
@@ -32437,6 +33484,12 @@
               "implementation_digest": {
                 "pattern": "^sha256:[0-9a-f]{64}$",
                 "title": "Implementation Digest",
+                "type": "string"
+              },
+              "instance_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Instance Id",
                 "type": "string"
               },
               "network": {
@@ -32465,9 +33518,18 @@
                 "default": "execution-plan-request-v1",
                 "title": "Tag",
                 "type": "string"
+              },
+              "tenant_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Tenant Id",
+                "type": "string"
               }
             },
             "required": [
+              "instance_id",
+              "tenant_id",
+              "distribution",
               "artifact_kind",
               "provider_artifact_digest",
               "implementation_digest",
@@ -32618,6 +33680,476 @@
               "max_transfer_bytes"
             ],
             "title": "IsolatedResourceProfile",
+            "type": "object"
+          },
+          "PipelineCasBindingMeta": {
+            "additionalProperties": false,
+            "description": "Deterministic pipeline-to-reducer binding metadata pinned by a CAS Python Provider.",
+            "properties": {
+              "absorbable_refusals": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Absorbable Refusals",
+                "type": "array"
+              },
+              "capture_inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Capture Inputs",
+                "type": "array"
+              },
+              "description": {
+                "default": "",
+                "title": "Description",
+                "type": "string"
+              },
+              "file_input_schemas": {
+                "additionalProperties": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "title": "File Input Schemas",
+                "type": "object"
+              },
+              "function_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Function Name",
+                "type": "string"
+              },
+              "input_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Input Contract",
+                "type": "string"
+              },
+              "item_holds": {
+                "default": false,
+                "title": "Item Holds",
+                "type": "boolean"
+              },
+              "observed_at_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At Field"
+              },
+              "operation_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Operation Name",
+                "type": "string"
+              },
+              "optional_files": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Optional Files",
+                "type": "array"
+              },
+              "out_capture_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": "reduced",
+                "title": "Out Capture Field"
+              },
+              "output_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Output Contract",
+                "type": "string"
+              },
+              "record_sets": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Record Sets",
+                "type": "array"
+              },
+              "refusals": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Refusals",
+                "type": "object"
+              },
+              "serves": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "title": "Serves",
+                "type": "array"
+              },
+              "step_bindings": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/PipelineCasStepBindingMeta"
+                },
+                "title": "Step Bindings",
+                "type": "array"
+              },
+              "steps": {
+                "default": [],
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "type": "array"
+                },
+                "title": "Steps",
+                "type": "array"
+              }
+            },
+            "required": [
+              "function_name",
+              "operation_name",
+              "serves",
+              "input_contract",
+              "output_contract"
+            ],
+            "title": "PipelineCasBindingMeta",
+            "type": "object"
+          },
+          "PipelineCasStepBindingMeta": {
+            "additionalProperties": false,
+            "description": "Per-step operation binding for a composable multi-step CAS Python pipeline.",
+            "properties": {
+              "absorbable_refusals": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Absorbable Refusals",
+                "type": "array"
+              },
+              "capture_inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Capture Inputs",
+                "type": "array"
+              },
+              "description": {
+                "default": "",
+                "title": "Description",
+                "type": "string"
+              },
+              "file_input_schemas": {
+                "additionalProperties": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "title": "File Input Schemas",
+                "type": "object"
+              },
+              "function_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Function Name",
+                "type": "string"
+              },
+              "input_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Input Contract",
+                "type": "string"
+              },
+              "is_intermediate": {
+                "default": false,
+                "title": "Is Intermediate",
+                "type": "boolean"
+              },
+              "item_holds": {
+                "default": false,
+                "title": "Item Holds",
+                "type": "boolean"
+              },
+              "observed_at_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At Field"
+              },
+              "operation_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Operation Name",
+                "type": "string"
+              },
+              "optional_files": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Optional Files",
+                "type": "array"
+              },
+              "out_capture_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": "reduced",
+                "title": "Out Capture Field"
+              },
+              "output_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Output Contract",
+                "type": "string"
+              },
+              "record_sets": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Record Sets",
+                "type": "array"
+              },
+              "refusals": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Refusals",
+                "type": "object"
+              },
+              "serves": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "title": "Serves",
+                "type": "array"
+              },
+              "step_capture_inputs": {
+                "default": [],
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  ],
+                  "type": "array"
+                },
+                "title": "Step Capture Inputs",
+                "type": "array"
+              },
+              "step_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Step Name",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step_name",
+              "function_name",
+              "operation_name",
+              "serves",
+              "input_contract",
+              "output_contract"
+            ],
+            "title": "PipelineCasStepBindingMeta",
+            "type": "object"
+          },
+          "ProviderCasSourcePin": {
+            "additionalProperties": false,
+            "description": "Single-file pure-Python stdlib source stored in instance CAS, executed in shared runtime.",
+            "properties": {
+              "binding": {
+                "$ref": "#/$defs/PipelineCasBindingMeta"
+              },
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "materialization_source": {
+                "const": "cas_python",
+                "default": "cas_python",
+                "title": "Materialization Source",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256",
+              "binding"
+            ],
+            "title": "ProviderCasSourcePin",
+            "type": "object"
+          },
+          "ProviderCasWheelDependencyPin": {
+            "additionalProperties": false,
+            "description": "One dependency wheel stored in instance CAS alongside a staged provider wheel.",
+            "properties": {
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256"
+            ],
+            "title": "ProviderCasWheelDependencyPin",
+            "type": "object"
+          },
+          "ProviderCasWheelPin": {
+            "additionalProperties": false,
+            "description": "Inert wheel stored in instance CAS, materialized atomically only at ADMIN activation.",
+            "properties": {
+              "dependency_wheels": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/ProviderCasWheelDependencyPin"
+                },
+                "title": "Dependency Wheels",
+                "type": "array"
+              },
+              "extras": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Extras",
+                "type": "array"
+              },
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "lock_sha256": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Lock Sha256"
+              },
+              "materialization_source": {
+                "const": "cas_wheel",
+                "default": "cas_wheel",
+                "title": "Materialization Source",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "offline": {
+                "default": false,
+                "title": "Offline",
+                "type": "boolean"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "source_sha256": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Sha256"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256"
+            ],
+            "title": "ProviderCasWheelPin",
             "type": "object"
           }
         },

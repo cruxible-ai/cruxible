@@ -526,7 +526,7 @@ class PlaybillInstanceManager:
         return result
 
     def recover_in_process_provider_invocations(self) -> dict[str, tuple[str, ...]]:
-        """Close core built-in invocations a crash left started but not completed.
+        """Close interrupted built-ins and remote starts with confirmed termination.
 
         A built-in runs inside the daemon with no process lease, so lease
         recovery never names it. Before the daemon serves, nothing in-process
@@ -545,12 +545,16 @@ class PlaybillInstanceManager:
         lives in the Procedure executor and was judged disproportionate for v1.
         """
 
+        from cruxible_core.providers.remote_fence import RemoteFence
         from cruxible_core.service.procedures.procedure_runs import (
             service_recover_provider_invocations,
         )
 
         closed: dict[str, tuple[str, ...]] = {}
         try:
+            remote = RemoteFence(get_server_state_root())
+            if remote.recover_pending():
+                _log.warning("remote_provider_termination_unconfirmed")
             records = get_registry().list_instances()
         except Exception as exc:
             _log.warning("in_process_provider_recovery_enumeration_failed", reason=str(exc))
@@ -578,6 +582,7 @@ class PlaybillInstanceManager:
                     invocation_ids=(),
                     recorded_at=utc_now(),
                     close_in_process_starts=True,
+                    remote_confirmed=remote.confirmed,
                 )
             except Exception as exc:
                 _log.warning(

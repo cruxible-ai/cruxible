@@ -4,6 +4,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from cruxible_client.contracts._provider_shared import ProviderCasSourcePin, ProviderCasWheelPin
 from cruxible_client.contracts.canonical import canonical_digest
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.provider_execution import ProviderEgressObservation
@@ -37,7 +38,7 @@ class _Contract(BaseModel):
 
     def commitment(self) -> str:
         data = self.model_dump(mode="json")
-        return "sha256:" + canonical_digest(data["tag"], data)
+        return "sha256:" + canonical_digest(data.pop("tag"), data)
 
 
 class IsolatedResourceProfile(_Contract):
@@ -87,6 +88,12 @@ class IsolatedExecutorRegistrationV2(_Contract):
     capabilities: IsolatedExecutorCapabilities
     healthy: bool = True
 
+    @model_validator(mode="after")
+    def _range(self) -> Self:
+        if self.protocol_min > self.protocol_max:
+            raise ValueError("invalid protocol range")
+        return self
+
 
 class ExecutionInput(_Contract):
     tag: Literal["execution-input-v1"] = "execution-input-v1"
@@ -96,6 +103,9 @@ class ExecutionInput(_Contract):
 
 class ExecutionPlanRequest(_Contract):
     tag: Literal["execution-plan-request-v1"] = "execution-plan-request-v1"
+    instance_id: Name
+    tenant_id: Name
+    distribution: ProviderCasSourcePin | ProviderCasWheelPin
     artifact_kind: ArtifactKind
     provider_artifact_digest: Digest
     implementation_digest: Digest
@@ -108,6 +118,21 @@ class ExecutionPlanRequest(_Contract):
     network: Literal["offline", "brokered_http"]
     declared_endpoints: tuple[Name, ...] = ()
     cas_digests: tuple[Digest, ...] = Field(min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def _pins(self) -> Self:
+        if (self.artifact_kind, self.distribution_digest) != (
+            self.distribution.materialization_source,
+            self.distribution.sha256,
+        ):
+            raise ValueError("distribution differs from artifact pins")
+        if self.distribution_digest not in self.cas_digests or self.cas_digests != tuple(
+            sorted(set(self.cas_digests))
+        ):
+            raise ValueError("CAS closure must be sorted, unique and include the distribution")
+        if self.network == "offline" and self.declared_endpoints:
+            raise ValueError("offline plan cannot request egress")
+        return self
 
 
 class ExecutionBinding(_Contract):
@@ -162,6 +187,13 @@ class ExecutionRequest(_Contract):
     @model_validator(mode="after")
     def _matches(self) -> Self:
         a, b = self.attempt, self.binding
+        if (a.instance_id, a.tenant_id) != (b.plan.instance_id, b.plan.tenant_id):
+            raise ValueError("attempt scope differs from prepared scope")
+        if self.remaining_microseconds > b.plan.resource_profile.timeout_seconds * 1_000_000:
+            raise ValueError("attempt exceeds timeout")
+        slots = tuple(slot for slot, _ in self.secret_slots)
+        if slots != tuple(sorted(set(slots))):
+            raise ValueError("logical slots must be sorted and unique")
         if (a.binding_digest, a.backend_id, a.executor_digest) != (
             b.commitment(),
             b.backend_id,

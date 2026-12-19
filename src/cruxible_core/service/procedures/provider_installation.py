@@ -1462,6 +1462,7 @@ def _prepare_installation(
                 raise ConfigError("provider checkout changed during build; retry installation")
 
             prepared = prepare_provider_package(
+                allowed_builds=allowed_builds,
                 wheel=wheel,
                 lock_path=lock_path,
                 dependency_wheels=dependencies,
@@ -1788,9 +1789,15 @@ def _operation_readiness(
                 implementation.entrypoint in prepared_entrypoints
                 and operator.process_leases is not None
             ):
+                from cruxible_core.runtime.execution_policy import hosted_build_class
+
                 output = run_package_probe(
                     deployment,
                     operator.process_leases,
+                    reviewed_local=hosted_build_class(
+                        provider, _allowed_builds_from_config(operator.config)
+                    )
+                    == "first_party_local",
                     build_digest=provider_digest(provider).tagged,
                     implementation_digest=prepared_entrypoints[implementation.entrypoint],
                     value={"entrypoint": requirement.probe_entrypoint},

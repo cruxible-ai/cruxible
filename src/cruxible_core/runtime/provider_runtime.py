@@ -24,6 +24,7 @@ from pydantic import (
 from cruxible_client.contracts import ProviderLaneUnavailableCode
 from cruxible_client.contracts.artifacts import ArtifactPin
 from cruxible_client.contracts.canonical import Sha256Value
+from cruxible_client.contracts.isolated_execution import IsolatedResourceProfile
 from cruxible_client.contracts.provider_execution import (
     ProviderSecretResolutionPlan,
     VerifiedProviderBinding,
@@ -66,6 +67,7 @@ from cruxible_core.providers.provider_process_leases import (
     ProviderProcessRecoveryFailureV1,
     ProviderProcessRecoveryResultV1,
 )
+from cruxible_core.runtime.execution_policy import hosted_build_class, hosted_server_profile
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.runtime.secret_resolvers import (
     PROVIDER_SECRET_RESOLVER_ENTRY_POINT_GROUP,
@@ -221,6 +223,7 @@ class ProviderRuntimeOperationalConfigV1(_StrictOperationalModel):
         default=DEFAULT_PROVIDER_PROCESS_GROUP_TERMINATION_TIMEOUT_SECONDS,
         gt=0,
     )
+    isolated_resources: IsolatedResourceProfile | None = None
     deployments: tuple[ProviderDeploymentConfigV1, ...] = ()
     workspace_allowed_roots: tuple[str, ...] = ()
     provider_repository: str | None = None
@@ -927,7 +930,18 @@ class ProviderRuntimeOperator:
             bodies=body_store_fn() if callable(body_store_fn) else None,
             state_root=self.state_root,
         )
-        return BuiltinDispatchingInvoker(_OperatorBoundProviderRuntimeInvoker(self, invoker))
+        delegate: Any = invoker
+        if hosted_server_profile():
+            from cruxible_core.providers.isolated_runtime import DEFAULT_PROFILE, IsolatedDispatch
+
+            delegate = IsolatedDispatch(
+                invoker,
+                providers,
+                instance,
+                self.state_root,
+                self.config.isolated_resources or DEFAULT_PROFILE,
+            )
+        return BuiltinDispatchingInvoker(_OperatorBoundProviderRuntimeInvoker(self, delegate))
 
     def admit_line_provider(
         self,
@@ -936,6 +950,7 @@ class ProviderRuntimeOperator:
         implementation_digest: str,
         *,
         eligible_environment_pin_keys: tuple[str, ...],
+        instance_id: str | None = None,
     ) -> VerifiedProviderBinding:
         """Resolve one bound operation against operator-owned deployments.
 
@@ -951,7 +966,23 @@ class ProviderRuntimeOperator:
             if self.unavailable_reason is not None:
                 raise self.lane_refusal()
             allowed_builds = self.config.allowed_provider_build_keys()
-            require_provider_build_allowed_for_runtime(accepted_provider.provider, allowed_builds)
+        if hosted_server_profile():
+            kind = hosted_build_class(accepted_provider.provider, allowed_builds)
+            if kind == "customer_cas_isolated" and instance_id:
+                from cruxible_core.providers.isolated_runtime import DEFAULT_PROFILE, prepare_remote
+
+                return prepare_remote(
+                    accepted_provider,
+                    operation,
+                    implementation_digest,
+                    self.config.isolated_resources or DEFAULT_PROFILE,
+                    instance_id,
+                )[1]
+            if kind != "first_party_local":
+                raise ProviderLocalRuntimeRefused(
+                    "provider_build_not_allowed", "No reviewed hosted build"
+                )
+        require_provider_build_allowed_for_runtime(accepted_provider.provider, allowed_builds)
         from cruxible_core.providers.cas_code import cas_python_provider_binding
 
         cas_binding = cas_python_provider_binding(
