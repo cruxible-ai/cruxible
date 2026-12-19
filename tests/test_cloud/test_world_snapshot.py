@@ -220,3 +220,23 @@ def test_legitimate_credentials_path_and_custom_exported_at(tmp_path: Path) -> N
         mac_root = Path("/" + src.as_posix().removeprefix("/private/"))
         packed_mac = pack_local_world_snapshot(mac_root, ID, at=1)
         assert packed_mac.archive_bytes == packed.archive_bytes
+
+
+def test_conditional_mandate_replays_from_snapshot(tmp_path: Path) -> None:
+    from tests.test_procedures.test_procedure_settlement_delivery import run_settle, settle_world
+
+    instance, root, line = settle_world(tmp_path)
+    state = run_settle(instance, root, line)
+    assert state.status == "succeeded" and state.terminal_egress[0].settle_outcome == "settled"
+    instance_id = instance.descriptor.instance_id
+    accepted = instance.accepted_coordinate()
+    (tmp_path / "trust").mkdir()
+    (tmp_path / "trust" / f"{instance_id}.json").write_bytes(
+        canonical_bytes(instance.trust_root.model_dump(mode="json")) + b"\n"
+    )
+    (tmp_path / "instances").mkdir()
+    instance.root.rename(tmp_path / "instances" / instance_id)
+
+    packed = pack_local_world_snapshot(tmp_path, instance_id)
+    assert packed.verified.manifest.target_generation.git_oid == accepted.git_oid
+    assert packed.verified.manifest.target_generation.generation_root == accepted.generation_root

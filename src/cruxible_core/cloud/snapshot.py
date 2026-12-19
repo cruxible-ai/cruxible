@@ -251,6 +251,10 @@ def _replay(
         and {s.path for s in segments} == {p for p in files if p.startswith("exhaust/")},
         "Unexpected CAS body or exhaust segment",
     )
+    # Replay conditional Mandates from the same parent facts as a daemon
+    # reopening this ledger. The source is recovery's offline projection.
+    from cruxible_core.runtime.instance import PlaybillInstance
+
     projections = work / "projections"
     projections.mkdir()
     state = recover_instance(
@@ -261,6 +265,7 @@ def _replay(
         compiler=desc.compiler,
         publication_directory=projections,
         bodies=bodies,
+        query_facts_builder=PlaybillInstance._accepted_query_facts,
         producer_receipt_resolver=journal_producer_receipt_resolver(
             journal=journal, instance_id=instance_id, bodies=bodies, full_journal=True
         ),
