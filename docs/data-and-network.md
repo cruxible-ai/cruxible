@@ -36,6 +36,8 @@ The client also writes outside the daemon state root.
 | `~/Library/LaunchAgents/` or `~/.config/systemd/user/cruxible.service` | Optional login service installed by `server install-service`. The service unit records the auth flag and launch arguments. | `core:server/service_install.py` |
 | Temporary build directory | `provider publish` builds a project, lock and wheel locally and transfers installation inputs to the daemon. | `core:cli/provider_publish.py` |
 | `$XDG_CACHE_HOME/cruxible/update-check.json` (default under `~/.cache`) | Last check time and latest known package version | `core:cli/update_check.py` |
+| `~/.cruxible/cloud/sessions.json` (or `CRUXIBLE_CLOUD_SESSIONS_PATH`) | Saved Cruxible Cloud login sessions and bearer tokens, mode 0600 | `client:cloud/sessions.py` |
+| `~/.cruxible/hook-cursors/` | Per-instance event cursors written by `cruxible hook check`, mode 0600 | `core:cli/commands/_event_cursor.py`, `core:cli/commands/hook.py` |
 
 ## What it listens on
 
@@ -79,6 +81,7 @@ metrics and log telemetry when the framework offers those options
 | Publish a bound ledger mirror | The configured Git remote receives accepted ledger refs and their Git objects, including governed state. For HTTPS, the mirror token goes to Git as a header via the process environment. | `core:ledger/ledger_mirror.py`, `core:ledger/git.py` |
 | Run a Procedure, Line or Runbook | Providers can transmit inputs to external services. Enabled automation can run without an interactive client. See the example below. | `core:providers/provider_local_runtime.py` |
 | Check for CLI updates | A GET to `https://pypi.org/simple/cruxible/` asks for the public release list. The check sends no workspace, instance, principal, installed version or usage data. It uses a 1.5-second timeout and refuses redirects. | `core:cli/update_check.py`, `core:cli/main.py` |
+| Cloud login, deploy and pull (`cruxible login`, `deploy`, `pull`) | Contacts the configured Cruxible Cloud origin (`--api-url`, `CRUXIBLE_CLOUD_API_URL`, or the last saved login). `login` runs device authorization; `deploy` uploads a packed snapshot archive (ledger, evidence bodies and manifest, excluding credentials and private keys); `pull` downloads and verifies a snapshot archive. | `client:cloud/client.py`, `core:cloud/snapshot.py`, `core:cli/commands/cloud.py` |
 
 **The update check.** The interactive CLI caches results for 24 hours and
 starts a detached check when the cache is missing or stale. A later command
@@ -134,6 +137,10 @@ redirects. Other operations and provider versions can have different policies.
   `CRUXIBLE_REGISTRY_USERNAME` and `CRUXIBLE_REGISTRY_PASSWORD` for the host
   specified by `CRUXIBLE_REGISTRY`. The mirror uses `CRUXIBLE_MIRROR_TOKEN`
   (`client:artifacts/registry.py`, `client:contracts/ledger_mirror.py`).
+- **Cloud sessions and API keys.** `cruxible login` saves session tokens in
+  `~/.cruxible/cloud/sessions.json` (mode 0600). `CRUXIBLE_CLOUD_API_KEY` and
+  `CRUXIBLE_CLOUD_SESSION_TOKEN` supply credentials from the environment
+  (`client:cloud/sessions.py`, `client:cloud/client.py`).
 
 ## What an agent can do through MCP, by tier
 
