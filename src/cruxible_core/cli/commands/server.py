@@ -550,34 +550,55 @@ def server_stop_cmd(output_json: bool, timeout: float, state_root: Path | None) 
     result = client.server_stop()
     exited, released = _observe_stop(client, Path(result.state_root), timeout)
 
+    if released is False:
+        detail = (
+            f"the daemon was still answering after {timeout:.0f}s"
+            if not exited
+            else f"the daemon exited but its state root was still locked after {timeout:.0f}s"
+        )
+        repair = (
+            "re-run `cruxible server stop`, then `cruxible server status`, "
+            "and check the daemon's logs"
+        )
+        message = (
+            f"{ServerStopNotConfirmed.error_code}: {detail}; the next `cruxible server start` "
+            f"on this state root would refuse. Repair: {repair}"
+        )
+        if output_json:
+            payload = result.model_dump(mode="python")
+            payload.update(
+                {
+                    "daemon_exited": exited,
+                    "state_root_released": released,
+                    "status": "refused",
+                    "refused": True,
+                    "error_code": ServerStopNotConfirmed.error_code,
+                    "message": message,
+                    "repair": repair,
+                }
+            )
+            _emit_json(payload)
+            raise SystemExit(1)
+        click.echo(f"Stop scheduled (pid {result.pid}, version {result.version}).")
+        click.echo(f"State root: {result.state_root}")
+        raise ServerStopNotConfirmed(message)
+
     if output_json:
         payload = result.model_dump(mode="python")
         payload["daemon_exited"] = exited
         payload["state_root_released"] = released
         _emit_json(payload)
-    else:
-        click.echo(f"Stop scheduled (pid {result.pid}, version {result.version}).")
-        click.echo(f"State root: {result.state_root}")
-        if released is True:
-            click.echo("Daemon exited and released its state root.")
-        elif released is None:
-            click.echo(
-                "Stop requested; lock release not observable from this client.",
-                err=True,
-            )
-
-    if released is not False:
         return
-    detail = (
-        f"the daemon was still answering after {timeout:.0f}s"
-        if not exited
-        else f"the daemon exited but its state root was still locked after {timeout:.0f}s"
-    )
-    raise ServerStopNotConfirmed(
-        f"{ServerStopNotConfirmed.error_code}: {detail}; the next `cruxible server start` "
-        "on this state root would refuse. Repair: re-run `cruxible server stop`, then "
-        "`cruxible server status`, and check the daemon's logs"
-    )
+
+    click.echo(f"Stop scheduled (pid {result.pid}, version {result.version}).")
+    click.echo(f"State root: {result.state_root}")
+    if released is True:
+        click.echo("Daemon exited and released its state root.")
+    elif released is None:
+        click.echo(
+            "Stop requested; lock release not observable from this client.",
+            err=True,
+        )
 
 
 @server_group.command("install-service")

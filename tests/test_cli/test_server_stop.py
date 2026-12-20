@@ -109,12 +109,17 @@ def test_server_stop_exits_non_zero_when_the_root_is_still_locked(
         )
 
     assert result.exit_code == 1, result.output
+    assert result.stderr == ""
     payload = json.loads(result.stdout)
     assert payload["scheduled"] is True
     assert payload["pid"] == 4242
     assert payload["daemon_exited"] is True
     assert payload["state_root_released"] is False
-    assert "cruxible.server.stop_not_confirmed" in result.stderr
+    assert payload["status"] == "refused"
+    assert payload["refused"] is True
+    assert payload["error_code"] == "cruxible.server.stop_not_confirmed"
+    assert "still locked" in payload["message"]
+    assert payload["repair"]
 
 
 def test_server_stop_exits_non_zero_when_the_daemon_keeps_answering(
