@@ -269,7 +269,7 @@ def test_the_tracker_uses_one_snapshot_per_second_and_one_ps_per_snapshot(
     )
     time.sleep(1.1)
     tracker.close(timeout_seconds=1.0)
-    ps_calls = [item for item in calls if item.startswith("ps ")]
+    ps_calls = [item for item in calls if item.startswith(("ps ", "/bin/ps "))]
     assert 1 <= len(ps_calls) <= 3, ps_calls
 
 
