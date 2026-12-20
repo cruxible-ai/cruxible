@@ -698,8 +698,9 @@ def _emit_json_refusal(
     repair: str | None = None,
     errors: Sequence[str] = (),
     context: Mapping[str, Any] | None = None,
+    exit_code: int = 1,
 ) -> NoReturn:
-    """Emit a structured JSON refusal envelope to stdout and exit 1."""
+    """Emit a structured JSON refusal to stdout, preserving Click usage exits."""
 
     payload: dict[str, Any] = {
         "status": "refused",
@@ -714,7 +715,7 @@ def _emit_json_refusal(
     if context:
         payload["context"] = dict(context)
     _emit_json(payload)
-    raise SystemExit(1)
+    raise SystemExit(exit_code)
 
 
 def _emit_json_refusal_error(
