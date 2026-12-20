@@ -121,6 +121,28 @@ def test_orient_renders_running_and_governance_pages_from_wire_fields() -> None:
     )
 
 
+def test_orient_runbooks_accept_explicit_null_last_run() -> None:
+    # A wire client can supply null where the SDK omits the optional field.
+    row: dict[str, object] = {
+        "runbook": "Runbook:sync",
+        "lifecycle": "live",
+        "steps": 2,
+        "triggers_total": 0,
+        "last_run": None,
+    }
+    page = {
+        "instance": "inst_demo",
+        "generation": 3,
+        "coordinate": _COORDINATE.model_dump(mode="json"),
+        "proposed_at": "2026-11-14T00:00:00Z",
+        "section": "runbooks",
+        "runbooks": [row],
+    }
+    assert render_orient(page).endswith("last run=none")
+    row["last_run_at"] = "2026-11-14T00:00:00Z"
+    assert render_orient(page).endswith("last run=none at 2026-11-14T00:00:00Z")
+
+
 def test_an_authoring_landing_prints_status_and_next() -> None:
     landed = AuthoringLanded(accepted_coordinate=_COORDINATE)
     proposed = AuthoringProposed(

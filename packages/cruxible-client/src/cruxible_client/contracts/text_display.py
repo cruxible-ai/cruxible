@@ -258,7 +258,7 @@ def render_orient(result: Mapping[str, Any]) -> str:
             )
     if section == "runbooks":
         for row in result["runbooks"]:
-            latest = row.get("last_run", "none")
+            latest = row.get("last_run") or "none"
             if row.get("last_run_at"):
                 latest += f" at {row['last_run_at']}"
             lines.append(
