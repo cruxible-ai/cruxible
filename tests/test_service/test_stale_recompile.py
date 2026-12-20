@@ -353,6 +353,8 @@ def test_stale_approve_lands_no_approval_candidate_when_permitted(
         authenticated_submitter="owner",
         activate_when_complete=not hold,
         may_activate=may_activate,
+        may_activate_provider_code=False,
+        may_activate_compiler_upgrade=False,
     )
     assert result.proposal_id != source.admission.proposal_id
     successor = _proposal_result(instance, result.proposal_id)

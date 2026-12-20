@@ -564,6 +564,43 @@ def _service_submit_playbill_approval_inner(
         require_low_s=True,
         purpose="principal-lifecycle" if principal_lifecycle else "ordinary-artifact",
     )
+    # Only an identical successor can auto-activate. Apply the same member-specific
+    # permissions on both paths before a landing can supersede the signed proposal.
+    needs_compiler_upgrade = any(
+        member.artifact_kind == "compiler-upgrade" for member in candidate.members
+    )
+    needs_provider_code_admin = False
+    provider_paths = tuple(
+        member.path
+        for member in candidate.members
+        if member.path.startswith("providers/") and member.path.endswith(".json")
+    )
+    if provider_paths and proposal.evaluation.evaluated_tree_oid is not None:
+        from cruxible_core.providers.cas_code import candidate_executable_provider_changes
+
+        cand_blobs = instance.proposal_blobs(
+            proposal.evaluation.evaluated_tree_oid,
+            provider_paths,
+            proposal_id=canonical_proposal_id,
+        )
+        base_blobs = instance.blobs_at(proposal.evaluation.evaluated_base_oid, provider_paths)
+        needs_provider_code_admin = bool(
+            candidate_executable_provider_changes(
+                cand_blobs, base_blobs, member_paths=provider_paths
+            )
+        )
+    from cruxible_core.runtime.permissions import (
+        PermissionMode,
+        changes_instance_policy,
+        get_current_mode,
+    )
+
+    effective_may_activate = (
+        may_activate
+        and (not changes_instance_policy(candidate) or get_current_mode() >= PermissionMode.ADMIN)
+        and (may_activate_compiler_upgrade if needs_compiler_upgrade else True)
+        and (may_activate_provider_code if needs_provider_code_admin else True)
+    )
     if moved:
         recompiled = _recompile_for_review(
             instance,
@@ -591,7 +628,7 @@ def _service_submit_playbill_approval_inner(
                 and recompiled.members_identical is True
                 and recompiled.proposal_id is not None
                 and activate_when_complete
-                and may_activate
+                and effective_may_activate
             ):
                 return service_activate_playbill_proposal(
                     instance,
@@ -676,45 +713,6 @@ def _service_submit_playbill_approval_inner(
         principal_lifecycle=principal_lifecycle,
     )
     remaining = outstanding.remaining
-    # A compiler-upgrade candidate needs cruxible_compiler_upgrade at ADMIN to
-    # activate, on top of the generic cruxible_proposal_activate this caller's
-    # tier may already admit; decided up front so an eligible-but-insufficient
-    # approver gets the reason without an activation attempt.
-    needs_compiler_upgrade = any(
-        member.artifact_kind == "compiler-upgrade" for member in candidate.members
-    )
-    needs_provider_code_admin = False
-    provider_paths = tuple(
-        member.path
-        for member in candidate.members
-        if member.path.startswith("providers/") and member.path.endswith(".json")
-    )
-    if provider_paths and proposal.evaluation.evaluated_tree_oid is not None:
-        from cruxible_core.providers.cas_code import candidate_executable_provider_changes
-
-        cand_blobs = instance.proposal_blobs(
-            proposal.evaluation.evaluated_tree_oid,
-            provider_paths,
-            proposal_id=canonical_proposal_id,
-        )
-        base_blobs = instance.blobs_at(proposal.evaluation.evaluated_base_oid, provider_paths)
-        needs_provider_code_admin = bool(
-            candidate_executable_provider_changes(
-                cand_blobs, base_blobs, member_paths=provider_paths
-            )
-        )
-    from cruxible_core.runtime.permissions import (
-        PermissionMode,
-        changes_instance_policy,
-        get_current_mode,
-    )
-
-    effective_may_activate = (
-        may_activate
-        and (not changes_instance_policy(candidate) or get_current_mode() >= PermissionMode.ADMIN)
-        and (may_activate_compiler_upgrade if needs_compiler_upgrade else True)
-        and (may_activate_provider_code if needs_provider_code_admin else True)
-    )
     reason: ApprovalNotActivated | None = (
         "approvals_remaining"
         if remaining
