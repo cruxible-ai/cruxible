@@ -348,7 +348,7 @@ def pull(
         url, organization = _target(api_url, org)
         selector = _selector(at)
         if expected_sha256 is not None:
-            pin = expected_sha256.removeprefix("sha256:").lower()
+            pin = expected_sha256.lower().removeprefix("sha256:")
             if not re.fullmatch("[0-9a-f]{64}", pin):
                 raise click.UsageError("--expected-sha256 requires exactly 64 hex digits.")
             expected_sha256 = "sha256:" + pin

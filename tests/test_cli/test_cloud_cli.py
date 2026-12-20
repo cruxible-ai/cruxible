@@ -147,7 +147,7 @@ def test_deploy_pull(runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_pat
     wrong = tmp_path / "different-root.json"
     wrong.write_text(json.dumps({**json.loads(root.read_text()), "instance_id": "inst_other"}))
     for args, message in (
-        (["--expected-sha256", DIGEST], "SHA-256 mismatch"),
+        (["--expected-sha256", DIGEST[7:]], "SHA-256 mismatch"),
         (["--expected-sha256", "abc"], "64 hex digits"),
         (["--trust-root", str(wrong)], "trust root does not match"),
         (["--trust-root", str(root), "--expected-sha256", DIGEST], "SHA-256 mismatch"),
@@ -156,7 +156,7 @@ def test_deploy_pull(runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_pat
         assert denied.exit_code != 0 and message in denied.output, denied.output
         assert not output.exists() and not offline.exists()
     result = runner.invoke(
-        cli, [*pull, "--trust-root", str(root), "--expected-sha256", packed.archive_sha256[7:]]
+        cli, [*pull, "--trust-root", str(root), "--expected-sha256", packed.archive_sha256.upper()]
     )
     assert result.exit_code == 0, result.output
     assert "unpinned" not in result.stderr
