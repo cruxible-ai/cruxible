@@ -13,16 +13,17 @@ from cruxible_core.server.request_models import (
     BootstrapClaimRequest,
 )
 from cruxible_core.server.route_paths import RUNTIME_BOOTSTRAP_CLAIM_PATH
-from cruxible_core.server.routes import resolve_server_instance_id
+from cruxible_core.server.routes import PermissionRoute, before_body, resolve_server_instance_id
 from cruxible_core.service.change_preview import state_change_scope
 
-router = APIRouter(prefix="/api/v1", tags=["instances"])
+router = APIRouter(route_class=PermissionRoute, prefix="/api/v1", tags=["instances"])
 
 
 @router.post(
     RUNTIME_BOOTSTRAP_CLAIM_PATH,
     response_model=contracts.RuntimeCredentialBootstrapResult,
 )
+@before_body("cruxible_runtime_credentials")
 def claim_runtime_bootstrap(
     instance_id: str,
     req: BootstrapClaimRequest,
@@ -69,12 +70,14 @@ def server_info() -> contracts.ServerInfoResult:
 
 
 @router.post("/server/restart", response_model=contracts.ServerRestartResult)
+@before_body("cruxible_server_restart")
 def server_restart() -> contracts.ServerRestartResult:
     """Schedule an in-place daemon re-exec, preserving port, state dir, and env."""
     return host_api.server_restart()
 
 
 @router.post("/server/stop", response_model=contracts.ServerStopResult)
+@before_body("cruxible_server_stop")
 def server_stop() -> contracts.ServerStopResult:
     """Schedule a graceful daemon shutdown that releases the state-root lock."""
     return host_api.server_stop()

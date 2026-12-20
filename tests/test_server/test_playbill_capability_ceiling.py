@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import io
 from collections.abc import Iterator
+from unittest.mock import Mock
 
 import pytest
 import structlog
 from fastapi.testclient import TestClient
 
 from cruxible_core.errors import ConfigError, DaemonOperationScopeError
+from cruxible_core.runtime import permissions
 from cruxible_core.runtime.permissions import (
     init_permissions,
     request_instance_scope,
@@ -129,6 +131,8 @@ def test_admin_ceiling_allows_host_allocation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = _client_at_ceiling(monkeypatch, "admin")
+    audit = Mock()
+    monkeypatch.setattr(permissions, "_log", audit)
 
     response = client.post(
         "/api/v1/runtime/instances",
@@ -136,6 +140,12 @@ def test_admin_ceiling_allows_host_allocation(
     )
 
     assert response.status_code == 200, response.text
+    allowed = [
+        call.kwargs["tool"]
+        for call in audit.info.call_args_list
+        if call.args[0] == "mutation_allowed"
+    ]
+    assert allowed.count("cruxible_host_create") == 1
 
 
 def test_admin_credential_is_clamped_and_cannot_mint_above_ceiling(
@@ -556,3 +566,76 @@ def test_the_shared_run_gate_refuses_an_observe_only_run_only_under_a_read_only_
             require_run_permission("cruxible_line_run", target_rung=1, caller_rung=0)
     finally:
         reset_permissions()
+
+
+def test_every_write_with_a_body_checks_permission_before_parsing_json(
+    host_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the HTTP pre-check independently of the direct facade sweep."""
+    import re
+
+    from cruxible_core.server.app import iter_api_routes
+
+    client = _client_at_ceiling(monkeypatch, "read_only")
+    checked = []
+    for route in iter_api_routes(client.app.routes):
+        if not route.body_field or route.path in _READ_ONLY_POSTS:
+            continue
+        methods = set(route.methods or ()) - {"GET", "HEAD"}
+        if not methods:
+            continue
+        path = route.path.replace("{instance_id}", host_id)
+        path = re.sub(r"\{[^}]+\}", "0", path)
+        for method in methods:
+            response = client.request(
+                method, path, content=b"{", headers={"content-type": "application/json"}
+            )
+            assert response.status_code == 403, (route.path, response.text)
+            assert response.json()["error_code"] == "cruxible.permission.denied"
+            checked.append(route.path)
+    assert len(checked) >= 50
+
+
+@pytest.mark.parametrize(
+    ("path", "below", "at"),
+    [
+        ("documents/proposals", "read_only", "governed_write"),
+        ("principals/proposals", "graph_write", "admin"),
+        ("compiler/proposals", "graph_write", "admin"),
+        ("proposals/prop/approvals", "governed_write", "graph_write"),
+        ("proposals/prop/activate", "governed_write", "graph_write"),
+        ("captures/erase", "governed_write", "graph_write"),
+    ],
+)
+def test_route_denies_below_tier_and_preserves_authorized_validation(
+    host_id: str, monkeypatch: pytest.MonkeyPatch, path: str, below: str, at: str
+) -> None:
+    from cruxible_core.server.auth import EFFECTIVE_PERMISSION_MODE_HEADER
+
+    client = _client_at_ceiling(monkeypatch, "admin")
+    url = f"/api/v1/{host_id}/{path}"
+    for mode, status in ((below, 403), (at, 422)):
+        response = client.post(url, headers={EFFECTIVE_PERMISSION_MODE_HEADER: mode}, json=[])
+        assert response.status_code == status, response.text
+        if mode == below:
+            assert response.json()["context"]["required_mode"] == at.upper()
+            assert response.json()["errors"] == []
+        else:
+            assert response.json()["errors"]
+
+
+def test_foreign_scope_precedes_even_read_request_validation(
+    host_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    credential = get_runtime_credential_store().create_credential(
+        instance_id=host_id, label="foreign", created_by="test"
+    )
+    monkeypatch.setenv("CRUXIBLE_SERVER_AUTH", "true")
+    client = _client_at_ceiling(monkeypatch, "admin")
+    response = client.post(
+        "/api/v1/inst_foreign/proposals/proposal/review",
+        headers={"Authorization": f"Bearer {credential.token}"},
+        json=[],
+    )
+    assert response.status_code == 403, response.text
+    assert response.json()["error_code"] == "cruxible.auth.instance_scope_mismatch"
