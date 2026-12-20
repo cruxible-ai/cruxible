@@ -178,6 +178,34 @@ def test_availability_refuses_a_fifo_without_waiting_for_a_writer(tmp_path):
     assert store.availability(digest) == "corrupt"
 
 
+def test_body_reads_refuse_a_fifo_without_waiting_or_duplicating_damage(tmp_path, monkeypatch):
+    from cruxible_core.storage.read_positions import read_available_body
+
+    store, digest, path = _store(tmp_path)
+    start = store.landings.head()
+    path.unlink()
+    os.mkfifo(path)
+    opened = os.open
+
+    def check_nonblocking(name, flags, *args, **kwargs):
+        # Landing-log reconciliation uses the same basename for a read/write marker.
+        if name == path.name and flags & os.O_ACCMODE == os.O_RDONLY:
+            assert flags & os.O_NONBLOCK  # Fail a regression before open can hang.
+        return opened(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(cas.os, "open", check_nonblocking)
+    assert store._verified_bytes_without_damage(digest) is None
+    with pytest.raises(CasError, match="regular file"):
+        store.read_readonly(digest, access=READ)
+    assert store.landings.head() == start
+    assert read_available_body(store, digest, access=READ) is None
+    with pytest.raises(CasError, match="regular file"):
+        store.read(digest, access=READ)
+    with pytest.raises(CasError, match="regular file"):
+        store.read_range(digest, 0, 1, access=READ)
+    assert [row.kind for row in store.landings.after(start.sequence)] == ["corrupt"]
+
+
 def test_scan_streams_a_bounded_prefix_including_a_dry_runs_held_bodies(
     tmp_path: Path,
 ) -> None:

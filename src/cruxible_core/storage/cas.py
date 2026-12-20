@@ -68,14 +68,18 @@ def _file_identity(metadata: os.stat_result) -> tuple[int, int, int, int, int]:
     )
 
 
+# A damaged object can be a FIFO. Never wait for a writer before we can
+# check its type. O_NONBLOCK has no effect on regular-file reads.
+_OBJECT_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+
 def _read_descriptor(
-    name: str, *, dir_fd: int, nonblock: bool = False
+    name: str, *, dir_fd: int
 ) -> tuple[os.stat_result, bytes, os.stat_result] | None:
     """Read one regular file through a single descriptor, with its identity around the read."""
 
-    flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_NONBLOCK if nonblock else 0)
     try:
-        descriptor = os.open(name, flags, dir_fd=dir_fd)
+        descriptor = os.open(name, _OBJECT_READ_FLAGS, dir_fd=dir_fd)
     except OSError:
         return None
     try:
@@ -295,9 +299,7 @@ class ContentAddressedBodyStore:
             return b""
         try:
             try:
-                descriptor = os.open(
-                    name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
-                )
+                descriptor = os.open(name, _OBJECT_READ_FLAGS, dir_fd=directory)
             except FileNotFoundError:
                 return b""
             except OSError:
@@ -479,7 +481,7 @@ class ContentAddressedBodyStore:
                         digest = "sha256:" + name
                         if not self.verify(digest):
                             raise CasError("accepted citation is unavailable")
-                        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+                        descriptor = os.open(name, _OBJECT_READ_FLAGS, dir_fd=directory)
                         try:
                             os.fsync(descriptor)
                         finally:
@@ -683,7 +685,6 @@ class ContentAddressedBodyStore:
         digest: str,
         *,
         rehash: bool = False,
-        nonblock: bool = False,
         note_landings: bool = True,
     ) -> bytes:
         # Bytes are only ever returned from one open descriptor whose identity
@@ -714,7 +715,7 @@ class ContentAddressedBodyStore:
             if not rehash:
                 with _VERIFIED_LOCK:
                     known = _VERIFIED.get(key)
-            read = _read_descriptor(name, dir_fd=directory, nonblock=nonblock)
+            read = _read_descriptor(name, dir_fd=directory)
             if read is None:
                 try:
                     status = os.stat(name, dir_fd=directory, follow_symlinks=False)
@@ -838,7 +839,7 @@ class ContentAddressedBodyStore:
         state: BodyState
         content: bytes | None = None
         try:
-            content = self._verified_bytes(digest, rehash=True, nonblock=True, note_landings=False)
+            content = self._verified_bytes(digest, rehash=True, note_landings=False)
             state = "present"
         except CasError as exc:
             if not object_unavailable(exc):
@@ -857,11 +858,7 @@ class ContentAddressedBodyStore:
             return "missing"
         try:
             try:
-                # Non-blocking, so a FIFO planted in the store is refused below
-                # instead of waiting forever for a writer.
-                descriptor = os.open(
-                    name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
-                )
+                descriptor = os.open(name, _OBJECT_READ_FLAGS, dir_fd=directory)
             except FileNotFoundError:
                 return "missing"
             except OSError:
@@ -924,9 +921,7 @@ class ContentAddressedBodyStore:
                 descriptor: int | None = None
                 try:
                     try:
-                        descriptor = os.open(
-                            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
-                        )
+                        descriptor = os.open(name, _OBJECT_READ_FLAGS, dir_fd=directory)
                     except OSError:
                         descriptor = None
                     if descriptor is not None:
