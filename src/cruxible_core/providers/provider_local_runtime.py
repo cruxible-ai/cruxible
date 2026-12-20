@@ -4480,17 +4480,16 @@ sys.argv = ["cruxible_provider_runtime.child", "--entrypoint", entrypoint]
 
 def sweep_descendants():
     rows = []
+    is_darwin = sys.platform == "darwin"
     try:
         completed = subprocess.run(
-            ["ps", "-Ao", "pid=,ppid=,pgid=,sess="], capture_output=True, text=True, check=False
+            ["/bin/ps" if is_darwin else "ps", "-Ao", "pid=,ppid=,pgid=,sess="],
+            capture_output=True, text=True, check=False,
         )
         ps_lines = completed.stdout.splitlines() if completed.returncode == 0 else []
-    except PermissionError:
-        ps_lines = []
     except OSError:
         ps_lines = []
     if ps_lines:
-        is_darwin = sys.platform == "darwin"
         for line in ps_lines:
             try:
                 pid, ppid, pgid, sid = (int(item) for item in line.split())
@@ -4502,7 +4501,7 @@ def sweep_descendants():
                 except OSError:
                     continue
             rows.append((pid, ppid, pgid, sid))
-    elif sys.platform == "darwin":
+    elif is_darwin:
         try:
             import ctypes
             import struct
