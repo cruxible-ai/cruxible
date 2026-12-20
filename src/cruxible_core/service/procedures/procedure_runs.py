@@ -305,6 +305,7 @@ from cruxible_core.providers.provider_outcomes import map_provider_refusal
 from cruxible_core.providers.provider_process_leases import (
     PROVIDER_RUNTIME_DIRECTORY_UNAVAILABLE,
 )
+from cruxible_core.providers.remote_fence import RemoteRecoveryRequired
 from cruxible_core.runtime.instance import PlaybillInstance, accepted_coordinate_at
 from cruxible_core.runtime.permissions import PermissionMode, get_capability_ceiling
 from cruxible_core.runtime.phase_timing import line_run_phase, line_run_timing
@@ -556,6 +557,7 @@ class ProviderRuntimeOperatorProtocol(Protocol):
         implementation_digest: str,
         *,
         eligible_environment_pin_keys: tuple[str, ...],
+        instance: PlaybillInstance | None = None,
     ) -> VerifiedProviderBinding: ...
 
     def admit_secret_plan(
@@ -1746,6 +1748,7 @@ def _provider_nodes(
 def _plan_external_occurrences(
     accepted_procedure: AcceptedProcedure,
     *,
+    instance: PlaybillInstance,
     providers: Mapping[str, AcceptedProvider],
     provider_runtime_operator: ProviderRuntimeOperatorProtocol | None,
     runtime_policy: ProcedureRuntimePolicy,
@@ -1808,11 +1811,14 @@ def _plan_external_occurrences(
             raise ProviderLocalRuntimeRefused(
                 "provider_unavailable", "No daemon Provider runtime operator is installed."
             )
+        from cruxible_core.runtime.execution_policy import hosted_server_profile
+
         local = provider_runtime_operator.admit_line_provider(
             provider,
             operation,
             implementation.implementation_digest,
             eligible_environment_pin_keys=eligible,
+            **({"instance": instance} if hosted_server_profile() else {}),
         )
         if binding.secrets:
             if pre_admitted_secret_plans and slot in pre_admitted_secret_plans:
@@ -1896,6 +1902,7 @@ def _line_external_occurrences(
     accepted_line: AcceptedLineSpec,
     accepted_procedure: AcceptedProcedure,
     *,
+    instance: PlaybillInstance,
     providers: Mapping[str, AcceptedProvider],
     provider_runtime_operator: ProviderRuntimeOperatorProtocol | None,
     runtime_policy: ProcedureRuntimePolicy,
@@ -1911,6 +1918,7 @@ def _line_external_occurrences(
     )
     return _plan_external_occurrences(
         accepted_procedure,
+        instance=instance,
         providers=providers,
         provider_runtime_operator=provider_runtime_operator,
         runtime_policy=runtime_policy,
@@ -3758,6 +3766,7 @@ def _plan_direct_external_run(
         )
         external_occurrences = _plan_external_occurrences(
             accepted,
+            instance=instance,
             providers=providers,
             provider_runtime_operator=provider_runtime_operator,
             runtime_policy=runtime_policy,
@@ -5339,6 +5348,7 @@ def _run_playbill_line_body(
         external_occurrences = _line_external_occurrences(
             accepted_line,
             accepted,
+            instance=instance,
             providers=providers,
             provider_runtime_operator=provider_runtime_operator,
             runtime_policy=runtime_policy,
@@ -5739,6 +5749,10 @@ def _run_playbill_line_body(
                 ),
                 clock=_DeterministicClock(evaluation_time),
             )
+        except RemoteRecoveryRequired as exc:
+            raise ProcedureRunRecoveryRequired(
+                f"{ProcedureRunRecoveryRequired.code}: {exc}"
+            ) from exc
         except ProcedureBoundaryRefused as exc:
             return _line_refusal_state(
                 accepted,
@@ -5884,6 +5898,7 @@ def service_recover_provider_invocations(
     recovery_failure_codes: Mapping[str, str] | None = None,
     recorded_at: datetime,
     close_in_process_starts: bool = False,
+    remote_confirmed: Callable[[str, str, str], bool] | None = None,
 ) -> tuple[str, ...]:
     """Close exact durable starts whose child groups were recovered at startup.
 
@@ -5982,6 +5997,21 @@ def service_recover_provider_invocations(
                 for invocation_id in unresolved_ids
                 if starts[invocation_id].occurrence_path in in_process_paths
             }
+        if close_in_process_starts or wanted & unresolved_ids:
+            remote_paths = {
+                item.occurrence_path: item.local_execution.deployment_digest
+                for item in plan.external_occurrences
+                if item.local_execution.fence_scope == "remote"
+            }
+            for key in unresolved_ids:
+                deployment = remote_paths.get(starts[key].occurrence_path)
+                if deployment is not None:
+                    if remote_confirmed is None or not remote_confirmed(
+                        admission.instance_id, key, deployment
+                    ):
+                        failures[key] = "remote_termination_unconfirmed"
+                    else:
+                        wanted.add(key)
         failed_pending_ids = tuple(sorted(set(failures) & unresolved_ids, key=str.encode))
         for invocation_id in failed_pending_ids:
             observed_failures.append((admission.run_id, invocation_id, failures[invocation_id]))
@@ -6028,8 +6058,15 @@ def service_recover_provider_invocations(
         try:
             for invocation_id, started, occurrence in resolved_occurrences:
                 in_process = occurrence.local_execution.fence_scope == "in_process"
+                remote = occurrence.local_execution.fence_scope == "remote"
                 outcome = (
                     map_provider_refusal(
+                        "provider_remote_interrupted",
+                        message="Remote invocation interrupted before durable completion.",
+                        detail={},
+                    )
+                    if remote
+                    else map_provider_refusal(
                         "provider_in_process_interrupted",
                         message="Daemon startup closed a built-in invocation a crash interrupted.",
                         detail={},
@@ -6078,7 +6115,11 @@ def service_recover_provider_invocations(
                         declared_endpoints=declared,
                         observed_endpoints=(),
                         dynamic_endpoint_forms=dynamic,
-                        observer_backend="core.in-process" if in_process else "child-self-report",
+                        observer_backend="core.in-process"
+                        if in_process
+                        else "core.remote"
+                        if remote
+                        else "child-self-report",
                         observer_grade="attribution",
                     ),
                     fence_scope=occurrence.local_execution.fence_scope,
@@ -6134,6 +6175,9 @@ def service_recover_provider_invocations(
                 occurrence.local_execution.fence_scope == "in_process"
                 for _invocation_id, _started, occurrence in resolved_occurrences
             )
+            interrupted_remote = any(
+                item.local_execution.fence_scope == "remote" for _, _, item in resolved_occurrences
+            )
             ordered_completions = tuple(completed[item] for item in starts if item in completed)
             provider_calls = len(ordered_completions)
             invocation_receipt_digests = tuple(item.receipt_digest for item in ordered_completions)
@@ -6170,6 +6214,8 @@ def service_recover_provider_invocations(
                         "provider_refusal_code": (
                             "provider_in_process_interrupted"
                             if interrupted_in_process
+                            else "provider_remote_interrupted"
+                            if interrupted_remote
                             else "provider_process_group_survived_recovery"
                         )
                     },

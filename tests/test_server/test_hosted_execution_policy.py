@@ -302,6 +302,10 @@ def test_a_registered_executor_is_what_permits_shared_profile_execution(
     assert registered_isolated_executors() == {"stub-isolation": record}
     assert customer_code_execution_supported() is True
     enforce_customer_code_execution_supported()
+    with pytest.raises(CustomerCodeExecutionUnsupportedError):
+        policy_module.selected_executor()
+    monkeypatch.setenv("CRUXIBLE_HOSTED_TRUSTED_EXECUTORS", "{}")
+    assert not customer_code_execution_supported()
 
 
 def test_a_second_executor_cannot_silently_take_over_a_backend_id(

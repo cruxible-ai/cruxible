@@ -374,6 +374,7 @@ from cruxible_core.providers.provider_runtime_contract import (
     ProviderRuntimeRunContext,
     ProviderRuntimeWireError,
 )
+from cruxible_core.providers.remote_fence import RemoteRecoveryRequired
 from cruxible_core.runtime.phase_timing import line_run_phase
 from cruxible_core.storage.capture_envelope_index import ENVELOPE_HEAD, capture_content_key
 from cruxible_core.storage.cas import BodyAccessContext, ContentAddressedBodyStore
@@ -3554,6 +3555,9 @@ class ProcedureExecutor:
             failure_code = exc.code
             failure_details = exc.details
             failure_message = exc.message or "Procedure execution failed."
+        except RemoteRecoveryRequired:
+            # Recovery owns the open start until the remote fence is confirmed.
+            raise
         except ExecutionError:
             status = "failed"
             failure_code = "unexpected_exception"
@@ -7999,6 +8003,15 @@ class ProcedureExecutor:
                     "accepted_coordinate": admission.accepted_coordinate.model_dump(mode="json"),
                     "occurrence_path": occurrence.occurrence_path,
                     "invocation_id": invocation_id,
+                    **(
+                        {
+                            "admission_digest": admission.admission_binding_digest,
+                            "call_ordinal": state.provider_calls,
+                            "authorization_ref": admission.admission_binding_digest,
+                        }
+                        if occurrence.local_execution.fence_scope == "remote"
+                        else {}
+                    ),
                     "evaluation_time": format_datetime(admission.occurrence_evaluation_time),
                 },
                 input=provider_input,
@@ -8059,6 +8072,8 @@ class ProcedureExecutor:
                 observer_backend=(
                     "core.in-process"
                     if occurrence.local_execution.fence_scope == "in_process"
+                    else "core.remote"
+                    if occurrence.local_execution.fence_scope == "remote"
                     else "child-self-report"
                 ),
                 observer_grade="attribution",

@@ -30841,6 +30841,4080 @@
         "workspace_binding_digest"
       ]
     },
+    "ExecutionAttempt": {
+      "fields": {
+        "attempt_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "attempt_id",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Attempt Id",
+            "type": "string"
+          }
+        },
+        "backend_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "backend_id",
+          "required": true,
+          "schema": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Backend Id",
+            "type": "string"
+          }
+        },
+        "binding_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "binding_digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Binding Digest",
+            "type": "string"
+          }
+        },
+        "executor_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "executor_digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Executor Digest",
+            "type": "string"
+          }
+        },
+        "idempotency_key": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "idempotency_key",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Idempotency Key",
+            "type": "string"
+          }
+        },
+        "instance_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "instance_id",
+          "required": true,
+          "schema": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Instance Id",
+            "type": "string"
+          }
+        },
+        "invocation_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "invocation_id",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Invocation Id",
+            "type": "string"
+          }
+        },
+        "tag": {
+          "default": "execution-attempt-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "execution-attempt-v1",
+            "default": "execution-attempt-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "tenant_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "tenant_id",
+          "required": true,
+          "schema": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Tenant Id",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt_id": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Attempt Id",
+            "type": "string"
+          },
+          "backend_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Backend Id",
+            "type": "string"
+          },
+          "binding_digest": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Binding Digest",
+            "type": "string"
+          },
+          "executor_digest": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Executor Digest",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "instance_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Instance Id",
+            "type": "string"
+          },
+          "invocation_id": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Invocation Id",
+            "type": "string"
+          },
+          "tag": {
+            "const": "execution-attempt-v1",
+            "default": "execution-attempt-v1",
+            "title": "Tag",
+            "type": "string"
+          },
+          "tenant_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Tenant Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tenant_id",
+          "instance_id",
+          "backend_id",
+          "executor_digest",
+          "invocation_id",
+          "attempt_id",
+          "binding_digest",
+          "idempotency_key"
+        ],
+        "title": "ExecutionAttempt",
+        "type": "object"
+      },
+      "required_fields": [
+        "attempt_id",
+        "backend_id",
+        "binding_digest",
+        "executor_digest",
+        "idempotency_key",
+        "instance_id",
+        "invocation_id",
+        "tenant_id"
+      ]
+    },
+    "ExecutionBinding": {
+      "fields": {
+        "backend_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "backend_id",
+          "required": true,
+          "schema": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Backend Id",
+            "type": "string"
+          }
+        },
+        "execution_class": {
+          "default": "customer_cas_isolated",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "execution_class",
+          "required": false,
+          "schema": {
+            "const": "customer_cas_isolated",
+            "default": "customer_cas_isolated",
+            "title": "Execution Class",
+            "type": "string"
+          }
+        },
+        "executor_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "executor_digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Executor Digest",
+            "type": "string"
+          }
+        },
+        "fence_scope": {
+          "default": "remote",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "fence_scope",
+          "required": false,
+          "schema": {
+            "const": "remote",
+            "default": "remote",
+            "title": "Fence Scope",
+            "type": "string"
+          }
+        },
+        "image_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "image_digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Image Digest",
+            "type": "string"
+          }
+        },
+        "interpreter_abi_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "interpreter_abi_digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Interpreter Abi Digest",
+            "type": "string"
+          }
+        },
+        "materialization_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "materialization_digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Materialization Digest",
+            "type": "string"
+          }
+        },
+        "plan": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "plan",
+          "required": true,
+          "schema": {
+            "$ref": "#/$defs/ExecutionPlanRequest"
+          }
+        },
+        "resource_profile_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "resource_profile_digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Resource Profile Digest",
+            "type": "string"
+          }
+        },
+        "runtime_shim_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "runtime_shim_digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Runtime Shim Digest",
+            "type": "string"
+          }
+        },
+        "tag": {
+          "default": "execution-binding-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "execution-binding-v1",
+            "default": "execution-binding-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "ExecutionPlanRequest": {
+            "additionalProperties": false,
+            "properties": {
+              "artifact_kind": {
+                "enum": [
+                  "cas_python",
+                  "cas_wheel"
+                ],
+                "title": "Artifact Kind",
+                "type": "string"
+              },
+              "cas_digests": {
+                "items": {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "maxItems": 128,
+                "minItems": 1,
+                "title": "Cas Digests",
+                "type": "array"
+              },
+              "declared_endpoints": {
+                "default": [],
+                "items": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "title": "Declared Endpoints",
+                "type": "array"
+              },
+              "dependency_closure_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Dependency Closure Digest",
+                "type": "string"
+              },
+              "distribution": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ProviderCasSourcePin"
+                  },
+                  {
+                    "$ref": "#/$defs/ProviderCasWheelPin"
+                  }
+                ],
+                "title": "Distribution"
+              },
+              "distribution_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Distribution Digest",
+                "type": "string"
+              },
+              "effective_policy_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Effective Policy Digest",
+                "type": "string"
+              },
+              "entrypoint": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Entrypoint",
+                "type": "string"
+              },
+              "implementation_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Implementation Digest",
+                "type": "string"
+              },
+              "instance_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Instance Id",
+                "type": "string"
+              },
+              "network": {
+                "enum": [
+                  "offline",
+                  "brokered_http"
+                ],
+                "title": "Network",
+                "type": "string"
+              },
+              "operation_signature_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Operation Signature Digest",
+                "type": "string"
+              },
+              "provider_artifact_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Provider Artifact Digest",
+                "type": "string"
+              },
+              "resource_profile": {
+                "$ref": "#/$defs/IsolatedResourceProfile"
+              },
+              "tag": {
+                "const": "execution-plan-request-v1",
+                "default": "execution-plan-request-v1",
+                "title": "Tag",
+                "type": "string"
+              },
+              "tenant_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Tenant Id",
+                "type": "string"
+              }
+            },
+            "required": [
+              "instance_id",
+              "tenant_id",
+              "distribution",
+              "artifact_kind",
+              "provider_artifact_digest",
+              "implementation_digest",
+              "operation_signature_digest",
+              "entrypoint",
+              "distribution_digest",
+              "dependency_closure_digest",
+              "effective_policy_digest",
+              "resource_profile",
+              "network",
+              "cas_digests"
+            ],
+            "title": "ExecutionPlanRequest",
+            "type": "object"
+          },
+          "IsolatedResourceProfile": {
+            "additionalProperties": false,
+            "properties": {
+              "accelerator_count": {
+                "anyOf": [
+                  {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Accelerator Count"
+              },
+              "accelerator_memory_mb": {
+                "anyOf": [
+                  {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Accelerator Memory Mb"
+              },
+              "accelerator_type": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Accelerator Type"
+              },
+              "architecture": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Architecture"
+              },
+              "disk_mb": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Disk Mb",
+                "type": "integer"
+              },
+              "max_output_bytes": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Max Output Bytes",
+                "type": "integer"
+              },
+              "max_transfer_bytes": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Max Transfer Bytes",
+                "type": "integer"
+              },
+              "memory_mb": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Memory Mb",
+                "type": "integer"
+              },
+              "region": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Region"
+              },
+              "required_capabilities": {
+                "default": [],
+                "items": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "title": "Required Capabilities",
+                "type": "array"
+              },
+              "tag": {
+                "const": "isolated-resource-profile-v1",
+                "default": "isolated-resource-profile-v1",
+                "title": "Tag",
+                "type": "string"
+              },
+              "timeout_seconds": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Timeout Seconds",
+                "type": "integer"
+              },
+              "vcpus": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Vcpus",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "vcpus",
+              "memory_mb",
+              "disk_mb",
+              "timeout_seconds",
+              "max_output_bytes",
+              "max_transfer_bytes"
+            ],
+            "title": "IsolatedResourceProfile",
+            "type": "object"
+          },
+          "PipelineCasBindingMeta": {
+            "additionalProperties": false,
+            "description": "Deterministic pipeline-to-reducer binding metadata pinned by a CAS Python Provider.",
+            "properties": {
+              "absorbable_refusals": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Absorbable Refusals",
+                "type": "array"
+              },
+              "capture_inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Capture Inputs",
+                "type": "array"
+              },
+              "description": {
+                "default": "",
+                "title": "Description",
+                "type": "string"
+              },
+              "file_input_schemas": {
+                "additionalProperties": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "title": "File Input Schemas",
+                "type": "object"
+              },
+              "function_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Function Name",
+                "type": "string"
+              },
+              "input_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Input Contract",
+                "type": "string"
+              },
+              "item_holds": {
+                "default": false,
+                "title": "Item Holds",
+                "type": "boolean"
+              },
+              "observed_at_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At Field"
+              },
+              "operation_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Operation Name",
+                "type": "string"
+              },
+              "optional_files": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Optional Files",
+                "type": "array"
+              },
+              "out_capture_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": "reduced",
+                "title": "Out Capture Field"
+              },
+              "output_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Output Contract",
+                "type": "string"
+              },
+              "record_sets": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Record Sets",
+                "type": "array"
+              },
+              "refusals": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Refusals",
+                "type": "object"
+              },
+              "serves": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "title": "Serves",
+                "type": "array"
+              },
+              "step_bindings": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/PipelineCasStepBindingMeta"
+                },
+                "title": "Step Bindings",
+                "type": "array"
+              },
+              "steps": {
+                "default": [],
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "type": "array"
+                },
+                "title": "Steps",
+                "type": "array"
+              }
+            },
+            "required": [
+              "function_name",
+              "operation_name",
+              "serves",
+              "input_contract",
+              "output_contract"
+            ],
+            "title": "PipelineCasBindingMeta",
+            "type": "object"
+          },
+          "PipelineCasStepBindingMeta": {
+            "additionalProperties": false,
+            "description": "Per-step operation binding for a composable multi-step CAS Python pipeline.",
+            "properties": {
+              "absorbable_refusals": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Absorbable Refusals",
+                "type": "array"
+              },
+              "capture_inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Capture Inputs",
+                "type": "array"
+              },
+              "description": {
+                "default": "",
+                "title": "Description",
+                "type": "string"
+              },
+              "file_input_schemas": {
+                "additionalProperties": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "title": "File Input Schemas",
+                "type": "object"
+              },
+              "function_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Function Name",
+                "type": "string"
+              },
+              "input_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Input Contract",
+                "type": "string"
+              },
+              "is_intermediate": {
+                "default": false,
+                "title": "Is Intermediate",
+                "type": "boolean"
+              },
+              "item_holds": {
+                "default": false,
+                "title": "Item Holds",
+                "type": "boolean"
+              },
+              "observed_at_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At Field"
+              },
+              "operation_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Operation Name",
+                "type": "string"
+              },
+              "optional_files": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Optional Files",
+                "type": "array"
+              },
+              "out_capture_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": "reduced",
+                "title": "Out Capture Field"
+              },
+              "output_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Output Contract",
+                "type": "string"
+              },
+              "record_sets": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Record Sets",
+                "type": "array"
+              },
+              "refusals": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Refusals",
+                "type": "object"
+              },
+              "serves": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "title": "Serves",
+                "type": "array"
+              },
+              "step_capture_inputs": {
+                "default": [],
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  ],
+                  "type": "array"
+                },
+                "title": "Step Capture Inputs",
+                "type": "array"
+              },
+              "step_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Step Name",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step_name",
+              "function_name",
+              "operation_name",
+              "serves",
+              "input_contract",
+              "output_contract"
+            ],
+            "title": "PipelineCasStepBindingMeta",
+            "type": "object"
+          },
+          "ProviderCasSourcePin": {
+            "additionalProperties": false,
+            "description": "Single-file pure-Python stdlib source stored in instance CAS, executed in shared runtime.",
+            "properties": {
+              "binding": {
+                "$ref": "#/$defs/PipelineCasBindingMeta"
+              },
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "materialization_source": {
+                "const": "cas_python",
+                "default": "cas_python",
+                "title": "Materialization Source",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256",
+              "binding"
+            ],
+            "title": "ProviderCasSourcePin",
+            "type": "object"
+          },
+          "ProviderCasWheelDependencyPin": {
+            "additionalProperties": false,
+            "description": "One dependency wheel stored in instance CAS alongside a staged provider wheel.",
+            "properties": {
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256"
+            ],
+            "title": "ProviderCasWheelDependencyPin",
+            "type": "object"
+          },
+          "ProviderCasWheelPin": {
+            "additionalProperties": false,
+            "description": "Inert wheel stored in instance CAS, materialized atomically only at ADMIN activation.",
+            "properties": {
+              "dependency_wheels": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/ProviderCasWheelDependencyPin"
+                },
+                "title": "Dependency Wheels",
+                "type": "array"
+              },
+              "extras": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Extras",
+                "type": "array"
+              },
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "lock_sha256": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Lock Sha256"
+              },
+              "materialization_source": {
+                "const": "cas_wheel",
+                "default": "cas_wheel",
+                "title": "Materialization Source",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "offline": {
+                "default": false,
+                "title": "Offline",
+                "type": "boolean"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "source_sha256": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Sha256"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256"
+            ],
+            "title": "ProviderCasWheelPin",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "backend_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Backend Id",
+            "type": "string"
+          },
+          "execution_class": {
+            "const": "customer_cas_isolated",
+            "default": "customer_cas_isolated",
+            "title": "Execution Class",
+            "type": "string"
+          },
+          "executor_digest": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Executor Digest",
+            "type": "string"
+          },
+          "fence_scope": {
+            "const": "remote",
+            "default": "remote",
+            "title": "Fence Scope",
+            "type": "string"
+          },
+          "image_digest": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Image Digest",
+            "type": "string"
+          },
+          "interpreter_abi_digest": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Interpreter Abi Digest",
+            "type": "string"
+          },
+          "materialization_digest": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Materialization Digest",
+            "type": "string"
+          },
+          "plan": {
+            "$ref": "#/$defs/ExecutionPlanRequest"
+          },
+          "resource_profile_digest": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Resource Profile Digest",
+            "type": "string"
+          },
+          "runtime_shim_digest": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Runtime Shim Digest",
+            "type": "string"
+          },
+          "tag": {
+            "const": "execution-binding-v1",
+            "default": "execution-binding-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "plan",
+          "backend_id",
+          "executor_digest",
+          "materialization_digest",
+          "runtime_shim_digest",
+          "interpreter_abi_digest",
+          "image_digest",
+          "resource_profile_digest"
+        ],
+        "title": "ExecutionBinding",
+        "type": "object"
+      },
+      "required_fields": [
+        "backend_id",
+        "executor_digest",
+        "image_digest",
+        "interpreter_abi_digest",
+        "materialization_digest",
+        "plan",
+        "resource_profile_digest",
+        "runtime_shim_digest"
+      ]
+    },
+    "ExecutionInput": {
+      "fields": {
+        "byte_length": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "byte_length",
+          "required": true,
+          "schema": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Byte Length",
+            "type": "integer"
+          }
+        },
+        "digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Digest",
+            "type": "string"
+          }
+        },
+        "tag": {
+          "default": "execution-input-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "execution-input-v1",
+            "default": "execution-input-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "byte_length": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Byte Length",
+            "type": "integer"
+          },
+          "digest": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Digest",
+            "type": "string"
+          },
+          "tag": {
+            "const": "execution-input-v1",
+            "default": "execution-input-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "digest",
+          "byte_length"
+        ],
+        "title": "ExecutionInput",
+        "type": "object"
+      },
+      "required_fields": [
+        "byte_length",
+        "digest"
+      ]
+    },
+    "ExecutionPlanRequest": {
+      "fields": {
+        "artifact_kind": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "artifact_kind",
+          "required": true,
+          "schema": {
+            "enum": [
+              "cas_python",
+              "cas_wheel"
+            ],
+            "title": "Artifact Kind",
+            "type": "string"
+          }
+        },
+        "cas_digests": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "cas_digests",
+          "required": true,
+          "schema": {
+            "items": {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "maxItems": 128,
+            "minItems": 1,
+            "title": "Cas Digests",
+            "type": "array"
+          }
+        },
+        "declared_endpoints": {
+          "default": [],
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "declared_endpoints",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "title": "Declared Endpoints",
+            "type": "array"
+          }
+        },
+        "dependency_closure_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "dependency_closure_digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Dependency Closure Digest",
+            "type": "string"
+          }
+        },
+        "distribution": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "distribution",
+          "required": true,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProviderCasSourcePin"
+              },
+              {
+                "$ref": "#/$defs/ProviderCasWheelPin"
+              }
+            ],
+            "title": "Distribution"
+          }
+        },
+        "distribution_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "distribution_digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Distribution Digest",
+            "type": "string"
+          }
+        },
+        "effective_policy_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "effective_policy_digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Effective Policy Digest",
+            "type": "string"
+          }
+        },
+        "entrypoint": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "entrypoint",
+          "required": true,
+          "schema": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Entrypoint",
+            "type": "string"
+          }
+        },
+        "implementation_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "implementation_digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Implementation Digest",
+            "type": "string"
+          }
+        },
+        "instance_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "instance_id",
+          "required": true,
+          "schema": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Instance Id",
+            "type": "string"
+          }
+        },
+        "network": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "network",
+          "required": true,
+          "schema": {
+            "enum": [
+              "offline",
+              "brokered_http"
+            ],
+            "title": "Network",
+            "type": "string"
+          }
+        },
+        "operation_signature_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "operation_signature_digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Operation Signature Digest",
+            "type": "string"
+          }
+        },
+        "provider_artifact_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "provider_artifact_digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Provider Artifact Digest",
+            "type": "string"
+          }
+        },
+        "resource_profile": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "resource_profile",
+          "required": true,
+          "schema": {
+            "$ref": "#/$defs/IsolatedResourceProfile"
+          }
+        },
+        "tag": {
+          "default": "execution-plan-request-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "execution-plan-request-v1",
+            "default": "execution-plan-request-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "tenant_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "tenant_id",
+          "required": true,
+          "schema": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Tenant Id",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "IsolatedResourceProfile": {
+            "additionalProperties": false,
+            "properties": {
+              "accelerator_count": {
+                "anyOf": [
+                  {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Accelerator Count"
+              },
+              "accelerator_memory_mb": {
+                "anyOf": [
+                  {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Accelerator Memory Mb"
+              },
+              "accelerator_type": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Accelerator Type"
+              },
+              "architecture": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Architecture"
+              },
+              "disk_mb": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Disk Mb",
+                "type": "integer"
+              },
+              "max_output_bytes": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Max Output Bytes",
+                "type": "integer"
+              },
+              "max_transfer_bytes": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Max Transfer Bytes",
+                "type": "integer"
+              },
+              "memory_mb": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Memory Mb",
+                "type": "integer"
+              },
+              "region": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Region"
+              },
+              "required_capabilities": {
+                "default": [],
+                "items": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "title": "Required Capabilities",
+                "type": "array"
+              },
+              "tag": {
+                "const": "isolated-resource-profile-v1",
+                "default": "isolated-resource-profile-v1",
+                "title": "Tag",
+                "type": "string"
+              },
+              "timeout_seconds": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Timeout Seconds",
+                "type": "integer"
+              },
+              "vcpus": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Vcpus",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "vcpus",
+              "memory_mb",
+              "disk_mb",
+              "timeout_seconds",
+              "max_output_bytes",
+              "max_transfer_bytes"
+            ],
+            "title": "IsolatedResourceProfile",
+            "type": "object"
+          },
+          "PipelineCasBindingMeta": {
+            "additionalProperties": false,
+            "description": "Deterministic pipeline-to-reducer binding metadata pinned by a CAS Python Provider.",
+            "properties": {
+              "absorbable_refusals": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Absorbable Refusals",
+                "type": "array"
+              },
+              "capture_inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Capture Inputs",
+                "type": "array"
+              },
+              "description": {
+                "default": "",
+                "title": "Description",
+                "type": "string"
+              },
+              "file_input_schemas": {
+                "additionalProperties": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "title": "File Input Schemas",
+                "type": "object"
+              },
+              "function_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Function Name",
+                "type": "string"
+              },
+              "input_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Input Contract",
+                "type": "string"
+              },
+              "item_holds": {
+                "default": false,
+                "title": "Item Holds",
+                "type": "boolean"
+              },
+              "observed_at_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At Field"
+              },
+              "operation_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Operation Name",
+                "type": "string"
+              },
+              "optional_files": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Optional Files",
+                "type": "array"
+              },
+              "out_capture_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": "reduced",
+                "title": "Out Capture Field"
+              },
+              "output_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Output Contract",
+                "type": "string"
+              },
+              "record_sets": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Record Sets",
+                "type": "array"
+              },
+              "refusals": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Refusals",
+                "type": "object"
+              },
+              "serves": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "title": "Serves",
+                "type": "array"
+              },
+              "step_bindings": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/PipelineCasStepBindingMeta"
+                },
+                "title": "Step Bindings",
+                "type": "array"
+              },
+              "steps": {
+                "default": [],
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "type": "array"
+                },
+                "title": "Steps",
+                "type": "array"
+              }
+            },
+            "required": [
+              "function_name",
+              "operation_name",
+              "serves",
+              "input_contract",
+              "output_contract"
+            ],
+            "title": "PipelineCasBindingMeta",
+            "type": "object"
+          },
+          "PipelineCasStepBindingMeta": {
+            "additionalProperties": false,
+            "description": "Per-step operation binding for a composable multi-step CAS Python pipeline.",
+            "properties": {
+              "absorbable_refusals": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Absorbable Refusals",
+                "type": "array"
+              },
+              "capture_inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Capture Inputs",
+                "type": "array"
+              },
+              "description": {
+                "default": "",
+                "title": "Description",
+                "type": "string"
+              },
+              "file_input_schemas": {
+                "additionalProperties": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "title": "File Input Schemas",
+                "type": "object"
+              },
+              "function_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Function Name",
+                "type": "string"
+              },
+              "input_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Input Contract",
+                "type": "string"
+              },
+              "is_intermediate": {
+                "default": false,
+                "title": "Is Intermediate",
+                "type": "boolean"
+              },
+              "item_holds": {
+                "default": false,
+                "title": "Item Holds",
+                "type": "boolean"
+              },
+              "observed_at_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At Field"
+              },
+              "operation_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Operation Name",
+                "type": "string"
+              },
+              "optional_files": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Optional Files",
+                "type": "array"
+              },
+              "out_capture_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": "reduced",
+                "title": "Out Capture Field"
+              },
+              "output_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Output Contract",
+                "type": "string"
+              },
+              "record_sets": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Record Sets",
+                "type": "array"
+              },
+              "refusals": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Refusals",
+                "type": "object"
+              },
+              "serves": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "title": "Serves",
+                "type": "array"
+              },
+              "step_capture_inputs": {
+                "default": [],
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  ],
+                  "type": "array"
+                },
+                "title": "Step Capture Inputs",
+                "type": "array"
+              },
+              "step_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Step Name",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step_name",
+              "function_name",
+              "operation_name",
+              "serves",
+              "input_contract",
+              "output_contract"
+            ],
+            "title": "PipelineCasStepBindingMeta",
+            "type": "object"
+          },
+          "ProviderCasSourcePin": {
+            "additionalProperties": false,
+            "description": "Single-file pure-Python stdlib source stored in instance CAS, executed in shared runtime.",
+            "properties": {
+              "binding": {
+                "$ref": "#/$defs/PipelineCasBindingMeta"
+              },
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "materialization_source": {
+                "const": "cas_python",
+                "default": "cas_python",
+                "title": "Materialization Source",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256",
+              "binding"
+            ],
+            "title": "ProviderCasSourcePin",
+            "type": "object"
+          },
+          "ProviderCasWheelDependencyPin": {
+            "additionalProperties": false,
+            "description": "One dependency wheel stored in instance CAS alongside a staged provider wheel.",
+            "properties": {
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256"
+            ],
+            "title": "ProviderCasWheelDependencyPin",
+            "type": "object"
+          },
+          "ProviderCasWheelPin": {
+            "additionalProperties": false,
+            "description": "Inert wheel stored in instance CAS, materialized atomically only at ADMIN activation.",
+            "properties": {
+              "dependency_wheels": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/ProviderCasWheelDependencyPin"
+                },
+                "title": "Dependency Wheels",
+                "type": "array"
+              },
+              "extras": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Extras",
+                "type": "array"
+              },
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "lock_sha256": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Lock Sha256"
+              },
+              "materialization_source": {
+                "const": "cas_wheel",
+                "default": "cas_wheel",
+                "title": "Materialization Source",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "offline": {
+                "default": false,
+                "title": "Offline",
+                "type": "boolean"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "source_sha256": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Sha256"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256"
+            ],
+            "title": "ProviderCasWheelPin",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "artifact_kind": {
+            "enum": [
+              "cas_python",
+              "cas_wheel"
+            ],
+            "title": "Artifact Kind",
+            "type": "string"
+          },
+          "cas_digests": {
+            "items": {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "maxItems": 128,
+            "minItems": 1,
+            "title": "Cas Digests",
+            "type": "array"
+          },
+          "declared_endpoints": {
+            "default": [],
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "title": "Declared Endpoints",
+            "type": "array"
+          },
+          "dependency_closure_digest": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Dependency Closure Digest",
+            "type": "string"
+          },
+          "distribution": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProviderCasSourcePin"
+              },
+              {
+                "$ref": "#/$defs/ProviderCasWheelPin"
+              }
+            ],
+            "title": "Distribution"
+          },
+          "distribution_digest": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Distribution Digest",
+            "type": "string"
+          },
+          "effective_policy_digest": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Effective Policy Digest",
+            "type": "string"
+          },
+          "entrypoint": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Entrypoint",
+            "type": "string"
+          },
+          "implementation_digest": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Implementation Digest",
+            "type": "string"
+          },
+          "instance_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Instance Id",
+            "type": "string"
+          },
+          "network": {
+            "enum": [
+              "offline",
+              "brokered_http"
+            ],
+            "title": "Network",
+            "type": "string"
+          },
+          "operation_signature_digest": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Operation Signature Digest",
+            "type": "string"
+          },
+          "provider_artifact_digest": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Provider Artifact Digest",
+            "type": "string"
+          },
+          "resource_profile": {
+            "$ref": "#/$defs/IsolatedResourceProfile"
+          },
+          "tag": {
+            "const": "execution-plan-request-v1",
+            "default": "execution-plan-request-v1",
+            "title": "Tag",
+            "type": "string"
+          },
+          "tenant_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Tenant Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instance_id",
+          "tenant_id",
+          "distribution",
+          "artifact_kind",
+          "provider_artifact_digest",
+          "implementation_digest",
+          "operation_signature_digest",
+          "entrypoint",
+          "distribution_digest",
+          "dependency_closure_digest",
+          "effective_policy_digest",
+          "resource_profile",
+          "network",
+          "cas_digests"
+        ],
+        "title": "ExecutionPlanRequest",
+        "type": "object"
+      },
+      "required_fields": [
+        "artifact_kind",
+        "cas_digests",
+        "dependency_closure_digest",
+        "distribution",
+        "distribution_digest",
+        "effective_policy_digest",
+        "entrypoint",
+        "implementation_digest",
+        "instance_id",
+        "network",
+        "operation_signature_digest",
+        "provider_artifact_digest",
+        "resource_profile",
+        "tenant_id"
+      ]
+    },
+    "ExecutionRequest": {
+      "fields": {
+        "accepted_coordinate": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "accepted_coordinate",
+          "required": true,
+          "schema": {
+            "$ref": "#/$defs/AcceptedCoordinate"
+          }
+        },
+        "admission_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "admission_digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Admission Digest",
+            "type": "string"
+          }
+        },
+        "attempt": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "attempt",
+          "required": true,
+          "schema": {
+            "$ref": "#/$defs/ExecutionAttempt"
+          }
+        },
+        "authorization_ref": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "authorization_ref",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Authorization Ref",
+            "type": "string"
+          }
+        },
+        "binding": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "binding",
+          "required": true,
+          "schema": {
+            "$ref": "#/$defs/ExecutionBinding"
+          }
+        },
+        "call_ordinal": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "call_ordinal",
+          "required": true,
+          "schema": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Call Ordinal",
+            "type": "integer"
+          }
+        },
+        "context_bytes": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "context_bytes",
+          "required": true,
+          "schema": {
+            "format": "base64url",
+            "maxLength": 16777216,
+            "title": "Context Bytes",
+            "type": "string"
+          }
+        },
+        "effect_class": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "effect_class",
+          "required": true,
+          "schema": {
+            "enum": [
+              "pure",
+              "external_read",
+              "external_mutation"
+            ],
+            "title": "Effect Class",
+            "type": "string"
+          }
+        },
+        "inputs": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "inputs",
+          "required": true,
+          "schema": {
+            "items": {
+              "$ref": "#/$defs/ExecutionInput"
+            },
+            "maxItems": 128,
+            "minItems": 1,
+            "title": "Inputs",
+            "type": "array"
+          }
+        },
+        "occurrence_path": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "occurrence_path",
+          "required": true,
+          "schema": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Occurrence Path",
+            "type": "string"
+          }
+        },
+        "purpose": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "purpose",
+          "required": true,
+          "schema": {
+            "enum": [
+              "run",
+              "replay"
+            ],
+            "title": "Purpose",
+            "type": "string"
+          }
+        },
+        "remaining_microseconds": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "remaining_microseconds",
+          "required": true,
+          "schema": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Remaining Microseconds",
+            "type": "integer"
+          }
+        },
+        "run_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "run_id",
+          "required": true,
+          "schema": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Run Id",
+            "type": "string"
+          }
+        },
+        "secret_slots": {
+          "default": [],
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "secret_slots",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              ],
+              "type": "array"
+            },
+            "maxItems": 128,
+            "title": "Secret Slots",
+            "type": "array"
+          }
+        },
+        "tag": {
+          "default": "execution-request-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "execution-request-v1",
+            "default": "execution-request-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "AcceptedCoordinate": {
+            "additionalProperties": false,
+            "description": "Path-free public handle for one fully verified accepted generation.",
+            "properties": {
+              "compiler_digest": {
+                "title": "Compiler Digest",
+                "type": "string"
+              },
+              "generation_root": {
+                "title": "Generation Root",
+                "type": "string"
+              },
+              "git_oid": {
+                "title": "Git Oid",
+                "type": "string"
+              },
+              "semantic_root": {
+                "title": "Semantic Root",
+                "type": "string"
+              },
+              "tag": {
+                "const": "playbill-accepted-coordinate-v1",
+                "default": "playbill-accepted-coordinate-v1",
+                "title": "Tag",
+                "type": "string"
+              }
+            },
+            "required": [
+              "git_oid",
+              "semantic_root",
+              "generation_root",
+              "compiler_digest"
+            ],
+            "title": "AcceptedCoordinate",
+            "type": "object"
+          },
+          "ExecutionAttempt": {
+            "additionalProperties": false,
+            "properties": {
+              "attempt_id": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Attempt Id",
+                "type": "string"
+              },
+              "backend_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Backend Id",
+                "type": "string"
+              },
+              "binding_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Binding Digest",
+                "type": "string"
+              },
+              "executor_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Executor Digest",
+                "type": "string"
+              },
+              "idempotency_key": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Idempotency Key",
+                "type": "string"
+              },
+              "instance_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Instance Id",
+                "type": "string"
+              },
+              "invocation_id": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Invocation Id",
+                "type": "string"
+              },
+              "tag": {
+                "const": "execution-attempt-v1",
+                "default": "execution-attempt-v1",
+                "title": "Tag",
+                "type": "string"
+              },
+              "tenant_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Tenant Id",
+                "type": "string"
+              }
+            },
+            "required": [
+              "tenant_id",
+              "instance_id",
+              "backend_id",
+              "executor_digest",
+              "invocation_id",
+              "attempt_id",
+              "binding_digest",
+              "idempotency_key"
+            ],
+            "title": "ExecutionAttempt",
+            "type": "object"
+          },
+          "ExecutionBinding": {
+            "additionalProperties": false,
+            "properties": {
+              "backend_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Backend Id",
+                "type": "string"
+              },
+              "execution_class": {
+                "const": "customer_cas_isolated",
+                "default": "customer_cas_isolated",
+                "title": "Execution Class",
+                "type": "string"
+              },
+              "executor_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Executor Digest",
+                "type": "string"
+              },
+              "fence_scope": {
+                "const": "remote",
+                "default": "remote",
+                "title": "Fence Scope",
+                "type": "string"
+              },
+              "image_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Image Digest",
+                "type": "string"
+              },
+              "interpreter_abi_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Interpreter Abi Digest",
+                "type": "string"
+              },
+              "materialization_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Materialization Digest",
+                "type": "string"
+              },
+              "plan": {
+                "$ref": "#/$defs/ExecutionPlanRequest"
+              },
+              "resource_profile_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Resource Profile Digest",
+                "type": "string"
+              },
+              "runtime_shim_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Runtime Shim Digest",
+                "type": "string"
+              },
+              "tag": {
+                "const": "execution-binding-v1",
+                "default": "execution-binding-v1",
+                "title": "Tag",
+                "type": "string"
+              }
+            },
+            "required": [
+              "plan",
+              "backend_id",
+              "executor_digest",
+              "materialization_digest",
+              "runtime_shim_digest",
+              "interpreter_abi_digest",
+              "image_digest",
+              "resource_profile_digest"
+            ],
+            "title": "ExecutionBinding",
+            "type": "object"
+          },
+          "ExecutionInput": {
+            "additionalProperties": false,
+            "properties": {
+              "byte_length": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Byte Length",
+                "type": "integer"
+              },
+              "digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Digest",
+                "type": "string"
+              },
+              "tag": {
+                "const": "execution-input-v1",
+                "default": "execution-input-v1",
+                "title": "Tag",
+                "type": "string"
+              }
+            },
+            "required": [
+              "digest",
+              "byte_length"
+            ],
+            "title": "ExecutionInput",
+            "type": "object"
+          },
+          "ExecutionPlanRequest": {
+            "additionalProperties": false,
+            "properties": {
+              "artifact_kind": {
+                "enum": [
+                  "cas_python",
+                  "cas_wheel"
+                ],
+                "title": "Artifact Kind",
+                "type": "string"
+              },
+              "cas_digests": {
+                "items": {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "maxItems": 128,
+                "minItems": 1,
+                "title": "Cas Digests",
+                "type": "array"
+              },
+              "declared_endpoints": {
+                "default": [],
+                "items": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "title": "Declared Endpoints",
+                "type": "array"
+              },
+              "dependency_closure_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Dependency Closure Digest",
+                "type": "string"
+              },
+              "distribution": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ProviderCasSourcePin"
+                  },
+                  {
+                    "$ref": "#/$defs/ProviderCasWheelPin"
+                  }
+                ],
+                "title": "Distribution"
+              },
+              "distribution_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Distribution Digest",
+                "type": "string"
+              },
+              "effective_policy_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Effective Policy Digest",
+                "type": "string"
+              },
+              "entrypoint": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Entrypoint",
+                "type": "string"
+              },
+              "implementation_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Implementation Digest",
+                "type": "string"
+              },
+              "instance_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Instance Id",
+                "type": "string"
+              },
+              "network": {
+                "enum": [
+                  "offline",
+                  "brokered_http"
+                ],
+                "title": "Network",
+                "type": "string"
+              },
+              "operation_signature_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Operation Signature Digest",
+                "type": "string"
+              },
+              "provider_artifact_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Provider Artifact Digest",
+                "type": "string"
+              },
+              "resource_profile": {
+                "$ref": "#/$defs/IsolatedResourceProfile"
+              },
+              "tag": {
+                "const": "execution-plan-request-v1",
+                "default": "execution-plan-request-v1",
+                "title": "Tag",
+                "type": "string"
+              },
+              "tenant_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Tenant Id",
+                "type": "string"
+              }
+            },
+            "required": [
+              "instance_id",
+              "tenant_id",
+              "distribution",
+              "artifact_kind",
+              "provider_artifact_digest",
+              "implementation_digest",
+              "operation_signature_digest",
+              "entrypoint",
+              "distribution_digest",
+              "dependency_closure_digest",
+              "effective_policy_digest",
+              "resource_profile",
+              "network",
+              "cas_digests"
+            ],
+            "title": "ExecutionPlanRequest",
+            "type": "object"
+          },
+          "IsolatedResourceProfile": {
+            "additionalProperties": false,
+            "properties": {
+              "accelerator_count": {
+                "anyOf": [
+                  {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Accelerator Count"
+              },
+              "accelerator_memory_mb": {
+                "anyOf": [
+                  {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Accelerator Memory Mb"
+              },
+              "accelerator_type": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Accelerator Type"
+              },
+              "architecture": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Architecture"
+              },
+              "disk_mb": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Disk Mb",
+                "type": "integer"
+              },
+              "max_output_bytes": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Max Output Bytes",
+                "type": "integer"
+              },
+              "max_transfer_bytes": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Max Transfer Bytes",
+                "type": "integer"
+              },
+              "memory_mb": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Memory Mb",
+                "type": "integer"
+              },
+              "region": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Region"
+              },
+              "required_capabilities": {
+                "default": [],
+                "items": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "title": "Required Capabilities",
+                "type": "array"
+              },
+              "tag": {
+                "const": "isolated-resource-profile-v1",
+                "default": "isolated-resource-profile-v1",
+                "title": "Tag",
+                "type": "string"
+              },
+              "timeout_seconds": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Timeout Seconds",
+                "type": "integer"
+              },
+              "vcpus": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Vcpus",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "vcpus",
+              "memory_mb",
+              "disk_mb",
+              "timeout_seconds",
+              "max_output_bytes",
+              "max_transfer_bytes"
+            ],
+            "title": "IsolatedResourceProfile",
+            "type": "object"
+          },
+          "PipelineCasBindingMeta": {
+            "additionalProperties": false,
+            "description": "Deterministic pipeline-to-reducer binding metadata pinned by a CAS Python Provider.",
+            "properties": {
+              "absorbable_refusals": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Absorbable Refusals",
+                "type": "array"
+              },
+              "capture_inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Capture Inputs",
+                "type": "array"
+              },
+              "description": {
+                "default": "",
+                "title": "Description",
+                "type": "string"
+              },
+              "file_input_schemas": {
+                "additionalProperties": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "title": "File Input Schemas",
+                "type": "object"
+              },
+              "function_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Function Name",
+                "type": "string"
+              },
+              "input_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Input Contract",
+                "type": "string"
+              },
+              "item_holds": {
+                "default": false,
+                "title": "Item Holds",
+                "type": "boolean"
+              },
+              "observed_at_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At Field"
+              },
+              "operation_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Operation Name",
+                "type": "string"
+              },
+              "optional_files": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Optional Files",
+                "type": "array"
+              },
+              "out_capture_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": "reduced",
+                "title": "Out Capture Field"
+              },
+              "output_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Output Contract",
+                "type": "string"
+              },
+              "record_sets": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Record Sets",
+                "type": "array"
+              },
+              "refusals": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Refusals",
+                "type": "object"
+              },
+              "serves": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "title": "Serves",
+                "type": "array"
+              },
+              "step_bindings": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/PipelineCasStepBindingMeta"
+                },
+                "title": "Step Bindings",
+                "type": "array"
+              },
+              "steps": {
+                "default": [],
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "type": "array"
+                },
+                "title": "Steps",
+                "type": "array"
+              }
+            },
+            "required": [
+              "function_name",
+              "operation_name",
+              "serves",
+              "input_contract",
+              "output_contract"
+            ],
+            "title": "PipelineCasBindingMeta",
+            "type": "object"
+          },
+          "PipelineCasStepBindingMeta": {
+            "additionalProperties": false,
+            "description": "Per-step operation binding for a composable multi-step CAS Python pipeline.",
+            "properties": {
+              "absorbable_refusals": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Absorbable Refusals",
+                "type": "array"
+              },
+              "capture_inputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Capture Inputs",
+                "type": "array"
+              },
+              "description": {
+                "default": "",
+                "title": "Description",
+                "type": "string"
+              },
+              "file_input_schemas": {
+                "additionalProperties": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "title": "File Input Schemas",
+                "type": "object"
+              },
+              "function_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Function Name",
+                "type": "string"
+              },
+              "input_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Input Contract",
+                "type": "string"
+              },
+              "is_intermediate": {
+                "default": false,
+                "title": "Is Intermediate",
+                "type": "boolean"
+              },
+              "item_holds": {
+                "default": false,
+                "title": "Item Holds",
+                "type": "boolean"
+              },
+              "observed_at_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed At Field"
+              },
+              "operation_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Operation Name",
+                "type": "string"
+              },
+              "optional_files": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Optional Files",
+                "type": "array"
+              },
+              "out_capture_field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": "reduced",
+                "title": "Out Capture Field"
+              },
+              "output_contract": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Output Contract",
+                "type": "string"
+              },
+              "record_sets": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Record Sets",
+                "type": "array"
+              },
+              "refusals": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Refusals",
+                "type": "object"
+              },
+              "serves": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "title": "Serves",
+                "type": "array"
+              },
+              "step_capture_inputs": {
+                "default": [],
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  ],
+                  "type": "array"
+                },
+                "title": "Step Capture Inputs",
+                "type": "array"
+              },
+              "step_name": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Step Name",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step_name",
+              "function_name",
+              "operation_name",
+              "serves",
+              "input_contract",
+              "output_contract"
+            ],
+            "title": "PipelineCasStepBindingMeta",
+            "type": "object"
+          },
+          "ProviderCasSourcePin": {
+            "additionalProperties": false,
+            "description": "Single-file pure-Python stdlib source stored in instance CAS, executed in shared runtime.",
+            "properties": {
+              "binding": {
+                "$ref": "#/$defs/PipelineCasBindingMeta"
+              },
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "materialization_source": {
+                "const": "cas_python",
+                "default": "cas_python",
+                "title": "Materialization Source",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256",
+              "binding"
+            ],
+            "title": "ProviderCasSourcePin",
+            "type": "object"
+          },
+          "ProviderCasWheelDependencyPin": {
+            "additionalProperties": false,
+            "description": "One dependency wheel stored in instance CAS alongside a staged provider wheel.",
+            "properties": {
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256"
+            ],
+            "title": "ProviderCasWheelDependencyPin",
+            "type": "object"
+          },
+          "ProviderCasWheelPin": {
+            "additionalProperties": false,
+            "description": "Inert wheel stored in instance CAS, materialized atomically only at ADMIN activation.",
+            "properties": {
+              "dependency_wheels": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/ProviderCasWheelDependencyPin"
+                },
+                "title": "Dependency Wheels",
+                "type": "array"
+              },
+              "extras": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Extras",
+                "type": "array"
+              },
+              "filename": {
+                "title": "Filename",
+                "type": "string"
+              },
+              "lock_sha256": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Lock Sha256"
+              },
+              "materialization_source": {
+                "const": "cas_wheel",
+                "default": "cas_wheel",
+                "title": "Materialization Source",
+                "type": "string"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "offline": {
+                "default": false,
+                "title": "Offline",
+                "type": "boolean"
+              },
+              "sha256": {
+                "title": "Sha256",
+                "type": "string"
+              },
+              "source_sha256": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Source Sha256"
+              },
+              "version": {
+                "title": "Version",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "filename",
+              "sha256"
+            ],
+            "title": "ProviderCasWheelPin",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "accepted_coordinate": {
+            "$ref": "#/$defs/AcceptedCoordinate"
+          },
+          "admission_digest": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Admission Digest",
+            "type": "string"
+          },
+          "attempt": {
+            "$ref": "#/$defs/ExecutionAttempt"
+          },
+          "authorization_ref": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Authorization Ref",
+            "type": "string"
+          },
+          "binding": {
+            "$ref": "#/$defs/ExecutionBinding"
+          },
+          "call_ordinal": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Call Ordinal",
+            "type": "integer"
+          },
+          "context_bytes": {
+            "format": "base64url",
+            "maxLength": 16777216,
+            "title": "Context Bytes",
+            "type": "string"
+          },
+          "effect_class": {
+            "enum": [
+              "pure",
+              "external_read",
+              "external_mutation"
+            ],
+            "title": "Effect Class",
+            "type": "string"
+          },
+          "inputs": {
+            "items": {
+              "$ref": "#/$defs/ExecutionInput"
+            },
+            "maxItems": 128,
+            "minItems": 1,
+            "title": "Inputs",
+            "type": "array"
+          },
+          "occurrence_path": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Occurrence Path",
+            "type": "string"
+          },
+          "purpose": {
+            "enum": [
+              "run",
+              "replay"
+            ],
+            "title": "Purpose",
+            "type": "string"
+          },
+          "remaining_microseconds": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Remaining Microseconds",
+            "type": "integer"
+          },
+          "run_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Run Id",
+            "type": "string"
+          },
+          "secret_slots": {
+            "default": [],
+            "items": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              ],
+              "type": "array"
+            },
+            "maxItems": 128,
+            "title": "Secret Slots",
+            "type": "array"
+          },
+          "tag": {
+            "const": "execution-request-v1",
+            "default": "execution-request-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "attempt",
+          "binding",
+          "run_id",
+          "admission_digest",
+          "accepted_coordinate",
+          "occurrence_path",
+          "call_ordinal",
+          "purpose",
+          "effect_class",
+          "authorization_ref",
+          "inputs",
+          "context_bytes",
+          "remaining_microseconds"
+        ],
+        "title": "ExecutionRequest",
+        "type": "object"
+      },
+      "required_fields": [
+        "accepted_coordinate",
+        "admission_digest",
+        "attempt",
+        "authorization_ref",
+        "binding",
+        "call_ordinal",
+        "context_bytes",
+        "effect_class",
+        "inputs",
+        "occurrence_path",
+        "purpose",
+        "remaining_microseconds",
+        "run_id"
+      ]
+    },
+    "ExecutionResult": {
+      "fields": {
+        "attempt": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "attempt",
+          "required": true,
+          "schema": {
+            "$ref": "#/$defs/ExecutionAttempt"
+          }
+        },
+        "cpu_microseconds": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "cpu_microseconds",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "title": "Cpu Microseconds",
+            "type": "integer"
+          }
+        },
+        "egress": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "egress",
+          "required": true,
+          "schema": {
+            "$ref": "#/$defs/ProviderEgressObservation"
+          }
+        },
+        "encoding": {
+          "default": "identity",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "encoding",
+          "required": false,
+          "schema": {
+            "default": "identity",
+            "enum": [
+              "identity",
+              "gzip"
+            ],
+            "title": "Encoding",
+            "type": "string"
+          }
+        },
+        "envelope": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "envelope",
+          "required": true,
+          "schema": {
+            "format": "base64url",
+            "maxLength": 16777216,
+            "title": "Envelope",
+            "type": "string"
+          }
+        },
+        "envelope_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "envelope_digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Envelope Digest",
+            "type": "string"
+          }
+        },
+        "failure_code": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "failure_code",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "enum": [
+                  "budget_wall_clock",
+                  "budget_output_size",
+                  "provider_unavailable",
+                  "provider_protocol_violation"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Failure Code"
+          }
+        },
+        "finished_at_us": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "finished_at_us",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "title": "Finished At Us",
+            "type": "integer"
+          }
+        },
+        "peak_memory_bytes": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "peak_memory_bytes",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "title": "Peak Memory Bytes",
+            "type": "integer"
+          }
+        },
+        "retry": {
+          "default": "never",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "retry",
+          "required": false,
+          "schema": {
+            "default": "never",
+            "enum": [
+              "never",
+              "safe",
+              "reconcile"
+            ],
+            "title": "Retry",
+            "type": "string"
+          }
+        },
+        "started_at_us": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "started_at_us",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "title": "Started At Us",
+            "type": "integer"
+          }
+        },
+        "stderr": {
+          "default_json_serializable": false,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "stderr",
+          "required": false,
+          "schema": {
+            "default": "",
+            "format": "base64url",
+            "maxLength": 65536,
+            "title": "Stderr",
+            "type": "string"
+          }
+        },
+        "tag": {
+          "default": "execution-result-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "execution-result-v1",
+            "default": "execution-result-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "termination_evidence": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "termination_evidence",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Termination Evidence",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "ExecutionAttempt": {
+            "additionalProperties": false,
+            "properties": {
+              "attempt_id": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Attempt Id",
+                "type": "string"
+              },
+              "backend_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Backend Id",
+                "type": "string"
+              },
+              "binding_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Binding Digest",
+                "type": "string"
+              },
+              "executor_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Executor Digest",
+                "type": "string"
+              },
+              "idempotency_key": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Idempotency Key",
+                "type": "string"
+              },
+              "instance_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Instance Id",
+                "type": "string"
+              },
+              "invocation_id": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Invocation Id",
+                "type": "string"
+              },
+              "tag": {
+                "const": "execution-attempt-v1",
+                "default": "execution-attempt-v1",
+                "title": "Tag",
+                "type": "string"
+              },
+              "tenant_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Tenant Id",
+                "type": "string"
+              }
+            },
+            "required": [
+              "tenant_id",
+              "instance_id",
+              "backend_id",
+              "executor_digest",
+              "invocation_id",
+              "attempt_id",
+              "binding_digest",
+              "idempotency_key"
+            ],
+            "title": "ExecutionAttempt",
+            "type": "object"
+          },
+          "ProviderEgressObservation": {
+            "additionalProperties": false,
+            "properties": {
+              "declared_endpoints": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Declared Endpoints",
+                "type": "array"
+              },
+              "dynamic_endpoint_forms": {
+                "default": [],
+                "items": {
+                  "enum": [
+                    "dynamic:target-from-run-input",
+                    "dynamic:target-from-configuration"
+                  ],
+                  "type": "string"
+                },
+                "title": "Dynamic Endpoint Forms",
+                "type": "array"
+              },
+              "observed_endpoints": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Observed Endpoints",
+                "type": "array"
+              },
+              "observer_backend": {
+                "title": "Observer Backend",
+                "type": "string"
+              },
+              "observer_grade": {
+                "enum": [
+                  "attribution",
+                  "conformance"
+                ],
+                "title": "Observer Grade",
+                "type": "string"
+              },
+              "tag": {
+                "const": "playbill-provider-egress-observation-v1",
+                "default": "playbill-provider-egress-observation-v1",
+                "title": "Tag",
+                "type": "string"
+              }
+            },
+            "required": [
+              "observer_backend",
+              "observer_grade"
+            ],
+            "title": "ProviderEgressObservation",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "attempt": {
+            "$ref": "#/$defs/ExecutionAttempt"
+          },
+          "cpu_microseconds": {
+            "minimum": 0,
+            "title": "Cpu Microseconds",
+            "type": "integer"
+          },
+          "egress": {
+            "$ref": "#/$defs/ProviderEgressObservation"
+          },
+          "encoding": {
+            "default": "identity",
+            "enum": [
+              "identity",
+              "gzip"
+            ],
+            "title": "Encoding",
+            "type": "string"
+          },
+          "envelope": {
+            "format": "base64url",
+            "maxLength": 16777216,
+            "title": "Envelope",
+            "type": "string"
+          },
+          "envelope_digest": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Envelope Digest",
+            "type": "string"
+          },
+          "failure_code": {
+            "anyOf": [
+              {
+                "enum": [
+                  "budget_wall_clock",
+                  "budget_output_size",
+                  "provider_unavailable",
+                  "provider_protocol_violation"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Failure Code"
+          },
+          "finished_at_us": {
+            "minimum": 0,
+            "title": "Finished At Us",
+            "type": "integer"
+          },
+          "peak_memory_bytes": {
+            "minimum": 0,
+            "title": "Peak Memory Bytes",
+            "type": "integer"
+          },
+          "retry": {
+            "default": "never",
+            "enum": [
+              "never",
+              "safe",
+              "reconcile"
+            ],
+            "title": "Retry",
+            "type": "string"
+          },
+          "started_at_us": {
+            "minimum": 0,
+            "title": "Started At Us",
+            "type": "integer"
+          },
+          "stderr": {
+            "default": "",
+            "format": "base64url",
+            "maxLength": 65536,
+            "title": "Stderr",
+            "type": "string"
+          },
+          "tag": {
+            "const": "execution-result-v1",
+            "default": "execution-result-v1",
+            "title": "Tag",
+            "type": "string"
+          },
+          "termination_evidence": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Termination Evidence",
+            "type": "string"
+          }
+        },
+        "required": [
+          "attempt",
+          "envelope",
+          "envelope_digest",
+          "cpu_microseconds",
+          "peak_memory_bytes",
+          "started_at_us",
+          "finished_at_us",
+          "egress",
+          "termination_evidence"
+        ],
+        "title": "ExecutionResult",
+        "type": "object"
+      },
+      "required_fields": [
+        "attempt",
+        "cpu_microseconds",
+        "egress",
+        "envelope",
+        "envelope_digest",
+        "finished_at_us",
+        "peak_memory_bytes",
+        "started_at_us",
+        "termination_evidence"
+      ]
+    },
+    "ExecutionStatus": {
+      "fields": {
+        "attempt": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "attempt",
+          "required": true,
+          "schema": {
+            "$ref": "#/$defs/ExecutionAttempt"
+          }
+        },
+        "state": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "state",
+          "required": true,
+          "schema": {
+            "enum": [
+              "reserved",
+              "creating",
+              "running",
+              "stopping",
+              "terminated",
+              "reconciled",
+              "outcome_unknown",
+              "recovery_required"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "tag": {
+          "default": "execution-status-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "execution-status-v1",
+            "default": "execution-status-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "termination_evidence": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "termination_evidence",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Termination Evidence"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "ExecutionAttempt": {
+            "additionalProperties": false,
+            "properties": {
+              "attempt_id": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Attempt Id",
+                "type": "string"
+              },
+              "backend_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Backend Id",
+                "type": "string"
+              },
+              "binding_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Binding Digest",
+                "type": "string"
+              },
+              "executor_digest": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Executor Digest",
+                "type": "string"
+              },
+              "idempotency_key": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Idempotency Key",
+                "type": "string"
+              },
+              "instance_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Instance Id",
+                "type": "string"
+              },
+              "invocation_id": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "title": "Invocation Id",
+                "type": "string"
+              },
+              "tag": {
+                "const": "execution-attempt-v1",
+                "default": "execution-attempt-v1",
+                "title": "Tag",
+                "type": "string"
+              },
+              "tenant_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "title": "Tenant Id",
+                "type": "string"
+              }
+            },
+            "required": [
+              "tenant_id",
+              "instance_id",
+              "backend_id",
+              "executor_digest",
+              "invocation_id",
+              "attempt_id",
+              "binding_digest",
+              "idempotency_key"
+            ],
+            "title": "ExecutionAttempt",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "attempt": {
+            "$ref": "#/$defs/ExecutionAttempt"
+          },
+          "state": {
+            "enum": [
+              "reserved",
+              "creating",
+              "running",
+              "stopping",
+              "terminated",
+              "reconciled",
+              "outcome_unknown",
+              "recovery_required"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "tag": {
+            "const": "execution-status-v1",
+            "default": "execution-status-v1",
+            "title": "Tag",
+            "type": "string"
+          },
+          "termination_evidence": {
+            "anyOf": [
+              {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Termination Evidence"
+          }
+        },
+        "required": [
+          "attempt",
+          "state"
+        ],
+        "title": "ExecutionStatus",
+        "type": "object"
+      },
+      "required_fields": [
+        "attempt",
+        "state"
+      ]
+    },
     "FileCheckResult": {
       "fields": {
         "accepted_coordinate": {
@@ -40825,6 +44899,390 @@
         "window"
       ]
     },
+    "IsolatedExecutorCapabilities": {
+      "fields": {
+        "artifact_kinds": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "artifact_kinds",
+          "required": true,
+          "schema": {
+            "items": {
+              "enum": [
+                "cas_python",
+                "cas_wheel"
+              ],
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Artifact Kinds",
+            "type": "array"
+          }
+        },
+        "capabilities": {
+          "default": [],
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "capabilities",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "title": "Capabilities",
+            "type": "array"
+          }
+        },
+        "evidence_grades": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "evidence_grades",
+          "required": true,
+          "schema": {
+            "items": {
+              "enum": [
+                "attribution",
+                "conformance"
+              ],
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Evidence Grades",
+            "type": "array"
+          }
+        },
+        "max_envelope_bytes": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "max_envelope_bytes",
+          "required": true,
+          "schema": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Max Envelope Bytes",
+            "type": "integer"
+          }
+        },
+        "max_resources": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "max_resources",
+          "required": true,
+          "schema": {
+            "$ref": "#/$defs/IsolatedResourceProfile"
+          }
+        },
+        "max_stderr_bytes": {
+          "default": 0,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "max_stderr_bytes",
+          "required": false,
+          "schema": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Max Stderr Bytes",
+            "type": "integer"
+          }
+        },
+        "supports_brokered_http": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "supports_brokered_http",
+          "required": true,
+          "schema": {
+            "title": "Supports Brokered Http",
+            "type": "boolean"
+          }
+        },
+        "supports_gpu": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "supports_gpu",
+          "required": true,
+          "schema": {
+            "title": "Supports Gpu",
+            "type": "boolean"
+          }
+        },
+        "supports_offline_only": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "supports_offline_only",
+          "required": true,
+          "schema": {
+            "title": "Supports Offline Only",
+            "type": "boolean"
+          }
+        },
+        "supports_remote_fencing": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "supports_remote_fencing",
+          "required": true,
+          "schema": {
+            "title": "Supports Remote Fencing",
+            "type": "boolean"
+          }
+        },
+        "tag": {
+          "default": "isolated-executor-capabilities-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "isolated-executor-capabilities-v1",
+            "default": "isolated-executor-capabilities-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "IsolatedResourceProfile": {
+            "additionalProperties": false,
+            "properties": {
+              "accelerator_count": {
+                "anyOf": [
+                  {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Accelerator Count"
+              },
+              "accelerator_memory_mb": {
+                "anyOf": [
+                  {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Accelerator Memory Mb"
+              },
+              "accelerator_type": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Accelerator Type"
+              },
+              "architecture": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Architecture"
+              },
+              "disk_mb": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Disk Mb",
+                "type": "integer"
+              },
+              "max_output_bytes": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Max Output Bytes",
+                "type": "integer"
+              },
+              "max_transfer_bytes": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Max Transfer Bytes",
+                "type": "integer"
+              },
+              "memory_mb": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Memory Mb",
+                "type": "integer"
+              },
+              "region": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Region"
+              },
+              "required_capabilities": {
+                "default": [],
+                "items": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "title": "Required Capabilities",
+                "type": "array"
+              },
+              "tag": {
+                "const": "isolated-resource-profile-v1",
+                "default": "isolated-resource-profile-v1",
+                "title": "Tag",
+                "type": "string"
+              },
+              "timeout_seconds": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Timeout Seconds",
+                "type": "integer"
+              },
+              "vcpus": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Vcpus",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "vcpus",
+              "memory_mb",
+              "disk_mb",
+              "timeout_seconds",
+              "max_output_bytes",
+              "max_transfer_bytes"
+            ],
+            "title": "IsolatedResourceProfile",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "artifact_kinds": {
+            "items": {
+              "enum": [
+                "cas_python",
+                "cas_wheel"
+              ],
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Artifact Kinds",
+            "type": "array"
+          },
+          "capabilities": {
+            "default": [],
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "title": "Capabilities",
+            "type": "array"
+          },
+          "evidence_grades": {
+            "items": {
+              "enum": [
+                "attribution",
+                "conformance"
+              ],
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Evidence Grades",
+            "type": "array"
+          },
+          "max_envelope_bytes": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Max Envelope Bytes",
+            "type": "integer"
+          },
+          "max_resources": {
+            "$ref": "#/$defs/IsolatedResourceProfile"
+          },
+          "max_stderr_bytes": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Max Stderr Bytes",
+            "type": "integer"
+          },
+          "supports_brokered_http": {
+            "title": "Supports Brokered Http",
+            "type": "boolean"
+          },
+          "supports_gpu": {
+            "title": "Supports Gpu",
+            "type": "boolean"
+          },
+          "supports_offline_only": {
+            "title": "Supports Offline Only",
+            "type": "boolean"
+          },
+          "supports_remote_fencing": {
+            "title": "Supports Remote Fencing",
+            "type": "boolean"
+          },
+          "tag": {
+            "const": "isolated-executor-capabilities-v1",
+            "default": "isolated-executor-capabilities-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "artifact_kinds",
+          "supports_remote_fencing",
+          "supports_gpu",
+          "supports_offline_only",
+          "supports_brokered_http",
+          "max_resources",
+          "evidence_grades",
+          "max_envelope_bytes"
+        ],
+        "title": "IsolatedExecutorCapabilities",
+        "type": "object"
+      },
+      "required_fields": [
+        "artifact_kinds",
+        "evidence_grades",
+        "max_envelope_bytes",
+        "max_resources",
+        "supports_brokered_http",
+        "supports_gpu",
+        "supports_offline_only",
+        "supports_remote_fencing"
+      ]
+    },
     "IsolatedExecutorRegistration": {
       "fields": {
         "backend_id": {
@@ -40923,6 +45381,745 @@
       "required_fields": [
         "backend_id",
         "implementation_digest"
+      ]
+    },
+    "IsolatedExecutorRegistrationV2": {
+      "fields": {
+        "backend_id": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "backend_id",
+          "required": true,
+          "schema": {
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]*$",
+            "title": "Backend Id",
+            "type": "string"
+          }
+        },
+        "capabilities": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "capabilities",
+          "required": true,
+          "schema": {
+            "$ref": "#/$defs/IsolatedExecutorCapabilities"
+          }
+        },
+        "healthy": {
+          "default": true,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "healthy",
+          "required": false,
+          "schema": {
+            "default": true,
+            "title": "Healthy",
+            "type": "boolean"
+          }
+        },
+        "implementation_digest": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "implementation_digest",
+          "required": true,
+          "schema": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Implementation Digest",
+            "type": "string"
+          }
+        },
+        "protocol_max": {
+          "default": 1,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "protocol_max",
+          "required": false,
+          "schema": {
+            "default": 1,
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Protocol Max",
+            "type": "integer"
+          }
+        },
+        "protocol_min": {
+          "default": 1,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "protocol_min",
+          "required": false,
+          "schema": {
+            "default": 1,
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Protocol Min",
+            "type": "integer"
+          }
+        },
+        "tag": {
+          "default": "isolated-executor-registration-v2",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "isolated-executor-registration-v2",
+            "default": "isolated-executor-registration-v2",
+            "title": "Tag",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "IsolatedExecutorCapabilities": {
+            "additionalProperties": false,
+            "properties": {
+              "artifact_kinds": {
+                "items": {
+                  "enum": [
+                    "cas_python",
+                    "cas_wheel"
+                  ],
+                  "type": "string"
+                },
+                "minItems": 1,
+                "title": "Artifact Kinds",
+                "type": "array"
+              },
+              "capabilities": {
+                "default": [],
+                "items": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "title": "Capabilities",
+                "type": "array"
+              },
+              "evidence_grades": {
+                "items": {
+                  "enum": [
+                    "attribution",
+                    "conformance"
+                  ],
+                  "type": "string"
+                },
+                "minItems": 1,
+                "title": "Evidence Grades",
+                "type": "array"
+              },
+              "max_envelope_bytes": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Max Envelope Bytes",
+                "type": "integer"
+              },
+              "max_resources": {
+                "$ref": "#/$defs/IsolatedResourceProfile"
+              },
+              "max_stderr_bytes": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Max Stderr Bytes",
+                "type": "integer"
+              },
+              "supports_brokered_http": {
+                "title": "Supports Brokered Http",
+                "type": "boolean"
+              },
+              "supports_gpu": {
+                "title": "Supports Gpu",
+                "type": "boolean"
+              },
+              "supports_offline_only": {
+                "title": "Supports Offline Only",
+                "type": "boolean"
+              },
+              "supports_remote_fencing": {
+                "title": "Supports Remote Fencing",
+                "type": "boolean"
+              },
+              "tag": {
+                "const": "isolated-executor-capabilities-v1",
+                "default": "isolated-executor-capabilities-v1",
+                "title": "Tag",
+                "type": "string"
+              }
+            },
+            "required": [
+              "artifact_kinds",
+              "supports_remote_fencing",
+              "supports_gpu",
+              "supports_offline_only",
+              "supports_brokered_http",
+              "max_resources",
+              "evidence_grades",
+              "max_envelope_bytes"
+            ],
+            "title": "IsolatedExecutorCapabilities",
+            "type": "object"
+          },
+          "IsolatedResourceProfile": {
+            "additionalProperties": false,
+            "properties": {
+              "accelerator_count": {
+                "anyOf": [
+                  {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Accelerator Count"
+              },
+              "accelerator_memory_mb": {
+                "anyOf": [
+                  {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Accelerator Memory Mb"
+              },
+              "accelerator_type": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Accelerator Type"
+              },
+              "architecture": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Architecture"
+              },
+              "disk_mb": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Disk Mb",
+                "type": "integer"
+              },
+              "max_output_bytes": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Max Output Bytes",
+                "type": "integer"
+              },
+              "max_transfer_bytes": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Max Transfer Bytes",
+                "type": "integer"
+              },
+              "memory_mb": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Memory Mb",
+                "type": "integer"
+              },
+              "region": {
+                "anyOf": [
+                  {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Region"
+              },
+              "required_capabilities": {
+                "default": [],
+                "items": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "title": "Required Capabilities",
+                "type": "array"
+              },
+              "tag": {
+                "const": "isolated-resource-profile-v1",
+                "default": "isolated-resource-profile-v1",
+                "title": "Tag",
+                "type": "string"
+              },
+              "timeout_seconds": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Timeout Seconds",
+                "type": "integer"
+              },
+              "vcpus": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "title": "Vcpus",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "vcpus",
+              "memory_mb",
+              "disk_mb",
+              "timeout_seconds",
+              "max_output_bytes",
+              "max_transfer_bytes"
+            ],
+            "title": "IsolatedResourceProfile",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "backend_id": {
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]*$",
+            "title": "Backend Id",
+            "type": "string"
+          },
+          "capabilities": {
+            "$ref": "#/$defs/IsolatedExecutorCapabilities"
+          },
+          "healthy": {
+            "default": true,
+            "title": "Healthy",
+            "type": "boolean"
+          },
+          "implementation_digest": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "title": "Implementation Digest",
+            "type": "string"
+          },
+          "protocol_max": {
+            "default": 1,
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Protocol Max",
+            "type": "integer"
+          },
+          "protocol_min": {
+            "default": 1,
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Protocol Min",
+            "type": "integer"
+          },
+          "tag": {
+            "const": "isolated-executor-registration-v2",
+            "default": "isolated-executor-registration-v2",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "backend_id",
+          "implementation_digest",
+          "capabilities"
+        ],
+        "title": "IsolatedExecutorRegistrationV2",
+        "type": "object"
+      },
+      "required_fields": [
+        "backend_id",
+        "capabilities",
+        "implementation_digest"
+      ]
+    },
+    "IsolatedResourceProfile": {
+      "fields": {
+        "accelerator_count": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "accelerator_count",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Accelerator Count"
+          }
+        },
+        "accelerator_memory_mb": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "accelerator_memory_mb",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Accelerator Memory Mb"
+          }
+        },
+        "accelerator_type": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "accelerator_type",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Accelerator Type"
+          }
+        },
+        "architecture": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "architecture",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Architecture"
+          }
+        },
+        "disk_mb": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "disk_mb",
+          "required": true,
+          "schema": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Disk Mb",
+            "type": "integer"
+          }
+        },
+        "max_output_bytes": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "max_output_bytes",
+          "required": true,
+          "schema": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Max Output Bytes",
+            "type": "integer"
+          }
+        },
+        "max_transfer_bytes": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "max_transfer_bytes",
+          "required": true,
+          "schema": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Max Transfer Bytes",
+            "type": "integer"
+          }
+        },
+        "memory_mb": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "memory_mb",
+          "required": true,
+          "schema": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Memory Mb",
+            "type": "integer"
+          }
+        },
+        "region": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "region",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Region"
+          }
+        },
+        "required_capabilities": {
+          "default": [],
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "required_capabilities",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "title": "Required Capabilities",
+            "type": "array"
+          }
+        },
+        "tag": {
+          "default": "isolated-resource-profile-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "isolated-resource-profile-v1",
+            "default": "isolated-resource-profile-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "timeout_seconds": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "timeout_seconds",
+          "required": true,
+          "schema": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Timeout Seconds",
+            "type": "integer"
+          }
+        },
+        "vcpus": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "vcpus",
+          "required": true,
+          "schema": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Vcpus",
+            "type": "integer"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "accelerator_count": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Accelerator Count"
+          },
+          "accelerator_memory_mb": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Accelerator Memory Mb"
+          },
+          "accelerator_type": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Accelerator Type"
+          },
+          "architecture": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Architecture"
+          },
+          "disk_mb": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Disk Mb",
+            "type": "integer"
+          },
+          "max_output_bytes": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Max Output Bytes",
+            "type": "integer"
+          },
+          "max_transfer_bytes": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Max Transfer Bytes",
+            "type": "integer"
+          },
+          "memory_mb": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Memory Mb",
+            "type": "integer"
+          },
+          "region": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Region"
+          },
+          "required_capabilities": {
+            "default": [],
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "title": "Required Capabilities",
+            "type": "array"
+          },
+          "tag": {
+            "const": "isolated-resource-profile-v1",
+            "default": "isolated-resource-profile-v1",
+            "title": "Tag",
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Timeout Seconds",
+            "type": "integer"
+          },
+          "vcpus": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "title": "Vcpus",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "vcpus",
+          "memory_mb",
+          "disk_mb",
+          "timeout_seconds",
+          "max_output_bytes",
+          "max_transfer_bytes"
+        ],
+        "title": "IsolatedResourceProfile",
+        "type": "object"
+      },
+      "required_fields": [
+        "disk_mb",
+        "max_output_bytes",
+        "max_transfer_bytes",
+        "memory_mb",
+        "timeout_seconds",
+        "vcpus"
       ]
     },
     "LedgerMirror": {
