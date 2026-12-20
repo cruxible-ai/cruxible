@@ -131,6 +131,57 @@ def proposal_change_keys(
     return keys
 
 
+def _verified_member_slots(
+    instance: PlaybillInstance, proposal_id: str, coordinate: AcceptedCoordinate
+) -> set[Slot]:
+    """Only retained value-targeted writes can prove a sibling change disjoint."""
+    from cruxible_client.contracts.errors import ProposalNotFoundError
+    from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
+    from cruxible_core.authoring.preflight import authoring_intent_id_for_proposal_ref
+    from cruxible_core.authoring.store import AuthoringIntentStoreError
+    from cruxible_core.service.authoring.write_verbs import targeted_slot_recompile_guard
+
+    evidence = instance.proposal_evidence()
+    try:
+        admission = evidence.read_admission(proposal_id)
+    except ProposalNotFoundError:
+        return set()
+    seen: set[str] = set()
+    while admission.readmits is not None:
+        if admission.proposal_id in seen:
+            return set()
+        seen.add(admission.proposal_id)
+        try:
+            admission = evidence.read_admission(admission.readmits.source_proposal_id)
+        except ProposalNotFoundError:
+            return set()
+    actor = admission.actor_id
+    intent_id = authoring_intent_id_for_proposal_ref(admission.target_ref, actor_id=actor)
+    if intent_id is None:
+        return set()
+    store = AuthoringIntentCoordinator.for_instance(instance).store
+    try:
+        intent = store.get(intent_id, actor_id=actor)
+        members = store.coexisting_many_members(intent_id, actor_id=actor)
+    except AuthoringIntentStoreError:
+        return set()
+    try:
+        origin_base_oid = evidence.read_evaluation(admission.proposal_id).evaluated_base_oid
+    except ProposalNotFoundError:
+        origin_base_oid = None
+    base_oid = origin_base_oid or intent.base_coordinate.git_oid
+    verified: set[Slot] = set()
+    stale, _ = targeted_slot_recompile_guard(
+        instance,
+        intent=intent,
+        base=instance.coordinate_for_oid(base_oid),
+        head=instance.coordinate_for_oid(coordinate.git_oid),
+        coexisting_many_members=frozenset(members),
+        verified_slots=verified,
+    )
+    return verified if stale is None else set()
+
+
 class OverlapCheck(Protocol):
     def __call__(
         self, *, proposal_id: str, candidate_digest: str, parent_semantic_root: str
@@ -186,8 +237,14 @@ def overlap_check(
                 if mandate is not None:
                     paths.add(mandate.path)
             changed = set(history.paths_changed_after(paths, base.sequence))
+            verified: set[Slot] | None = None
             for slot in sorted(keys.slots, key=lambda item: (item[0], item[1], item[2] or "")):
-                changed |= history.paths_changed_after(slot_paths(slot), base.sequence)
+                siblings = history.paths_changed_after(slot_paths(slot), base.sequence)
+                if siblings:
+                    if verified is None:
+                        verified = _verified_member_slots(instance, proposal_id, coordinate)
+                    if slot not in verified:
+                        changed |= siblings
             for path, digest in keys.proposed:
                 if path in changed:
                     # The head holds exactly what this change set proposes there.

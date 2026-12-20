@@ -9826,6 +9826,7 @@ def targeted_slot_recompile_guard(
     base: AcceptedProjectionCoordinate,
     head: AcceptedProjectionCoordinate,
     coexisting_many_members: AbstractSet[str] = frozenset(),
+    verified_slots: set[tuple[str, str, str | None]] | None = None,
 ) -> tuple[str | None, tuple[str, ...]]:
     """Re-verify targeted ``many``-slot concurrency guards during proposal recompilation.
 
@@ -9833,7 +9834,9 @@ def targeted_slot_recompile_guard(
     operational ``coexisting_many_members`` persisted on the authoring intent
     event (never guessing ``AddChange`` vs ``SetChange`` from base-slot
     occupancy) plus O(1) blob reads and composite indexed lookups at ``base``
-    and ``head``.
+    and ``head``. When ``verified_slots`` is supplied, adds only ``many`` slots
+    for which every member touching that slot in the intent passed targeted
+    value-level verification.
     """
     from cruxible_client.contracts.claim_types import claim_type_path, parse_claim_type
     from cruxible_client.contracts.claims import NoneClaimObject
@@ -9847,6 +9850,8 @@ def targeted_slot_recompile_guard(
         if isinstance(exp, AuthoringSlotExpectation)
     }
     coexisting_ids: list[str] = []
+    candidate_verified: set[tuple[str, str, str | None]] = set()
+    unverified_slots: set[tuple[str, str, str | None]] = set()
     moved = base.git_oid != head.git_oid
 
     for member in payload.members:
@@ -9863,13 +9868,16 @@ def targeted_slot_recompile_guard(
                 base_claim.statement.qualifier,
             )
             if slot_key in pinned_slots:
+                unverified_slots.add(slot_key)
                 continue
             ct_path = claim_type_path(base_claim.statement.predicate)
             raw_ct = instance.blob_at(base.git_oid, ct_path)
             if raw_ct is None:
+                unverified_slots.add(slot_key)
                 continue
             claim_type = parse_claim_type(raw_ct, path=ct_path)
             if claim_type.cardinality != "many":
+                unverified_slots.add(slot_key)
                 continue
             raw_head = instance.blob_at(head.git_oid, claim_path(member.retires))
             if raw_head is None:
@@ -9923,6 +9931,7 @@ def targeted_slot_recompile_guard(
                         f"{slot_key[1]} ({_brief_shown(shown)}) changed at the head since its base",
                         (),
                     )
+                candidate_verified.add(slot_key)
             elif isinstance(stmt_obj, NoneClaimObject) and claim_type.inverse is not None:
                 from cruxible_core.indexes.claim_units import object_unit_text
                 from cruxible_core.indexes.typed_state import _object_fields
@@ -9946,9 +9955,10 @@ def targeted_slot_recompile_guard(
                         f"{slot_key[1]} inverse unit changed at the head since its base",
                         (),
                     )
+                unverified_slots.add(slot_key)
+            else:
+                unverified_slots.add(slot_key)
         elif isinstance(member, ClaimAuthoringPayload):
-            if member.revises is not None:
-                continue
             if member.statement.subject.selector.scheme == "subject-creation-v1":
                 continue
             slot_key = (
@@ -9956,22 +9966,30 @@ def targeted_slot_recompile_guard(
                 member.statement.predicate,
                 member.statement.qualifier,
             )
+            if member.revises is not None:
+                unverified_slots.add(slot_key)
+                continue
             if slot_key in pinned_slots:
+                unverified_slots.add(slot_key)
                 continue
             draft_obj = member.statement.object
             if draft_obj.kind == "none":
+                unverified_slots.add(slot_key)
                 continue
             member_id = authoring_member_identity(member)
             if member_id not in coexisting_many_members:
+                unverified_slots.add(slot_key)
                 continue
             ct_path = claim_type_path(member.statement.predicate)
             raw_ct = instance.blob_at(base.git_oid, ct_path) or instance.blob_at(
                 head.git_oid, ct_path
             )
             if raw_ct is None:
+                unverified_slots.add(slot_key)
                 continue
             claim_type = parse_claim_type(raw_ct, path=ct_path)
             if claim_type.cardinality != "many":
+                unverified_slots.add(slot_key)
                 continue
             if moved:
                 pending_obj = (
@@ -10021,8 +10039,14 @@ def targeted_slot_recompile_guard(
                             f"{slot_key[1]} inverse unit changed at the head since its base",
                             (),
                         )
+                if not pending_obj:
+                    candidate_verified.add(slot_key)
+                else:
+                    unverified_slots.add(slot_key)
             coexisting_ids.append(authoring_member_identity(member))
 
+    if verified_slots is not None:
+        verified_slots.update(candidate_verified - unverified_slots)
     return None, tuple(coexisting_ids)
 
 

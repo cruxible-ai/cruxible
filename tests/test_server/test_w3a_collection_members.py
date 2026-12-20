@@ -1031,6 +1031,12 @@ def test_deferred_add_member_recompile_refuses_same_value_and_allows_unrelated_s
     assert _w({"op": "add", "subject": wi1, "field": "labels", "value": "blocked"}).status == (
         "accepted"
     )
+    from cruxible_core.service.proposals.proposals import _proposal_result
+    from cruxible_core.service.proposals.staleness import stale_paths_at_head
+
+    assert not stale_paths_at_head(
+        instance, _proposal_result(instance, deferred_ok.proposal.proposal_id)
+    )
     act_ok = service_activate_playbill_proposal(
         instance, proposal_id=deferred_ok.proposal.proposal_id, activated_by="owner"
     )
@@ -1071,8 +1077,60 @@ def test_deferred_add_member_recompile_refuses_same_value_and_allows_unrelated_s
         ).status
         == "accepted"
     )
+    assert stale_paths_at_head(
+        instance, _proposal_result(instance, deferred_conflict.proposal.proposal_id)
+    )
     with pytest.raises(ProposalStale) as exc_same:
         service_activate_playbill_proposal(
             instance, proposal_id=deferred_conflict.proposal.proposal_id, activated_by="owner"
         )
     assert exc_same.value.reason == "changed_since_base"
+
+    # Case C: targeted_slot_recompile_guard verifies a slot only when every member
+    # touching that slot passed value-level verification (not if one member is unverified).
+    from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
+    from cruxible_core.authoring.preflight import authoring_intent_id_for_proposal_ref
+    from cruxible_core.service.authoring.write_verbs import targeted_slot_recompile_guard
+
+    deferred_two = _w(
+        {"op": "add", "subject": wi1, "field": "labels", "value": "coexist-a"},
+        {"op": "add", "subject": wi1, "field": "labels", "value": "coexist-b"},
+        accept="never",
+    )
+    assert deferred_two.status == "awaiting_approval" and deferred_two.proposal is not None
+    assert (
+        _w(
+            {"op": "add", "subject": wi1, "field": "labels", "value": "unrelated-sibling"},
+            because="Concurrent writer C added an unrelated sibling.",
+        ).status
+        == "accepted"
+    )
+    adm = instance.proposal_evidence().read_admission(deferred_two.proposal.proposal_id)
+    intent_id = authoring_intent_id_for_proposal_ref(adm.target_ref, actor_id=adm.actor_id)
+    assert intent_id is not None
+    store = AuthoringIntentCoordinator.for_instance(instance).store
+    intent = store.get(intent_id, actor_id=adm.actor_id)
+    all_members = tuple(store.coexisting_many_members(intent_id, actor_id=adm.actor_id))
+    assert len(all_members) == 2
+    full_verified: set[tuple[str, str, str | None]] = set()
+    stale_full, _ = targeted_slot_recompile_guard(
+        instance,
+        intent=intent,
+        base=instance.coordinate_for_oid(intent.base_coordinate.git_oid),
+        head=instance.accepted_coordinate(),
+        coexisting_many_members=frozenset(all_members),
+        verified_slots=full_verified,
+    )
+    assert stale_full is None
+    assert full_verified == {(f"subjects/{wi1}.json", f"{KIND}.labels", None)}
+    partial_verified: set[tuple[str, str, str | None]] = set()
+    stale_detail, _ = targeted_slot_recompile_guard(
+        instance,
+        intent=intent,
+        base=instance.coordinate_for_oid(intent.base_coordinate.git_oid),
+        head=instance.accepted_coordinate(),
+        coexisting_many_members=frozenset((all_members[0],)),
+        verified_slots=partial_verified,
+    )
+    assert stale_detail is None
+    assert partial_verified == set()
