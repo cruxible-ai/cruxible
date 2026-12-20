@@ -1798,16 +1798,33 @@ class AcceptedHistoryIndex:
             )
             if any(p.is_symlink() or (p.exists() and not p.is_file()) for p in companions):
                 raise ProjectionIntegrityError("history index companions must be regular files")
-            try:
-                with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
-                    if db.execute("PRAGMA quick_check(1)").fetchone() == ("ok",):
-                        return False
-            except sqlite3.DatabaseError as exc:
-                code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
-                if code not in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}:
-                    raise ProjectionIntegrityError("cannot check history index on open") from exc
-            if self._file_stamp() != stamp:
+            for mode in ("ro", "rw"):
+                try:
+                    uri = self.path.as_uri() + "?mode=" + mode
+                    with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
+                        if db.execute("PRAGMA quick_check(1)").fetchone() == ("ok",):
+                            return False
+                except sqlite3.DatabaseError as exc:
+                    code = getattr(exc, "sqlite_errorcode", 0)
+                    # After an unclean exit SQLite may need a writer to recover
+                    # the WAL index or a hot rollback journal. Never create a DB.
+                    if mode == "ro" and code in {
+                        sqlite3.SQLITE_READONLY_RECOVERY,
+                        sqlite3.SQLITE_READONLY_ROLLBACK,
+                        sqlite3.SQLITE_READONLY_CANTINIT,
+                    }:
+                        continue
+                    if code & 0xFF not in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}:
+                        raise ProjectionIntegrityError(
+                            "cannot check history index on open"
+                        ) from exc
+                break
+            # A recovery checkpoint can change the main file and retire the WAL,
+            # but it cannot replace the main file with a different inode.
+            current = self._file_stamp()
+            if current is None or current[:2] != stamp[:2] or (mode == "ro" and current != stamp):
                 raise ProjectionIntegrityError("history index changed during startup check")
+            self._verification_stamp_path().unlink(missing_ok=True)
             for path in companions:
                 path.unlink(missing_ok=True)
             self.path.unlink()
