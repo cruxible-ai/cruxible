@@ -14,6 +14,7 @@ from cruxible_client import Cruxible, CruxibleClient, Field, Subject
 from cruxible_client.advanced import FileEvidence
 from cruxible_client.contracts.artifacts import ArtifactLifecycle
 from cruxible_client.contracts.authoring.inputs import ClaimTypeSuccessionInput
+from cruxible_client.contracts.claim_handles import CLAIM_FULL_RE, short_claim_id
 from cruxible_client.contracts.claim_types import claim_type_digest
 from cruxible_client.contracts.claims import ClaimType
 from cruxible_client.contracts.proposal_summary import ProposalReviewSummary
@@ -243,6 +244,13 @@ def test_compact_proposal_review_json_on_25_claim_47_dependent_succession(
             assert full_model.blast_radius is not None
             assert len(full_model.blast_radius.roots) == 25
             assert len(full_model.blast_radius.dependents) == 47
+            assert all(
+                CLAIM_FULL_RE.fullmatch(item.claim) for item in full_model.blast_radius.dependents
+            )
+            claim = full_model.changes[0].change.claim
+            assert claim and CLAIM_FULL_RE.fullmatch(claim)
+            assert claim in _run_cli("--full-ids")
+            assert claim not in _run_cli()
             assert compact_bytes < 4_000, f"expected compact JSON < 4 KB, got {compact_bytes}"
             assert full_bytes > 20_000, f"expected full JSON > 20 KB, got {full_bytes}"
             assert full_bytes / compact_bytes > 6
@@ -298,10 +306,15 @@ def test_compact_proposal_review_json_on_25_claim_47_dependent_succession(
             assert len(http_default.groups) == 2
             assert http_default.blast_radius is not None
             assert len(http_default.blast_radius.dependents) == 47
+            assert http_default.changes[0].change.claim == short_claim_id(claim)
 
             detail_out = json.loads(_run_cli("--detail", "--json"))
             assert detail_out["tag"] == "playbill-proposal-review-v1"
             assert detail_out["candidate_digest"] == compact_model.candidate_digest
+            assert all(
+                CLAIM_FULL_RE.fullmatch(item["claim"])
+                for item in detail_out["blast_radius"]["dependents"]
+            )
 
             # 5. Candidate-bound approval using the digest from compact --json lands cleanly.
             # Use the same workspace for signing, even if pytest's temp root

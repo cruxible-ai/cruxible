@@ -894,6 +894,7 @@ def service_review_summary(
     groups: bool = True,
     include_changes: bool = True,
     include_blast_radius: bool = True,
+    full_ids: bool = False,
 ) -> ProposalReviewSummary:
     """Read bounded groups/rows; ``access`` decides restricted-derived values (C14).
 
@@ -1356,7 +1357,8 @@ def service_review_summary(
 
         if blast_radius is not None:
             if include_blast_radius:
-                blast_radius = shorten_blast_radius(blast_radius)
+                if not full_ids:
+                    blast_radius = shorten_blast_radius(blast_radius)
             else:
                 blast_radius = BlastRadius(
                     direct_count=blast_radius.direct_count,
@@ -1453,6 +1455,7 @@ def service_review_summary(
         [json.loads(data) for _, data in change_records[:changes_limit]],
         access,
         evidence_only=evidence_only,
+        full_ids=full_ids,
     )
 
 
@@ -1464,6 +1467,7 @@ def _with_changes(
     access: BodyAccessContext | None,
     *,
     evidence_only: bool,
+    full_ids: bool,
 ) -> ProposalReviewSummary:
     """The page's value changes, each with its citations and item reason.
 
@@ -1497,7 +1501,8 @@ def _with_changes(
         evidence_only=evidence_only,
     )
     built_changes = [
-        review_change(row, cited=cited, reason=reason, withheld=withheld) for row in rows
+        review_change(row, cited=cited, reason=reason, withheld=withheld, full_ids=full_ids)
+        for row in rows
     ]
     hoisted_changes, citation_pool, text_pool = _hoist_repeated_citations(built_changes)
     return summary.model_copy(

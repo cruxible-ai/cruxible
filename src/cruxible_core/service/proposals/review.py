@@ -576,6 +576,7 @@ def service_review_playbill_proposal(
     groups: bool = True,
     include_changes: bool = True,
     include_blast_radius: bool = True,
+    full_ids: bool = False,
 ) -> ProposalReview | ProposalReviewSummary:
     """Return bounded summary pages, or the full immutable review with detail=True.
 
@@ -614,6 +615,7 @@ def service_review_playbill_proposal(
             groups=groups,
             include_changes=include_changes,
             include_blast_radius=include_blast_radius,
+            full_ids=full_ids,
         )
     inspection = service_inspect_playbill_proposal(instance, proposal_id=proposal_id)
     proposal = inspection.proposal
@@ -765,6 +767,7 @@ def service_review_playbill_proposal(
             instance,
             members=reviewed_members,
             candidate_tree=candidate_tree,
+            full_ids=full_ids,
         ),
         redactions=redactions,
         projection_advisory=_projection_advisory(
@@ -988,6 +991,7 @@ def _review_blast_radius(
     *,
     members: tuple[ReviewedMember, ...],
     candidate_tree: Mapping[str, bytes],
+    full_ids: bool,
 ) -> BlastRadius | None:
     from cruxible_core.service.discovery.blast_radius import (
         proposal_blast_radius,
@@ -1020,7 +1024,7 @@ def _review_blast_radius(
     from cruxible_core.service.claims.shorten_payloads import shorten_blast_radius
 
     blast = proposal_blast_radius(instance, targets)
-    return None if blast is None else shorten_blast_radius(blast)
+    return blast if full_ids or blast is None else shorten_blast_radius(blast)
 
 
 __all__ = [

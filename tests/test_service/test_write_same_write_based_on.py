@@ -214,6 +214,15 @@ def test_a_same_write_pin_survives_proposal_review_and_activation(
     assert f"based on {status}" in render_review_summary(
         summary, command="cruxible proposal review P"
     )
+    full = service_review_summary(
+        instance, proposal_id=kept.proposal.proposal_id, access=_READER, full_ids=True
+    )
+    (full_title,) = [item for item in full.changes if item.change.field == "title"]
+    assert full_title.change.claim is not None
+    assert full_title.change.claim.startswith(title) and len(full_title.change.claim) == 36
+    (full_pin,) = full_title.based_on
+    assert full_pin.claim.startswith(status) and len(full_pin.claim) == 36
+    assert full_pin.claim in render_review_summary(full, command="cruxible proposal review P")
 
     receipt = service_activate_playbill_proposal(
         instance, proposal_id=kept.proposal.proposal_id, activated_by="owner"

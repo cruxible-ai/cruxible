@@ -695,6 +695,7 @@ def review_proposal(
     instance_id: str,
     proposal_id: str,
     req: ReviewRequest,
+    full_ids: bool = False,
 ) -> contracts.ProposalReviewResponse:
     return playbill_api.playbill_review_proposal(
         resolve_server_instance_id(instance_id),
@@ -714,6 +715,7 @@ def review_proposal(
         groups=req.groups,
         include_changes=req.include_changes,
         include_blast_radius=req.include_blast_radius,
+        full_ids=full_ids,
         workspace_observation=(
             None
             if req.workspace_observation is None

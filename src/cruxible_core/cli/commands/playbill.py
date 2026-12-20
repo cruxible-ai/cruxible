@@ -4877,6 +4877,8 @@ def review_proposal(
             extra_kwargs["include_blast_radius"] = False
         if evidence_only:
             extra_kwargs["evidence_only"] = True
+        if full_ids_requested():
+            extra_kwargs["full_ids"] = True
         return client.review_proposal(
             instance_id,
             resolved_id,
