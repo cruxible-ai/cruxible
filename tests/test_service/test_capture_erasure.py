@@ -1043,6 +1043,92 @@ def test_immutable_record_prefix_alone_does_not_protect_an_ordinary_body(world: 
             assert _protected_record(world.instance, store.store(ordinary).digest) is None
 
 
+def test_erasure_preserves_split_journal_and_compressed_replay_bodies(
+    world: ErasureWorld,
+) -> None:
+    import zlib
+    from datetime import timedelta
+
+    from cruxible_client.contracts.canonical import canonical_bytes
+    from cruxible_client.contracts.captures import parse_capture_envelope
+    from cruxible_core.evidence.claim_reobservations import OBSERVED_CONTENTS_BODY
+    from cruxible_core.exhaust.line_inbox import POSTING_ITEMS_BODY
+    from cruxible_core.procedures.terminal_dependencies import TERMINAL_ITEM_CHUNK_V2
+    from cruxible_core.procedures.terminal_payloads import (
+        ADMISSION_LINE_COMMITMENTS_V1_TAG,
+        DERIVED_SOURCE_REQUEST_BODY_V2,
+    )
+    from cruxible_core.service.evidence.capture_erasure import _protected_record
+    from tests.test_procedures.test_procedure_source_runs import NOW, _run
+
+    line_commitments = canonical_bytes(
+        {
+            "acquisition_plan_line": {"sources": []},
+            "tag": ADMISSION_LINE_COMMITMENTS_V1_TAG,
+        }
+    )
+    compressed_line_commitments = b"cruxible-z1\n" + zlib.compress(line_commitments, level=6)
+    derived_request = canonical_bytes(
+        {"request": {"path": "data/a"}, "tag": DERIVED_SOURCE_REQUEST_BODY_V2}
+    )
+    compressed_derived_request = b"cruxible-z1\n" + zlib.compress(derived_request, level=6)
+    # Starts with {"entries": (same prefix as SourceReadManifestEntries) so it
+    # must fall through model validation to the tagged-record check.
+    terminal_chunk = canonical_bytes({"entries": [["k", "v"]], "tag": TERMINAL_ITEM_CHUNK_V2})
+    inbox_body = canonical_bytes({"items": [], "tag": POSTING_ITEMS_BODY})
+    reobs_body = canonical_bytes({"contents": [], "tag": OBSERVED_CONTENTS_BODY})
+    state_tap_v3 = canonical_bytes(
+        {"result_body_digest": "sha256:" + "a" * 64, "tag": "playbill-state-tap-material-v3"}
+    )
+    legacy_attestation = canonical_bytes({"claim": "c", "tag": "playbill-claim-attestation-v1"})
+
+    store = world.instance.body_store()
+    # End-to-end erasure refusal on plain, compressed, and {"entries":...} replay bodies.
+    for index, sample in enumerate(
+        (line_commitments, compressed_line_commitments, terminal_chunk), start=1
+    ):
+        (world.root / "data/osv-advisory.json").write_bytes(sample)
+        state, _ = _run(
+            world.instance,
+            world.root,
+            evaluation_time=NOW + timedelta(hours=2 * index),
+        )
+        assert state.status == "succeeded", state.terminal
+        capture = state.source_observations[0].capture_digest
+        assert capture is not None
+        envelope = parse_capture_envelope(store.read(capture, access=READ))
+        expected_digest = store.digest_bytes(sample).tagged
+        assert envelope.commitment.digest == expected_digest
+        with pytest.raises(CaptureEraseRefusedError, match="journal replay body") as refused:
+            _erase(world, capture=capture)
+        assert refused.value.error_code == "cruxible.capture.erasure_prohibited"
+        assert store.verify(expected_digest)
+    assert not _records(world)
+
+    for sample in (
+        derived_request,
+        compressed_derived_request,
+        inbox_body,
+        reobs_body,
+        state_tap_v3,
+        legacy_attestation,
+    ):
+        protected = _protected_record(world.instance, store.store(sample).digest)
+        assert protected == "journal replay body"
+
+    # Noncanonical, unknown-tag, corrupt, or trailing-byte compressed payloads stay erasable.
+    ordinary_samples = (
+        b'{"tag": "' + ADMISSION_LINE_COMMITMENTS_V1_TAG.encode() + b'"}',
+        canonical_bytes({"tag": "playbill-user-custom-v1", "value": 1}),
+        line_commitments + b"\n",
+        b"cruxible-z1\nnot-valid-zlib",
+        compressed_line_commitments + b"trailing",
+        b"cruxible-z1\n" + zlib.compress(line_commitments + b"\n", level=6),
+    )
+    for ordinary in ordinary_samples:
+        assert _protected_record(world.instance, store.store(ordinary).digest) is None
+
+
 def test_erasure_respects_provider_ownership(
     world: ErasureWorld, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -27,7 +27,9 @@ Cost: the Capture's own envelope and bodies, and the live Claims citing it
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import zlib
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
@@ -64,7 +66,11 @@ from cruxible_client.contracts.captures import (
     CaptureContractAny as CaptureContract,
 )
 from cruxible_client.contracts.change_control import StateCoordinate
-from cruxible_client.contracts.errors import CruxibleError, JournalIntegrityError
+from cruxible_client.contracts.errors import (
+    CanonicalEncodingError,
+    CruxibleError,
+    JournalIntegrityError,
+)
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.public_names import public_name
 from cruxible_client.contracts.repairs import (
@@ -84,15 +90,67 @@ from cruxible_core.evidence.capture_erasures import (
     claims_left_without_evidence,
     retained_body_digests,
 )
+from cruxible_core.evidence.claim_reobservations import (
+    OBSERVED_CONTENTS_BODY,
+    OBSERVED_ROWS_BODY,
+    ROW_MAP_BODY,
+    ROW_MAPS_BODY,
+)
+from cruxible_core.exhaust.line_inbox import POSTING_ITEMS_BODY
 from cruxible_core.exhaust.promotions import ExhaustReceiptSetManifestV1
 from cruxible_core.exhaust.records import parse_journal_payload
 from cruxible_core.indexes.projection import AcceptedProjectionCoordinate
+from cruxible_core.procedures.execution import (
+    ACQUIRED_MEMBER_CHUNKS_BODY_V1,
+    ACQUIRED_MEMBERS_BODY_V1,
+    CONSUMED_CAPTURES_BODY_V1,
+)
+from cruxible_core.procedures.terminal_dependencies import (
+    ITEM_DEPENDENCIES_BODY_V3,
+    ITEM_DEPENDENCIES_BODY_V4,
+    TERMINAL_ITEM_CHUNK_V1,
+    TERMINAL_ITEM_CHUNK_V2,
+    TERMINAL_ITEMS_RECORD_V1,
+    TERMINAL_ITEMS_RECORD_V2,
+    TERMINAL_SHARED_DEPENDENCIES_V2,
+)
+from cruxible_core.procedures.terminal_payloads import (
+    ADMISSION_COORD_COMMITMENTS_V1_TAG,
+    ADMISSION_LINE_COMMITMENTS_V1_TAG,
+    ADMISSION_STATIC_COMMITMENTS_V1_TAG,
+    ASSOCIATION_MEMBERS_BODY_V1,
+    ASSOCIATION_MEMBERS_BODY_V2,
+    DERIVED_SOURCE_REQUEST_BODY_V1,
+    DERIVED_SOURCE_REQUEST_BODY_V2,
+    TERMINAL_CAPTURE_TABLE_V1,
+    TERMINAL_CAPTURE_TABLE_V2,
+    TERMINAL_CHILDREN_V1,
+    TERMINAL_CHILDREN_V2,
+    TERMINAL_CHILDREN_V3,
+    TERMINAL_EVIDENCE_V1,
+    TERMINAL_EVIDENCE_V2,
+    TERMINAL_EVIDENCE_V3,
+    TERMINAL_PREPARED_ITEMS_V1,
+    TERMINAL_PREPARED_ITEMS_V2,
+    TERMINAL_PREPARED_ITEMS_V3,
+    TERMINAL_RECEIPT_CHILDREN_V1,
+    TERMINAL_RECEIPT_CHILDREN_V2,
+    TERMINAL_RECEIPT_CHILDREN_V3,
+    TERMINAL_REQUEST_ITEMS_V1,
+    TERMINAL_REQUEST_ITEMS_V2,
+    TERMINAL_REQUEST_ITEMS_V3,
+    TERMINAL_REQUEST_ITEMS_V4,
+)
 from cruxible_core.providers.cas_code import accepted_provider_paths_for_cas_digests
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.service.evidence.capture_reads import _full_capture_digest
 from cruxible_core.storage.capture_envelope_index import ENVELOPE_HEAD
 from cruxible_core.storage.capture_metadata import capture_envelope
 from cruxible_core.storage.cas import BodyAccessContext
+from cruxible_core.storage.material_reservations import (
+    PENDING_RESERVATION_DOMAIN,
+    RUN_RESERVATION_DOMAIN,
+)
 from cruxible_core.storage.read_positions import body_present
 
 _ACCESS = BodyAccessContext(principal_id="capture-erasure", can_read_body=True)
@@ -379,40 +437,151 @@ _REPLAY_RECORDS: tuple[tuple[bytes, type[BaseModel], str], ...] = (
     (b'{"entries":', SourceReadManifestEntries, "source-read manifest entries"),
     (b'{"first_sequence":', ExhaustReceiptSetManifestV1, "exhaust receipt-set manifest"),
 )
-_RECORD_HEAD_LENGTH = max(len(ENVELOPE_HEAD), *(len(prefix) for prefix, _, _ in _REPLAY_RECORDS))
+_COMPRESSED_BODY_MAGIC = b"cruxible-z1\n"
+_MAX_COMPRESSED_RECORD_EXPANSION = 128 * 1024 * 1024
+# Closed set of canonical internal CAS sub-bodies stored outside the top-level
+# journal payload wrapper (plain canonical JSON or cruxible-z1 compressed).
+_INTERNAL_RECORD_TAGS: frozenset[str] = frozenset(
+    {
+        ADMISSION_STATIC_COMMITMENTS_V1_TAG,
+        ADMISSION_LINE_COMMITMENTS_V1_TAG,
+        ADMISSION_COORD_COMMITMENTS_V1_TAG,
+        DERIVED_SOURCE_REQUEST_BODY_V1,
+        DERIVED_SOURCE_REQUEST_BODY_V2,
+        TERMINAL_CHILDREN_V1,
+        TERMINAL_CHILDREN_V2,
+        TERMINAL_CHILDREN_V3,
+        TERMINAL_REQUEST_ITEMS_V1,
+        TERMINAL_REQUEST_ITEMS_V2,
+        TERMINAL_REQUEST_ITEMS_V3,
+        TERMINAL_REQUEST_ITEMS_V4,
+        TERMINAL_PREPARED_ITEMS_V1,
+        TERMINAL_PREPARED_ITEMS_V2,
+        TERMINAL_PREPARED_ITEMS_V3,
+        TERMINAL_RECEIPT_CHILDREN_V1,
+        TERMINAL_RECEIPT_CHILDREN_V2,
+        TERMINAL_RECEIPT_CHILDREN_V3,
+        TERMINAL_EVIDENCE_V1,
+        TERMINAL_EVIDENCE_V2,
+        TERMINAL_EVIDENCE_V3,
+        TERMINAL_CAPTURE_TABLE_V1,
+        TERMINAL_CAPTURE_TABLE_V2,
+        ASSOCIATION_MEMBERS_BODY_V1,
+        ASSOCIATION_MEMBERS_BODY_V2,
+        "playbill-terminal-shared-dependencies-v1",
+        TERMINAL_SHARED_DEPENDENCIES_V2,
+        ITEM_DEPENDENCIES_BODY_V3,
+        ITEM_DEPENDENCIES_BODY_V4,
+        TERMINAL_ITEM_CHUNK_V1,
+        TERMINAL_ITEM_CHUNK_V2,
+        TERMINAL_ITEMS_RECORD_V1,
+        TERMINAL_ITEMS_RECORD_V2,
+        "playbill-state-tap-material-v2",
+        "playbill-state-tap-material-v3",
+        CONSUMED_CAPTURES_BODY_V1,
+        ACQUIRED_MEMBERS_BODY_V1,
+        ACQUIRED_MEMBER_CHUNKS_BODY_V1,
+        POSTING_ITEMS_BODY,
+        OBSERVED_CONTENTS_BODY,
+        OBSERVED_ROWS_BODY,
+        ROW_MAP_BODY,
+        ROW_MAPS_BODY,
+        PENDING_RESERVATION_DOMAIN,
+        RUN_RESERVATION_DOMAIN,
+        "playbill-run-material-reservation-group-v1",
+        "playbill-claim-attestation-v1",
+    }
+)
+_RECORD_HEAD_LENGTH = max(
+    len(ENVELOPE_HEAD),
+    len(_COMPRESSED_BODY_MAGIC),
+    *(len(prefix) for prefix, _, _ in _REPLAY_RECORDS),
+)
+
+
+def _tagged_internal_record(raw: bytes) -> str | None:
+    """Recognize canonical plain or ``cruxible-z1``-compressed internal CAS records."""
+
+    content = raw
+    if raw.startswith(_COMPRESSED_BODY_MAGIC):
+        stream = zlib.decompressobj()
+        try:
+            content = stream.decompress(
+                raw[len(_COMPRESSED_BODY_MAGIC) :], _MAX_COMPRESSED_RECORD_EXPANSION + 1
+            )
+        except zlib.error:
+            return None
+        if len(content) > _MAX_COMPRESSED_RECORD_EXPANSION or not stream.eof or stream.unused_data:
+            return None
+    if not content.startswith(b"{"):
+        return None
+    # Canonical JSON has no spaces around ":", so any matching internal tag
+    # contains one of these exact prefixes; ordinary JSON exits without parsing.
+    if b'"tag":"playbill-' not in content and b'"tag":"cruxible-' not in content:
+        return None
+    try:
+        parsed = json.loads(content)
+    except (RecursionError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    tag = parsed.get("tag")
+    if not isinstance(tag, str) or tag not in _INTERNAL_RECORD_TAGS:
+        return None
+    try:
+        if canonical_bytes(parsed) != content:
+            return None
+    except (CanonicalEncodingError, RecursionError, ValueError):
+        return None
+    return "journal replay body"
 
 
 def _protected_record(instance: PlaybillInstance, body: str) -> str | None:
     """Recognize immutable records by their canonical bytes, including uncited ones.
 
-    Classify only the one candidate object. Journal payloads from every stream
-    share a domain tag, so no journal scan or per-stream index is needed.
+    Classify only the one candidate object. Journal payloads and split replay
+    sub-bodies carry canonical domain tags, so no journal scan or per-stream
+    index is needed.
     """
 
     disk = instance.body_store()
     head = disk.peek(body, _RECORD_HEAD_LENGTH)
+    if head.startswith(_COMPRESSED_BODY_MAGIC):
+        return _tagged_internal_record(disk.read_readonly(body, access=_ACCESS))
+    if not head.startswith(b"{"):
+        return None
     if head.startswith(ENVELOPE_HEAD):
         try:
             capture_envelope(disk, body, access=_ACCESS)
         except CaptureFormatError:
-            return None
-        return "Capture envelope"
+            pass
+        else:
+            return "Capture envelope"
+    raw: bytes | None = None
     if head.startswith(b'{"payload":'):
+        raw = disk.read_readonly(body, access=_ACCESS)
         try:
-            parse_journal_payload(disk.read_readonly(body, access=_ACCESS))
+            parse_journal_payload(raw)
         except JournalIntegrityError:
-            return None
-        return "journal payload"
+            pass
+        else:
+            return "journal payload"
     for prefix, model, label in _REPLAY_RECORDS:
         if head.startswith(prefix):
-            # A prefix is only a hint. Ordinary JSON can use the same keys.
-            raw = disk.read_readonly(body, access=_ACCESS)
+            # A prefix is only a hint. Ordinary JSON and tagged split chunks
+            # (for example terminal item chunks starting with {"entries":) can
+            # share the same leading key.
+            if raw is None:
+                raw = disk.read_readonly(body, access=_ACCESS)
             try:
                 record = model.model_validate_json(raw, strict=True)
             except ValidationError:
-                return None
-            return label if canonical_bytes(record.model_dump(mode="json")) == raw else None
-    return None
+                continue
+            if canonical_bytes(record.model_dump(mode="json")) == raw:
+                return label
+    if raw is None:
+        raw = disk.read_readonly(body, access=_ACCESS)
+    return _tagged_internal_record(raw)
 
 
 def _checked(
