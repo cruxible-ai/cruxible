@@ -27,6 +27,7 @@ from cruxible_client.contracts.authoring.models import (
     ProjectionCheckRequest,
 )
 from cruxible_client.contracts.canonical import normalize_canonical
+from cruxible_client.contracts.claim_handles import CLAIM_FULL_RE, CLAIM_PREFIX_RE
 from cruxible_client.contracts.claims import ClaimStatement, claim_statement_digest
 from cruxible_client.contracts.declared_blocks import (
     DeclaredBlockPageObservation,
@@ -190,6 +191,13 @@ def _proof(
     return result.proof
 
 
+def _matches_claim_backing(requested: str, returned: str) -> bool:
+    """The daemon resolves a unique handle at the pinned coordinate. Stamp only its full ID."""
+    if CLAIM_PREFIX_RE.fullmatch(requested):
+        return CLAIM_FULL_RE.fullmatch(returned) is not None and returned.startswith(requested)
+    return requested == returned
+
+
 def _claim_backing(
     client: CruxibleClient,
     instance_id: str,
@@ -231,10 +239,15 @@ def _claim_backing(
     state = lifecycle.get("lifecycle")
     if not isinstance(state, Mapping) or state.get("state") != "live":
         raise ProjectionRepinError("a projection backing must identify a live Claim")
-    if envelope.get("identity") != f"Claim:{bare}":
+    identity = envelope.get("identity")
+    if (
+        not isinstance(identity, str)
+        or not identity.startswith("Claim:")
+        or not _matches_claim_backing(bare, identity.removeprefix("Claim:"))
+    ):
         raise ProjectionRepinError("Claim backing identity differs from the requested Claim")
     return ProjectionClaimBacking(
-        identity=ArtifactIdentity(kind="Claim", name=bare),
+        identity=ArtifactIdentity(kind="Claim", name=identity.removeprefix("Claim:")),
         statement_digest=claim_statement_digest(ClaimStatement.model_validate(statement)).tagged,
     )
 
@@ -274,7 +287,10 @@ def _claim_backings(
             raise ProjectionRepinError(
                 "Claim backing batch returned a different accepted coordinate"
             )
-        if tuple(item.identity.name for item in page.backings) != identities:
+        if len(page.backings) != len(identities) or any(
+            not _matches_claim_backing(requested, item.identity.name)
+            for requested, item in zip(identities, page.backings, strict=True)
+        ):
             raise ProjectionRepinError("Claim backing batch omitted or reordered requested Claims")
         result.extend(page.backings)
     return result

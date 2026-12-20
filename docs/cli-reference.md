@@ -3883,6 +3883,8 @@ concrete. Prose outside every window is the author's own and stays citable.
 ### Declaring a projection block
 
 `block repin --claim ID --claim ID ...` is how a projection block is created.
+Each ID can be a full Claim ID or a unique handle such as `CLM-123456abcdef`.
+The stamp records the full ID at the selected coordinate.
 Write the marker pair by hand around the prose you want governed (see
 [Projection block markers](#projection-block-markers)), then repin it naming
 every backing: the client re-reads and re-proves each Claim at the

@@ -61,3 +61,44 @@ def test_incomplete_or_mixed_coordinate_backing_batch_refuses(bad_coordinate):
             coordinate=OLD_COORDINATE,
             evaluation_time="2026-09-05T00:00:00Z",
         )
+
+
+@pytest.mark.parametrize("fault", [None, "reordered", "short", "different", "extra"])
+def test_handle_backings_require_full_matching_ids_in_request_order(fault):
+    first, second = "CLM-" + "a" * 32, "CLM-" + "b" * 32
+    returned = {
+        None: (first, second),
+        "reordered": (second, first),
+        "short": (first[:16], second),
+        "different": (first, second[:-1] + "c"),
+        "extra": (first, second, second),
+    }[fault]
+
+    class Client:
+        def get_claim_backings(self, instance_id, *, claim_ids, at):
+            assert claim_ids == (first[:16], second)
+            return ClaimBackingsResult(
+                coordinate=OLD_COORDINATE.model_dump(mode="json"),
+                backings=tuple(
+                    ProjectionClaimBacking(
+                        identity=ArtifactIdentity(kind="Claim", name=name),
+                        statement_digest="sha256:" + "a" * 64,
+                    )
+                    for name in returned
+                ),
+            )
+
+    def resolve():
+        return _claim_backings(
+            Client(),
+            "instance",
+            names=("Claim:" + first[:16], second),
+            coordinate=OLD_COORDINATE,
+            evaluation_time="2026-09-05T00:00:00Z",
+        )
+
+    if fault:
+        with pytest.raises(ProjectionRepinError, match="omitted or reordered"):
+            resolve()
+    else:
+        assert tuple(item.identity.name for item in resolve()) == returned

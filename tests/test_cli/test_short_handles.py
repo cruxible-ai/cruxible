@@ -328,6 +328,33 @@ def test_write_get_and_the_claim_commands_round_trip_a_claim_handle(daemon: Path
     assert f"retire project.work_item/wi-1 slug: wi-1  [{handle}]" in retired.stdout
 
 
+def test_block_repin_resolves_a_claim_handle_and_stamps_the_full_id(daemon: Path) -> None:  # noqa: F811
+    from tests.test_client.test_playbill_projection_repin import _workspace
+
+    _accepted_kind(daemon)
+    _ok("set", "project.work_item/wi-1", "slug", "wi-1", "--because", "First.")
+    claim = _json(_ok("get", "project.work_item/wi-1", "--json"))["card"]["claims"][0]["claim"]
+    assert FULL_CLAIM.fullmatch(claim)
+    workspace = daemon / "pages"
+    workspace.mkdir()
+    page = _workspace(workspace)
+    result = _json(
+        _ok(
+            "block",
+            "repin",
+            page.name,
+            "summary",
+            "--claim",
+            claim[:16],
+            "--workspace-root",
+            str(workspace),
+            "--json",
+            principal="owner",
+        )
+    )
+    assert result["backing"][0]["identity"]["name"] == claim
+
+
 def test_an_unknown_claim_handle_refuses_before_any_write(daemon: Path) -> None:  # noqa: F811
     _accepted_kind(daemon)
 

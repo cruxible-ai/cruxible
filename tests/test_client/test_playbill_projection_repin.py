@@ -251,6 +251,22 @@ def _repin(
     )
 
 
+def test_repin_proof_adapter_stamps_only_a_full_matching_claim(tmp_path: Path) -> None:
+    claim = "CLM-" + "a" * 32
+
+    class ProofClient(_RepinClient):
+        def _claim_view(self, name: str) -> SimpleNamespace:
+            return super()._claim_view(claim)
+
+    source = _workspace(tmp_path)
+    original = source.read_bytes()
+    with pytest.raises(ProjectionRepinError, match="identity differs"):
+        _repin(ProofClient(), tmp_path, claims=("CLM-" + "b" * 12,))
+    assert source.read_bytes() == original
+    stamp = _repin(ProofClient(), tmp_path, claims=("Claim:" + claim[:16],))
+    assert stamp.backing[0].identity.name == claim
+
+
 def test_bootstrap_repin_changes_only_opening_then_preserves_or_replaces_backings(
     tmp_path: Path,
 ) -> None:
