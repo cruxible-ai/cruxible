@@ -667,6 +667,22 @@ def test_tenant_parity_resolver_satisfies_core_protocol_and_no_aws_dependency_in
             assert "cruxible_control_plane" not in text, py_file
 
 
+def _resolver_app_manager() -> SimpleNamespace:
+    from cruxible_core.runtime.provider_runtime import ProviderRuntimeOperationalConfigV1
+
+    operator = SimpleNamespace(config=ProviderRuntimeOperationalConfigV1())
+    return SimpleNamespace(
+        cached_provider_runtime_operator=lambda: operator,
+        recover_provider_runtime=lambda: None,
+        recover_in_process_provider_invocations=lambda: None,
+        recover_proposal_egress=lambda: None,
+        resume_pending_kits=lambda: None,
+        compact_ledgers_at_start=lambda: None,
+        consumer_runner=SimpleNamespace(start=lambda: None, close=lambda: None, wake=lambda: None),
+        flush_replay_checkpoints=lambda: None,
+    )
+
+
 def test_create_app_discovers_provider_secret_resolvers_and_logs_kinds_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -684,15 +700,7 @@ def test_create_app_discovers_provider_secret_resolvers_and_logs_kinds_only(
     monkeypatch.setattr(app_mod._log, "info", lambda event, **kw: logged.append((event, kw)))
     monkeypatch.setattr(app_mod, "get_registry", lambda: None)
     monkeypatch.setattr(app_mod, "discover_isolated_executors", lambda: ())
-    fake_manager = SimpleNamespace(
-        recover_provider_runtime=lambda: None,
-        recover_in_process_provider_invocations=lambda: None,
-        recover_proposal_egress=lambda: None,
-        resume_pending_kits=lambda: None,
-        compact_ledgers_at_start=lambda: None,
-        consumer_runner=SimpleNamespace(start=lambda: None, close=lambda: None, wake=lambda: None),
-        flush_replay_checkpoints=lambda: None,
-    )
+    fake_manager = _resolver_app_manager()
     monkeypatch.setattr(app_mod, "get_playbill_manager", lambda: fake_manager)
 
     app_mod.create_app()
@@ -754,15 +762,7 @@ def test_discover_provider_secret_resolvers_repeatable_for_same_entry_point_and_
     # Repeated create_app() in the same process also succeeds cleanly.
     monkeypatch.setattr(app_mod, "get_registry", lambda: None)
     monkeypatch.setattr(app_mod, "discover_isolated_executors", lambda: ())
-    fake_manager = SimpleNamespace(
-        recover_provider_runtime=lambda: None,
-        recover_in_process_provider_invocations=lambda: None,
-        recover_proposal_egress=lambda: None,
-        resume_pending_kits=lambda: None,
-        compact_ledgers_at_start=lambda: None,
-        consumer_runner=SimpleNamespace(start=lambda: None, close=lambda: None, wake=lambda: None),
-        flush_replay_checkpoints=lambda: None,
-    )
+    fake_manager = _resolver_app_manager()
     monkeypatch.setattr(app_mod, "get_playbill_manager", lambda: fake_manager)
     app_mod.create_app()
     app_mod.create_app()
