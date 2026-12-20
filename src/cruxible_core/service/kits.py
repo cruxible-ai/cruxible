@@ -26,12 +26,17 @@ from cruxible_client.contracts.capabilities import (
     CAPABILITY_IDENTITY_KIND,
     Capability,
     capability_path,
+    capability_path_for_identity,
 )
-from cruxible_client.contracts.captures import FOREIGN_SOURCE_CONTRACT_PREFIX
+from cruxible_client.contracts.captures import (
+    FOREIGN_SOURCE_CONTRACT_PREFIX,
+    capture_contract_path,
+)
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
 from cruxible_client.contracts.claim_types import (
     ClaimInverseObjectKeyPart,
     ClaimType,
+    claim_type_path,
     parse_claim_type,
 )
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
@@ -54,6 +59,7 @@ from cruxible_client.contracts.kit_requires import (
     KIT_REQUIRES_UNRESOLVED,
     KitRequirement,
     remove_required_message,
+    requires_dependent_definition_message,
     requires_lowered_message,
     requires_missing_message,
     requires_unresolved_message,
@@ -147,7 +153,12 @@ from cruxible_core.claims.claim_type_migrations import (
     ClaimTypeMigrationError,
     dependent_closure_inventory,
 )
-from cruxible_core.claims.closure import ArtifactDependencyStateV1, parse_dependency_artifact
+from cruxible_core.claims.closure import (
+    ArtifactDependencyStateV1,
+    SelectedReverseNeighbors,
+    parse_dependency_artifact,
+    selected_reverse_neighbors,
+)
 from cruxible_core.derived.derived_state import fork_tree, paths_with_prefix
 from cruxible_core.errors import ConfigError, DataValidationError, RequestRefusedError
 from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProjectionCoordinate
@@ -1644,7 +1655,12 @@ def _retirement(path: str, current: bytes, *, by_name: bool = False) -> bytes:
 
 
 def _live_dependents(
-    tree: Mapping[str, bytes], identity: ArtifactIdentity, path: str
+    tree: Mapping[str, bytes],
+    identity: ArtifactIdentity,
+    path: str,
+    *,
+    fixed_paths: frozenset[str] | None = None,
+    selected: SelectedReverseNeighbors | None = None,
 ) -> frozenset[str]:
     """The paths of the live reverse-pin closure of one definition."""
 
@@ -1652,11 +1668,42 @@ def _live_dependents(
         return frozenset(
             item.path
             for item in dependent_closure_inventory(
-                tree, roots=(identity,), fixed_paths=frozenset({path})
+                tree,
+                roots=(identity,),
+                fixed_paths=frozenset({path}) if fixed_paths is None else (fixed_paths | {path}),
+                selected=selected,
             )
         )
     except ClaimTypeMigrationError:
         return frozenset()
+
+
+def _evidence_rule_consumers_index(
+    tree: Mapping[str, bytes],
+) -> dict[str, list[tuple[str, ArtifactIdentity]]]:
+    """CaptureContract name -> live ClaimTypes whose evidence rules admit it.
+
+    Scans only ``claim-types/`` via ``paths_with_prefix`` (O(ClaimTypes), never
+    Claims or Subjects).
+    """
+
+    by_contract: dict[str, list[tuple[str, ArtifactIdentity]]] = {}
+    for path in sorted(paths_with_prefix(tree, "claim-types/")):
+        if not path.endswith(".json"):
+            continue
+        try:
+            claim_type = parse_claim_type(tree[path], path=path)
+        except ValueError:
+            continue
+        if claim_type.lifecycle.state != "live":
+            continue
+        seen_contracts: set[str] = set()
+        for rule in claim_type.evidence_admission_policy.rules:
+            for ref in rule.capture_contracts:
+                if ref.target.kind == "CaptureContract" and ref.target.name not in seen_contracts:
+                    seen_contracts.add(ref.target.name)
+                    by_contract.setdefault(ref.target.name, []).append((path, claim_type.identity))
+    return by_contract
 
 
 def _evidence_rule_consumers(
@@ -1671,21 +1718,108 @@ def _evidence_rule_consumers(
     never count.
     """
 
-    found = []
-    for path in sorted(tree):
-        if not (path.startswith("claim-types/") and path.endswith(".json")):
+    return tuple(_evidence_rule_consumers_index(tree).get(contract.identity.name, ()))
+
+
+#: Definition subtrees that can hold required SubjectKind references.
+_SUBJECT_KIND_CONSUMER_PREFIXES: tuple[str, ...] = (
+    "claim-types/",
+    "contracts/",
+    "query-definitions/",
+    "procedures/",
+)
+
+
+def _definition_subject_kind_groups(
+    tree: Mapping[str, bytes],
+    *,
+    owner_owns_by_path: Mapping[str, tuple[str, ...]] = {},
+    exclude_paths: AbstractSet[str] = frozenset(),
+) -> dict[str, list[tuple[str, ArtifactIdentity, tuple[tuple[str, ...], ...]]]]:
+    """SubjectKind name -> live definitions naming it in a required SubjectKind group.
+
+    Scans only definition subtrees via ``paths_with_prefix`` (O(definitions),
+    never Claims, Subjects, or Captures).
+    """
+
+    by_kind: dict[str, list[tuple[str, ArtifactIdentity, tuple[tuple[str, ...], ...]]]] = {}
+    for prefix in _SUBJECT_KIND_CONSUMER_PREFIXES:
+        for path in sorted(paths_with_prefix(tree, prefix)):
+            if not path.endswith(".json") or path in exclude_paths:
+                continue
+            raw = tree[path]
+            state = parse_dependency_artifact(path, raw)
+            if state is None or state.lifecycle.state != "live":
+                continue
+            groups = _required_subject_kind_groups(
+                path,
+                json.loads(raw),
+                owns=owner_owns_by_path.get(path, ()),
+            )
+            if not groups:
+                continue
+            entry = (path, state.identity, groups)
+            for kind in sorted({k for group in groups for k in group}):
+                by_kind.setdefault(kind, []).append(entry)
+    return by_kind
+
+
+def _keyed_subject_kinds_index(
+    tree: Mapping[str, bytes],
+) -> tuple[
+    dict[str, list[tuple[str, ArtifactIdentity]]], dict[str, list[tuple[str, ArtifactIdentity]]]
+]:
+    """Return ``(by_key_predicate, by_pair_end_kind)`` for live SubjectKinds in ``tree``.
+
+    Scans only ``subject-kinds/`` via ``paths_with_prefix`` (O(SubjectKinds)).
+    A live SubjectKind requires its key ClaimTypes live, and a live pair kind
+    also requires each of its Subject-valued end kinds live.
+    """
+
+    by_predicate: dict[str, list[tuple[str, ArtifactIdentity]]] = {}
+    by_end_kind: dict[str, list[tuple[str, ArtifactIdentity]]] = {}
+    for path in sorted(paths_with_prefix(tree, "subject-kinds/")):
+        if not path.endswith(".json"):
             continue
         try:
-            claim_type = parse_claim_type(tree[path], path=path)
+            sk = parse_subject_kind(tree[path], path=path)
         except ValueError:
             continue
-        if claim_type.lifecycle.state != "live":
+        if sk.lifecycle.state != "live":
             continue
-        for rule in claim_type.evidence_admission_policy.rules:
-            if any(ref.target == contract.identity for ref in rule.capture_contracts):
-                found.append((path, claim_type.identity))
-                break
-    return tuple(found)
+        for predicate in sk.keys:
+            by_predicate.setdefault(predicate, []).append((path, sk.identity))
+            ct_path = claim_type_path(predicate)
+            ct_raw = tree.get(ct_path)
+            if ct_raw is None:
+                continue
+            try:
+                ct = parse_claim_type(ct_raw, path=ct_path)
+            except ValueError:
+                continue
+            for end_kind in subject_value_kinds(ct.value):
+                by_end_kind.setdefault(end_kind, []).append((path, sk.identity))
+    return by_predicate, by_end_kind
+
+
+def _kind_live_in_tree(
+    tree: Mapping[str, bytes], kind: str, retiring_paths: AbstractSet[str]
+) -> bool:
+    if kind in RESERVED_SUBJECT_KINDS:
+        return True
+    try:
+        path = subject_kind_path(kind)
+    except ValueError:
+        return False
+    if path in retiring_paths:
+        return False
+    raw = tree.get(path)
+    if raw is None:
+        return False
+    try:
+        return parse_subject_kind(raw, path=path).lifecycle.state == "live"
+    except ValueError:
+        return False
 
 
 def _settle_dropped(
@@ -1698,22 +1832,24 @@ def _settle_dropped(
     retire_dependents: frozenset[str],
     kept: Mapping[str, KitKeptDivergence],
     by_name: bool = False,
+    kit_id: str | None = None,
+    version: str | None = None,
+    receipts: tuple[KitReceipt, ...] = (),
 ) -> set[str]:
     """Decide each definition the kit installed that the release dropped.
 
     One decision per definition: kept live when named in ``keep``, retired with
     its dependents when named in ``retire_dependents``, otherwise retired when
     nothing live depends on it and kept (and reported) when something does.
-    Returns the identities retired together with their dependents.
+    Preserves dropped SubjectKinds needed by live definitions (and their key
+    ClaimTypes and pair ends), and refuses ``retire_dependents`` when retiring
+    a dropped definition would strand another installed kit or an immutable
+    definition. Returns the identities retired together with their dependents.
     """
 
     retiring_with_dependents: set[str] = set()
-    # Dependents are counted on the tree this change leaves: a definition the
-    # release replaces in the same change and that no longer pins the dropped
-    # one is not its dependent.
-    after = fork_tree(tree)
-    for path, content in diff.writes.items():
-        after[path] = content
+    dropped_paths: list[str] = []
+    dropped_states: dict[str, ArtifactDependencyStateV1] = {}
     for path in sorted(installed):
         if path in keep_paths:
             continue
@@ -1723,77 +1859,277 @@ def _settle_dropped(
         state = _artifact_state(path, current)
         if state.lifecycle.state != "live":
             continue
+        dropped_paths.append(path)
+        dropped_states[path] = state
+    if not dropped_paths:
+        return retiring_with_dependents
+
+    # Dependents are counted on the tree this change leaves: a definition the
+    # release replaces in the same change and that no longer pins the dropped
+    # one is not its dependent.
+    after = fork_tree(tree)
+    for path, content in diff.writes.items():
+        after[path] = content
+
+    other_receipts = {
+        r.kit_id: r for r in receipts if r.artifacts and (kit_id is None or r.kit_id != kit_id)
+    }
+    other_owner_kit: dict[str, str] = {
+        entry.path: r.kit_id for r in other_receipts.values() for entry in r.artifacts
+    }
+    other_owner_owns: dict[str, tuple[str, ...]] = {
+        entry.path: r.owns for r in other_receipts.values() for entry in r.artifacts
+    }
+
+    dropped_kinds = {state.identity.kind for state in dropped_states.values()}
+    capture_consumers = (
+        _evidence_rule_consumers_index(after) if "CaptureContract" in dropped_kinds else {}
+    )
+    dropped_set = frozenset(dropped_paths)
+    sk_consumers = (
+        _definition_subject_kind_groups(
+            after, owner_owns_by_path=other_owner_owns, exclude_paths=dropped_set
+        )
+        if "SubjectKind" in dropped_kinds
+        else {}
+    )
+    keyed_by_predicate, pair_by_end = (
+        _keyed_subject_kinds_index(after)
+        if ("ClaimType" in dropped_kinds or "SubjectKind" in dropped_kinds)
+        else ({}, {})
+    )
+
+    kept_dropped: set[str] = set()
+    for path in dropped_paths:
+        state = dropped_states[path]
         identity = state.identity.qualified
         previously = kept.get(path)
-        dependent_paths = set(_live_dependents(after, state.identity, path))
-        consumers = (
-            _evidence_rule_consumers(after, state)
-            if state.identity.kind == "CaptureContract"
-            else ()
-        )
-        for consumer_path, consumer in consumers:
-            dependent_paths.add(consumer_path)
-            dependent_paths |= _live_dependents(after, consumer, consumer_path)
-        dependent_paths.discard(path)
-        dependents = len(dependent_paths)
-        # Counted against the post-diff tree, including semantic consumers.
-        diff.semantic_counts[identity] = dependents
-        named_retire = identity in retire_dependents
         immutable = state.artifact_kind in ("contract", "capability", "document")
+        named_retire = identity in retire_dependents
         if (
             immutable
             or identity in keep
-            or (
-                not named_retire
-                and (dependents or (previously is not None and previously.release_digest is None))
-            )
+            or (not named_retire and previously is not None and previously.release_digest is None)
         ):
+            kept_dropped.add(path)
+    retiring_dropped: set[str] = set(dropped_paths) - kept_dropped
+
+    selected = selected_reverse_neighbors(after)
+    try:
+
+        def live_dependents_for(
+            path: str, retiring_set: frozenset[str]
+        ) -> tuple[set[str], list[tuple[str, ArtifactIdentity]]]:
+            state = dropped_states[path]
+            dependent_paths = set(
+                _live_dependents(
+                    after,
+                    state.identity,
+                    path,
+                    fixed_paths=retiring_set,
+                    selected=selected,
+                )
+            )
+            direct_consumers: list[tuple[str, ArtifactIdentity]] = []
+            seen_consumers: set[str] = set()
+
+            def add_consumer(cpath: str, cid: ArtifactIdentity) -> None:
+                if cpath == path or cpath in retiring_set:
+                    return
+                if cpath not in seen_consumers:
+                    seen_consumers.add(cpath)
+                    direct_consumers.append((cpath, cid))
+                dependent_paths.add(cpath)
+                dependent_paths.update(
+                    _live_dependents(
+                        after,
+                        cid,
+                        cpath,
+                        fixed_paths=retiring_set,
+                        selected=selected,
+                    )
+                )
+
+            if state.identity.kind == "CaptureContract":
+                for cpath, cid in capture_consumers.get(state.identity.name, ()):
+                    add_consumer(cpath, cid)
+            elif state.identity.kind == "SubjectKind":
+                kind_name = state.identity.name
+                for cpath, cid, groups in sk_consumers.get(kind_name, ()):
+                    if cpath in retiring_set:
+                        continue
+                    if any(
+                        kind_name in group
+                        and not any(
+                            other != kind_name and _kind_live_in_tree(after, other, retiring_set)
+                            for other in group
+                        )
+                        for group in groups
+                    ):
+                        add_consumer(cpath, cid)
+                for sk_path, sk_id in pair_by_end.get(kind_name, ()):
+                    add_consumer(sk_path, sk_id)
+            elif state.identity.kind == "ClaimType":
+                for sk_path, sk_id in keyed_by_predicate.get(state.identity.name, ()):
+                    add_consumer(sk_path, sk_id)
+            dependent_paths.discard(path)
+            dependent_paths.difference_update(retiring_set)
+            return dependent_paths, direct_consumers
+
+        # Monotone fixed point: keeping a SubjectKind live also keeps its key
+        # ClaimTypes and pair ends live, without falsely keeping dropped
+        # definitions when nothing outside the retiring set depends on them.
+        while True:
+            snapshot_retiring = frozenset(retiring_dropped)
+            newly_kept: set[str] = set()
+            for path in sorted(retiring_dropped):
+                if dropped_states[path].identity.qualified in retire_dependents:
+                    continue
+                dep_paths, _direct = live_dependents_for(path, snapshot_retiring)
+                if dep_paths:
+                    newly_kept.add(path)
+            if not newly_kept:
+                break
+            kept_dropped |= newly_kept
+            retiring_dropped -= newly_kept
+
+        final_retiring = frozenset(retiring_dropped)
+        for path in dropped_paths:
+            state = dropped_states[path]
+            identity = state.identity.qualified
+            previously = kept.get(path)
+            dep_paths, direct_consumers = live_dependents_for(path, final_retiring)
+            dependents = len(dep_paths)
+            # Counted against the post-diff tree, including semantic consumers.
+            diff.semantic_counts[identity] = dependents
+            immutable = state.artifact_kind in ("contract", "capability", "document")
+            if path in kept_dropped:
+                diff.plan.append(
+                    KitPathPlan(
+                        path=path,
+                        action="keep",
+                        identity=identity,
+                        consequence="release_dropped",
+                        dependent_count=dependents,
+                        detail=(
+                            _DOCUMENT_KEPT
+                            if state.artifact_kind == "document"
+                            else "Contract versions are immutable and remain accepted"
+                        )
+                        if immutable
+                        else None
+                        if identity in keep
+                        else "the release dropped it and live artifacts depend on it; name it in "
+                        "retire_dependents (--retire-dependents) to retire it and them"
+                        if dependents
+                        else "the release dropped it and an earlier install kept it on purpose; "
+                        "name it in retire_dependents (--retire-dependents) to retire it",
+                    )
+                )
+                diff.kept.append(
+                    KitKeptDivergence(path=path, identity=identity, consequence="release_dropped")
+                )
+                continue
+
+            # Retiring a dropped definition must never strand or retire another
+            # installed kit's live definitions, an immutable Contract/Document,
+            # or another definition being kept live in this same change.
+            foreign_kits = sorted(
+                {other_owner_kit[dep] for dep in dep_paths if dep in other_owner_kit}
+            )
+            if foreign_kits:
+                dep_kit = other_receipts[foreign_kits[0]]
+                raise RequestRefusedError(
+                    KIT_REQUIRES_UNRESOLVED,
+                    requires_dependent_definition_message(
+                        kit_id or "",
+                        version or "",
+                        dep_kit.kit_id,
+                        dep_kit.version,
+                        identity,
+                    ),
+                    repair=RepairOperation(
+                        operation="cruxible.kit.remove",
+                        arguments={"kit_id": dep_kit.kit_id},
+                    ),
+                )
+            for consumer_path, consumer in direct_consumers:
+                if consumer_path.startswith(("contracts/", "capabilities/", "documents/")):
+                    raise RequestRefusedError(
+                        KIT_REQUIRES_UNRESOLVED,
+                        f"{identity} cannot be retired because immutable {consumer.qualified} "
+                        f"requires it live; keep {identity} live instead.",
+                        repair=HandEditRepair(
+                            hand_edit=HandEditInstruction(
+                                target=identity,
+                                required_change=(
+                                    f"Drop {identity} from retire_dependents so it stays live "
+                                    f"for {consumer.qualified}."
+                                ),
+                            )
+                        ),
+                    )
+                if consumer_path in kept_dropped:
+                    # Check whether the kept consumer is itself required by another kit.
+                    kept_deps, _ = live_dependents_for(consumer_path, final_retiring)
+                    kept_foreign = sorted(
+                        {other_owner_kit[dep] for dep in kept_deps if dep in other_owner_kit}
+                    )
+                    if kept_foreign:
+                        dep_kit = other_receipts[kept_foreign[0]]
+                        raise RequestRefusedError(
+                            KIT_REQUIRES_UNRESOLVED,
+                            requires_dependent_definition_message(
+                                kit_id or "",
+                                version or "",
+                                dep_kit.kit_id,
+                                dep_kit.version,
+                                identity,
+                            ),
+                            repair=RepairOperation(
+                                operation="cruxible.kit.remove",
+                                arguments={"kit_id": dep_kit.kit_id},
+                            ),
+                        )
+                    raise RequestRefusedError(
+                        KIT_REQUIRES_UNRESOLVED,
+                        f"{identity} cannot be retired while {consumer.qualified} stays live; "
+                        f"keep {identity} live, or retire {consumer.qualified} too.",
+                        repair=HandEditRepair(
+                            hand_edit=HandEditInstruction(
+                                target=identity,
+                                required_change=(
+                                    f"Drop {identity} from retire_dependents, or also name "
+                                    f"{consumer.qualified} in retire_dependents."
+                                ),
+                            )
+                        ),
+                    )
+
+            current = tree[path]
             diff.plan.append(
                 KitPathPlan(
                     path=path,
-                    action="keep",
+                    action="retire",
                     identity=identity,
                     consequence="release_dropped",
                     dependent_count=dependents,
-                    detail=(
-                        _DOCUMENT_KEPT
-                        if state.artifact_kind == "document"
-                        else "Contract versions are immutable and remain accepted"
+                )
+            )
+            diff.writes[path] = _retirement(path, current, by_name=by_name)
+            if dependents:
+                retiring_with_dependents.add(identity)
+            for consumer_path, consumer in direct_consumers:
+                # A local consumer that requires the retired definition retires
+                # with it, and its own dependents with it.
+                if consumer_path not in diff.writes:
+                    diff.writes[consumer_path] = _retirement(
+                        consumer_path, tree[consumer_path], by_name=by_name
                     )
-                    if immutable
-                    else None
-                    if identity in keep
-                    else "the release dropped it and live artifacts depend on it; name it in "
-                    "retire_dependents (--retire-dependents) to retire it and them"
-                    if dependents
-                    else "the release dropped it and an earlier install kept it on purpose; "
-                    "name it in retire_dependents (--retire-dependents) to retire it",
-                )
-            )
-            diff.kept.append(
-                KitKeptDivergence(path=path, identity=identity, consequence="release_dropped")
-            )
-            continue
-        diff.plan.append(
-            KitPathPlan(
-                path=path,
-                action="retire",
-                identity=identity,
-                consequence="release_dropped",
-                dependent_count=dependents,
-            )
-        )
-        diff.writes[path] = _retirement(path, current, by_name=by_name)
-        if dependents:
-            retiring_with_dependents.add(identity)
-        for consumer_path, consumer in consumers:
-            # A ClaimType whose evidence rules need the retired contract retires
-            # with it, and its own dependents with it.
-            if consumer_path not in diff.writes:
-                diff.writes[consumer_path] = _retirement(
-                    consumer_path, tree[consumer_path], by_name=by_name
-                )
-            retiring_with_dependents.add(consumer.qualified)
+                retiring_with_dependents.add(consumer.qualified)
+    finally:
+        if selected is not None:
+            selected.close()
     return retiring_with_dependents
 
 
@@ -3362,12 +3698,26 @@ def _add_kit(
     # Kit-add work only: indexed receipt documents and their recorded definitions,
     # never the instance's Claims or Subjects. Reuse this inventory for both guards.
     receipts = tuple(_receipts(instance, tree))
-    # The kits this release requires, then every pin it left out to their
-    # definitions: both before anything is installed or proposed.
+    # The kits this release requires, lowering below dependents, ownership
+    # conflicts, then every pin left out to required or installed kits: all
+    # before anything is installed or proposed.
     required = _required_receipts(instance, manifest, receipts)
     _refuse_lowering_below_dependents(
         manifest.kit_id, manifest.version, (receipt for receipt in receipts if receipt.artifacts)
     )
+    ownership = _ownership_conflicts(receipts, tree, manifest)
+    if ownership:
+        return KitChangeResult(
+            kit_id=manifest.kit_id,
+            version=manifest.version,
+            status="would_block" if mode.previewing else "blocked",
+            transition=transition,
+            installed_version=installed_version,
+            provenance=manifest.provenance,
+            refusals=tuple(ownership),
+            detail="; ".join(item.detail for item in ownership),
+            coordinate=mode.coordinate,
+        )
     other_installed = {
         receipt.kit_id: receipt
         for receipt in receipts
@@ -3385,19 +3735,6 @@ def _add_kit(
                 required,
                 other_installed=other_installed,
             )
-    ownership = _ownership_conflicts(receipts, tree, manifest)
-    if ownership:
-        return KitChangeResult(
-            kit_id=manifest.kit_id,
-            version=manifest.version,
-            status="would_block" if mode.previewing else "blocked",
-            transition=transition,
-            installed_version=installed_version,
-            provenance=manifest.provenance,
-            refusals=tuple(ownership),
-            detail="; ".join(item.detail for item in ownership),
-            coordinate=mode.coordinate,
-        )
     # A commit reads the staged provider files and resolves them for this host,
     # so a bundled build counts as installed only with its whole dependency
     # closure; a preview has no files and compares wheel and lock.
@@ -3595,6 +3932,9 @@ def _add_kit(
         retire_dependents=frozenset(request.retire_dependents),
         kept=kept,
         by_name=True,
+        kit_id=manifest.kit_id,
+        version=manifest.version,
+        receipts=receipts,
     )
     ownership = _foreign_takeovers(receipts, manifest, diff)
     blocked.extend(item.detail for item in ownership)
@@ -3938,6 +4278,64 @@ def _remove_kit(
             + ", ".join(edited),
             coordinate=mode.coordinate,
         )
+    retiring_sks = frozenset(path for path in diff.writes if path.startswith("subject-kinds/"))
+    if retiring_sks:
+        other_receipts = tuple(
+            other
+            for other in _receipts(instance, tree)
+            if other.artifacts and other.kit_id != request.kit_id
+        )
+        other_owner_kit = {
+            entry.path: other.kit_id for other in other_receipts for entry in other.artifacts
+        }
+        other_owner_owns = {
+            entry.path: other.owns for other in other_receipts for entry in other.artifacts
+        }
+        own_paths = frozenset(diff.writes) | {entry.path for entry in receipt.artifacts}
+        sk_consumers = _definition_subject_kind_groups(
+            tree, owner_owns_by_path=other_owner_owns, exclude_paths=own_paths
+        )
+        blocking_kits: set[str] = set()
+        blocking_local: set[str] = set()
+        for sk_path in sorted(retiring_sks):
+            kind_name = _artifact_state(sk_path, tree[sk_path]).identity.name
+            for cpath, cid, groups in sk_consumers.get(kind_name, ()):
+                if any(
+                    kind_name in group
+                    and not any(
+                        other != kind_name and _kind_live_in_tree(tree, other, retiring_sks)
+                        for other in group
+                    )
+                    for group in groups
+                ):
+                    if cpath in other_owner_kit:
+                        blocking_kits.add(other_owner_kit[cpath])
+                    else:
+                        blocking_local.add(cid.qualified)
+        if blocking_kits:
+            ordered_kits = sorted(blocking_kits)
+            raise RequestRefusedError(
+                KIT_REMOVE_REQUIRED,
+                remove_required_message(request.kit_id, ordered_kits),
+                repair=RepairOperation(
+                    operation="cruxible.kit.remove", arguments={"kit_id": ordered_kits[0]}
+                ),
+            )
+        if blocking_local:
+            ordered_local = sorted(blocking_local)
+            return KitChangeResult(
+                kit_id=request.kit_id,
+                version=receipt.version,
+                status="would_block" if mode.previewing else "blocked",
+                plan=plan,
+                detail=(
+                    f"cannot remove kit {request.kit_id}: {len(ordered_local):,} live "
+                    f"definition(s) outside this kit require its SubjectKinds "
+                    f"({_named(ordered_local)}). Retire those definitions first, or keep the "
+                    "kit installed."
+                ),
+                coordinate=mode.coordinate,
+            )
     result = _submit(
         instance,
         mode,
@@ -4048,12 +4446,158 @@ def _refuse_lowering_below_dependents(
                 )
 
 
+def _definition_path_for_identity(identity: ArtifactIdentity) -> str | None:
+    """Canonical ledger path for a kit-carriable definition identity, or None."""
+
+    try:
+        if identity.kind == "SubjectKind":
+            return subject_kind_path(identity.name)
+        if identity.kind == "Contract":
+            return contract_path_for_identity(identity.name)
+        if identity.kind == CAPABILITY_IDENTITY_KIND:
+            return capability_path_for_identity(identity.name)
+        if identity.kind == "CaptureContract":
+            return capture_contract_path(identity.name)
+        if identity.kind == "ClaimType":
+            return claim_type_path(identity.name)
+        if identity.kind == "QueryDefinition":
+            from cruxible_client.contracts.query.definitions import query_definition_path
+
+            return query_definition_path(identity.name)
+        if identity.kind == "Procedure":
+            from cruxible_client.contracts.procedures.artifacts import procedure_path
+
+            return procedure_path(identity.name)
+        if identity.kind == "Document":
+            return document_path(identity.name)
+    except ValueError:
+        return None
+    return None
+
+
+def _refuse_unresolved_required_definitions(
+    dependent: KitReceipt,
+    required_kit: KitReceipt,
+    tree: Mapping[str, bytes],
+    *,
+    changing_required: KitReceipt | None = None,
+) -> None:
+    """Verify every left-out definition ``dependent`` requires from ``required_kit``
+    remains live in ``tree`` (at exact digest for immutable Contracts/Capabilities).
+
+    Reads only ``dependent``'s own receipt artifacts from ``tree`` (O(dependent
+    kit definitions), never Claims, Subjects, or full tree scans).
+    """
+
+    local_kinds = frozenset(
+        _artifact_state(entry.path, tree[entry.path]).identity.name
+        for entry in dependent.artifacts
+        if entry.path.startswith("subject-kinds/") and entry.path in tree
+    )
+    carried = {entry.path for entry in (*dependent.artifacts, *dependent.carried)}
+
+    def refuse(definition: str, *, exact: bool) -> None:
+        if changing_required is not None:
+            raise RequestRefusedError(
+                KIT_REQUIRES_UNRESOLVED,
+                requires_dependent_definition_message(
+                    changing_required.kit_id,
+                    changing_required.version,
+                    dependent.kit_id,
+                    dependent.version,
+                    definition,
+                ),
+                repair=RepairOperation(
+                    operation="cruxible.kit.remove",
+                    arguments={"kit_id": dependent.kit_id},
+                ),
+            )
+        raise RequestRefusedError(
+            KIT_REQUIRES_UNRESOLVED,
+            requires_unresolved_message(
+                dependent.kit_id,
+                dependent.version,
+                required_kit.kit_id,
+                definition,
+                exact=exact,
+            ),
+            repair=RepairOperation(
+                operation="cruxible.kit.add", arguments={"kit": required_kit.kit_id}
+            ),
+        )
+
+    for entry in sorted(dependent.artifacts, key=lambda item: item.path):
+        raw = tree.get(entry.path)
+        if raw is None:
+            continue
+        state = _artifact_state(entry.path, raw)
+        if state.lifecycle.state != "live":
+            continue
+        payload = json.loads(raw)
+        for identity, pin_digest in _named_definitions(entry.path, state, payload):
+            if identity.name.startswith(dependent.owns):
+                continue
+            if not identity.name.startswith(required_kit.owns):
+                continue
+            target_path = _definition_path_for_identity(identity)
+            if target_path is None or target_path in carried:
+                continue
+            target_raw = tree.get(target_path)
+            target_state = None if target_raw is None else _artifact_state(target_path, target_raw)
+            exact = identity.kind in _EXACT_KINDS
+            if (
+                target_state is None
+                or target_state.lifecycle.state != "live"
+                or (exact and pin_digest is not None and target_state.artifact_digest != pin_digest)
+            ):
+                refuse(identity.qualified, exact=exact)
+        for group in _required_subject_kind_groups(
+            entry.path, payload, owns=dependent.owns, local_kinds=local_kinds
+        ):
+            owned_arms = [kind for kind in group if kind.startswith(required_kit.owns)]
+            if not owned_arms:
+                continue
+            if not any(_kind_live_in_tree(tree, kind, frozenset()) for kind in group):
+                refuse(f"SubjectKind:{owned_arms[0]}", exact=False)
+        if entry.path.startswith("contracts/"):
+            for name, found in _contract_key_kinds(payload):
+                if name.startswith(dependent.owns) or not name.startswith(required_kit.owns):
+                    continue
+                if key_type_problem(found, tree.get) is not None:
+                    refuse(f"SubjectKind:{name}", exact=False)
+        elif entry.path.startswith("claim-types/"):
+            try:
+                ct = ClaimType.model_validate(payload)
+            except ValueError:
+                continue
+            inverse = ct.inverse
+            if inverse is not None and isinstance(inverse.key, ClaimInverseObjectKeyPart):
+                for name in subject_value_kinds(ct.value):
+                    if _is_local_or_reserved_kind(
+                        name, dependent.owns, local_kinds
+                    ) or not name.startswith(required_kit.owns):
+                        continue
+                    sk_path = subject_kind_path(name)
+                    sk_raw = tree.get(sk_path)
+                    declared = None if sk_raw is None else parse_subject_kind(sk_raw, path=sk_path)
+                    if (
+                        declared is None
+                        or declared.lifecycle.state != "live"
+                        or inverse.key.predicate not in declared.keys
+                    ):
+                        refuse(f"SubjectKind:{name}", exact=False)
+
+
 def _refuse_unmet_requires(
-    after: Mapping[str, KitReceipt], changed: Mapping[str, KitReceipt]
+    after: Mapping[str, KitReceipt],
+    changed: Mapping[str, KitReceipt],
+    *,
+    tree: Mapping[str, bytes] | None = None,
 ) -> None:
     """A kit change lands only where every kit it installs still has what it requires,
-    where it removes no kit an installed kit requires, and where it lowers no kit
-    below the version an installed kit requires.
+    where it removes no kit an installed kit requires, where it lowers no kit
+    below the version an installed kit requires, and where every left-out
+    definition a dependent kit requires remains live.
 
     ``after``: every receipt once the change lands (kit id -> receipt); ``changed``:
     the receipts the change writes.
@@ -4092,6 +4636,18 @@ def _refuse_unmet_requires(
                     ),
                     repair=_add_required_kit(requirement),
                 )
+        if tree is not None:
+            for requirement in receipt.requires:
+                _refuse_unresolved_required_definitions(
+                    receipt, installed[requirement.kit_id], tree
+                )
+            for other in sorted(installed.values(), key=lambda item: item.kit_id):
+                if other.kit_id == kit_id:
+                    continue
+                if any(item.kit_id == kit_id for item in other.requires):
+                    _refuse_unresolved_required_definitions(
+                        other, receipt, tree, changing_required=receipt
+                    )
 
 
 def refuse_unmet_kit_requires(
@@ -4100,14 +4656,14 @@ def refuse_unmet_kit_requires(
     """Before a kit change is accepted: recheck its requirements in the tree it lands as.
 
     ``candidate_tree`` is the accepted base with the change applied. Only a change
-    that writes a kit receipt is checked, against the installed-kit receipts the
-    candidate holds (O(installed kits)); no definition is read.
+    that writes a kit receipt is checked, against the installed-kit receipts and
+    required definitions in ``candidate_tree`` (O(installed/dependent kit definitions)).
     """
 
     changed = _changed_receipts(instance, member_paths, candidate_tree)
     if changed:
         after = {receipt.kit_id: receipt for receipt in _receipts(instance, candidate_tree)}
-        _refuse_unmet_requires(after, changed)
+        _refuse_unmet_requires(after, changed, tree=candidate_tree)
 
 
 def refuse_unmet_kit_requires_at(
@@ -4117,15 +4673,19 @@ def refuse_unmet_kit_requires_at(
     head_tree: Mapping[str, bytes],
 ) -> None:
     """Before a moved kit change is recompiled at the head: the same recheck, with
-    the change's receipts (read from ``proposal_tree``) over the head's receipts."""
+    the change's receipts and definitions (read from ``proposal_tree``) over ``head_tree``."""
 
-    paths = [path for path in member_paths if path.startswith(_RECEIPT_PATH_PREFIX)]
+    member_list = tuple(member_paths)
+    paths = [path for path in member_list if path.startswith(_RECEIPT_PATH_PREFIX)]
     if not paths:
         return
-    changed = _changed_receipts(instance, paths, proposal_tree())
+    prop_tree = proposal_tree()
+    changed = _changed_receipts(instance, paths, prop_tree)
     if changed:
         after = {receipt.kit_id: receipt for receipt in _receipts(instance, head_tree)}
-        _refuse_unmet_requires({**after, **changed}, changed)
+        overlay = {path: prop_tree[path] for path in member_list if path in prop_tree}
+        effective_tree: Mapping[str, bytes] = ChainMap(overlay, cast(Any, head_tree))
+        _refuse_unmet_requires({**after, **changed}, changed, tree=effective_tree)
 
 
 def service_kit_status(instance: PlaybillInstance, kit_id: str | None = None) -> KitStatus:
