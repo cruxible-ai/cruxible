@@ -22,9 +22,18 @@ def _remove_root(root: Path) -> None:
         shutil.rmtree(root, ignore_errors=True)
 
 
+def _short_parent(prefix: str) -> Path | None:
+    sample = REPOSITORY_ROOT / f"{prefix}{'0' * 8}" / "c" / ("0" * 16 + ".sock")
+    if len(os.fsencode(sample)) <= 103:
+        return REPOSITORY_ROOT
+    tmp = Path("/tmp")
+    return tmp if tmp.is_dir() else None
+
+
 @pytest.fixture()
 def short_root(request: pytest.FixtureRequest) -> Path:
-    root = Path(tempfile.mkdtemp(prefix=".b2-r3-", dir=REPOSITORY_ROOT))
+    prefix = ".b2-r3-"
+    root = Path(tempfile.mkdtemp(prefix=prefix, dir=_short_parent(prefix)))
     request.addfinalizer(lambda: _remove_root(root))
     request.addfinalizer(reset_registry)
     return root
