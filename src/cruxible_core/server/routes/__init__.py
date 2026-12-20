@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Coroutine
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from fastapi import Request
 from fastapi.routing import APIRoute
@@ -18,6 +18,7 @@ from cruxible_core.runtime.permissions import (
 )
 from cruxible_core.server.auth import get_current_auth_context
 from cruxible_core.server.registry import GOVERNED_DAEMON_BACKEND, get_registry
+from cruxible_core.server.upload_part_limit import bounded_json_request
 
 _Endpoint = TypeVar("_Endpoint", bound=Callable[..., Any])
 _RUNS = {
@@ -28,11 +29,14 @@ _RUNS = {
 }
 
 
-def before_body(tool: str) -> Callable[[_Endpoint], _Endpoint]:
-    """Name the minimum tool gate. Leave the handler and its contract untouched."""
+def before_body(
+    tool: str, *, json_limit: int | Literal["inline"] | None = None
+) -> Callable[[_Endpoint], _Endpoint]:
+    """Name the minimum tool gate and optional wire limit before parsing the request."""
 
     def mark(endpoint: _Endpoint) -> _Endpoint:
         endpoint.__cruxible_permission__ = tool  # type: ignore[attr-defined]
+        endpoint.__cruxible_json_limit__ = json_limit  # type: ignore[attr-defined]
         return endpoint
 
     return mark
@@ -48,6 +52,7 @@ class PermissionRoute(APIRoute):
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         handle = super().get_route_handler()
         tool = getattr(self.endpoint, "__cruxible_permission__", "cruxible_read")
+        json_limit = getattr(self.endpoint, "__cruxible_json_limit__", None)
 
         async def guarded(request: Request) -> Response:
             if tool == "cruxible_host_create":
@@ -63,6 +68,8 @@ class PermissionRoute(APIRoute):
                 required_override=PermissionMode.GOVERNED_WRITE if requires_write else None,
                 audit_success=False,
             )
+            if json_limit is not None:
+                request = bounded_json_request(request, json_limit)
             return await handle(request)
 
         return guarded

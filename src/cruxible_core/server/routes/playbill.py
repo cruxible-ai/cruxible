@@ -118,6 +118,10 @@ from cruxible_core.service.procedures.procedure_runs import (
 
 router = APIRouter(route_class=PermissionRoute, prefix="/api/v1", tags=["state"])
 
+# Upload declarations and dispatch carry metadata only. SQL can also bind values.
+_METADATA_JSON_BYTES = 512 * 1024
+_SQL_JSON_BYTES = 2 * 1024 * 1024
+
 
 def _coordinate(
     git_oid: str | None,
@@ -303,7 +307,7 @@ def kit_remove(instance_id: str, request: KitRemoveRequest) -> KitChangeResult:
     "/{instance_id}/bodies",
     response_model=contracts.CasObjectResult,
 )
-@before_body("cruxible_body_store")
+@before_body("cruxible_body_store", json_limit="inline")
 def store_body(
     instance_id: str,
     req: StoreBodyRequest,
@@ -314,7 +318,7 @@ def store_body(
 
 
 @router.post("/{instance_id}/uploads", response_model=CaptureUploadSession)
-@before_body("cruxible_body_store")
+@before_body("cruxible_body_store", json_limit=_METADATA_JSON_BYTES)
 def capture_upload_open(instance_id: str, req: CaptureUploadOpenRequest) -> CaptureUploadSession:
     return playbill_api.playbill_capture_upload_open(resolve_server_instance_id(instance_id), req)
 
@@ -1087,6 +1091,7 @@ def query_playbill(
 
 
 @router.post("/{instance_id}/sql", response_model=contracts.SqlReadResponse)
+@before_body("cruxible_sql", json_limit=_SQL_JSON_BYTES)
 def sql_playbill(
     instance_id: str,
     req: contracts.SqlReadRequest,
@@ -1223,7 +1228,7 @@ def link_inbox_item(
 
 
 @router.post("/{instance_id}/lines/{line}/dispatch", response_model=contracts.LineDispatchResult)
-@before_body("cruxible_line_dispatch")
+@before_body("cruxible_line_dispatch", json_limit=_METADATA_JSON_BYTES)
 def dispatch_line(
     instance_id: str, line: str, req: contracts.LineDispatchRequest
 ) -> contracts.LineDispatchResult:

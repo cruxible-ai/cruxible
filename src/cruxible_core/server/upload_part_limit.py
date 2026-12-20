@@ -1,4 +1,4 @@
-"""Bound a Capture upload part's body before the framework buffers it.
+"""Bound upload parts and selected JSON requests before the framework buffers them.
 
 FastAPI reads a route's whole body before the route runs, so a length check in
 the handler comes after an unbounded allocation. This ASGI middleware sits
@@ -7,13 +7,16 @@ and, on the part route alone, refuses a declared ``Content-Length`` above
 ``UPLOAD_PART_SIZE`` without reading the body, and otherwise reads the stream
 itself, counting bytes, and refuses the moment the count passes the bound
 (chunked bodies included). A body within the bound is replayed to the app
-unchanged. No refusal carries body bytes.
+unchanged. JSON routes instead wrap the request's receive call after the
+permission gate, without making a second copy. No refusal carries body bytes.
 """
 
 from __future__ import annotations
 
 import re
+from typing import Literal
 
+from fastapi import HTTPException, Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -27,6 +30,48 @@ UPLOAD_PART_ROUTE = re.compile(r"^/api/v1/[^/]+/uploads/[0-9a-f]{32}/parts/[0-9]
 # middleware's octet-stream exception keeps, must not decide what gets bounded.
 UPLOAD_PART_LIMITED_ROUTE = re.compile(r"^/api/v1/[^/]+/uploads/[^/]*/parts/[^/]*/?$")
 PART_TOO_LARGE_CODE = "cruxible.upload.part_too_large"
+
+
+def _declared_too_large(scope: Scope, limit: int) -> bool:
+    declared = dict(scope.get("headers") or ()).get(b"content-length")
+    if declared is None:
+        return False
+    try:
+        return not 0 <= int(declared) <= limit
+    except ValueError:
+        return True
+
+
+def bounded_json_request(request: Request, budget: int | Literal["inline"]) -> Request:
+    """Enforce the wire budget even when the request has no Content-Length."""
+
+    if budget == "inline":
+        # Canonical base64 plus room for the JSON key and ordinary whitespace.
+        # The facade also enforces the exact decoded limit, including padding.
+        limit = 4 * ((request.app.state.upload_max_bytes + 2) // 3) + 4096
+    else:
+        limit = budget
+
+    def too_large() -> HTTPException:
+        return HTTPException(
+            status_code=413,
+            detail=f"Reduce the JSON request body to at most {limit} bytes.",
+            headers={"connection": "close"},
+        )
+
+    if _declared_too_large(request.scope, limit):
+        raise too_large()
+    total = 0
+
+    async def receive() -> Message:
+        nonlocal total
+        message = await request.receive()
+        total += len(message.get("body", b""))
+        if total > limit:
+            raise too_large()
+        return message
+
+    return Request(request.scope, receive)
 
 
 def _too_large() -> JSONResponse:
@@ -56,15 +101,9 @@ class UploadPartBodyLimit:
         ):
             await self.app(scope, receive, send)
             return
-        declared = dict(scope.get("headers") or ()).get(b"content-length")
-        if declared is not None:
-            try:
-                length = int(declared)
-            except ValueError:
-                length = self.limit + 1
-            if length > self.limit:
-                await _too_large()(scope, receive, send)
-                return
+        if _declared_too_large(scope, self.limit):
+            await _too_large()(scope, receive, send)
+            return
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -96,4 +135,5 @@ __all__ = [
     "UPLOAD_PART_LIMITED_ROUTE",
     "UPLOAD_PART_ROUTE",
     "UploadPartBodyLimit",
+    "bounded_json_request",
 ]

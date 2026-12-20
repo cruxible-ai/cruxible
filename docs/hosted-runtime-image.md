@@ -334,6 +334,11 @@ Optional limits sit beside it: `upload_max_bytes` (default 16 MiB per file),
 8 per instance). Without `upload_root` the daemon refuses uploads
 (`cruxible.upload.not_configured`).
 
+An upload declaration can carry up to 512 KiB of JSON. For an inline CAS
+write to `POST .../bodies`, the daemon allows the base64 encoding of
+`upload_max_bytes` plus 4 KiB for JSON framing. It enforces the decoded
+byte limit separately. Oversized requests receive HTTP 413 before JSON parsing.
+
 An upload is three kinds of request, each at GOVERNED_WRITE by a principal that
 can write here: `POST /api/v1/{instance}/uploads` opens a session for an exact
 length, sha256 and file name; `POST .../uploads/{upload_id}/parts/{n}` sends one

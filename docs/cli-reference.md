@@ -3096,7 +3096,8 @@ tier allow, like any change set.
 Manual `run --occurrence-id` only asserts the id derived at admission, including
 that admission's daemon evaluation instant. A later retry derives a different
 manual id. Select retained pending work with `line dispatch --occurrence-id ID`,
-using an id shown by `line evaluate` or `get Line:NAME`.
+using an id shown by `line evaluate` or `get Line:NAME`. The dispatch request,
+including any resolution note, can carry up to 512 KiB of JSON.
 `run --parameters` overrides the Line's parameters for that one run, checked
 against the Procedure's params Contract. A run on other parameters than the
 Line's runs without the Line's mandate, so it can propose but never settle.
@@ -6153,6 +6154,7 @@ accepted logical ledger views (`claims`, `subjects`, `claim_types`,
 per-kind `v_<kind>` views). Exploratory inspection only — raw views are never
 governed pipeline inputs.
 
+The JSON request, including parameters, can carry up to 2 MiB.
 Each query can return up to 64 columns and 2 MiB of JSON. SQLite limits a
 single value or encoded record to 256 KiB and a compound SELECT to 16 terms.
 `EXPLAIN` is unavailable. Use `v_<kind>` if the short name conflicts with

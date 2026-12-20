@@ -192,6 +192,7 @@ def create_app() -> FastAPI:
         app_kwargs["telemetry"] = {"tracing": False, "metrics": False, "logs": False}
     app = _HTTPRequestContextApp(**app_kwargs)
     app.state.stopping = False
+    app.state.upload_max_bytes = manager.cached_provider_runtime_operator().config.upload_max_bytes
     # Added first, so it sits inside the auth middleware: a part body is bounded
     # after the caller is authenticated and before FastAPI buffers it.
     app.add_middleware(UploadPartBodyLimit)

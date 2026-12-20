@@ -297,6 +297,7 @@ def request_fault_code(status: int) -> str:
         404: "cruxible.request.not_found",
         405: "cruxible.request.method_not_allowed",
         409: "cruxible.request.conflict",
+        413: "cruxible.request.body_too_large",
         422: "cruxible.request.invalid",
     }.get(status, "cruxible.request.refused")
 
