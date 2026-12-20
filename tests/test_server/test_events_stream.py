@@ -462,5 +462,86 @@ def test_event_stream_capacity_is_fail_fast_and_bad_cursor_releases_slot(
             assert response.status_code == 429
             assert response.json()["error_code"] == "cruxible.events.busy"
         assert http.get(url).status_code == 200
+    assert http.get(url, params={"stream": True, "limit": 0}).status_code == 422
     assert http.get(url, params={"stream": True, "after": "invalid"}).status_code == 400
     assert slots.acquire(blocking=False)
+
+
+@pytest.mark.parametrize("phase", ["worker", "handoff", "sending"])
+def test_cancelled_sse_request_releases_capacity_at_every_handoff(tmp_path, monkeypatch, phase):
+    import fastapi.routing
+
+    from cruxible_core.server.routes import events as events_route
+
+    # Exercise the ASGI task running the route, without an outer middleware
+    # task group that can shield the worker from direct task cancellation.
+    app = fastapi.FastAPI()
+    app.include_router(events_route.router)
+    app.state.stopping = False
+    iid = "inst_cancel"
+    ring = InstanceEventRing(tmp_path, iid)
+    monkeypatch.setattr(events_route, "resolve_server_instance_id", lambda name: name)
+    monkeypatch.setattr(
+        events_route.playbill_api, "playbill_read_events", lambda _, **kw: ring.read_after(**kw)
+    )
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(events_route, "_STREAM_SLOTS", slots)
+
+    async def cancel():
+        loop = asyncio.get_running_loop()
+        paused = asyncio.Event()
+        resume = threading.Event()
+        finished = threading.Event()
+        read = events_route._Subscription.read
+        run_endpoint = fastapi.routing.run_endpoint_function
+
+        def pause_worker(sub):
+            read(sub)
+            loop.call_soon_threadsafe(paused.set)
+            assert resume.wait(5)
+            finished.set()
+
+        async def pause_before_response(**kwargs):
+            response = await run_endpoint(**kwargs)
+            paused.set()
+            await asyncio.Future()  # Suspend after the route returns and before ASGI calls it.
+            return response
+
+        if phase == "worker":
+            monkeypatch.setattr(events_route._Subscription, "read", pause_worker)
+        elif phase == "handoff":
+            monkeypatch.setattr(fastapi.routing, "run_endpoint_function", pause_before_response)
+
+        async def receive():
+            await asyncio.Future()
+
+        async def send(message):
+            assert phase == "sending" and message["type"] == "http.response.start"
+            paused.set()
+            await asyncio.Future()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "GET",
+            "path": f"/api/v1/{iid}/events",
+            "query_string": b"stream=true",
+            "headers": [],
+        }
+        task = asyncio.create_task(app(scope, receive, send))
+        try:
+            await asyncio.wait_for(paused.wait(), 3)
+            assert not slots.acquire(blocking=False)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert slots.acquire(blocking=False)
+        finally:
+            resume.set()
+            task.cancel()
+        if phase == "worker":
+            assert await asyncio.to_thread(finished.wait, 3)
+        assert not slots.acquire(blocking=False), "a late callback released the same slot twice"
+
+    asyncio.run(asyncio.wait_for(cancel(), 8))

@@ -22,6 +22,9 @@ admits exactly that shape, by binding rather than by name:
   `cruxible_core.runtime.admission`, or imported unaliased from that module,
   which binds it once at module level to `KeyedAdmission()` (`FLOOR_ADMISSION`,
   shared with in-process callers on worker threads);
+- the request-scoped SSE dependency negotiates the Accept header and tries
+  one nonblocking semaphore acquisition. Its binding and calls are checked
+  separately, including the release on cancellation;
 - nothing else in the route calls anything on the loop. A function defined in
   the route counts where it is called; its defaults and decorators count where
   it is defined.
@@ -215,6 +218,8 @@ class _RouteModule:
 def _loop_work(node: ast.AsyncFunctionDef, module: _RouteModule) -> list[str]:
     """Calls this async route makes on the loop beyond admission and offload."""
 
+    if module.hub and node.name == "_admit_stream" and not node.decorator_list:
+        return _stream_admission_work(node, module)
     local = _bound_names(node)
     body = [inner for statement in node.body for inner in _executed(statement)]
     allowed: set[int] = set()
@@ -284,6 +289,40 @@ def _loop_work(node: ast.AsyncFunctionDef, module: _RouteModule) -> list[str]:
     if offloads == 0:
         work.append("<no offload>")
     return work + problems
+
+
+def _stream_admission_work(node: ast.AsyncFunctionDef, module: _RouteModule) -> list[str]:
+    """Only the real nonblocking capacity check may precede the events worker."""
+    for origin, name in (
+        ("threading", "BoundedSemaphore"),
+        ("fastapi", "Request"),
+        ("cruxible_client.contracts.errors", "ReadRefusalError"),
+    ):
+        if not _imports_exactly(module.bindings.get(name, []), origin, name):
+            return [f"unexpected binding of {name}"]
+    for name, expected in (
+        ("_STREAM_SLOTS", "_STREAM_SLOTS = BoundedSemaphore(8)"),
+        ("slots", "slots = _STREAM_SLOTS"),
+        ("request", "request: Request"),
+    ):
+        bindings = module.bindings if name == "_STREAM_SLOTS" else _bound_names(node)
+        if [ast.unparse(value) for value in bindings.get(name, [])] != [expected]:
+            return [f"unexpected binding of {name}"]
+    allowed = {
+        "request.headers.get('accept', '')",
+        "request.headers.get('accept', '').lower()",
+        "slots.acquire(blocking=False)",
+        "slots.release()",
+    }
+    work = []
+    for statement in node.body:
+        for call in _executed(statement):
+            if isinstance(call, ast.Call) and ast.unparse(call) not in allowed:
+                if ast.unparse(call.func) != "ReadRefusalError" or not _plain(
+                    _call_arguments(call)
+                ):
+                    work.append(ast.unparse(call.func))
+    return work
 
 
 # What each function on `admit`'s path may call, by spelling: `admit` itself,
@@ -575,6 +614,24 @@ def test_event_wait_is_bound_to_nonblocking_bookkeeping() -> None:
     assert _check(route.replace("runtime.events_hub", "other"))
     assert _check(route.replace("r(a):", "r(a,EVENT_HUB):"))
     assert _check(route.replace("wait_for(a)", "wait_for(read())"))
+
+
+def test_stream_admission_only_allows_nonblocking_bookkeeping() -> None:
+    def check(source):
+        tree = ast.parse(source)
+        node = next(item for item in tree.body if getattr(item, "name", "") == "_admit_stream")
+        return _loop_work(node, _RouteModule(tree))
+
+    source = (ROUTES / "events.py").read_text()
+    assert not check(source)
+    for original, replacement in [
+        ("blocking=False", "blocking=True"),
+        ("BoundedSemaphore(8)", "other(8)"),
+        ("slots = _STREAM_SLOTS", "slots = other"),
+        ("slots.release()", "slow_work()"),
+        ("http_status=429", "http_status=read()"),
+    ]:
+        assert check(source.replace(original, replacement))
 
 
 def _async_routes_doing_loop_work() -> dict[str, str]:

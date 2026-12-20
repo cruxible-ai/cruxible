@@ -6,10 +6,9 @@ from collections.abc import AsyncIterator
 from threading import BoundedSemaphore
 from time import monotonic
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import StreamingResponse
-from starlette.types import Receive, Scope, Send
 
 from cruxible_client import contracts
 from cruxible_client.contracts.errors import ReadRefusalError
@@ -24,13 +23,27 @@ KEEPALIVE_S = 15.0
 _STREAM_SLOTS = BoundedSemaphore(8)
 
 
-class _EventStream(StreamingResponse):
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            # Also release on a disconnect before the first frame is sent.
-            _STREAM_SLOTS.release()
+async def _admit_stream(request: Request, stream: bool = Query(False)) -> AsyncIterator[bool]:
+    """Keep the slot on FastAPI's request stack through the last response frame.
+
+    Cancellation can abandon a worker result or a response that ASGI never
+    calls. Only the request owns the slot, including during both handoffs.
+    """
+    if not stream and "text/event-stream" not in request.headers.get("accept", "").lower():
+        yield False
+        return
+    slots = _STREAM_SLOTS
+    if not slots.acquire(blocking=False):
+        raise ReadRefusalError(
+            "cruxible.events.busy",
+            "Concurrent event stream limit reached.",
+            http_status=429,
+            repair_line="Close an unused stream or resume with a JSON events request.",
+        )
+    try:
+        yield True
+    finally:
+        slots.release()
 
 
 class _Subscription:
@@ -100,7 +113,7 @@ class _Subscription:
             )
 
     def response(self) -> StreamingResponse:
-        return _EventStream(
+        return StreamingResponse(
             _stream(self),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -137,22 +150,8 @@ def _subscribe(
     types: list[str] | None,
     stream: bool,
 ) -> tuple[_Subscription, StreamingResponse | None]:
-    """Reserve before the first read and hand the slot to the stream on success."""
-    streaming = stream or "text/event-stream" in request.headers.get("accept", "").lower()
-    if streaming and not _STREAM_SLOTS.acquire(blocking=False):
-        raise ReadRefusalError(
-            "cruxible.events.busy",
-            "Concurrent event stream limit reached.",
-            http_status=429,
-            repair_line="Close an unused stream or resume with a JSON events request.",
-        )
-    try:
-        sub = _Subscription(request, instance_id, after, wait, limit, types, streaming)
-        return sub, sub.response() if streaming else None
-    except BaseException:
-        if streaming:
-            _STREAM_SLOTS.release()
-        raise
+    sub = _Subscription(request, instance_id, after, wait, limit, types, stream)
+    return sub, sub.response() if stream else None
 
 
 @router.get(
@@ -167,7 +166,7 @@ async def read_events(
     wait: float = Query(0.0, ge=0.0, le=30.0),
     limit: int = Query(100, ge=1, le=200),
     types: list[str] | None = Query(None),
-    stream: bool = Query(False),
+    stream: bool = Depends(_admit_stream, scope="request"),
 ) -> contracts.InstanceEventsResponseV1 | StreamingResponse:
     """Seed at the current head, or resume after an opaque cursor."""
     sub, response = await run_in_threadpool(
