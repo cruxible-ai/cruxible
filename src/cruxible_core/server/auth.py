@@ -27,7 +27,7 @@ from cruxible_client.contracts.principals import (
     is_canonical_principal_id,
 )
 from cruxible_client.contracts.repairs import RepairOperation
-from cruxible_core.errors import PrincipalRefusalCode, PrincipalRefusedError
+from cruxible_core.errors import InstanceNotFoundError, PrincipalRefusalCode, PrincipalRefusedError
 from cruxible_core.runtime.permissions import (
     PermissionMode,
     clamp_to_capability_ceiling,
@@ -306,14 +306,13 @@ def event_reader_active(context: ResolvedAuthContext | None, instance_id: str) -
     if context is None:
         return not is_server_auth_enabled()
     if context.credential_type == "principal_claim":
-        return (
-            not is_server_auth_enabled()
-            and context.principal_id is not None
-            and principal_refusal(
-                get_playbill_manager().get(instance_id), context.principal_id, configured=True
-            )
-            is None
-        )
+        if is_server_auth_enabled() or context.principal_id is None:
+            return False
+        try:
+            instance = get_playbill_manager().get(instance_id)
+            return principal_refusal(instance, context.principal_id, configured=True) is None
+        except (BootstrapError, InstanceNotFoundError):
+            return False
     if context.credential_type != "runtime_credential" or context.credential_id is None:
         return False
     record = get_runtime_credential_store().get(context.credential_id)

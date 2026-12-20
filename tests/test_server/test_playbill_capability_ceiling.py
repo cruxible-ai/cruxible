@@ -632,10 +632,11 @@ def test_foreign_scope_precedes_even_read_request_validation(
     )
     monkeypatch.setenv("CRUXIBLE_SERVER_AUTH", "true")
     client = _client_at_ceiling(monkeypatch, "admin")
-    response = client.post(
-        "/api/v1/inst_foreign/proposals/proposal/review",
-        headers={"Authorization": f"Bearer {credential.token}"},
-        json=[],
-    )
-    assert response.status_code == 403, response.text
-    assert response.json()["error_code"] == "cruxible.auth.instance_scope_mismatch"
+    headers = {"Authorization": f"Bearer {credential.token}"}
+    for response in (
+        client.post("/api/v1/inst_foreign/proposals/proposal/review", headers=headers, json=[]),
+        client.get("/api/v1/inst_foreign/events?limit=0&stream=true", headers=headers),
+    ):
+        assert response.status_code == 403, response.text
+        assert response.json()["error_code"] == "cruxible.auth.instance_scope_mismatch"
+    assert client.get(f"/api/v1/{host_id}/events?limit=0", headers=headers).status_code == 422

@@ -467,6 +467,32 @@ def test_event_stream_capacity_is_fail_fast_and_bad_cursor_releases_slot(
     assert slots.acquire(blocking=False)
 
 
+@pytest.mark.parametrize("missing", [False, True])
+def test_claimed_event_reader_stops_when_the_instance_is_unavailable(monkeypatch, missing):
+    from cruxible_client.contracts.errors import BootstrapError
+    from cruxible_core.errors import InstanceNotFoundError
+    from cruxible_core.server import auth
+
+    context = auth.ResolvedAuthContext(
+        credential_id=None,
+        credential_label=None,
+        credential_type="principal_claim",
+        instance_scope=None,
+        role=None,
+        effective_permission_mode=None,
+        principal_id="reviewer",
+    )
+
+    def unavailable(instance_id):
+        if missing:
+            raise InstanceNotFoundError(instance_id)
+        raise BootstrapError("instance could not reopen")
+
+    monkeypatch.setattr(auth, "is_server_auth_enabled", lambda: False)
+    monkeypatch.setattr(get_playbill_manager(), "get", unavailable)
+    assert not auth.event_reader_active(context, "inst_events")
+
+
 @pytest.mark.parametrize("phase", ["worker", "handoff", "sending"])
 def test_cancelled_sse_request_releases_capacity_at_every_handoff(tmp_path, monkeypatch, phase):
     import fastapi.routing

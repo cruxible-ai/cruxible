@@ -15,9 +15,9 @@ from cruxible_client.contracts.errors import ReadRefusalError
 from cruxible_core.runtime import playbill_api
 from cruxible_core.runtime.events_hub import EVENT_HUB
 from cruxible_core.server.auth import event_reader_active, get_current_auth_context
-from cruxible_core.server.routes import resolve_server_instance_id
+from cruxible_core.server.routes import PermissionRoute, resolve_server_instance_id
 
-router = APIRouter(prefix="/api/v1", tags=["state"])
+router = APIRouter(route_class=PermissionRoute, prefix="/api/v1", tags=["state"])
 KEEPALIVE_S = 15.0
 # All streams can wake together. Leave workers for unrelated requests.
 _STREAM_SLOTS = BoundedSemaphore(8)
