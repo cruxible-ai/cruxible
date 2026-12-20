@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import shlex
 from pathlib import Path
 
 import pytest
@@ -25,6 +27,18 @@ def _invoke(*args: str, cwd: Path) -> tuple[int, str]:
     with runner.isolated_filesystem(temp_dir=cwd):
         result = runner.invoke(cli, list(args), catch_exceptions=False)
         return result.exit_code, result.output
+
+
+def test_review_skill_registers_a_reviewer_who_can_approve() -> None:
+    from cruxible_core.cli.commands.playbill import add_principal
+
+    skill = (REPO_ROOT / "skills/review-state/SKILL.md").read_text()
+    example = re.search(r"`cruxible principal add (reviewer [^`]+)`", skill)
+    assert example
+    with add_principal.make_context("add", shlex.split(example[1])) as ctx:
+        assert ctx.params["principal_id"] == "reviewer"
+        assert ctx.params["key_dir"] and ctx.params["signer_key"]
+        assert ctx.params["permission_mode"] == "graph_write"
 
 
 def test_bundled_skills_are_the_five_source_folders_byte_for_byte() -> None:

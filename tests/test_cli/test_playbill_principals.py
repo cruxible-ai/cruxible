@@ -23,6 +23,19 @@ COORDINATE = contracts.AcceptedCoordinate(
 )
 
 
+def test_signer_without_a_caller_names_the_real_global_selector(tmp_path: Path) -> None:
+    from cruxible_client.contracts.errors import SigningKeyError
+    from cruxible_core.cli.commands.playbill import _preflight_principal_signer_key
+
+    with pytest.raises(SigningKeyError) as error:
+        _preflight_principal_signer_key(
+            existing=(), signer_id=None, private_key_path=tmp_path / "unused"
+        )
+    help_text = CliRunner().invoke(cli, ["--help"]).output
+    for selector in ("--principal-id", "CRUXIBLE_PRINCIPAL_ID"):
+        assert selector in str(error.value) and selector in help_text
+
+
 def test_cli_principal_add_keeps_private_key_client_side_and_proposes_public_record(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

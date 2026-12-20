@@ -728,17 +728,15 @@ def _ensure(*names: str) -> None:
             g[name] = getattr(importlib.import_module(mod_name), attr)
 
 
-class _HintedGroup(click.Group):
-    """Click group with repair hints for missing subcommands and optional command aliases."""
+class _AliasedGroup(click.Group):
+    """Click group with optional command aliases."""
 
     def __init__(
         self,
         *args: Any,
-        missing_command_hints: Mapping[str, str] | None = None,
         command_aliases: Mapping[str, click.Command | Callable[[], click.Command]] | None = None,
         **kwargs: Any,
     ) -> None:
-        self._missing_command_hints = dict(missing_command_hints or {})
         self._command_aliases = dict(command_aliases or {})
         super().__init__(*args, **kwargs)
 
@@ -749,12 +747,7 @@ class _HintedGroup(click.Group):
             target = self._command_aliases[args[0]]
             cmd = target() if callable(target) and not isinstance(target, click.Command) else target
             return args[0], cmd, args[1:]
-        try:
-            return super().resolve_command(ctx, args)
-        except click.UsageError:
-            if args and args[0] in self._missing_command_hints:
-                ctx.fail(self._missing_command_hints[args[0]])
-            raise
+        return super().resolve_command(ctx, args)
 
 
 def _path_exists(raw: str) -> bool:
@@ -2708,9 +2701,7 @@ def retire_provider(build: str, dry_run: bool | None, at: str | None, output_jso
     with _json_refusals(
         output_json,
         default_code="cruxible.provider.retire_refused",
-        default_repair=(
-            "List registered provider builds with `cruxible orient --section providers`."
-        ),
+        default_repair="List registered provider builds with `cruxible provider list`.",
         invalid_code="cruxible.provider.retire_invalid",
         invalid_prefix="Invalid provider retire request",
     ):
@@ -2768,7 +2759,8 @@ def move_provider(
         output_json,
         default_code="cruxible.provider.move_refused",
         default_repair=(
-            "Inspect provider builds and Lines with `cruxible orient --section providers`."
+            "Inspect provider builds with `cruxible provider list` and Lines with "
+            "`cruxible line list`."
         ),
         invalid_code="cruxible.provider.move_invalid",
         invalid_prefix="Invalid provider move request",
@@ -6257,7 +6249,7 @@ def _make_principal_list_command() -> click.Command:
 
 @playbill_group.group(
     "principal",
-    cls=_HintedGroup,
+    cls=_AliasedGroup,
     command_aliases={"list": _make_principal_list_command},
 )
 def principal_group() -> None:
@@ -6693,9 +6685,10 @@ def _preflight_principal_signer_key(
     _ensure("LocalEd25519ApprovalSigner")
     if signer_id is None:
         raise SigningKeyError(
-            "cannot sign with --signer-key without an active caller principal; "
-            "pass --as <principal> or set CRUXIBLE_PRINCIPAL "
-            "(or omit --signer-key to propose without signing)"
+            "Signing with --signer-key requires an active caller principal. "
+            "Use a credential bound to the signer. With auth off, pass the global "
+            "--principal-id <principal> or set CRUXIBLE_PRINCIPAL_ID. "
+            "Omit --signer-key to propose without signing."
         )
     if not private_key_path.is_symlink() and not private_key_path.exists():
         raise SigningKeyError(f"signer key does not exist: {private_key_path}")
@@ -9515,7 +9508,7 @@ def write_changes(
     --example prints a worked FILE to start from (cruxible write --example >
     changes.json); --schema prints the JSON schema FILE is validated against.
     With a Python environment, the typed SDK (cruxible python, with
-    .cruxible/world.pyi) writes the same changes without hand-written JSON.
+    .cruxible/schema.py) writes the same changes without hand-written JSON.
     """
     _ensure("AddChange", "DataValidationError", "SetChange", "ValidationError", "WriteRequest")
 
@@ -11357,16 +11350,7 @@ def inbox_link(item_id: str, proposal: str | None, subject: str | None, output_j
     _echo_inbox_disposition(result)
 
 
-@playbill_group.group(
-    "line",
-    cls=_HintedGroup,
-    missing_command_hints={
-        "list": (
-            "No such command 'list'. Lines are listed via orient.\n"
-            "Repair: cruxible orient --section lines"
-        )
-    },
-)
+@playbill_group.group("line")
 def line_group() -> None:
     """Enable, run, grant and recover accepted Lines.
 
