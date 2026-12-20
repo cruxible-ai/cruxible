@@ -18,8 +18,8 @@ Refused, with the repair: a contract that does not authorize erasure; bytes
 that live in the ledger (a ledger source or ledger materialization), which
 erasing would mean rewriting accepted history and every mirror of it; a
 Capture without accepted provenance or a retained body; and shared objects
-held by governed Documents, Provider code, journals, Capture envelopes or
-another Capture whose contract prohibits erasure.
+held by governed Documents, Provider code, journals, Capture envelopes,
+replay manifests, reducers or another Capture whose contract prohibits erasure.
 
 Cost: the Capture's own envelope and bodies, and the live Claims citing it
 (one indexed range) with each one's citations. Nothing walks the instance.
@@ -31,6 +31,9 @@ import sqlite3
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
+from pydantic import BaseModel, ValidationError
+
+from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.capture_erasure import (
     CAPTURE_ERASURE_MAX_LISTED_CLAIMS,
     CaptureEraseRefusalCode,
@@ -46,6 +49,8 @@ from cruxible_client.contracts.captures import (
     SNAPSHOT_SOURCE_COORDINATE_TYPE,
     CaptureEnvelopeAny,
     CaptureFormatError,
+    DeriveReducer,
+    InputReceiptSetManifest,
     capture_components,
     capture_contract_digest,
     capture_receipt_digest,
@@ -72,12 +77,14 @@ from cruxible_client.contracts.source_references import (
     ExternalSourceReference,
     LedgerSourceReference,
 )
+from cruxible_client.contracts.workspace_file import SourceReadManifestEntries
 from cruxible_core.evidence.capture_erasures import (
     CaptureErasureStore,
     citing_live_claims,
     claims_left_without_evidence,
     retained_body_digests,
 )
+from cruxible_core.exhaust.promotions import ExhaustReceiptSetManifestV1
 from cruxible_core.exhaust.records import parse_journal_payload
 from cruxible_core.indexes.projection import AcceptedProjectionCoordinate
 from cruxible_core.providers.cas_code import accepted_provider_paths_for_cas_digests
@@ -364,6 +371,17 @@ def _snapshot_historically_accepted(
     return False
 
 
+# Each of these CAS bodies is read independently of the erased material at
+# replay. Both input-manifest versions start with an input_* digest vector.
+_REPLAY_RECORDS: tuple[tuple[bytes, type[BaseModel], str], ...] = (
+    (b'{"input_', InputReceiptSetManifest, "input receipt-set manifest"),
+    (b'{"implementation_digest":"', DeriveReducer, "derive reducer"),
+    (b'{"entries":', SourceReadManifestEntries, "source-read manifest entries"),
+    (b'{"first_sequence":', ExhaustReceiptSetManifestV1, "exhaust receipt-set manifest"),
+)
+_RECORD_HEAD_LENGTH = max(len(ENVELOPE_HEAD), *(len(prefix) for prefix, _, _ in _REPLAY_RECORDS))
+
+
 def _protected_record(instance: PlaybillInstance, body: str) -> str | None:
     """Recognize immutable records by their canonical bytes, including uncited ones.
 
@@ -372,7 +390,7 @@ def _protected_record(instance: PlaybillInstance, body: str) -> str | None:
     """
 
     disk = instance.body_store()
-    head = disk.peek(body, len(ENVELOPE_HEAD))
+    head = disk.peek(body, _RECORD_HEAD_LENGTH)
     if head.startswith(ENVELOPE_HEAD):
         try:
             capture_envelope(disk, body, access=_ACCESS)
@@ -385,6 +403,15 @@ def _protected_record(instance: PlaybillInstance, body: str) -> str | None:
         except JournalIntegrityError:
             return None
         return "journal payload"
+    for prefix, model, label in _REPLAY_RECORDS:
+        if head.startswith(prefix):
+            # A prefix is only a hint. Ordinary JSON can use the same keys.
+            raw = disk.read_readonly(body, access=_ACCESS)
+            try:
+                record = model.model_validate_json(raw, strict=True)
+            except ValidationError:
+                return None
+            return label if canonical_bytes(record.model_dump(mode="json")) == raw else None
     return None
 
 

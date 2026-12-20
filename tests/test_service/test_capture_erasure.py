@@ -968,23 +968,79 @@ def test_non_snapshot_capture_cannot_erase_a_document(world: ErasureWorld) -> No
     assert world.instance.body_store().verify(world.body)
 
 
-@pytest.mark.parametrize("label", ("Capture envelope", "journal payload"))
-def test_erasure_preserves_immutable_records(world: ErasureWorld, label: str) -> None:
+def _replay_records() -> list[tuple[str, bytes]]:
+    from cruxible_client.contracts.canonical import canonical_bytes
+    from cruxible_client.contracts.captures import (
+        INPUT_MANIFEST_V2,
+        DeriveReducer,
+        InputReceiptSetManifest,
+        render_derive_reducer,
+        render_input_receipt_set_manifest,
+    )
+    from cruxible_client.contracts.workspace_file import (
+        SourceReadManifestEntry,
+        render_source_read_manifest_entries,
+    )
+    from cruxible_core.exhaust.promotions import ExhaustReceiptSetManifestV1
     from cruxible_core.exhaust.records import journal_payload_bytes
+
+    digest = "sha256:" + "a" * 64
+    inputs = InputReceiptSetManifest(input_capture_digests=(digest,))
+    reads = InputReceiptSetManifest(tag=INPUT_MANIFEST_V2, input_accepted_read_digests=(digest,))
+    reducer = DeriveReducer(
+        provider_artifact_digest=digest,
+        operation_signature_digest=digest,
+        implementation_digest=digest,
+        input_template_digest=digest,
+    )
+    entry = SourceReadManifestEntry(relative_path="data/a", bytes_digest=digest, byte_length=1)
+    exhaust = ExhaustReceiptSetManifestV1(
+        stream_id="test",
+        partition_id="main",
+        first_sequence=1,
+        last_sequence=1,
+        record_digests=(digest,),
+        payload_digests=(digest,),
+    )
+    return [
+        ("journal payload", journal_payload_bytes({"record": "retained"})),
+        ("input receipt-set manifest", render_input_receipt_set_manifest(inputs)),
+        ("input receipt-set manifest", render_input_receipt_set_manifest(reads)),
+        ("derive reducer", render_derive_reducer(reducer)),
+        ("source-read manifest entries", render_source_read_manifest_entries([entry])),
+        ("exhaust receipt-set manifest", canonical_bytes(exhaust.model_dump(mode="json"))),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("label", "content"),
+    [("Capture envelope", None), *_replay_records()],
+    ids=["envelope", "journal", "inputs-v1", "inputs-v2", "reducer", "entries", "exhaust"],
+)
+def test_erasure_preserves_immutable_records(
+    world: ErasureWorld, label: str, content: bytes | None
+) -> None:
     from tests.support.capture_erasure_world import run_source
 
     store = world.instance.body_store()
-    data = (
-        store.read(world.capture, access=READ)
-        if label == "Capture envelope"
-        else journal_payload_bytes({"record": "retained"})
-    )
+    data = store.read(world.capture, access=READ) if content is None else content
     (world.root / "data/osv-advisory.json").write_bytes(data)
     capture = run_source(world.instance, world.root)
-    with pytest.raises(CaptureEraseRefusedError, match=label):
+    with pytest.raises(CaptureEraseRefusedError, match=label) as refused:
         _erase(world, capture=capture)
+    assert refused.value.error_code == "cruxible.capture.erasure_prohibited"
     assert store.verify(store.digest_bytes(data).tagged)
     assert not _records(world)
+
+
+def test_immutable_record_prefix_alone_does_not_protect_an_ordinary_body(world: ErasureWorld):
+    from cruxible_core.service.evidence.capture_erasure import _protected_record
+
+    store = world.instance.body_store()
+    for _, data in _replay_records():
+        # A noncanonical spelling and a truncated lookalike share the real prefix.
+        for ordinary in (data + b"\n", data[:-1]):
+            assert _protected_record(world.instance, store.store(ordinary).digest) is None
 
 
 def test_erasure_respects_provider_ownership(
