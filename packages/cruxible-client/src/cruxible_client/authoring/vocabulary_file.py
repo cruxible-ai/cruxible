@@ -65,6 +65,7 @@ from cruxible_client.contracts.public_names import public_name
 from cruxible_client.contracts.repair_spelling import render_repair
 from cruxible_client.contracts.repairs import RepairOperation
 from cruxible_client.contracts.shapes import (
+    DecimalType,
     EnumType,
     SubjectType,
     coerce_field_type,
@@ -901,6 +902,20 @@ def _subject_kind_member(
 # -- the plan ---------------------------------------------------------------------------
 
 
+class _UnsupportedDecimalField(VocabularyFileError):
+    error_code = "cruxible.vocabulary.field_invalid"
+    repair_line = (
+        "Use `value: int` for integer sub-units such as cents, or use a string with a "
+        "regular expression such as `value: 'string{pattern: \"^-?[0-9]+([.][0-9]+)?$\"}'`."
+    )
+
+    def __init__(self, path: str) -> None:
+        super().__init__(
+            f"{path} declares decimal. The set and write commands only accept whole "
+            f"numbers for this scalar type. {self.repair_line}"
+        )
+
+
 @dataclass
 class _Planned:
     entries: list[VocabularyPlanEntry] = field(default_factory=list)
@@ -1253,6 +1268,12 @@ def _plan_members(
                 raise VocabularyFileError(
                     f"kinds.{kind}.fields.{name}: {exc}", code="cruxible.vocabulary.field_invalid"
                 ) from exc
+            # Preserve historical exports, metadata edits and retirements. Only a
+            # new scalar decimal declaration would promise unsupported fractions.
+            if isinstance(lowered.value, DecimalType) and (
+                current is None or current.value != lowered.value
+            ):
+                raise _UnsupportedDecimalField(f"kinds.{kind}.fields.{name}.value")
             if current is None:
                 planned.members.append(
                     {"kind": "claim_type", "claim_type": lowered.model_dump(mode="json")}

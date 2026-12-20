@@ -662,6 +662,81 @@ def test_a_mapping_names_a_member_the_enum_does_not_have(world) -> None:  # type
         cx.vocabulary.plan()
 
 
+def test_new_scalar_decimal_is_refused_with_working_repairs_on_plan_and_apply(
+    world,  # type: ignore[no-untyped-def]
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    http, instance_id, workspace, cx = world
+    cx.vocabulary.export()
+    before = cx.coordinate
+    _edit(workspace, lambda d: d["kinds"]["dev.item"]["fields"].update(cost={"value": "decimal"}))
+    transport = _transport(http)
+    monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: transport)
+    monkeypatch.chdir(workspace)
+    for action in ("plan", "apply"):
+        with pytest.raises(VocabularyFileError, match="integer sub-units"):
+            getattr(cx.vocabulary, action)()
+        result = CliRunner().invoke(
+            cli,
+            [
+                "--server-url",
+                "http://cruxible",
+                "--instance-id",
+                instance_id,
+                "vocabulary",
+                action,
+                "--json",
+            ],
+        )
+        assert result.exit_code == 1, result.output
+        error = json.loads(result.stdout)
+        assert error["error_code"] == "cruxible.vocabulary.field_invalid"
+        assert "kinds.dev.item.fields.cost.value" in error["message"]
+        assert "value: int" in error["repair"] and "pattern" in error["repair"]
+    cx.refresh()
+    assert cx.coordinate == before
+    # Copy the actual suggested YAML and prove both alternatives are writable.
+    text_field = yaml.safe_load(error["repair"].split("`")[-2])
+    _edit(
+        workspace,
+        lambda d: d["kinds"]["dev.item"]["fields"].update(
+            cost=text_field,
+            cents={"value": "int"},
+            samples={"value": "list<decimal>{max_items: 3}"},
+        ),
+    )
+    assert cx.vocabulary.apply().status == "landed"
+    _claim(cx, "dev.item/a", "dev.item.cost", "1.25")
+    _claim(cx, "dev.item/a", "dev.item.cents", "125")
+    assert (
+        cx.set("dev.item/a", "dev.item.samples", ["1.25"], because="A sample.").status == "accepted"
+    )
+
+
+def test_exported_decimal_round_trips_but_changing_the_value_type_is_checked(
+    world,  # type: ignore[no-untyped-def]
+) -> None:
+    _http, _instance_id, workspace, cx = world
+    _land_defs(
+        cx,
+        "Previously accepted scalar.",
+        _field_def(cx, "dev.item", "cost", entry={"value": "decimal"}),
+    )
+    cx.vocabulary.export()
+    assert cx.vocabulary.apply().status == "unchanged"
+    _edit(workspace, lambda d: d["kinds"]["dev.item"]["fields"]["cost"].update(description="Cost."))
+    assert cx.vocabulary.apply().status == "landed"
+    cx.vocabulary.export(force=True)
+    _edit(
+        workspace,
+        lambda d: d["kinds"]["dev.item"]["fields"]["cost"].update(
+            value={"kind": "decimal", "min": "0"}
+        ),
+    )
+    with pytest.raises(VocabularyFileError, match="cost.value declares decimal"):
+        cx.vocabulary.plan()
+
+
 def test_observation_only_fields_without_a_source_are_named_together(world) -> None:  # type: ignore[no-untyped-def]
     _http, _instance_id, workspace, cx = world
     cx.vocabulary.export()
