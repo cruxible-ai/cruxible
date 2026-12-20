@@ -71,7 +71,7 @@ def bounded_json_request(request: Request, budget: int | Literal["inline"]) -> R
             raise too_large()
         return message
 
-    return Request(request.scope, receive)
+    return Request(request.scope, receive, request._send)
 
 
 def _too_large() -> JSONResponse:

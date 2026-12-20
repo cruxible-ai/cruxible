@@ -501,6 +501,25 @@ def test_json_body_limit_stops_at_the_first_chunk_over_budget() -> None:
         assert _drive(handler, chunks=1, chunk=1, headers=[(b"content-length", length)]) == (413, 0)
 
 
+def test_bounded_json_request_preserves_the_asgi_send_channel() -> None:
+    import asyncio
+
+    from fastapi import Request
+    from starlette.types import Message
+
+    from cruxible_core.server.upload_part_limit import bounded_json_request
+
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    scope = {"type": "http", "headers": [], "extensions": {"http.response.push": {}}}
+    limited = bounded_json_request(Request(scope, send=send), 16)
+    asyncio.run(limited.send_push_promise("/events"))
+    assert sent == [{"type": "http.response.push", "path": "/events", "headers": []}]
+
+
 def test_json_payload_limits_run_after_permission_before_validation(
     upload_host: tuple[CruxibleClient, str, Path],
 ) -> None:
