@@ -57,6 +57,9 @@ def test_orient_maps_kinds_and_suggests_cli_commands(
     assert f"  {KIND}  subjects=1  fields=slug,status\n" in text
     assert "enum[" not in text
     assert "Next:\n  cruxible orient --kind " + KIND in text
+    assert "(no runs in progress)" in cruxible.run("orient", "--section", "running").stdout
+    assert "Principal:operator" in cruxible.run("orient", "--section", "principals").stdout
+    assert "ApprovalPolicy:instance" in cruxible.run("orient", "--section", "policies").stdout
 
     detail = cruxible.json("orient", "--kind", KIND)
     assert detail["kind_detail"]["sample_subject_ids"] == ["wi-42"]

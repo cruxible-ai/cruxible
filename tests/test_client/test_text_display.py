@@ -71,6 +71,56 @@ def test_an_orient_result_prints_the_cli_map() -> None:
     assert repr(result) == text.splitlines()[0]
 
 
+def test_orient_renders_running_and_governance_pages_from_wire_fields() -> None:
+    def page(section: str, **rows: object) -> str:
+        return str(
+            OrientResult.model_validate(
+                {
+                    "instance": "inst_demo",
+                    "generation": 3,
+                    "coordinate": _COORDINATE,
+                    "proposed_at": "2026-11-14T00:00:00Z",
+                    "evaluation_time": "2026-11-14T00:00:00Z",
+                    "section": section,
+                    **rows,
+                }
+            )
+        )
+
+    assert "(no runs in progress)" in page("running", runs=[])
+    run = {
+        "run": "Run:demo",
+        "procedure": "Procedure:sync",
+        "status": "running",
+        "started_at": "2026-11-14T00:00:00Z",
+        "nodes_done": 2,
+    }
+    running = page("running", runs=[run])
+    assert "Run:demo" in running
+    assert running == page("runs", runs=[run])
+    principal = {"principal_id": "reviewer", "kind": "ordinary", "public_key": "a" * 64}
+    text = page("principals", principals=[principal])
+    assert "Principal:reviewer  ordinary  active  ed25519-v1" in text
+    assert principal["public_key"] not in text
+    policy = {
+        "placement": "standalone",
+        "policy_kind": "approval_policy",
+        "declaring_artifact_identity": "ApprovalPolicy:instance",
+        "declaring_artifact_kind": "ApprovalPolicy",
+        "declaring_artifact_digest": "sha256:" + "a" * 64,
+        "path": "approval-policy.json",
+        "field_path": "$",
+        "policy": {},
+    }
+    assert "ApprovalPolicy:instance  approval_policy  standalone  $" in page(
+        "policies", policies=[policy]
+    )
+    runbook = {"runbook": "Runbook:sync", "lifecycle": "live", "steps": 2}
+    assert "Runbook:sync  live  steps=2  triggers=0  last run=none" in page(
+        "runbooks", runbooks=[runbook]
+    )
+
+
 def test_an_authoring_landing_prints_status_and_next() -> None:
     landed = AuthoringLanded(accepted_coordinate=_COORDINATE)
     proposed = AuthoringProposed(

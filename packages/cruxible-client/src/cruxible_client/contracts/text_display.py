@@ -226,6 +226,8 @@ def render_orient(result: Mapping[str, Any]) -> str:
         if detail["sample_subject_ids"]:
             lines.append("Sample subjects: " + ", ".join(detail["sample_subject_ids"]))
     section = result.get("section")
+    # "running" filters the runs page. Both variants carry the same wire field.
+    rows_key = "runs" if section == "running" else section
     if section == "graph":
         graph = result["graph"]
         lines.append(
@@ -239,8 +241,32 @@ def render_orient(result: Mapping[str, Any]) -> str:
                 f"  {edge['source']} -{edge['predicate']}{qualifier}-> {edge['target']}  "
                 f"{edge['claim']}"
             )
-    elif section is not None and not result[section]:
-        lines.append(f"(no {section.replace('_', ' ')})")
+    elif rows_key is not None and not result[rows_key]:
+        label = "runs in progress" if section == "running" else rows_key.replace("_", " ")
+        lines.append(f"(no {label})")
+    if section == "principals":
+        for row in result["principals"]:
+            lines.append(
+                f"Principal:{row['principal_id']}  {row['kind']}  {row['status']}  "
+                f"{row['algorithm']}"
+            )
+    if section == "policies":
+        for row in result["policies"]:
+            lines.append(
+                f"{row['declaring_artifact_identity']}  {row['policy_kind']}  "
+                f"{row['placement']}  {row['field_path']}"
+            )
+    if section == "runbooks":
+        for row in result["runbooks"]:
+            latest = row.get("last_run", "none")
+            if row.get("last_run_at"):
+                latest += f" at {row['last_run_at']}"
+            lines.append(
+                f"{row['runbook']}  {row['lifecycle']}  steps={row['steps']}  "
+                f"triggers={row['triggers_total']}  last run={latest}"
+            )
+            if row.get("description"):
+                lines.append(f"  {_first_sentence(row['description'])}")
     if section == "lines" and result["lines"]:
         # Fixed columns under a header: optional fields read "-", never shift cells.
         lines.append("LINE  LIFECYCLE  PROCEDURE  AUTHORITY  TRIGGER  ENABLEMENT  DUE  WAITING")
@@ -252,7 +278,7 @@ def render_orient(result: Mapping[str, Any]) -> str:
                 f"{row['line']}  {row['lifecycle']}  {row['procedure']}  {row['authority']}  "
                 f"{row['trigger']}  {enablement}  {row.get('due', 0)}  {row.get('waiting', 0)}"
             )
-    if section in {
+    if rows_key in {
         "documents",
         "procedures",
         "runs",
@@ -260,7 +286,7 @@ def render_orient(result: Mapping[str, Any]) -> str:
         "capture_contracts",
         "predictions",
     }:
-        for row in result[section]:
+        for row in result[rows_key]:
             # Cells read stored names (a contract, a source) by their public names.
             lines.append(
                 "  ".join(
