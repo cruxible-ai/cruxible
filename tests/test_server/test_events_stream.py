@@ -493,6 +493,44 @@ def test_claimed_event_reader_stops_when_the_instance_is_unavailable(monkeypatch
     assert not auth.event_reader_active(context, "inst_events")
 
 
+@pytest.mark.parametrize("missing", [False, True])
+def test_bound_runtime_credential_event_reader_stops_when_instance_unavailable(
+    playbill_http, monkeypatch, missing
+):
+    from cruxible_client.contracts.errors import BootstrapError
+    from cruxible_core.errors import InstanceNotFoundError
+    from cruxible_core.runtime.permissions import PermissionMode
+    from cruxible_core.server import auth
+    from cruxible_core.server.credentials import get_runtime_credential_store
+
+    _, iid, _ = playbill_http
+    store = get_runtime_credential_store()
+    created = store.create_credential(
+        instance_id=iid,
+        label="bound-listener",
+        permission_mode=PermissionMode.READ_ONLY,
+        principal_id="reviewer",
+    )
+    context = auth.ResolvedAuthContext(
+        credential_id=created.record.credential_id,
+        credential_label=created.record.label,
+        credential_type="runtime_credential",
+        instance_scope=iid,
+        role=None,
+        effective_permission_mode=PermissionMode.READ_ONLY,
+        principal_id="reviewer",
+    )
+
+    def unavailable(instance_id):
+        if missing:
+            raise InstanceNotFoundError(instance_id)
+        raise BootstrapError("instance could not reopen")
+
+    monkeypatch.setenv("CRUXIBLE_SERVER_AUTH", "true")
+    monkeypatch.setattr(get_playbill_manager(), "get", unavailable)
+    assert not auth.event_reader_active(context, iid)
+
+
 @pytest.mark.parametrize("phase", ["worker", "handoff", "sending"])
 def test_cancelled_sse_request_releases_capacity_at_every_handoff(tmp_path, monkeypatch, phase):
     import fastapi.routing

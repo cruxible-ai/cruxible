@@ -316,13 +316,27 @@ def event_reader_active(context: ResolvedAuthContext | None, instance_id: str) -
     if context.credential_type != "runtime_credential" or context.credential_id is None:
         return False
     record = get_runtime_credential_store().get(context.credential_id)
-    return (
-        record is not None
-        and record.revoked_at is None
-        and record.instance_id == context.instance_scope == instance_id
-        and record.principal_id == context.principal_id
-        and _bound_principal_refusal(record) is None
-    )
+    if (
+        record is None
+        or record.revoked_at is not None
+        or record.instance_id != context.instance_scope
+        or record.instance_id != instance_id
+        or record.principal_id != context.principal_id
+    ):
+        return False
+    if record.principal_id is None:
+        return True
+    try:
+        instance = get_playbill_manager().get(instance_id)
+    except (BootstrapError, InstanceNotFoundError):
+        return False
+    refusal = principal_refusal(instance, record.principal_id, configured=True)
+    if refusal is not None:
+        get_runtime_credential_store().revoke_credentials_of_principal(
+            instance_id=record.instance_id, principal_id=record.principal_id
+        )
+        return False
+    return True
 
 
 def _principal_claim_refusal(request: Request) -> PrincipalRefusedError | None:
