@@ -15,6 +15,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
@@ -703,6 +704,20 @@ def resolve_provider_package(
     )
 
 
+def _shared_runtime_dir(cache_root: Path) -> Path | None:
+    # Seal v4 symlinks .venv/bin/python to a shared read-only runtime holding
+    # only bin/python* and lib/libpython*. Relocatable python-build-standalone
+    # builds fall back to /install through that symlink (breaking encodings
+    # import) on Linux and newer macOS builds alike, so use the per-environment
+    # v3 seal for them too; verification accepts both v3 and v4 everywhere.
+    if sys.platform != "darwin":
+        return None
+    args = sysconfig.get_config_var("CONFIG_ARGS") or ""
+    if "--prefix=/install" in args.replace("'", "").split():
+        return None
+    return cache_root / "runtimes"
+
+
 def prepare_provider_package(
     *,
     wheel: Path,
@@ -799,14 +814,7 @@ def prepare_provider_package(
         index_url=custody.as_uri(),
         url=pin.url,
     )
-    # Seal v4 symlinks .venv/bin/python to a shared read-only runtime holding
-    # only bin/python* and lib/libpython*. On Linux python-build-standalone
-    # builds (3.11.18 / 3.12.16 / 3.13.18), following that external symlink
-    # breaks PEP 405 pyvenv.cfg lookup (sys.base_prefix falls back to '/install'
-    # and fails importing 'encodings'). Keep seal v4 for macOS and materialize
-    # seal v3 (per-env copied interpreter + libpython) off macOS; verification
-    # accepts both v3 and v4 on all platforms.
-    shared_runtime_dir = cache_root / "runtimes" if sys.platform == "darwin" else None
+    shared_runtime_dir = _shared_runtime_dir(cache_root)
     builder_kwargs: dict[str, Any] = {"python_executable": sys.executable}
     builder_params = inspect.signature(backend.UvSyncBuilder.__init__).parameters
     if shared_runtime_dir is not None and "shared_runtime_dir" in builder_params:
