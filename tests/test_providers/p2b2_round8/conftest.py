@@ -26,8 +26,7 @@ def _short_parent(prefix: str) -> Path | None:
     sample = REPOSITORY_ROOT / f"{prefix}{'0' * 8}" / "c" / ("0" * 16 + ".sock")
     if len(os.fsencode(sample)) <= 103:
         return REPOSITORY_ROOT
-    tmp = Path("/tmp")
-    return tmp if tmp.is_dir() else None
+    return None
 
 
 @pytest.fixture()
