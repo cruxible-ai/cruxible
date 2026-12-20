@@ -101,19 +101,17 @@ def short_handles(text: str, digests: Iterable[str | None] = ()) -> str:
 
 
 def handles_shown() -> bool:
-    """Whether the running command prints handles: it takes ``--full-ids`` and was not given it."""
+    """Whether the running command uses compact human-readable IDs."""
 
     ctx = click.get_current_context(silent=True)
-    return bool(
-        ctx is not None and ctx.meta.get(_HANDLES_META) and not ctx.meta.get(_FULL_IDS_META)
-    )
+    return bool(ctx is not None and ctx.meta.get(_HANDLES_META) and not full_ids_requested())
 
 
 def full_ids_requested() -> bool:
-    """Whether the running command was passed ``--full-ids``."""
+    """Request full IDs from the daemon for JSON as well as explicit ``--full-ids``."""
 
     ctx = click.get_current_context(silent=True)
-    return bool(ctx is not None and ctx.meta.get(_FULL_IDS_META))
+    return bool(ctx is not None and (ctx.meta.get(_FULL_IDS_META) or ctx.params.get("output_json")))
 
 
 def human_text(text: str, digests: Iterable[str | None] = ()) -> str:
