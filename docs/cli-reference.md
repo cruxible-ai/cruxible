@@ -1526,14 +1526,14 @@ provider files under `providers/`. A Procedure moves its pins through its
 graph (its definition digest is recomputed).
 
 Required kits. A kit's manifest may list `requires: [{kit_id, min_version}]`.
-`build` leaves out of the bundle every pin to a definition another installed
-kit owns (the base kit's capabilities, say) and records that kit at the
-version installed here. `add` refuses `cruxible.kit.requires_missing` unless
-each required kit is installed at `min_version` or later (also when a change
-would take a required kit below it), and `cruxible.kit.requires_unresolved`
-unless each left-out pin resolves here (a Contract or capability at its exact
-digest, a CaptureKind by name, live); `remove` refuses
-`cruxible.kit.remove_required` while an installed kit requires the kit.
+`build` leaves out pins and required external `SubjectKind` references to any
+installed kit's definitions and records that kit's version; optional references
+(unions naming an owned kind, optional Contract fields, unowned kinds) stay
+optional. `add` refuses `cruxible.kit.requires_missing` below `min_version` and
+`cruxible.kit.requires_unresolved` when a left-out pin or required `SubjectKind`
+is absent (or `--retire-dependents` would break a dependent kit); upgrades keep
+dropped `SubjectKind`s and key ClaimTypes live while dependents need them.
+`remove` refuses `cruxible.kit.remove_required` (and blocks local dependents).
 `status` and the `add` preview print each requirement and whether it is met
 (`requires base >= 1.0.0: met (installed 1.0.0)`, or `not met (not
 installed)`). `base`, the kit Cruxible bundles, resolves to the bundled
