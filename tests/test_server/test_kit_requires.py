@@ -5,6 +5,7 @@ status shows each requirement."""
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -696,3 +697,811 @@ def test_a_key_type_on_a_kind_the_required_kit_does_not_hold_refuses_the_build(
         _build(publisher)
     assert refused.value.error_code == "cruxible.kit.requires_unresolved"
     assert f"SubjectKind:{ITEM}, under web., which kit base owns" in str(refused.value)
+
+
+# -- Cross-kit required external SubjectKind relationships vs optional references -----------
+
+
+def _kind_bundle(kit_id: str, version: str, owns: str, *kinds: str) -> KitBundle:
+    tree: dict[str, bytes] = {}
+    for kind in kinds:
+        key = _key_type(f"{kind}.slug", kind)
+        tree[claim_type_path(key.predicate)] = render_claim_type(key)
+        tree[subject_kind_path(kind)] = render_subject_kind(
+            keyed_subject_kind(kind, (key.predicate,))
+        )
+    return build_kit(tree, KitBuildRequest(kit_id=kit_id, version=version, owns=(owns,)))
+
+
+def _subject_ref_claim_type(
+    predicate: str,
+    *,
+    allowed_subject_kinds: Sequence[str],
+    target_kinds: Sequence[str],
+    as_list: bool = False,
+) -> dict[str, bytes]:
+    spelling = "subject<" + " | ".join(sorted(target_kinds)) + ">"
+    if as_list:
+        spelling = f"list<{spelling}>{{16}}"
+    ct = _claim_type(
+        predicate,
+        spelling,
+        allowed_subject_kinds=sorted(allowed_subject_kinds),
+        evidence_admission_policy=ClaimEvidenceAdmissionPolicy(),
+    )
+    return {claim_type_path(ct.predicate): render_claim_type(ct)}
+
+
+def test_required_external_subject_kind_ref_discovers_requires_and_validates_install(
+    tmp_path: Path,
+) -> None:
+    assurance_v1 = _kind_bundle("assurance", "1.0.0", "assurance.", "assurance.requirement")
+    assurance_v2 = _kind_bundle("assurance", "2.0.0", "assurance.", "assurance.other")
+
+    publisher = _instance(tmp_path / "publisher", assurance_v1)
+    machine_key = _key_type("plant.machine.slug", "plant.machine")
+    accept_tree(
+        publisher,
+        {
+            claim_type_path(machine_key.predicate): render_claim_type(machine_key),
+            subject_kind_path("plant.machine"): render_subject_kind(
+                keyed_subject_kind("plant.machine", (machine_key.predicate,))
+            ),
+            **_subject_ref_claim_type(
+                "plant.machine.governed_by",
+                allowed_subject_kinds=("plant.machine",),
+                target_kinds=("assurance.requirement",),
+            ),
+        },
+        name="plant-vocab",
+    )
+    plant = service_build_kit(
+        publisher, KitBuildRequest(kit_id="plant", version="1.0.0", owns=("plant.",))
+    ).bundle
+
+    assert plant.manifest.requires == (KitRequirement(kit_id="assurance", min_version="1.0.0"),)
+    assert not any(p.startswith("subject-kinds/assurance.") for p in plant.contents())
+
+    # Fresh host without assurance: refused in both preview and commit.
+    bare = _instance(tmp_path / "bare")
+    for dry_run in (True, False):
+        before = bare.accepted_coordinate().git_oid
+        with pytest.raises(RequestRefusedError) as missing:
+            service_add_kit(
+                bare,
+                KitAddRequest(bundle=plant, dry_run=dry_run),
+                actor_id="owner",
+                timestamp=STAMP,
+            )
+        assert missing.value.error_code == "cruxible.kit.requires_missing"
+        assert "Kit plant 1.0.0 requires kit assurance 1.0.0 or later" in str(missing.value)
+        assert bare.accepted_coordinate().git_oid == before
+
+    # Higher version of assurance that lacks assurance.requirement: refused in preview and commit.
+    incompatible = _instance(tmp_path / "incompatible", assurance_v2)
+    for dry_run in (True, False):
+        before = incompatible.accepted_coordinate().git_oid
+        with pytest.raises(RequestRefusedError) as unresolved:
+            service_add_kit(
+                incompatible,
+                KitAddRequest(bundle=plant, dry_run=dry_run),
+                actor_id="owner",
+                timestamp=STAMP,
+            )
+        assert unresolved.value.error_code == "cruxible.kit.requires_unresolved"
+        assert "SubjectKind:assurance.requirement from kit assurance" in str(unresolved.value)
+        assert incompatible.accepted_coordinate().git_oid == before
+
+    # Even a legacy bundle omitting `requires` is refused beside assurance 2.0.0.
+    raw = plant.model_dump(mode="json")
+    raw["manifest"].pop("requires", None)
+    omitted_requires = KitBundle.model_validate(raw)
+    for dry_run in (True, False):
+        with pytest.raises(RequestRefusedError) as unresolved:
+            service_add_kit(
+                incompatible,
+                KitAddRequest(bundle=omitted_requires, dry_run=dry_run),
+                actor_id="owner",
+                timestamp=STAMP,
+            )
+        assert unresolved.value.error_code == "cruxible.kit.requires_unresolved"
+        assert "SubjectKind:assurance.requirement from kit assurance" in str(unresolved.value)
+
+    # Locally retired target SubjectKind on consumer: refused in both preview and commit.
+    retired_target = _instance(tmp_path / "retired", assurance_v1)
+    sk_path = subject_kind_path("assurance.requirement")
+    tree = retired_target.tree_at(retired_target.accepted_coordinate().git_oid)
+    accept_tree(retired_target, {sk_path: _retirement(sk_path, tree[sk_path])}, name="retire-req")
+    for dry_run in (True, False):
+        with pytest.raises(RequestRefusedError) as unresolved:
+            service_add_kit(
+                retired_target,
+                KitAddRequest(bundle=plant, dry_run=dry_run),
+                actor_id="owner",
+                timestamp=STAMP,
+            )
+        assert unresolved.value.error_code == "cruxible.kit.requires_unresolved"
+
+    # Compatible consumer: preview leaves head untouched; commit lands; removal refuses before data.
+    consumer = _instance(tmp_path / "consumer", assurance_v1)
+    before = consumer.accepted_coordinate().git_oid
+    preview = service_add_kit(
+        consumer, KitAddRequest(bundle=plant, dry_run=True), actor_id="owner", timestamp=STAMP
+    )
+    assert preview.status == "would_propose"
+    assert consumer.accepted_coordinate().git_oid == before
+    assert _add(consumer, plant).status == "accepted"
+
+    for dry_run in (True, False):
+        with pytest.raises(RequestRefusedError) as held:
+            service_remove_kit(
+                consumer,
+                KitRemoveRequest(kit_id="assurance", dry_run=dry_run),
+                actor_id="owner",
+                timestamp=STAMP,
+            )
+        assert held.value.error_code == "cruxible.kit.remove_required"
+        assert "Kit assurance cannot be removed: kit plant requires it." in str(held.value)
+
+
+def test_build_refuses_required_external_subject_kind_absent_from_owning_kit(
+    tmp_path: Path,
+) -> None:
+    # assurance 2.0.0 owns assurance. but does not hold assurance.requirement.
+    assurance_v2 = _kind_bundle("assurance", "2.0.0", "assurance.", "assurance.other")
+    publisher = _instance(tmp_path / "publisher", assurance_v2)
+    machine_key = _key_type("plant.machine.slug", "plant.machine")
+    accept_tree(
+        publisher,
+        {
+            claim_type_path(machine_key.predicate): render_claim_type(machine_key),
+            subject_kind_path("plant.machine"): render_subject_kind(
+                keyed_subject_kind("plant.machine", (machine_key.predicate,))
+            ),
+            **_subject_ref_claim_type(
+                "plant.machine.governed_by",
+                allowed_subject_kinds=("plant.machine",),
+                target_kinds=("assurance.requirement",),
+            ),
+        },
+        name="plant-missing-req",
+    )
+    with pytest.raises(RequestRefusedError) as refused:
+        service_build_kit(
+            publisher, KitBuildRequest(kit_id="plant", version="1.0.0", owns=("plant.",))
+        )
+    assert refused.value.error_code == "cruxible.kit.requires_unresolved"
+    assert "SubjectKind:assurance.requirement, under assurance., which kit assurance owns" in str(
+        refused.value
+    )
+
+
+def test_list_ref_extension_field_query_and_disjunctive_external_kinds(tmp_path: Path) -> None:
+    from cruxible_client.contracts.artifacts import ArtifactIdentity
+    from cruxible_client.contracts.query.definitions import (
+        QueryBudgets,
+        QueryDefinition,
+        QueryEntry,
+        QueryEvaluationPolicy,
+        query_definition_path,
+        render_query_definition,
+    )
+
+    assurance_both = _kind_bundle(
+        "assurance", "1.0.0", "assurance.", "assurance.requirement", "assurance.control"
+    )
+    assurance_control_only = _kind_bundle("assurance", "2.0.0", "assurance.", "assurance.control")
+    assurance_other_only = _kind_bundle("assurance", "3.0.0", "assurance.", "assurance.other")
+
+    # 1. List of Ref[Requirement] + extension scalar on assurance.requirement + Query on it.
+    pub = _instance(tmp_path / "pub", assurance_both)
+    machine_key = _key_type("plant.machine.slug", "plant.machine")
+    ext_field = _claim_type(
+        "plant.requirement_tag",
+        "string",
+        allowed_subject_kinds=["assurance.requirement"],
+        evidence_admission_policy=ClaimEvidenceAdmissionPolicy(),
+    )
+    query_def = QueryDefinition(
+        identity=ArtifactIdentity(kind="QueryDefinition", name="plant.requirements"),
+        entry=QueryEntry(binding="req", subject_kinds=("assurance.requirement",)),
+        result_binding="req",
+        result_shape="subject",
+        result_cardinality="many",
+        dedupe="subject",
+        evaluation_policy=QueryEvaluationPolicy(
+            visible_verdicts=("supported",),
+            visible_currency=("current",),
+            conflict_behavior="surface_conflicts",
+        ),
+        default_budgets=QueryBudgets(max_results=100, max_traversal_depth=0),
+        maximum_budgets=QueryBudgets(max_results=1000, max_traversal_depth=0),
+    )
+    accept_tree(
+        pub,
+        {
+            claim_type_path(machine_key.predicate): render_claim_type(machine_key),
+            subject_kind_path("plant.machine"): render_subject_kind(
+                keyed_subject_kind("plant.machine", (machine_key.predicate,))
+            ),
+            **_subject_ref_claim_type(
+                "plant.machine.requirements",
+                allowed_subject_kinds=("plant.machine",),
+                target_kinds=("assurance.requirement",),
+                as_list=True,
+            ),
+            claim_type_path(ext_field.predicate): render_claim_type(ext_field),
+            query_definition_path("plant.requirements"): render_query_definition(query_def),
+        },
+        name="plant-rich",
+    )
+    plant_rich = service_build_kit(
+        pub, KitBuildRequest(kit_id="plant", version="1.0.0", owns=("plant.",))
+    ).bundle
+    assert plant_rich.manifest.requires == (
+        KitRequirement(kit_id="assurance", min_version="1.0.0"),
+    )
+    # Refused when assurance.requirement is missing.
+    no_req = _instance(tmp_path / "no-req", assurance_control_only)
+    with pytest.raises(RequestRefusedError) as refused:
+        _add(no_req, plant_rich)
+    assert refused.value.error_code == "cruxible.kit.requires_unresolved"
+
+    # 2. Disjunctive all-external union (assurance.control | assurance.requirement):
+    # satisfies when at least one arm is live, refuses only when all arms are absent.
+    pub_union = _instance(tmp_path / "pub-union", assurance_both)
+    accept_tree(
+        pub_union,
+        {
+            claim_type_path(machine_key.predicate): render_claim_type(machine_key),
+            subject_kind_path("plant.machine"): render_subject_kind(
+                keyed_subject_kind("plant.machine", (machine_key.predicate,))
+            ),
+            **_subject_ref_claim_type(
+                "plant.machine.governed_by",
+                allowed_subject_kinds=("plant.machine",),
+                target_kinds=("assurance.control", "assurance.requirement"),
+            ),
+        },
+        name="plant-union",
+    )
+    plant_union = service_build_kit(
+        pub_union, KitBuildRequest(kit_id="plant", version="1.0.0", owns=("plant.",))
+    ).bundle
+    assert plant_union.manifest.requires == (
+        KitRequirement(kit_id="assurance", min_version="1.0.0"),
+    )
+    with_control = _instance(tmp_path / "with-control", assurance_control_only)
+    assert _add(with_control, plant_union).status == "accepted"
+    with_neither = _instance(tmp_path / "with-neither", assurance_other_only)
+    with pytest.raises(RequestRefusedError) as refused:
+        _add(with_neither, plant_union)
+    assert refused.value.error_code == "cruxible.kit.requires_unresolved"
+
+
+def test_intentional_optional_references_do_not_force_requires_or_block_install(
+    tmp_path: Path,
+) -> None:
+    assurance_v1 = _kind_bundle("assurance", "1.0.0", "assurance.", "assurance.requirement")
+    assurance_v2 = _kind_bundle("assurance", "2.0.0", "assurance.", "assurance.other")
+
+    publisher = _instance(tmp_path / "publisher", assurance_v1)
+    machine_key = _key_type("plant.machine.slug", "plant.machine")
+    shared_tag = _claim_type(
+        "plant.tag",
+        "string",
+        allowed_subject_kinds=["assurance.requirement", "plant.machine"],
+        evidence_admission_policy=ClaimEvidenceAdmissionPolicy(),
+    )
+    opt_contract = Contract.model_validate(
+        {
+            "name": "plant.note-row",
+            "version": 1,
+            "fields": {
+                "machine": "subject<plant.machine>",
+                "optional_req": {
+                    "type": {"kind": "subject", "subject_kinds": ["assurance.requirement"]},
+                    "optional": True,
+                },
+            },
+        }
+    )
+    accept_tree(
+        publisher,
+        {
+            claim_type_path(machine_key.predicate): render_claim_type(machine_key),
+            subject_kind_path("plant.machine"): render_subject_kind(
+                keyed_subject_kind("plant.machine", (machine_key.predicate,))
+            ),
+            # Polymorphic union including local plant.machine: assurance.requirement is optional.
+            **_subject_ref_claim_type(
+                "plant.machine.related",
+                allowed_subject_kinds=("plant.machine",),
+                target_kinds=("plant.machine", "assurance.requirement"),
+            ),
+            # Unowned external reference (no kit owns custom.): remains standalone/optional.
+            **_subject_ref_claim_type(
+                "plant.machine.external_ticket",
+                allowed_subject_kinds=("plant.machine",),
+                target_kinds=("custom.ticket",),
+            ),
+            # Built-in reserved descriptor kind: never requires a SubjectKind artifact.
+            **_subject_ref_claim_type(
+                "plant.machine.descriptor",
+                allowed_subject_kinds=("plant.machine",),
+                target_kinds=("semantic.subject",),
+            ),
+            claim_type_path(shared_tag.predicate): render_claim_type(shared_tag),
+            **_contract_files(opt_contract),
+        },
+        name="plant-optional",
+    )
+    plant = service_build_kit(
+        publisher, KitBuildRequest(kit_id="plant", version="1.0.0", owns=("plant.",))
+    ).bundle
+
+    # No required dependency added; manifest bytes omit `requires`.
+    assert plant.manifest.requires == ()
+    assert "requires" not in plant.manifest.model_dump(mode="json")
+
+    # Installs cleanly alone (no assurance), and beside assurance 2.0.0 (without requirement).
+    bare = _instance(tmp_path / "bare")
+    assert _add(bare, plant).status == "accepted"
+
+    beside_v2 = _instance(tmp_path / "beside-v2", assurance_v2)
+    assert _add(beside_v2, plant).status == "accepted"
+
+    # With assurance 1.0.0 installed, assurance can still be removed: plant does not require it.
+    beside_v1 = _instance(tmp_path / "beside-v1", assurance_v1)
+    assert _add(beside_v1, plant).status == "accepted"
+    assert _remove(beside_v1, "assurance").status == "accepted"
+
+
+def _assurance_with_statement(version: str, *, include_severity: bool = False) -> KitBundle:
+    req_key = _key_type("assurance.requirement.slug", "assurance.requirement")
+    stmt = _claim_type(
+        "assurance.requirement.statement",
+        "string",
+        allowed_subject_kinds=["assurance.requirement"],
+        evidence_admission_policy=ClaimEvidenceAdmissionPolicy(),
+    )
+    tree: dict[str, bytes] = {
+        claim_type_path(req_key.predicate): render_claim_type(req_key),
+        claim_type_path(stmt.predicate): render_claim_type(stmt),
+        subject_kind_path("assurance.requirement"): render_subject_kind(
+            keyed_subject_kind("assurance.requirement", (req_key.predicate,))
+        ),
+    }
+    if include_severity:
+        sev = _claim_type(
+            "assurance.requirement.severity",
+            "string",
+            allowed_subject_kinds=["assurance.requirement"],
+            evidence_admission_policy=ClaimEvidenceAdmissionPolicy(),
+        )
+        tree[claim_type_path(sev.predicate)] = render_claim_type(sev)
+    return build_kit(
+        tree, KitBuildRequest(kit_id="assurance", version=version, owns=("assurance.",))
+    )
+
+
+def _plant_requiring_assurance(tmp_path: Path, assurance_v1: KitBundle) -> KitBundle:
+    pub = _instance(tmp_path / "plant-pub", assurance_v1)
+    machine_key = _key_type("plant.machine.slug", "plant.machine")
+    accept_tree(
+        pub,
+        {
+            claim_type_path(machine_key.predicate): render_claim_type(machine_key),
+            subject_kind_path("plant.machine"): render_subject_kind(
+                keyed_subject_kind("plant.machine", (machine_key.predicate,))
+            ),
+            **_subject_ref_claim_type(
+                "plant.machine.governed_by",
+                allowed_subject_kinds=("plant.machine",),
+                target_kinds=("assurance.requirement",),
+            ),
+        },
+        name="plant-vocab",
+    )
+    return service_build_kit(
+        pub, KitBuildRequest(kit_id="plant", version="1.0.0", owns=("plant.",))
+    ).bundle
+
+
+def test_upgrade_dropping_required_subject_kind_preserves_kind_and_key_for_dependent_kit(
+    tmp_path: Path,
+) -> None:
+    from cruxible_client.contracts.claim_types import parse_claim_type
+    from cruxible_client.contracts.subject_kinds import parse_subject_kind
+
+    assurance_v1 = _assurance_with_statement("1.0.0")
+    assurance_v11 = _assurance_with_statement("1.1.0", include_severity=True)
+    assurance_v2 = _kind_bundle("assurance", "2.0.0", "assurance.", "assurance.other")
+    plant = _plant_requiring_assurance(tmp_path, assurance_v1)
+
+    consumer = _instance(tmp_path / "consumer", assurance_v1, plant)
+    # Additive upgrade leaves assurance.requirement unchanged.
+    assert _add(consumer, assurance_v11).status == "accepted"
+
+    # Preview and commit parity on breaking 2.0.0 upgrade: assurance.requirement
+    # and its key ClaimType are preserved live; unused statement/severity retire.
+    before = consumer.accepted_coordinate().git_oid
+    preview = service_add_kit(
+        consumer,
+        KitAddRequest(bundle=assurance_v2, dry_run=True),
+        actor_id="owner",
+        timestamp=STAMP,
+    )
+    assert preview.status == "would_propose", preview
+    assert consumer.accepted_coordinate().git_oid == before
+    preview_actions = {item.path: (item.action, item.dependent_count) for item in preview.plan}
+    assert preview_actions[subject_kind_path("assurance.requirement")] == ("keep", 1)
+    assert preview_actions[claim_type_path("assurance.requirement.slug")] == ("keep", 1)
+    assert preview_actions[claim_type_path("assurance.requirement.statement")] == ("retire", 0)
+    assert preview_actions[subject_kind_path("assurance.other")] == ("add", 0)
+
+    committed = _add(consumer, assurance_v2)
+    assert committed.status == "accepted", committed
+    assert {item.path: (item.action, item.dependent_count) for item in committed.plan} == (
+        preview_actions
+    )
+    tree = consumer.tree_at(consumer.accepted_coordinate().git_oid)
+    assert (
+        parse_subject_kind(
+            tree[subject_kind_path("assurance.requirement")],
+            path=subject_kind_path("assurance.requirement"),
+        ).lifecycle.state
+        == "live"
+    )
+    assert (
+        parse_claim_type(
+            tree[claim_type_path("assurance.requirement.slug")],
+            path=claim_type_path("assurance.requirement.slug"),
+        ).lifecycle.state
+        == "live"
+    )
+    assert (
+        parse_claim_type(
+            tree[claim_type_path("assurance.requirement.statement")],
+            path=claim_type_path("assurance.requirement.statement"),
+        ).lifecycle.state
+        == "retired"
+    )
+    # Retained in assurance's receipt so status and idempotency stay clean.
+    receipt = _receipt(consumer, "assurance")
+    retained_paths = {item.path for item in receipt.artifacts}
+    assert subject_kind_path("assurance.requirement") in retained_paths
+    assert claim_type_path("assurance.requirement.slug") in retained_paths
+    assert _add(consumer, assurance_v2).status == "unchanged"
+
+    # Forced retire_dependents targeting either the preserved SubjectKind or its key
+    # ClaimType is refused in both preview and commit while plant is installed.
+    for target in (
+        "SubjectKind:assurance.requirement",
+        "ClaimType:assurance.requirement.slug",
+    ):
+        for dry_run in (True, False):
+            with pytest.raises(RequestRefusedError) as refused:
+                service_add_kit(
+                    consumer,
+                    KitAddRequest(
+                        bundle=assurance_v2,
+                        retire_dependents=(target,),
+                        dry_run=dry_run,
+                    ),
+                    actor_id="owner",
+                    timestamp=STAMP,
+                )
+            assert refused.value.error_code == "cruxible.kit.requires_unresolved"
+            assert "kit plant 1.0.0 requires live" in str(refused.value)
+            assert refused.value.repair.arguments == {"kit_id": "plant"}  # type: ignore[attr-defined]
+
+    # Once plant is removed, retiring the previously kept SubjectKind succeeds cleanly.
+    assert _remove(consumer, "plant").status == "accepted"
+    retired = _add(
+        consumer,
+        assurance_v2,
+        retire_dependents=(
+            "ClaimType:assurance.requirement.slug",
+            "SubjectKind:assurance.requirement",
+        ),
+    )
+    assert retired.status == "accepted", retired
+    after_tree = consumer.tree_at(consumer.accepted_coordinate().git_oid)
+    assert (
+        parse_subject_kind(
+            after_tree[subject_kind_path("assurance.requirement")],
+            path=subject_kind_path("assurance.requirement"),
+        ).lifecycle.state
+        == "retired"
+    )
+
+
+def test_upgrade_and_removal_protect_local_consumers_and_allow_explicit_retirement(
+    tmp_path: Path,
+) -> None:
+    from cruxible_client.contracts.claim_types import parse_claim_type
+    from cruxible_client.contracts.subject_kinds import parse_subject_kind
+
+    assurance_v1 = _assurance_with_statement("1.0.0")
+    assurance_v2 = _kind_bundle("assurance", "2.0.0", "assurance.", "assurance.other")
+
+    # 1. Consumer-authored local ClaimType referencing assurance.requirement.
+    consumer = _instance(tmp_path / "local-ct", assurance_v1)
+    local_key = _key_type("local.machine.slug", "local.machine")
+    accept_tree(
+        consumer,
+        {
+            claim_type_path(local_key.predicate): render_claim_type(local_key),
+            subject_kind_path("local.machine"): render_subject_kind(
+                keyed_subject_kind("local.machine", (local_key.predicate,))
+            ),
+            **_subject_ref_claim_type(
+                "local.machine.governed_by",
+                allowed_subject_kinds=("local.machine",),
+                target_kinds=("assurance.requirement",),
+            ),
+        },
+        name="local-consumer",
+    )
+
+    # Removal blocks in both preview and commit naming the live local ClaimType.
+    for dry_run, expected_status in ((True, "would_block"), (False, "blocked")):
+        res = service_remove_kit(
+            consumer,
+            KitRemoveRequest(kit_id="assurance", dry_run=dry_run),
+            actor_id="owner",
+            timestamp=STAMP,
+        )
+        assert res.status == expected_status
+        assert "ClaimType:local.machine.governed_by" in (res.detail or "")
+
+    # Default upgrade preserves assurance.requirement and its key ClaimType.
+    default_up = _add(consumer, assurance_v2)
+    assert default_up.status == "accepted"
+    tree = consumer.tree_at(consumer.accepted_coordinate().git_oid)
+    assert (
+        parse_subject_kind(
+            tree[subject_kind_path("assurance.requirement")],
+            path=subject_kind_path("assurance.requirement"),
+        ).lifecycle.state
+        == "live"
+    )
+
+    # Explicit retire_dependents retires the SubjectKind, its key, and the local consumer.
+    forced = _add(
+        consumer,
+        assurance_v2,
+        retire_dependents=(
+            "ClaimType:assurance.requirement.slug",
+            "SubjectKind:assurance.requirement",
+        ),
+    )
+    assert forced.status == "accepted", forced
+    after = consumer.tree_at(consumer.accepted_coordinate().git_oid)
+    assert (
+        parse_subject_kind(
+            after[subject_kind_path("assurance.requirement")],
+            path=subject_kind_path("assurance.requirement"),
+        ).lifecycle.state
+        == "retired"
+    )
+    assert (
+        parse_claim_type(
+            after[claim_type_path("local.machine.governed_by")],
+            path=claim_type_path("local.machine.governed_by"),
+        ).lifecycle.state
+        == "retired"
+    )
+
+    # 2. Local immutable Contract with key<assurance.requirement>: preserved on upgrade,
+    # and retire_dependents refuses cleanly because Contracts are immutable.
+    contract_host = _instance(tmp_path / "local-contract", assurance_v1)
+    key_contract = Contract.model_validate(
+        {
+            "name": "local.req-row",
+            "version": 1,
+            "fields": {"req": "key<assurance.requirement>"},
+        }
+    )
+    accept_tree(contract_host, _contract_files(key_contract), name="local-contract")
+    preserved = _add(contract_host, assurance_v2)
+    assert preserved.status == "accepted"
+    assert {item.path: item.action for item in preserved.plan}[
+        subject_kind_path("assurance.requirement")
+    ] == "keep"
+    with pytest.raises(RequestRefusedError) as refused:
+        _add(contract_host, assurance_v2, retire_dependents=("SubjectKind:assurance.requirement",))
+    assert refused.value.error_code == "cruxible.kit.requires_unresolved"
+    assert "Contract:local.req-row/v1" in str(refused.value)
+
+
+def test_optional_union_does_not_preserve_dropped_external_subject_kind_and_legacy_remove_blocks(
+    tmp_path: Path,
+) -> None:
+    from cruxible_client.contracts.subject_kinds import parse_subject_kind
+
+    assurance_v1 = _assurance_with_statement("1.0.0")
+    assurance_v2 = _kind_bundle("assurance", "2.0.0", "assurance.", "assurance.other")
+
+    # Optional union: assurance 2.0.0 retires assurance.requirement cleanly.
+    pub = _instance(tmp_path / "opt-pub", assurance_v1)
+    machine_key = _key_type("plant.machine.slug", "plant.machine")
+    accept_tree(
+        pub,
+        {
+            claim_type_path(machine_key.predicate): render_claim_type(machine_key),
+            subject_kind_path("plant.machine"): render_subject_kind(
+                keyed_subject_kind("plant.machine", (machine_key.predicate,))
+            ),
+            **_subject_ref_claim_type(
+                "plant.machine.related",
+                allowed_subject_kinds=("plant.machine",),
+                target_kinds=("assurance.requirement", "plant.machine"),
+            ),
+        },
+        name="opt-plant",
+    )
+    plant_opt = service_build_kit(
+        pub, KitBuildRequest(kit_id="plant", version="1.0.0", owns=("plant.",))
+    ).bundle
+    assert plant_opt.manifest.requires == ()
+
+    opt_host = _instance(tmp_path / "opt-host", assurance_v1, plant_opt)
+    upgraded = _add(opt_host, assurance_v2)
+    assert upgraded.status == "accepted"
+    tree = opt_host.tree_at(opt_host.accepted_coordinate().git_oid)
+    assert (
+        parse_subject_kind(
+            tree[subject_kind_path("assurance.requirement")],
+            path=subject_kind_path("assurance.requirement"),
+        ).lifecycle.state
+        == "retired"
+    )
+
+    # Legacy required bundle with `requires` stripped: kit remove assurance STILL refuses.
+    plant_req = _plant_requiring_assurance(tmp_path, assurance_v1)
+    raw = plant_req.model_dump(mode="json")
+    raw["manifest"].pop("requires", None)
+    legacy_plant = KitBundle.model_validate(raw)
+    legacy_host = _instance(tmp_path / "legacy-host", assurance_v1, legacy_plant)
+    for dry_run in (True, False):
+        with pytest.raises(RequestRefusedError) as held:
+            service_remove_kit(
+                legacy_host,
+                KitRemoveRequest(kit_id="assurance", dry_run=dry_run),
+                actor_id="owner",
+                timestamp=STAMP,
+            )
+        assert held.value.error_code == "cruxible.kit.remove_required"
+        assert "kit plant requires it" in str(held.value)
+
+
+def test_delayed_approval_races_recheck_required_subject_kinds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under independent approval, neither a delayed dependent add nor a delayed
+    breaking upgrade may land once the other makes a required SubjectKind absent."""
+
+    from cruxible_core.runtime.playbill_manager import get_playbill_manager
+    from tests.test_server.test_playbill_kits import _fresh_open_worlds
+
+    assurance_v1 = _assurance_with_statement("1.0.0")
+    assurance_v2 = _kind_bundle("assurance", "2.0.0", "assurance.", "assurance.other")
+    plant = _plant_requiring_assurance(tmp_path, assurance_v1)
+
+    # Race A: plant proposed against assurance 1.0.0; assurance 2.0.0 lands first
+    # (retiring assurance.requirement); approving pending plant must refuse.
+    worlds_a = _fresh_open_worlds(tmp_path / "race-a", monkeypatch, independent=True)
+    _pub_a, world_a = next(worlds_a)
+    try:
+        consumer_a = get_playbill_manager().get(world_a.instance_id)
+        p_v1 = _add_as_operator(consumer_a, assurance_v1)
+        assert p_v1.status == "proposed" and p_v1.proposal_id is not None
+        world_a.approve(p_v1.proposal_id)
+
+        p_plant = _add_as_operator(consumer_a, plant)
+        assert p_plant.status == "proposed" and p_plant.proposal_id is not None
+        p_v2 = _add_as_operator(consumer_a, assurance_v2)
+        assert p_v2.status == "proposed" and p_v2.proposal_id is not None
+        world_a.approve(p_v2.proposal_id)
+
+        approved = _approval(world_a, p_plant.proposal_id)
+        assert approved.status_code == 400, approved.text
+        assert "cruxible.kit.requires_unresolved" in approved.text
+        assert "SubjectKind:assurance.requirement" in approved.text
+        assert {kit.kit_id: kit.version for kit in service_kit_status(consumer_a).kits} == {
+            "assurance": "2.0.0"
+        }
+    finally:
+        for _ in worlds_a:
+            pass
+
+    # Race B: assurance 2.0.0 proposed first (retiring assurance.requirement while
+    # no dependent exists); plant 1.0.0 lands next; approving pending assurance 2.0.0
+    # must refuse rather than retiring assurance.requirement under installed plant.
+    worlds_b = _fresh_open_worlds(tmp_path / "race-b", monkeypatch, independent=True)
+    _pub_b, world_b = next(worlds_b)
+    try:
+        consumer_b = get_playbill_manager().get(world_b.instance_id)
+        p_v1 = _add_as_operator(consumer_b, assurance_v1)
+        assert p_v1.status == "proposed" and p_v1.proposal_id is not None
+        world_b.approve(p_v1.proposal_id)
+
+        p_v2 = _add_as_operator(consumer_b, assurance_v2)
+        assert p_v2.status == "proposed" and p_v2.proposal_id is not None
+        p_plant = _add_as_operator(consumer_b, plant)
+        assert p_plant.status == "proposed" and p_plant.proposal_id is not None
+        world_b.approve(p_plant.proposal_id)
+
+        approved = _approval(world_b, p_v2.proposal_id)
+        assert approved.status_code == 400, approved.text
+        assert "cruxible.kit.requires_unresolved" in approved.text
+        assert "SubjectKind:assurance.requirement" in approved.text
+        assert {kit.kit_id: kit.version for kit in service_kit_status(consumer_b).kits} == {
+            "assurance": "1.0.0",
+            "plant": "1.0.0",
+        }
+    finally:
+        for _ in worlds_b:
+            pass
+
+
+def test_upgrade_transitively_preserves_pair_kind_and_its_external_end(tmp_path: Path) -> None:
+    from cruxible_client.contracts.subject_kinds import parse_subject_kind
+
+    req_key = _key_type("assurance.requirement.slug", "assurance.requirement")
+    pair_end_req = _claim_type(
+        "assurance.binding.requirement",
+        "subject<assurance.requirement>",
+        allowed_subject_kinds=["assurance.binding"],
+        evidence_admission_policy=ClaimEvidenceAdmissionPolicy(),
+    )
+    pair_label = _key_type("assurance.binding.label", "assurance.binding")
+    assurance_v1 = build_kit(
+        {
+            claim_type_path(req_key.predicate): render_claim_type(req_key),
+            subject_kind_path("assurance.requirement"): render_subject_kind(
+                keyed_subject_kind("assurance.requirement", (req_key.predicate,))
+            ),
+            claim_type_path(pair_end_req.predicate): render_claim_type(pair_end_req),
+            claim_type_path(pair_label.predicate): render_claim_type(pair_label),
+            subject_kind_path("assurance.binding"): render_subject_kind(
+                keyed_subject_kind(
+                    "assurance.binding", (pair_end_req.predicate, pair_label.predicate)
+                )
+            ),
+        },
+        KitBuildRequest(kit_id="assurance", version="1.0.0", owns=("assurance.",)),
+    )
+    assurance_v2 = _kind_bundle("assurance", "2.0.0", "assurance.", "assurance.other")
+
+    pub = _instance(tmp_path / "pub", assurance_v1)
+    machine_key = _key_type("plant.machine.slug", "plant.machine")
+    accept_tree(
+        pub,
+        {
+            claim_type_path(machine_key.predicate): render_claim_type(machine_key),
+            subject_kind_path("plant.machine"): render_subject_kind(
+                keyed_subject_kind("plant.machine", (machine_key.predicate,))
+            ),
+            **_subject_ref_claim_type(
+                "plant.machine.binding",
+                allowed_subject_kinds=("plant.machine",),
+                target_kinds=("assurance.binding",),
+            ),
+        },
+        name="plant-pair-dep",
+    )
+    plant = service_build_kit(
+        pub, KitBuildRequest(kit_id="plant", version="1.0.0", owns=("plant.",))
+    ).bundle
+    assert plant.manifest.requires == (KitRequirement(kit_id="assurance", min_version="1.0.0"),)
+
+    consumer = _instance(tmp_path / "consumer", assurance_v1, plant)
+    upgraded = _add(consumer, assurance_v2)
+    assert upgraded.status == "accepted", upgraded
+    tree = consumer.tree_at(consumer.accepted_coordinate().git_oid)
+    for kind in ("assurance.binding", "assurance.requirement"):
+        sk_path = subject_kind_path(kind)
+        assert parse_subject_kind(tree[sk_path], path=sk_path).lifecycle.state == "live"
