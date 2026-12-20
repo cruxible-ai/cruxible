@@ -485,14 +485,34 @@ def test_v4_reloaded_venv_symlink_preserves_pyvenv_sys_prefix(tmp_path: Path) ->
             check=False,
         )
         if (
-            sys.platform != "darwin"
-            and proc.returncode != 0
+            proc.returncode != 0
             and "sys.base_prefix = '/install'" in proc.stderr
             and "No module named 'encodings'" in proc.stderr
         ):
-            pytest.skip(
-                "Linux python-build-standalone falls back to '/install' across external v4 "
-                "runtime symlinks without an adjacent stdlib; core materializes seal v3 off macOS"
+            # A relocated standalone build cannot start through the v4 link.
+            # Require Core to select v3 and verify the copied interpreter starts
+            # in this same venv, retaining the deployment path across reload.
+            import shutil
+
+            from cruxible_core.providers.package_materialization import _shared_runtime_dir
+
+            assert _shared_runtime_dir(state_root / "provider-environments") is None
+            executable = Path(sys.executable).resolve()
+            interp_link.unlink()
+            shutil.copy2(executable, interp_link)
+            for library in (executable.parent.parent / "lib").glob("libpython*"):
+                if library.is_file():
+                    (venv_root / "lib").mkdir(exist_ok=True)
+                    shutil.copy2(library.resolve(), venv_root / "lib" / library.name)
+            proc = subprocess.run(
+                [
+                    str(operator._deployment(configured).interpreter_path),
+                    "-c",
+                    "import sys; print(sys.prefix)",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
             )
         assert proc.returncode == 0, (
             f"rc={proc.returncode}\nstdout={proc.stdout!r}\nstderr={proc.stderr!r}"
