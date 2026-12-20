@@ -148,6 +148,24 @@ def requires_lowered_message(
     )
 
 
+def requires_dependent_definition_message(
+    kit_id: str,
+    version: str,
+    dependent_kit_id: str,
+    dependent_version: str,
+    definition: str,
+) -> str:
+    """``cruxible.kit.requires_unresolved``: a change to ``kit_id`` at ``version``
+    would retire ``definition``, which an installed kit (``dependent_kit_id``)
+    requires live."""
+
+    return (
+        f"Kit {kit_id} cannot be changed to {version}: it would retire {definition}, "
+        f"which kit {dependent_kit_id} {dependent_version} requires live. "
+        f"Keep {definition} live, or remove {dependent_kit_id} first."
+    )
+
+
 def requires_unresolved_message(
     kit_id: str, version: str, required_kit_id: str, definition: str, *, exact: bool
 ) -> str:
@@ -181,6 +199,7 @@ __all__ = [
     "KitRequires",
     "KitRequiresRefusalCode",
     "remove_required_message",
+    "requires_dependent_definition_message",
     "requires_lowered_message",
     "requires_missing_message",
     "requires_unresolved_message",

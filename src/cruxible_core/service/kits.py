@@ -16,6 +16,7 @@ import functools
 import json
 from collections import ChainMap
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from typing import Any, Final, Literal, Protocol, cast
 
 from cruxible_client.contracts.approval_policy import APPROVAL_POLICY_PATH, parse_approval_policy
@@ -28,7 +29,11 @@ from cruxible_client.contracts.capabilities import (
 )
 from cruxible_client.contracts.captures import FOREIGN_SOURCE_CONTRACT_PREFIX
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
-from cruxible_client.contracts.claim_types import parse_claim_type
+from cruxible_client.contracts.claim_types import (
+    ClaimInverseObjectKeyPart,
+    ClaimType,
+    parse_claim_type,
+)
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
 from cruxible_client.contracts.documents import (
     DocumentLifecycle,
@@ -115,10 +120,20 @@ from cruxible_client.contracts.public_names import public_name
 from cruxible_client.contracts.repairs import HandEditInstruction, HandEditRepair, RepairOperation
 from cruxible_client.contracts.shapes import (
     Contract,
+    FieldResultType,
+    FieldType,
+    ListType,
+    SubjectType,
     contract_path_for_identity,
     evaluate_contract_law,
     key_type_problem,
     key_types,
+    subject_value_kinds,
+)
+from cruxible_client.contracts.subject_kinds import (
+    RESERVED_SUBJECT_KINDS,
+    parse_subject_kind,
+    subject_kind_path,
 )
 from cruxible_core.claims.artifact_references import (
     immutable_capability_error,
@@ -759,6 +774,135 @@ def _build_difference(
     return None
 
 
+def _subject_types(field_type: FieldType) -> Iterator[SubjectType]:
+    """Every SubjectType ``field_type`` is, or nests in a list or field_result."""
+
+    if isinstance(field_type, SubjectType):
+        yield field_type
+    elif isinstance(field_type, ListType):
+        yield from _subject_types(field_type.item)
+    elif isinstance(field_type, FieldResultType):
+        yield from _subject_types(field_type.value)
+
+
+def _is_local_or_reserved_kind(
+    kind: str,
+    owns: tuple[str, ...],
+    local_kinds: AbstractSet[str] = frozenset(),
+) -> bool:
+    return (
+        kind in RESERVED_SUBJECT_KINDS
+        or kind in local_kinds
+        or (bool(owns) and kind.startswith(owns))
+    )
+
+
+def _required_kind_group(
+    kinds: Sequence[str],
+    *,
+    owns: tuple[str, ...] = (),
+    local_kinds: AbstractSet[str] = frozenset(),
+) -> tuple[str, ...] | None:
+    """A non-empty tuple of external SubjectKinds where at least one must be live,
+    or None when the group already includes an owned, carried, or reserved kind."""
+
+    if not kinds:
+        return None
+    if any(_is_local_or_reserved_kind(kind, owns, local_kinds) for kind in kinds):
+        return None
+    return tuple(dict.fromkeys(kinds))
+
+
+def _required_subject_kind_groups(
+    path: str,
+    payload: Mapping[str, Any],
+    *,
+    owns: tuple[str, ...] = (),
+    local_kinds: AbstractSet[str] = frozenset(),
+) -> tuple[tuple[str, ...], ...]:
+    """Each required external SubjectKind group named by one definition artifact.
+
+    A group ``(k1, ...)`` means at least one SubjectKind in the group must exist
+    live for this definition to be structurally usable. A union that already
+    includes an owned, carried, or built-in reserved kind is an intentional
+    optional reference and yields no group. Single-target external references,
+    Contract key types, object-key inverse targets, and Procedure ClaimsSubject
+    targets yield single-element groups ``(k,)``.
+    """
+
+    groups: list[tuple[str, ...]] = []
+    if path.startswith("claim-types/"):
+        try:
+            claim_type = ClaimType.model_validate(payload)
+        except ValueError:
+            return ()
+        allowed = _required_kind_group(
+            claim_type.allowed_subject_kinds, owns=owns, local_kinds=local_kinds
+        )
+        if allowed is not None:
+            groups.append(allowed)
+        for subject_type in _subject_types(claim_type.value):
+            target = _required_kind_group(
+                subject_type.subject_kinds, owns=owns, local_kinds=local_kinds
+            )
+            if target is not None:
+                groups.append(target)
+        inverse = claim_type.inverse
+        if inverse is not None and isinstance(inverse.key, ClaimInverseObjectKeyPart):
+            # ClaimType law requires every object SubjectKind to declare the inverse key.
+            for kind in subject_value_kinds(claim_type.value):
+                if not _is_local_or_reserved_kind(kind, owns, local_kinds):
+                    groups.append((kind,))
+    elif path.startswith("contracts/"):
+        try:
+            contract = Contract.model_validate(payload)
+        except ValueError:
+            return ()
+        for declared in contract.fields.values():
+            for found in key_types(declared.type):
+                if not _is_local_or_reserved_kind(found.subject_kind, owns, local_kinds):
+                    groups.append((found.subject_kind,))
+            if not declared.optional:
+                for subject_type in _subject_types(declared.type):
+                    target = _required_kind_group(
+                        subject_type.subject_kinds, owns=owns, local_kinds=local_kinds
+                    )
+                    if target is not None:
+                        groups.append(target)
+    elif path.startswith("query-definitions/"):
+        from cruxible_client.contracts.query.definitions import QueryDefinition
+
+        try:
+            definition = QueryDefinition.model_validate(payload)
+        except ValueError:
+            return ()
+        entry_kinds = getattr(definition.entry, "subject_kinds", ())
+        entry_group = _required_kind_group(entry_kinds, owns=owns, local_kinds=local_kinds)
+        if entry_group is not None:
+            groups.append(entry_group)
+        for step in definition.traversal:
+            target_kinds = getattr(step, "target_subject_kinds", ())
+            step_group = _required_kind_group(target_kinds, owns=owns, local_kinds=local_kinds)
+            if step_group is not None:
+                groups.append(step_group)
+    elif path.startswith("procedures/"):
+        from cruxible_client.contracts.procedures.artifacts import ProcedureArtifact
+        from cruxible_client.contracts.procedures.models import iter_role_references
+
+        try:
+            procedure = ProcedureArtifact.model_validate(payload)
+        except ValueError:
+            return ()
+        for role, ref in iter_role_references(procedure.definition):
+            if (
+                role == "subject-kind"
+                and ref.target.kind == "SubjectKind"
+                and not _is_local_or_reserved_kind(ref.target.name, owns, local_kinds)
+            ):
+                groups.append((ref.target.name,))
+    return tuple(dict.fromkeys(groups))
+
+
 def _named_definitions(
     path: str, state: ArtifactDependencyStateV1, payload: Mapping[str, Any]
 ) -> Iterator[tuple[ArtifactIdentity, str | None]]:
@@ -880,6 +1024,7 @@ def build_kit(
     tree_providers: dict[str, ArtifactDependencyStateV1] = {}
     # Definitions another installed kit owns, by identity: left out of the release.
     outside: dict[tuple[str, str], str] = {}
+    outside_live: dict[tuple[str, str], bool] = {}
     for path in tree:
         if path.endswith(".json") and path.startswith(_INDEXED_PREFIXES):
             state = parse_dependency_artifact(path, tree[path])
@@ -895,6 +1040,9 @@ def build_kit(
             if owners and owner_of(state.identity.name) is not None:
                 # Another installed kit's definition: pinned, never carried.
                 outside[(state.identity.kind, state.identity.name)] = path
+                outside_live[(state.identity.kind, state.identity.name)] = (
+                    state.lifecycle.state == "live"
+                )
                 continue
             states[path] = state
             payloads[path] = json.loads(tree[path])
@@ -933,37 +1081,77 @@ def build_kit(
     # Every definition the release names that another installed kit owns: one
     # lookup per name each built definition (or bundled operation) names.
     required: dict[str, str] = {}
-    if outside:
-        named = [
-            (path, identity, digest)
-            for path in sorted(built)
-            for identity, digest in _named_definitions(path, states[path], payloads[path])
-        ]
+    if owners:
         members: dict[str, dict[str, KitInstalledArtifact]] = {}
-        for source, identity, pin_digest in named:
-            target = outside.get((identity.kind, identity.name))
-            if target is None:
-                continue
-            owner = owner_of(identity.name)
-            assert owner is not None
-            prefix, receipt = owner
-            if receipt.kit_id not in members:
-                members[receipt.kit_id] = {item.path: item for item in receipt.artifacts}
-            entry = members[receipt.kit_id].get(target)
-            exact = identity.kind in _EXACT_KINDS
-            if entry is None or (
-                exact and pin_digest is not None and pin_digest != entry.release_digest
+        if outside:
+            named = [
+                (path, identity, digest)
+                for path in sorted(built)
+                for identity, digest in _named_definitions(path, states[path], payloads[path])
+            ]
+            for source, identity, pin_digest in named:
+                target = outside.get((identity.kind, identity.name))
+                if target is None:
+                    continue
+                owner = owner_of(identity.name)
+                assert owner is not None
+                prefix, receipt = owner
+                if receipt.kit_id not in members:
+                    members[receipt.kit_id] = {item.path: item for item in receipt.artifacts}
+                entry = members[receipt.kit_id].get(target)
+                exact = identity.kind in _EXACT_KINDS
+                if entry is None or (
+                    exact and pin_digest is not None and pin_digest != entry.release_digest
+                ):
+                    raise RequestRefusedError(
+                        KIT_REQUIRES_UNRESOLVED,
+                        f"{source} pins {identity.qualified}, under {prefix}, which kit "
+                        f"{receipt.kit_id} owns; kit {receipt.kit_id} {receipt.version} does not "
+                        "hold it" + (" at the pinned digest" if exact else "") + ". A kit "
+                        "never carries a definition another installed kit owns: add it to kit "
+                        f"{receipt.kit_id}, or name it under this kit's own prefix",
+                        repair=RepairOperation(operation="cruxible.kit.build"),
+                    )
+                required[receipt.kit_id] = receipt.version
+        # Required external SubjectKind relationships (ClaimType SubjectType/
+        # allowed_subject_kinds/object-key inverse, Contract key/required subject,
+        # QueryDefinition, Procedure ClaimsSubject). Optional unions naming an
+        # owned or reserved kind yield no group and do not force a dependency.
+        local_kinds = frozenset(
+            states[path].identity.name for path in built if path.startswith("subject-kinds/")
+        )
+        for source in sorted(built):
+            for group in _required_subject_kind_groups(
+                source, payloads[source], owns=request.owns, local_kinds=local_kinds
             ):
-                raise RequestRefusedError(
-                    KIT_REQUIRES_UNRESOLVED,
-                    f"{source} pins {identity.qualified}, under {prefix}, which kit "
-                    f"{receipt.kit_id} owns; kit {receipt.kit_id} {receipt.version} does not "
-                    "hold it" + (" at the pinned digest" if exact else "") + ". A kit "
-                    "never carries a definition another installed kit owns: add it to kit "
-                    f"{receipt.kit_id}, or name it under this kit's own prefix",
-                    repair=RepairOperation(operation="cruxible.kit.build"),
-                )
-            required[receipt.kit_id] = receipt.version
+                owned_arms = [
+                    (kind, owner) for kind in group if (owner := owner_of(kind)) is not None
+                ]
+                if not owned_arms:
+                    continue
+                satisfied: list[KitReceipt] = []
+                for kind, (_prefix, receipt) in owned_arms:
+                    if receipt.kit_id not in members:
+                        members[receipt.kit_id] = {item.path: item for item in receipt.artifacts}
+                    sk_path = subject_kind_path(kind)
+                    if sk_path in members[receipt.kit_id] and outside_live.get(
+                        ("SubjectKind", kind), False
+                    ):
+                        satisfied.append(receipt)
+                if satisfied:
+                    for receipt in satisfied:
+                        required[receipt.kit_id] = receipt.version
+                elif len(owned_arms) == len(group):
+                    missing_kind, (prefix, receipt) = owned_arms[0]
+                    raise RequestRefusedError(
+                        KIT_REQUIRES_UNRESOLVED,
+                        f"{source} pins SubjectKind:{missing_kind}, under {prefix}, which kit "
+                        f"{receipt.kit_id} owns; kit {receipt.kit_id} {receipt.version} does not "
+                        "hold it live. A kit never carries a definition another installed kit "
+                        f"owns: add it to kit {receipt.kit_id}, or name it under this kit's own "
+                        "prefix",
+                        repair=RepairOperation(operation="cruxible.kit.build"),
+                    )
     manifest = KitManifest(
         kit_id=request.kit_id,
         version=request.version,
@@ -2649,39 +2837,64 @@ def _left_out_pins(
     manifest: KitManifest,
     contents: Mapping[str, bytes],
     required: Mapping[str, KitReceipt],
+    *,
+    other_installed: Mapping[str, KitReceipt] | None = None,
 ) -> tuple[dict[str, bytes], dict[str, str]]:
     """Every definition the release names but leaves out, resolved here.
 
     A name under a prefix a required kit owns, which the release does not carry,
     must resolve on this instance: an immutable version (Contract, Capability)
     at its pinned digest, any other definition by name, live; a SubjectKind a
-    ``key<K>`` field names must also declare the key named. Refuses
-    ``cruxible.kit.requires_unresolved`` otherwise. Returns the definitions the
-    release's laws read (Contracts, Capabilities, SubjectKinds; path -> bytes)
-    and the moves of mutable pins to the digests held here.
+    ``key<K>`` field or object-key inverse names must also declare the key
+    named; and every required external SubjectKind group whose prefix belongs to
+    a required (or installed) kit must have at least one live SubjectKind.
+    Refuses ``cruxible.kit.requires_unresolved`` otherwise. Returns the
+    definitions the release's laws read (Contracts, Capabilities, SubjectKinds;
+    path -> bytes) and the moves of mutable pins to the digests held here.
     One indexed lookup per name, never a scan of this instance's definitions.
     """
 
     owners = tuple((prefix, receipt) for receipt in required.values() for prefix in receipt.owns)
-    if not owners:
+    all_receipts = other_installed if other_installed is not None else required
+    all_owners = tuple(
+        (prefix, receipt) for receipt in all_receipts.values() for prefix in receipt.owns
+    )
+    if not owners and not all_owners:
         return {}, {}
     states = {path: _artifact_state(path, content) for path, content in contents.items()}
+    payloads = {path: json.loads(content) for path, content in contents.items()}
     carried = {state.identity for state in states.values()}
+    carried_kinds = frozenset(
+        state.identity.name for path, state in states.items() if path.startswith("subject-kinds/")
+    )
     wanted: dict[str, list[tuple[ArtifactIdentity, str | None, KitReceipt]]] = {}
-    for path, state in sorted(states.items()):
-        for identity, digest in _named_definitions(path, state, json.loads(contents[path])):
-            if identity in carried or identity.name.startswith(manifest.owns):
-                continue
-            owner = next((r for p, r in owners if identity.name.startswith(p)), None)
-            if owner is not None:
-                wanted.setdefault(identity.qualified, []).append((identity, digest, owner))
-    if not wanted:
+    if owners:
+        for path, state in sorted(states.items()):
+            for identity, digest in _named_definitions(path, state, payloads[path]):
+                if identity in carried or identity.name.startswith(manifest.owns):
+                    continue
+                owner = next((r for p, r in owners if identity.name.startswith(p)), None)
+                if owner is not None:
+                    wanted.setdefault(identity.qualified, []).append((identity, digest, owner))
+    required_groups: list[tuple[str, tuple[str, ...]]] = []
+    group_identities: set[str] = set()
+    if all_owners:
+        for path in sorted(states):
+            for group in _required_subject_kind_groups(
+                path, payloads[path], owns=manifest.owns, local_kinds=carried_kinds
+            ):
+                if any(any(kind.startswith(prefix) for prefix, _r in all_owners) for kind in group):
+                    required_groups.append((path, group))
+                    for kind in group:
+                        group_identities.add(f"SubjectKind:{kind}")
+    lookup_keys = sorted(set(wanted) | group_identities)
+    if not lookup_keys:
         return {}, {}
     paths = dict(
         select_in(
             connection,
             "SELECT identity,path FROM artifact_lookup WHERE identity IN ({})",
-            sorted(wanted),
+            lookup_keys,
         )
     )
     held: dict[str, bytes] = {}
@@ -2711,12 +2924,51 @@ def _left_out_pins(
                 held[held_path] = raw
             if not exact and digest is not None and digest != here.artifact_digest:
                 moves[digest] = here.artifact_digest
+    # Each required external SubjectKind group resolves at least one arm live.
+    for _source, group in required_groups:
+        live_arms = False
+        for kind in group:
+            qualified = f"SubjectKind:{kind}"
+            held_path = paths.get(qualified)
+            raw = None if held_path is None else tree.get(held_path)
+            here = None if held_path is None or raw is None else _artifact_state(held_path, raw)
+            if here is not None and here.lifecycle.state == "live":
+                assert held_path is not None and raw is not None
+                held[held_path] = raw
+                live_arms = True
+        if live_arms:
+            continue
+        req_arm = next(
+            ((kind, r) for kind in group for p, r in owners if kind.startswith(p)),
+            None,
+        )
+        all_owned = [
+            (kind, r)
+            for kind in group
+            if (r := next((rec for p, rec in all_owners if kind.startswith(p)), None)) is not None
+        ]
+        chosen = req_arm or (all_owned[0] if len(all_owned) == len(group) and all_owned else None)
+        if chosen is not None:
+            missing_kind, owner = chosen
+            raise RequestRefusedError(
+                KIT_REQUIRES_UNRESOLVED,
+                requires_unresolved_message(
+                    manifest.kit_id,
+                    manifest.version,
+                    owner.kit_id,
+                    f"SubjectKind:{missing_kind}",
+                    exact=False,
+                ),
+                repair=RepairOperation(
+                    operation="cruxible.kit.add", arguments={"kit": owner.kit_id}
+                ),
+            )
     # A key type names one of the left-out kind's keys, as this instance holds it.
     for path in sorted(contents):
         if not path.startswith("contracts/"):
             continue
-        for name, found in _contract_key_kinds(json.loads(contents[path])):
-            owner = next((r for p, r in owners if name.startswith(p)), None)
+        for name, found in _contract_key_kinds(payloads[path]):
+            owner = next((r for p, r in all_owners if name.startswith(p)), None)
             if owner is None or name.startswith(manifest.owns):
                 continue
             problem = key_type_problem(found, held.get)
@@ -2724,6 +2976,45 @@ def _left_out_pins(
                 raise RequestRefusedError(
                     KIT_REQUIRES_UNRESOLVED,
                     f"{path}: {problem}. "
+                    + requires_unresolved_message(
+                        manifest.kit_id,
+                        manifest.version,
+                        owner.kit_id,
+                        f"SubjectKind:{name}",
+                        exact=False,
+                    ),
+                    repair=RepairOperation(
+                        operation="cruxible.kit.add", arguments={"kit": owner.kit_id}
+                    ),
+                )
+    # An object-key inverse names a key of every left-out object SubjectKind.
+    for path in sorted(contents):
+        if not path.startswith("claim-types/"):
+            continue
+        try:
+            claim_type = ClaimType.model_validate(payloads[path])
+        except ValueError:
+            continue
+        inverse = claim_type.inverse
+        if inverse is None or not isinstance(inverse.key, ClaimInverseObjectKeyPart):
+            continue
+        for name in subject_value_kinds(claim_type.value):
+            if _is_local_or_reserved_kind(name, manifest.owns, carried_kinds):
+                continue
+            owner = next((r for p, r in all_owners if name.startswith(p)), None)
+            if owner is None:
+                continue
+            sk_path = subject_kind_path(name)
+            sk_raw = held.get(sk_path)
+            declared = None if sk_raw is None else parse_subject_kind(sk_raw, path=sk_path)
+            if (
+                declared is None
+                or declared.lifecycle.state != "live"
+                or inverse.key.predicate not in declared.keys
+            ):
+                raise RequestRefusedError(
+                    KIT_REQUIRES_UNRESOLVED,
+                    f"{path}: inverse key {inverse.key.predicate!r} is not a key of {name}. "
                     + requires_unresolved_message(
                         manifest.kit_id,
                         manifest.version,
@@ -3077,12 +3368,22 @@ def _add_kit(
     _refuse_lowering_below_dependents(
         manifest.kit_id, manifest.version, (receipt for receipt in receipts if receipt.artifacts)
     )
+    other_installed = {
+        receipt.kit_id: receipt
+        for receipt in receipts
+        if receipt.artifacts and receipt.kit_id != manifest.kit_id
+    }
     held: dict[str, bytes] = {}
     left_out_moves: dict[str, str] = {}
-    if required:
+    if required or other_installed:
         with instance.bind_accepted_projection(mode.head) as projection:
             held, left_out_moves = _left_out_pins(
-                projection.typed.connection, tree, manifest, contents, required
+                projection.typed.connection,
+                tree,
+                manifest,
+                contents,
+                required,
+                other_installed=other_installed,
             )
     ownership = _ownership_conflicts(receipts, tree, manifest)
     if ownership:
