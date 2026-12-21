@@ -1568,3 +1568,106 @@ def test_evicted_base_projection_falls_back_in_listing_and_refuses_recompile(
     monkeypatch.setattr(instance, "bind_accepted_projection", failing_bind)
     with pytest.raises(ProjectionIntegrityError, match="corrupt projection"):
         service_list_playbill_proposals(instance)
+
+
+def test_prepare_approval_checks_reviewed_digest_before_landing_for_late_signer(
+    tmp_path: Path,
+) -> None:
+    """A mismatched reviewed_candidate_digest refuses before land_for_signer mutates state."""
+    from cruxible_client.contracts.errors import ReviewedCandidateChanged
+    from cruxible_core.governance.keys import generate_client_principal_key
+    from cruxible_core.service.authoring.documents import (
+        service_propose_playbill_principal_change,
+    )
+
+    instance, owner = seed_write_surface(tmp_path, self_approval=False)
+    reviewer = client_material(tmp_path, instance)
+    source_id = _pending(instance, _set(f"{KIND}/wi-1", "title", "before late signer"))
+    source = _proposal_result(instance, source_id)
+    assert source.candidate is not None
+    reviewed = source.candidate.candidate_digest
+
+    late = generate_client_principal_key(
+        tmp_path / "late-keys",
+        principal_id="late",
+        kind="ordinary",
+        forbidden_roots=(instance.root,),
+    )
+    registration = service_propose_playbill_principal_change(
+        instance,
+        principal=late.principal,
+        actor_id="owner",
+        proposal_name="register-late-digest-check",
+        timestamp="2026-09-29T12:40:00.000000Z",
+    ).proposal
+    assert registration.candidate is not None
+    for material in (owner, reviewer):
+        service_submit_playbill_approval(
+            instance,
+            proposal_id=registration.admission.proposal_id,
+            attestation=_sign(
+                material,
+                registration.candidate.candidate_digest,
+                registration.candidate.candidate.parent_semantic_root,
+            ).attestation,
+            authenticated_submitter=material.principal.principal_id,
+            activate_when_complete=True,
+            may_activate=True,
+        )
+
+    wrong = "sha256:" + "a" * 64
+    access = BodyAccessContext(principal_id="late", can_read_body=True)
+    land_called = False
+
+    def record_land() -> str:
+        nonlocal land_called
+        land_called = True
+        return "late"
+
+    proposals_before = [
+        (entry.proposal_id, entry.status, entry.superseded_by)
+        for entry in service_list_playbill_proposals(instance).entries
+    ]
+    head_before = instance.accepted_coordinate()
+    refs_before = dict(instance._ledger.mirror_refs())
+
+    with pytest.raises(ReviewedCandidateChanged) as mismatch:
+        service_prepare_playbill_approval(
+            instance,
+            proposal_id=source_id,
+            signer_id="late",
+            access=access,
+            land=record_land,
+            reviewed_candidate_digest=wrong,
+        )
+
+    assert not land_called
+    assert mismatch.value.current_proposal_id == source_id
+    assert mismatch.value.current_candidate_digest == reviewed
+    assert mismatch.value.reviewed_candidate_digest == wrong
+    assert [
+        (entry.proposal_id, entry.status, entry.superseded_by)
+        for entry in service_list_playbill_proposals(instance).entries
+    ] == proposals_before
+    assert instance.accepted_coordinate() == head_before
+    assert dict(instance._ledger.mirror_refs()) == refs_before
+
+    # Matching digest preserves today's behavior: lands a successor and names it.
+    with pytest.raises(ReviewedCandidateChanged) as matched:
+        service_prepare_playbill_approval(
+            instance,
+            proposal_id=source_id,
+            signer_id="late",
+            access=access,
+            land=record_land,
+            reviewed_candidate_digest=reviewed,
+        )
+
+    assert land_called
+    successor_id = matched.value.current_proposal_id
+    assert successor_id != source_id
+    assert matched.value.reviewed_candidate_digest == reviewed
+    assert matched.value.members_identical is True
+    assert service_playbill_proposal_status(instance, proposal_id=source_id).superseded_by == (
+        successor_id
+    )

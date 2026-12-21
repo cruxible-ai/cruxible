@@ -868,6 +868,15 @@ def service_prepare_playbill_approval(
     if review.parent_semantic_root != head_root:
         # Nothing to sign for: an accepted proposal's change is already in state.
         refuse_accepted(instance, review.proposal_id, review.candidate_digest)
+    if reviewed_candidate_digest is not None and (
+        review.candidate_digest != reviewed_candidate_digest
+    ):
+        raise ReviewedCandidateChanged(
+            review.proposal_id,
+            reviewed_candidate_digest=reviewed_candidate_digest,
+            current_proposal_id=review.proposal_id,
+            current_candidate_digest=str(review.candidate_digest),
+        )
     generation = instance.generation_for_semantic_root(review.parent_semantic_root)
     if review.parent_semantic_root != head_root and not _active_in(
         generation.principals, signer_id
@@ -908,15 +917,6 @@ def service_prepare_playbill_approval(
             return service_prepare_playbill_approval(
                 instance, proposal_id=landed.proposal_id, signer_id=signer_id, access=access
             )
-    if reviewed_candidate_digest is not None and (
-        review.candidate_digest != reviewed_candidate_digest
-    ):
-        raise ReviewedCandidateChanged(
-            review.proposal_id,
-            reviewed_candidate_digest=reviewed_candidate_digest,
-            current_proposal_id=review.proposal_id,
-            current_candidate_digest=str(review.candidate_digest),
-        )
     principal = generation.principals.require_active(signer_id)
     _refuse_ineligible_signer(principal, review)
     required_workspace_sources: tuple[str, ...] = ()
