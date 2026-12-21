@@ -2,7 +2,7 @@
 
 This inventory covers Cruxible 0.8.x. It was checked against the
 [0.8.3 source](https://github.com/cruxible-ai/cruxible/tree/v0.8.3) and
-the provider runtime pinned in `uv.lock` (`cruxible-provider-runtime==0.7.0`).
+the provider runtime pinned in `uv.lock` (`cruxible-provider-runtime==0.7.1`).
 The security kit example below has its own version. Check the installed kit,
 provider builds and enabled Lines when assessing a deployment.
 
@@ -95,7 +95,7 @@ check leaves explicit downloads and provider traffic enabled.
 privileges. The runtime records endpoints contacted through instrumented
 clients. A provider can use other network clients, so receipts alone cannot
 establish that no other traffic occurred. See the
-[runtime's egress model](https://github.com/cruxible-ai/cruxible-providers/blob/cruxible-provider-runtime-v0.7.0/packages/cruxible-provider-runtime/src/cruxible_provider_runtime/egress.py).
+[runtime's egress model](https://github.com/cruxible-ai/cruxible-providers/blob/cruxible-provider-runtime-v0.7.1/packages/cruxible-provider-runtime/src/cruxible_provider_runtime/egress.py).
 
 ### Security kit providers
 
