@@ -1475,3 +1475,96 @@ def test_a_list_page_loads_closing_reasons_for_its_own_rows_only(
 
     with pytest.raises(ListCursorStale):
         service_list_playbill_proposals(instance, status="settled", limit=1, cursor=cursor)
+
+
+def test_evicted_base_projection_falls_back_in_listing_and_refuses_recompile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An evicted base projection marks that proposal stale instead of breaking the listing."""
+    from cruxible_client.contracts.write import WriteOutcome, WriteRequest
+    from cruxible_core.indexes.sqlite import ProjectionIntegrityError
+    from cruxible_core.runtime.retention import RetentionSettings
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from tests.core_support._write_support import caller
+    from tests.test_indexes.test_projection_retention import _manifest_oids
+
+    instance = seed_write_surface(tmp_path)[0]
+    instance.retention = RetentionSettings(generations=2)
+    wi1 = f"{KIND}/wi-1"
+
+    def _w(*changes: dict[str, object], accept: str = "if_allowed") -> WriteOutcome:
+        return service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {
+                    "because": "Evicted base staleness test.",
+                    "accept": accept,
+                    "changes": list(changes),
+                }
+            ),
+            caller=caller(),
+        )
+
+    assert _w({"op": "add", "subject": wi1, "field": "labels", "value": "seed"}).status == (
+        "accepted"
+    )
+    evicted_base_oid = instance.accepted_coordinate().git_oid
+    evicted_outcome = _w(
+        {"op": "add", "subject": wi1, "field": "labels", "value": "evicted-val"},
+        accept="never",
+    )
+    assert evicted_outcome.proposal is not None
+    evicted_pid = evicted_outcome.proposal.proposal_id
+
+    for label in ("sib-1", "sib-2", "sib-3"):
+        assert _w({"op": "add", "subject": wi1, "field": "labels", "value": label}).status == (
+            "accepted"
+        )
+
+    healthy_base_oid = instance.accepted_coordinate().git_oid
+    healthy_outcome = _w(
+        {"op": "add", "subject": wi1, "field": "labels", "value": "healthy-val"},
+        accept="never",
+    )
+    assert healthy_outcome.proposal is not None
+    healthy_pid = healthy_outcome.proposal.proposal_id
+
+    assert _w({"op": "add", "subject": wi1, "field": "labels", "value": "sib-4"}).status == (
+        "accepted"
+    )
+    instance.evict_projection_pieces()
+    retained = _manifest_oids(instance)
+    assert evicted_base_oid not in retained
+    assert healthy_base_oid in retained
+
+    # Listing must never rebuild historical projections.
+    monkeypatch.setattr(
+        instance.historical_projections,
+        "bind_historical_projection",
+        lambda **kwargs: pytest.fail("unexpected historical projection build during listing"),
+    )
+
+    listing = service_list_playbill_proposals(instance)
+    by_id = {entry.proposal_id: entry for entry in listing.entries}
+    assert by_id[evicted_pid].status == "awaiting_readmit"
+    assert by_id[evicted_pid].stale_paths
+    assert by_id[healthy_pid].status == "open"
+    assert by_id[healthy_pid].stale_paths == ()
+
+    # Recompile path returns typed ProposalStale instead of raising ProjectionEvicted.
+    with pytest.raises(ProposalStale) as exc_info:
+        service_activate_playbill_proposal(instance, proposal_id=evicted_pid, activated_by="owner")
+    assert exc_info.value.reason == "changed_since_base"
+
+    # Non-eviction ProjectionIntegrityError must not be swallowed.
+    real_bind = instance.bind_accepted_projection
+
+    def failing_bind(coordinate):  # type: ignore[no-untyped-def]
+        if coordinate.git_oid == healthy_base_oid:
+            raise ProjectionIntegrityError("corrupt projection")
+        return real_bind(coordinate)
+
+    monkeypatch.setattr(instance, "bind_accepted_projection", failing_bind)
+    with pytest.raises(ProjectionIntegrityError, match="corrupt projection"):
+        service_list_playbill_proposals(instance)

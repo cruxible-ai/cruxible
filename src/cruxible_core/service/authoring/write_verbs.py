@@ -9840,6 +9840,7 @@ def targeted_slot_recompile_guard(
     """
     from cruxible_client.contracts.claim_types import claim_type_path, parse_claim_type
     from cruxible_client.contracts.claims import NoneClaimObject
+    from cruxible_core.indexes.sqlite import ProjectionEvicted
 
     payload = intent.payload
     if not isinstance(payload, ChangeSetAuthoringPayload):
@@ -9892,9 +9893,14 @@ def targeted_slot_recompile_guard(
                     f"{member.retires} changed or was retired at the head since its base",
                     (),
                 )
-            if _claim_live_evidence_at(instance, base, member.retires) != _claim_live_evidence_at(
-                instance, head, member.retires
-            ):
+            try:
+                base_evidence = _claim_live_evidence_at(instance, base, member.retires)
+            except ProjectionEvicted:
+                return (
+                    f"{member.retires} base projection was evicted and could not be verified",
+                    (),
+                )
+            if base_evidence != _claim_live_evidence_at(instance, head, member.retires):
                 return (
                     f"{member.retires} evidence attachments changed at the head since its base",
                     (),
@@ -9903,15 +9909,22 @@ def targeted_slot_recompile_guard(
             if isinstance(stmt_obj, (SubjectClaimObject, LiteralClaimObject)):
                 shown = _shown_value_from_claim_object(stmt_obj)
                 wanted = _value_key(shown)
-                at_base = _slot_claims_for_value_type_at(
-                    instance,
-                    base,
-                    slot_key[0],
-                    slot_key[1],
-                    claim_type.value,
-                    shown,
-                    qualifier=slot_key[2],
-                )
+                try:
+                    at_base = _slot_claims_for_value_type_at(
+                        instance,
+                        base,
+                        slot_key[0],
+                        slot_key[1],
+                        claim_type.value,
+                        shown,
+                        qualifier=slot_key[2],
+                    )
+                except ProjectionEvicted:
+                    return (
+                        f"{slot_key[1]} base projection was evicted; "
+                        "targeted retirement could not be verified at the head",
+                        (),
+                    )
                 at_head = _slot_claims_for_value_type_at(
                     instance,
                     head,
@@ -9946,9 +9959,17 @@ def targeted_slot_recompile_guard(
                         or ""
                     )
                 )
-                if _slot_unit_none_claims_at(
-                    instance, base, slot_key[0], slot_key[1], unit, slot_key[2]
-                ) != _slot_unit_none_claims_at(
+                try:
+                    base_none = _slot_unit_none_claims_at(
+                        instance, base, slot_key[0], slot_key[1], unit, slot_key[2]
+                    )
+                except ProjectionEvicted:
+                    return (
+                        f"{slot_key[1]} base projection was evicted; "
+                        "inverse unit could not be verified at the head",
+                        (),
+                    )
+                if base_none != _slot_unit_none_claims_at(
                     instance, head, slot_key[0], slot_key[1], unit, slot_key[2]
                 ):
                     return (
@@ -9999,15 +10020,22 @@ def targeted_slot_recompile_guard(
                 if not pending_obj:
                     shown = _shown_value_from_claim_object(draft_obj)
                     wanted = _value_key(shown)
-                    at_base = _slot_claims_for_value_type_at(
-                        instance,
-                        base,
-                        slot_key[0],
-                        slot_key[1],
-                        claim_type.value,
-                        shown,
-                        qualifier=slot_key[2],
-                    )
+                    try:
+                        at_base = _slot_claims_for_value_type_at(
+                            instance,
+                            base,
+                            slot_key[0],
+                            slot_key[1],
+                            claim_type.value,
+                            shown,
+                            qualifier=slot_key[2],
+                        )
+                    except ProjectionEvicted:
+                        return (
+                            f"{slot_key[1]} base projection was evicted; "
+                            "targeted add could not be verified at the head",
+                            (),
+                        )
                     at_head = _slot_claims_for_value_type_at(
                         instance,
                         head,
@@ -10028,11 +10056,23 @@ def targeted_slot_recompile_guard(
                             "since its base",
                             (),
                         )
-                none_unit = _inverse_unit_for_object(instance, base, claim_type, draft_obj)
+                try:
+                    none_unit = _inverse_unit_for_object(instance, base, claim_type, draft_obj)
+                    add_base_none = (
+                        None
+                        if none_unit is None
+                        else _slot_unit_none_claims_at(
+                            instance, base, slot_key[0], slot_key[1], none_unit, slot_key[2]
+                        )
+                    )
+                except ProjectionEvicted:
+                    return (
+                        f"{slot_key[1]} base projection was evicted; "
+                        "inverse unit could not be verified at the head",
+                        (),
+                    )
                 if none_unit is not None:
-                    if _slot_unit_none_claims_at(
-                        instance, base, slot_key[0], slot_key[1], none_unit, slot_key[2]
-                    ) != _slot_unit_none_claims_at(
+                    if add_base_none != _slot_unit_none_claims_at(
                         instance, head, slot_key[0], slot_key[1], none_unit, slot_key[2]
                     ):
                         return (
