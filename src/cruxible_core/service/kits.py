@@ -1733,13 +1733,14 @@ _SUBJECT_KIND_CONSUMER_PREFIXES: tuple[str, ...] = (
 def _definition_subject_kind_groups(
     tree: Mapping[str, bytes],
     *,
-    owner_owns_by_path: Mapping[str, tuple[str, ...]] = {},
     exclude_paths: AbstractSet[str] = frozenset(),
 ) -> dict[str, list[tuple[str, ArtifactIdentity, tuple[tuple[str, ...], ...]]]]:
     """SubjectKind name -> live definitions naming it in a required SubjectKind group.
 
     Scans only definition subtrees via ``paths_with_prefix`` (O(definitions),
-    never Claims, Subjects, or Captures).
+    never Claims, Subjects, or Captures). Keeps complete groups (filtering only
+    built-in reserved kinds) so lifecycle checks decide by which arms remain
+    live after the change rather than by a consumer kit's prefix.
     """
 
     by_kind: dict[str, list[tuple[str, ArtifactIdentity, tuple[tuple[str, ...], ...]]]] = {}
@@ -1751,11 +1752,7 @@ def _definition_subject_kind_groups(
             state = parse_dependency_artifact(path, raw)
             if state is None or state.lifecycle.state != "live":
                 continue
-            groups = _required_subject_kind_groups(
-                path,
-                json.loads(raw),
-                owns=owner_owns_by_path.get(path, ()),
-            )
+            groups = _required_subject_kind_groups(path, json.loads(raw))
             if not groups:
                 continue
             entry = (path, state.identity, groups)
@@ -1906,9 +1903,6 @@ def _settle_dropped(
     other_owner_kit: dict[str, str] = {
         entry.path: r.kit_id for r in other_receipts.values() for entry in r.artifacts
     }
-    other_owner_owns: dict[str, tuple[str, ...]] = {
-        entry.path: r.owns for r in other_receipts.values() for entry in r.artifacts
-    }
 
     dropped_kinds = {state.identity.kind for state in dropped_states.values()}
     capture_consumers = (
@@ -1916,11 +1910,7 @@ def _settle_dropped(
     )
     # A dropped definition can survive (immutable, explicitly kept, or needed by
     # another survivor). Filter consumers by the current retirement set below.
-    sk_consumers = (
-        _definition_subject_kind_groups(after, owner_owns_by_path=other_owner_owns)
-        if "SubjectKind" in dropped_kinds
-        else {}
-    )
+    sk_consumers = _definition_subject_kind_groups(after) if "SubjectKind" in dropped_kinds else {}
     keyed_by_predicate, pair_by_end = (
         _keyed_subject_kinds_index(after)
         if ("ClaimType" in dropped_kinds or "SubjectKind" in dropped_kinds)
@@ -4332,14 +4322,10 @@ def _remove_kit(
         other_owner_kit = {
             entry.path: other.kit_id for other in other_receipts for entry in other.artifacts
         }
-        other_owner_owns = {
-            entry.path: other.owns for other in other_receipts for entry in other.artifacts
-        }
         # Kept Contracts still consume their kinds. Frozen pair endpoints alone
         # may keep naming a retired kind (R13).
         sk_consumers = _definition_subject_kind_groups(
             tree,
-            owner_owns_by_path=other_owner_owns,
             exclude_paths=diff.writes.keys() | frozen_endpoints,
         )
         blocking_kits: set[str] = set()
@@ -4613,9 +4599,7 @@ def _refuse_unresolved_required_definitions(
                 or (exact and pin_digest is not None and target_state.artifact_digest != pin_digest)
             ):
                 refuse(identity.qualified, exact=exact)
-        for group in _required_subject_kind_groups(
-            entry.path, payload, owns=dependent.owns, local_kinds=local_kinds
-        ):
+        for group in _required_subject_kind_groups(entry.path, payload):
             owned_arms = [kind for kind in group if kind.startswith(required_kit.owns)]
             if not owned_arms:
                 continue

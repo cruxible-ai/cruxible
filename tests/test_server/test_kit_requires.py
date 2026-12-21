@@ -1620,3 +1620,105 @@ def test_upgrade_transitively_preserves_pair_kind_and_its_external_end(tmp_path:
     assert actions["ClaimType:assurance.binding.requirement"] == "keep"
     assert actions["SubjectKind:assurance.binding"] == "retire"
     assert actions["SubjectKind:assurance.requirement"] == "retire"
+
+
+def test_sequential_kit_changes_cannot_retire_last_live_kind_for_retained_contract(
+    tmp_path: Path,
+) -> None:
+    """Lifecycle checks decide by arms live after the change, not by kit prefix."""
+    from cruxible_client.contracts.subject_kinds import parse_subject_kind
+
+    outside_v1 = _kind_bundle("outside", "1.0.0", "outside.", "outside.item")
+    outside_v2 = _kind_bundle("outside", "2.0.0", "outside.", "outside.other")
+    row = Contract.model_validate(
+        {"name": "web.row", "version": 1, "fields": {"item": "subject<outside.item | web.item>"}}
+    )
+    pub = _instance(tmp_path / "pub", outside_v1)
+    accept_tree(pub, {**_item_kind(), **_contract_files(row)}, name="web-union-contract")
+    web_v1 = service_build_kit(
+        pub, KitBuildRequest(kit_id="web", version="1.0.0", owns=("web.",))
+    ).bundle
+    # Build/install manifest policy is unchanged: owned union arm does not force requires.
+    assert web_v1.manifest.requires == ()
+    web_v2 = _kind_bundle("web", "2.0.0", "web.", "web.other")
+
+    # Order 1: upgrade web dropping web.item (outside.item stays live), then try to remove outside.
+    host1 = _instance(tmp_path / "order1", outside_v1, web_v1)
+    upgraded_web = _add(host1, web_v2)
+    assert upgraded_web.status == "accepted"
+    up_actions = {item.identity: item.action for item in upgraded_web.plan}
+    assert up_actions["Contract:web.row/v1"] == "keep"
+    assert up_actions["SubjectKind:web.item"] == "retire"
+
+    for dry_run in (True, False):
+        with pytest.raises(RequestRefusedError) as refused:
+            service_remove_kit(
+                host1,
+                KitRemoveRequest(kit_id="outside", dry_run=dry_run),
+                actor_id="owner",
+                timestamp=STAMP,
+            )
+        assert refused.value.error_code == "cruxible.kit.remove_required"
+
+    # Upgrading outside to drop outside.item keeps it live and refuses forced retirement.
+    upgraded_out = _add(host1, outside_v2)
+    assert upgraded_out.status == "accepted"
+    assert {item.identity: item.action for item in upgraded_out.plan}[
+        "SubjectKind:outside.item"
+    ] == "keep"
+    with pytest.raises(RequestRefusedError) as forced_out:
+        _add(host1, outside_v2, retire_dependents=("SubjectKind:outside.item",))
+    assert forced_out.value.error_code == "cruxible.kit.requires_unresolved"
+    tree1 = host1.tree_at(host1.accepted_coordinate().git_oid)
+    assert (
+        parse_subject_kind(
+            tree1[subject_kind_path("outside.item")], path=subject_kind_path("outside.item")
+        ).lifecycle.state
+        == "live"
+    )
+
+    # Order 1b: remove web while outside.item is live (Contract:web.row/v1 stays retained),
+    # then removing outside must block on the retained immutable Contract.
+    host1b = _instance(tmp_path / "order1b", outside_v1, web_v1)
+    removed_web = _remove(host1b, "web")
+    assert removed_web.status == "accepted"
+    assert {item.identity: item.action for item in removed_web.plan}["SubjectKind:web.item"] == (
+        "retire"
+    )
+    for dry_run, expected_status in ((True, "would_block"), (False, "blocked")):
+        blocked = service_remove_kit(
+            host1b,
+            KitRemoveRequest(kit_id="outside", dry_run=dry_run),
+            actor_id="owner",
+            timestamp=STAMP,
+        )
+        assert blocked.status == expected_status
+        assert blocked.detail and "Contract:web.row/v1" in blocked.detail
+
+    # Order 2: remove outside first (allowed because web.item is live), then upgrade/remove web.
+    host2 = _instance(tmp_path / "order2", outside_v1, web_v1)
+    removed_out = _remove(host2, "outside")
+    assert removed_out.status == "accepted"
+    assert {item.identity: item.action for item in removed_out.plan}[
+        "SubjectKind:outside.item"
+    ] == "retire"
+
+    # Now web.item is the last live arm: upgrade must keep it and refuse forced retirement.
+    upgraded_web2 = _add(host2, web_v2)
+    assert upgraded_web2.status == "accepted"
+    up2_actions = {item.identity: item.action for item in upgraded_web2.plan}
+    assert up2_actions["Contract:web.row/v1"] == "keep"
+    assert up2_actions["SubjectKind:web.item"] == "keep"
+    with pytest.raises(RequestRefusedError) as forced_web:
+        _add(host2, web_v2, retire_dependents=("SubjectKind:web.item",))
+    assert forced_web.value.error_code == "cruxible.kit.requires_unresolved"
+    assert "Contract:web.row/v1" in str(forced_web.value)
+    for dry_run, expected_status in ((True, "would_block"), (False, "blocked")):
+        blocked_web = service_remove_kit(
+            host2,
+            KitRemoveRequest(kit_id="web", dry_run=dry_run),
+            actor_id="owner",
+            timestamp=STAMP,
+        )
+        assert blocked_web.status == expected_status
+        assert blocked_web.detail and "Contract:web.row/v1" in blocked_web.detail
