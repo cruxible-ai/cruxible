@@ -7,6 +7,70 @@ that lands it; entries move under a version heading when the release is
 tagged. Work items for these changes live on the active release line in
 the project's own state instance.
 
+## [0.8.3] - 2026-12-21
+
+A security release. Upgrade from any 0.8.x version, and upgrade
+`cruxible-provider-runtime` to 0.7.1 and `cruxible-provider-web` to 0.7.3 with
+it. Existing instances need no compiler upgrade.
+
+### Security
+
+- **Approvals are verified before anything changes.** Approving or activating a
+  proposal behind the head now checks the signature, signer and reviewed digest
+  before it is moved to the head. If moving it changes its contents, it needs a
+  fresh review.
+- **Capture erasure** requires the Capture's own erasure authority and refuses
+  records, Documents, Provider code and bodies another Capture must keep,
+  including uncited Captures from runs. It also refuses when the run journal is
+  missing or has lost records. Known gap: a run can record the same bytes while
+  they are being erased, so pause runs and Lines before erasing.
+- **Ledger mirrors** accept SSH and HTTPS remotes only, without redirects or
+  hooks. `CRUXIBLE_MIRROR_TOKEN` is sent only to the repository named in
+  `CRUXIBLE_MIRROR_TOKEN_URL`.
+- **Read-only SQL** limits result values, temporary storage and concurrent
+  queries, and refuses `EXPLAIN`. Large sorts can still use more memory than the
+  temporary storage limit.
+- **Event streams** recheck the reader's credential and principal, close when
+  either is revoked, and are limited in number.
+- **Instance policy changes need `admin`**, including the approval policy and
+  the Procedure runtime policy. Replacing another principal's key needs
+  recovery authority.
+- **Cloud commands** require HTTPS for remote servers, check the device login
+  address, and let `cruxible pull` verify a snapshot against a trust root or
+  SHA-256 you supply.
+- **Explicit evidence allowlists are strict.** A ClaimType that names its
+  CaptureContracts no longer also admits the output of any Procedure. ClaimTypes
+  already accepted keep their stored rules.
+- Request bodies are bounded, and permissions are checked before they are read.
+  Capture upload parts are the exception: up to 512 KiB is read first.
+- New WebAuthn approvals must use low-S signatures.
+
+### Changed
+
+- `proposal review` marks file quotes the daemon could not verify as asserted by
+  the proposer.
+- The MCP tool list is about 45 KB instead of 630 KB.
+- CLI `--json` output always carries full Claim IDs, and errors under `--json`
+  are JSON.
+- `kit build` records kits that own the Subject kinds a kit requires. Install,
+  upgrade and remove keep those kinds available to the kits that depend on them.
+  Removing a kit is refused when Contracts that stay behind still need its kinds,
+  which now applies to the security kit. A pending kit change that retires a kind
+  must be submitted again if other changes were accepted first.
+- New scalar `decimal` fields are refused, because their fractional values could
+  not be written. Existing fields still work.
+- Hosted deployments can register an isolated executor for provider code. Local
+  installs behave as before.
+
+### Fixed
+
+- Provider runs on macOS no longer fail when `/usr/sbin` is missing from the
+  daemon's `PATH`, and failed runs report the cause.
+- A missing or damaged stored body no longer breaks `next`, coverage or audit.
+  A physically damaged history index is rebuilt at startup.
+- `orient` lists principals, policies, runbooks and running work.
+- Concurrent `hook check` calls no longer move the event cursor backwards.
+
 ## [0.8.2] - 2026-12-19
 
 ### Added
