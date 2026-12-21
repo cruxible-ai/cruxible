@@ -155,7 +155,7 @@ class LedgerMirrorStateV1(BaseModel):
     @field_validator("url")
     @classmethod
     def _url(cls, value: str) -> str:
-        return validate_mirror_url(value, allow_local=True)
+        return validate_mirror_url(value, allow_local=True, allow_legacy_port=True)
 
 
 def read_mirror_state(root: Path) -> LedgerMirrorStateV1 | None:

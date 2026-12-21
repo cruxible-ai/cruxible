@@ -53,6 +53,7 @@ from cruxible_client.contracts.errors import (
     SettlementIntegrityError,
     SigningKeyError,
 )
+from cruxible_client.contracts.ledger_mirror import LedgerMirrorUrlInvalid
 from cruxible_client.contracts.principals import (
     PrincipalRegistrySnapshot,
     parse_principal_record,
@@ -1879,6 +1880,8 @@ class PlaybillInstance:
                     previous_attempt=state.attempted_refs,
                     retired_proposal=self._retired_mirror_proposal,
                 )
+            except LedgerMirrorUrlInvalid as exc:
+                detail = str(exc)[:500]
             except Exception as exc:  # noqa: BLE001 - remote failure never refuses local work
                 detail = f"publication failed: {type(exc).__name__}"[:500]
             with mirror_lock(self.root):

@@ -516,3 +516,85 @@ def test_remote_discovery_and_push_both_disable_file_hooks_and_redirects(
     monkeypatch.setattr(git_module, "_command", inspect)
     assert instance._ledger.push_mirror("https://example.invalid/team/project.git") is None
     assert calls == ["ls-remote", "push"]
+
+
+def test_stored_https_mirror_with_legacy_out_of_range_port_opens_but_refuses_bind_and_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from pydantic import ValidationError
+
+    from cruxible_client.contracts.canonical import canonical_bytes
+    from cruxible_client.contracts.types import Descriptor
+    from cruxible_core.ledger.ledger_mirror import LedgerMirrorStateV1, read_mirror_state
+    from cruxible_core.runtime.instance import DESCRIPTOR_FILE, PlaybillInstance
+
+    instance, _owner = initialize_local(tmp_path)
+    legacy_url = "https://forge.invalid:99999/team/ledger.git"
+
+    # Simulate a pre-0.8.3 descriptor and state file persisted with port 65536-99999.
+    descriptor_path = instance.root / DESCRIPTOR_FILE
+    payload = json.loads(descriptor_path.read_text(encoding="utf-8"))
+    payload["mirror_url"] = legacy_url
+    descriptor_path.write_bytes(canonical_bytes(payload) + b"\n")
+
+    state_payload = {
+        "tag": "playbill-ledger-mirror-state-v1",
+        "url": legacy_url,
+        "status": "behind",
+        "attempted_at": "2026-09-05T00:00:00Z",
+        "detail": "prior failure",
+    }
+    (instance.root / MIRROR_STATE_FILE).write_text(
+        json.dumps(state_payload, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+    # Opening and reading the existing descriptor and state tolerate the legacy port.
+    reopened = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
+    assert reopened.ledger_mirror_url() == legacy_url
+    stored_state = read_mirror_state(reopened.root)
+    assert isinstance(stored_state, LedgerMirrorStateV1)
+    assert stored_state.url == legacy_url
+
+    # Direct validation and setting refuse it with the typed error, never plain ValueError.
+    with pytest.raises(LedgerMirrorUrlInvalid) as exc_direct:
+        validate_mirror_url(legacy_url)
+    assert exc_direct.value.error_code == "cruxible.ledger.mirror_url_invalid"
+
+    with pytest.raises(LedgerMirrorUrlInvalid) as exc_set:
+        reopened.set_ledger_mirror(legacy_url)
+    assert exc_set.value.error_code == "cruxible.ledger.mirror_url_invalid"
+
+    # Publishing never touches Git and reports the typed error code (with or without token URL).
+    def no_transport(*args, **kwargs):
+        pytest.fail("invalid mirror port reached Git")
+
+    monkeypatch.setattr(git_module, "_command", no_transport)
+    push_detail = reopened._ledger.push_mirror(legacy_url)
+    assert push_detail is not None
+    assert "cruxible.ledger.mirror_url_invalid" in push_detail
+
+    monkeypatch.setenv("CRUXIBLE_MIRROR_TOKEN", "fixture")
+    monkeypatch.setenv("CRUXIBLE_MIRROR_TOKEN_URL", legacy_url)
+    published = reopened.publish_ledger_mirror(timeout=5)
+    assert published is not None
+    assert published.status == "behind"
+    assert published.detail is not None
+    assert "cruxible.ledger.mirror_url_invalid" in published.detail
+
+    # The operator can still clear the broken mirror binding.
+    assert reopened.clear_ledger_mirror() == legacy_url
+    assert reopened.ledger_mirror_url() is None
+
+    # Every other URL check on the read path remains enforced.
+    for still_refused in (
+        "https://token@forge.invalid:99999/team/ledger.git",
+        "http://forge.invalid/team/ledger.git",
+        "https://-evil.invalid/team/ledger.git",
+        "ext::sh -c evil",
+        "/srv/../etc/ledger.git",
+    ):
+        bad_payload = {**payload, "mirror_url": still_refused}
+        with pytest.raises((ValidationError, LedgerMirrorUrlInvalid)):
+            Descriptor.model_validate(bad_payload)
