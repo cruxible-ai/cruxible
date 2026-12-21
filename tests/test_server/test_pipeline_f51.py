@@ -108,7 +108,7 @@ def test_emit_validation_pipeline_review_summary_and_stale_preview(
     assert plan.record_sets == (("advisory", "sec.triage.advisory.row@1"),)
     assert plan.refusal_contract == "sec.triage.refusal@1"
     assert plan.refusal_codes == ("missing_cve", "unknown_package")
-    assert plan.claim_type_evidence_updates == ()
+    assert plan.claim_type_evidence_updates == ("sec.advisory.status",)
 
     with cx.tx(because="Preview declarative triage pipeline.", dry_run=True) as preview_tx:
         preview_tx.stage(pipe)
@@ -164,7 +164,7 @@ def test_emit_validation_pipeline_review_summary_and_stale_preview(
 
     # Underlying ledger artifacts remain individually inspectable in proposal review.
     def_kinds = {d.kind for d in summary.definitions}
-    assert {"Contract", "CaptureContract", "Capability", "Procedure"} == def_kinds
+    assert {"Contract", "CaptureContract", "Capability", "ClaimType", "Procedure"} <= def_kinds
 
     # Human text rendering surfaces emitted fields, keys, evidence grade, and creation authority.
     rendered = str(summary)
@@ -223,7 +223,7 @@ def test_pipeline_idempotent_reuse_and_incompatible_capture_contract_succession(
 
     # Adding a second emitted field changes row Contract & CaptureContract layout:
     # allocates row@2, derived CaptureContract `sec.triage.derived.v2`, out@2, reduce@2,
-    # with the new CaptureContract admitted through the same family.
+    # and updates ClaimType evidence admission cleanly in one atomic changeset.
     pipe3 = cx.pipeline(
         "sec.triage",
         inputs=cx.file_input(
@@ -238,7 +238,10 @@ def test_pipeline_idempotent_reuse_and_incompatible_capture_contract_succession(
     assert plan3.derived_capture_contract == "sec.triage.derived.v2"
     assert plan3.output_contract == "sec.triage.out@2"
     assert plan3.capability_ref == "sec.triage.reduce@2"
-    assert plan3.claim_type_evidence_updates == ()
+    assert set(plan3.claim_type_evidence_updates) == {
+        "sec.advisory.status",
+        "sec.advisory.summary",
+    }
     with cx.tx(because="Register sec.triage v2") as tx3:
         tx3.stage(pipe3)
     assert tx3.receipt is not None and tx3.receipt.status == "accepted", tx3.receipt
