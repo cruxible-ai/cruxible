@@ -204,8 +204,11 @@ def test_file_preflight_handles_captured_role_split_and_none_policies(
     )
     from cruxible_client.contracts.public_names import public_name
 
+    # A captured field needs a contract beyond the Claim's own words to be satisfiable.
     cap_pol = default_evidence_policy(
-        ("observation",), "captured", (public_name(COORDINATOR_SELF_SOURCE_CONTRACT_ID),)
+        ("observation",),
+        "captured",
+        (public_name(COORDINATOR_SELF_SOURCE_CONTRACT_ID), "c2.sensor"),
     )
     captured_policy = ClaimPolicy(
         evidence_requirement="captured", evidence_admission_policy=cap_pol
