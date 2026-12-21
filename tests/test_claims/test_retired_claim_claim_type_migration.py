@@ -75,6 +75,8 @@ def _setup_workspace_file(workspace: Path, rel_path: str, content: str) -> Path:
 def _verify_cold_replay(instance: PlaybillInstance, tmp_path: Path) -> None:
     """Copy the instance without projections or exhaust and verify genesis-rooted replay."""
     replay_root = tmp_path / "cold-replay"
+    # Upkeep after a write can pack refs and prune their loose files mid-copy.
+    instance.settled_workspace_advertisement()
     shutil.copytree(
         instance.root,
         replay_root,
