@@ -1527,8 +1527,11 @@ graph (its definition digest is recomputed).
 
 Required kits. A kit's manifest may list `requires: [{kit_id, min_version}]`.
 `build` leaves out pins and required external `SubjectKind` references to any
-installed kit's definitions and records that kit's version; optional references
-(unions naming an owned kind, optional Contract fields, unowned kinds) stay
+installed kit's definitions and records that kit's version. For a required union
+of external kinds, `build` lists each kit supplying a live alternative once.
+All listed kits must be installed at their minimum versions or later, even
+though one live alternative satisfies the union. Unions naming a kind in the
+kit being built, optional Contract `subject<...>` fields and unowned kinds stay
 optional. `add` refuses `cruxible.kit.requires_missing` below `min_version` and
 `cruxible.kit.requires_unresolved` when a left-out pin or required `SubjectKind`
 is absent (or `--retire-dependents` would break a dependent kit); upgrades keep

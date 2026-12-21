@@ -54,6 +54,22 @@ class _OptionalMachine(Subject):
     related: Ref[_OptionalMachine | _RequirementV1] | None = None
 
 
+class _Control(Subject):
+    kind: ClassVar[str] = "controls.control"
+    slug: Annotated[str, Field(key=True)]
+
+
+class _OtherControl(Subject):
+    kind: ClassVar[str] = "controls.other"
+    slug: Annotated[str, Field(key=True)]
+
+
+class _CrossOwnerMachine(Subject):
+    kind: ClassVar[str] = "plant.machine"
+    slug: Annotated[str, Field(key=True)]
+    governed_by: Ref[_RequirementV1 | _Control]
+
+
 @contextmanager
 def _disposable_sdk(root: Path):
     root.mkdir(parents=True, exist_ok=True)
@@ -79,6 +95,63 @@ def _remove(sdk, kit_id: str, *, dry_run: bool = False):
     return sdk._client.remove_kit(
         sdk._instance_id, KitRemoveRequest(kit_id=kit_id, dry_run=dry_run)
     )
+
+
+def test_cross_owner_union_requires_both_kits_and_one_live_kind(tmp_path: Path) -> None:
+    with _disposable_sdk(tmp_path / "owners") as sdk:
+        with sdk.tx(because="Define the two alternatives") as tx:
+            tx.schema(_RequirementV1, _Control)
+        assurance = _build(sdk, "assurance", "1.0.0")
+        controls = _build(sdk, "controls", "1.1.0")
+
+    with _disposable_sdk(tmp_path / "new-releases") as sdk:
+        with sdk.tx(because="Build releases without the original alternatives") as tx:
+            tx.schema(_RequirementOtherV2, _OtherControl)
+        new_assurance = _build(sdk, "assurance", "2.0.0")
+        new_controls = _build(sdk, "controls", "2.0.0")
+
+    with _disposable_sdk(tmp_path / "publisher") as sdk:
+        assert _add(sdk, controls).status == "accepted"
+        assert _add(sdk, assurance).status == "accepted"
+        with sdk.tx(because="Allow either an assurance requirement or a control") as tx:
+            tx.schema(_CrossOwnerMachine)
+        plant = _build(sdk, "plant", "1.0.0")
+        assert plant.manifest.requires == (
+            KitRequirement(kit_id="assurance", min_version="1.0.0"),
+            KitRequirement(kit_id="controls", min_version="1.1.0"),
+        )
+
+    with _disposable_sdk(tmp_path / "consumer") as sdk:
+        assert _add(sdk, controls).status == "accepted"
+        # A valid control alone cannot satisfy the manifest.
+        for dry_run in (True, False):
+            with pytest.raises(CoreError) as missing:
+                _add(sdk, plant, dry_run=dry_run)
+            assert missing.value.error_code == "cruxible.kit.requires_missing"
+        # Both kits are now present. Only the control kind is live.
+        assert _add(sdk, new_assurance).status == "accepted"
+        assert _add(sdk, plant, dry_run=True).status == "would_propose"
+        assert _add(sdk, plant).status == "accepted"
+        with pytest.raises(CoreError) as required:
+            _remove(sdk, "assurance")
+        assert required.value.error_code == "cruxible.kit.remove_required"
+        upgraded = _add(sdk, new_controls)
+        assert upgraded.status == "accepted"
+        assert {item.identity: item.action for item in upgraded.plan}[
+            "SubjectKind:controls.control"
+        ] == "keep"
+        with sdk.tx(because="Use the surviving alternative") as tx:
+            tx.put(_Control(slug="temp"))
+            tx.put(_CrossOwnerMachine(slug="fan", governed_by=Ref("controls.control/temp")))
+        assert tx.receipt.status == "accepted"
+
+    with _disposable_sdk(tmp_path / "no-live-kind") as sdk:
+        assert _add(sdk, new_assurance).status == "accepted"
+        assert _add(sdk, new_controls).status == "accepted"
+        for dry_run in (True, False):
+            with pytest.raises(CoreError) as unresolved:
+                _add(sdk, plant, dry_run=dry_run)
+            assert unresolved.value.error_code == "cruxible.kit.requires_unresolved"
 
 
 def test_cross_kit_subject_kind_composition_lifecycle_invariant(tmp_path: Path) -> None:

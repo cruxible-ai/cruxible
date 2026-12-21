@@ -1822,6 +1822,35 @@ def _kind_live_in_tree(
         return False
 
 
+def _immutable_consumer(
+    consumers: Iterable[tuple[str, ArtifactIdentity]],
+) -> ArtifactIdentity | None:
+    for path, consumer in consumers:
+        if path.startswith(("contracts/", "capabilities/", "documents/")):
+            return consumer
+    return None
+
+
+def _immutable_dependency_refusal(
+    identity: str, consumer: ArtifactIdentity, required: str
+) -> RequestRefusedError:
+    return RequestRefusedError(
+        KIT_REQUIRES_UNRESOLVED,
+        f"{identity} cannot be retired because immutable {consumer.qualified} "
+        f"requires {required} to stay live. Remove {identity} from retire_dependents "
+        "to keep it live.",
+        repair=HandEditRepair(
+            hand_edit=HandEditInstruction(
+                target=identity,
+                required_change=(
+                    f"Drop {identity} from retire_dependents so it stays live "
+                    f"for {consumer.qualified}."
+                ),
+            )
+        ),
+    )
+
+
 def _settle_dropped(
     tree: Mapping[str, bytes],
     installed: Mapping[str, KitInstalledArtifact],
@@ -1885,11 +1914,10 @@ def _settle_dropped(
     capture_consumers = (
         _evidence_rule_consumers_index(after) if "CaptureContract" in dropped_kinds else {}
     )
-    dropped_set = frozenset(dropped_paths)
+    # A dropped definition can survive (immutable, explicitly kept, or needed by
+    # another survivor). Filter consumers by the current retirement set below.
     sk_consumers = (
-        _definition_subject_kind_groups(
-            after, owner_owns_by_path=other_owner_owns, exclude_paths=dropped_set
-        )
+        _definition_subject_kind_groups(after, owner_owns_by_path=other_owner_owns)
         if "SubjectKind" in dropped_kinds
         else {}
     )
@@ -1997,13 +2025,46 @@ def _settle_dropped(
         for path in dropped_paths:
             state = dropped_states[path]
             identity = state.identity.qualified
-            previously = kept.get(path)
             dep_paths, direct_consumers = live_dependents_for(path, final_retiring)
+            blocker = _immutable_consumer(direct_consumers)
+            if path in kept_dropped and state.identity.kind == "SubjectKind":
+                # A key retained with its kind names the kind back. Don't
+                # count that cycle as another reason to keep the kind.
+                for cpath, cid in direct_consumers:
+                    if (
+                        cpath in kept_dropped
+                        and cid.kind == "ClaimType"
+                        and cid.qualified not in keep
+                        and any(sk == path for sk, _ in keyed_by_predicate.get(cid.name, ()))
+                    ):
+                        dep_paths.discard(cpath)
             dependents = len(dep_paths)
             # Counted against the post-diff tree, including semantic consumers.
             diff.semantic_counts[identity] = dependents
             immutable = state.artifact_kind in ("contract", "capability", "document")
             if path in kept_dropped:
+                detail = None
+                if immutable:
+                    detail = (
+                        _DOCUMENT_KEPT
+                        if state.artifact_kind == "document"
+                        else "Contract versions are immutable and remain accepted"
+                    )
+                elif blocker is not None:
+                    detail = f"immutable {blocker.qualified} requires {identity} to stay live"
+                elif identity not in keep:
+                    if state.identity.kind == "ClaimType" and direct_consumers:
+                        detail = f"{direct_consumers[0][1].qualified} requires this key"
+                    elif dependents:
+                        detail = (
+                            "the release dropped it and live artifacts depend on it; name it in "
+                            "retire_dependents (--retire-dependents) to retire it and them"
+                        )
+                    else:
+                        detail = (
+                            "the release dropped it and an earlier install kept it on purpose; "
+                            "name it in retire_dependents (--retire-dependents) to retire it"
+                        )
                 diff.plan.append(
                     KitPathPlan(
                         path=path,
@@ -2011,19 +2072,7 @@ def _settle_dropped(
                         identity=identity,
                         consequence="release_dropped",
                         dependent_count=dependents,
-                        detail=(
-                            _DOCUMENT_KEPT
-                            if state.artifact_kind == "document"
-                            else "Contract versions are immutable and remain accepted"
-                        )
-                        if immutable
-                        else None
-                        if identity in keep
-                        else "the release dropped it and live artifacts depend on it; name it in "
-                        "retire_dependents (--retire-dependents) to retire it and them"
-                        if dependents
-                        else "the release dropped it and an earlier install kept it on purpose; "
-                        "name it in retire_dependents (--retire-dependents) to retire it",
+                        detail=detail,
                     )
                 )
                 diff.kept.append(
@@ -2053,25 +2102,18 @@ def _settle_dropped(
                         arguments={"kit_id": dep_kit.kit_id},
                     ),
                 )
+            if blocker is not None:
+                raise _immutable_dependency_refusal(identity, blocker, identity)
             for consumer_path, consumer in direct_consumers:
-                if consumer_path.startswith(("contracts/", "capabilities/", "documents/")):
-                    raise RequestRefusedError(
-                        KIT_REQUIRES_UNRESOLVED,
-                        f"{identity} cannot be retired because immutable {consumer.qualified} "
-                        f"requires it live; keep {identity} live instead.",
-                        repair=HandEditRepair(
-                            hand_edit=HandEditInstruction(
-                                target=identity,
-                                required_change=(
-                                    f"Drop {identity} from retire_dependents so it stays live "
-                                    f"for {consumer.qualified}."
-                                ),
-                            )
-                        ),
-                    )
                 if consumer_path in kept_dropped:
-                    # Check whether the kept consumer is itself required by another kit.
-                    kept_deps, _ = live_dependents_for(consumer_path, final_retiring)
+                    # A retained Contract may require the kind whose key is
+                    # being retired. Retiring that kind too is then no repair.
+                    kept_deps, kept_consumers = live_dependents_for(consumer_path, final_retiring)
+                    kept_blocker = _immutable_consumer(kept_consumers)
+                    if kept_blocker is not None:
+                        raise _immutable_dependency_refusal(
+                            identity, kept_blocker, consumer.qualified
+                        )
                     kept_foreign = sorted(
                         {other_owner_kit[dep] for dep in kept_deps if dep in other_owner_kit}
                     )
@@ -4226,6 +4268,7 @@ def _remove_kit(
         )
     diff = _Diff()
     edited = []
+    frozen_endpoints: set[str] = set()
     back = _tree_back_remap((*receipt.artifacts, *receipt.carried), tree)
     for entry in receipt.artifacts:
         current = tree.get(entry.path)
@@ -4249,6 +4292,7 @@ def _remove_kit(
             )
             continue
         if state.artifact_kind == "claim-type" and _pair_endpoint(tree, entry.path, current):
+            frozen_endpoints.add(entry.path)
             diff.plan.append(
                 KitPathPlan(
                     path=entry.path,
@@ -4291,11 +4335,15 @@ def _remove_kit(
         other_owner_owns = {
             entry.path: other.owns for other in other_receipts for entry in other.artifacts
         }
-        own_paths = frozenset(diff.writes) | {entry.path for entry in receipt.artifacts}
+        # Kept Contracts still consume their kinds. Frozen pair endpoints alone
+        # may keep naming a retired kind (R13).
         sk_consumers = _definition_subject_kind_groups(
-            tree, owner_owns_by_path=other_owner_owns, exclude_paths=own_paths
+            tree,
+            owner_owns_by_path=other_owner_owns,
+            exclude_paths=diff.writes.keys() | frozen_endpoints,
         )
         blocking_kits: set[str] = set()
+        blocking_contracts: set[str] = set()
         blocking_local: set[str] = set()
         for sk_path in sorted(retiring_sks):
             kind_name = _artifact_state(sk_path, tree[sk_path]).identity.name
@@ -4310,6 +4358,8 @@ def _remove_kit(
                 ):
                     if cpath in other_owner_kit:
                         blocking_kits.add(other_owner_kit[cpath])
+                    elif cid.kind == "Contract":
+                        blocking_contracts.add(f"{cid.qualified} requires SubjectKind:{kind_name}")
                     else:
                         blocking_local.add(cid.qualified)
         if blocking_kits:
@@ -4320,6 +4370,18 @@ def _remove_kit(
                 repair=RepairOperation(
                     operation="cruxible.kit.remove", arguments={"kit_id": ordered_kits[0]}
                 ),
+            )
+        if blocking_contracts:
+            return KitChangeResult(
+                kit_id=request.kit_id,
+                version=receipt.version,
+                status="would_block" if mode.previewing else "blocked",
+                plan=plan,
+                detail=(
+                    f"cannot remove kit {request.kit_id}: {_named(sorted(blocking_contracts))}. "
+                    "Contract versions are immutable, so keep the kit installed."
+                ),
+                coordinate=mode.coordinate,
             )
         if blocking_local:
             ordered_local = sorted(blocking_local)

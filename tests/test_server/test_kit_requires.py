@@ -28,6 +28,7 @@ from cruxible_client.contracts.policies import (
     ClaimEvidenceAdmissionPolicy,
     ClaimEvidenceAdmissionRule,
 )
+from cruxible_client.contracts.repairs import HandEditRepair
 from cruxible_client.contracts.shapes import (
     Contract,
     contract_digest,
@@ -971,6 +972,16 @@ def test_list_ref_extension_field_query_and_disjunctive_external_kinds(tmp_path:
     assert plant_union.manifest.requires == (
         KitRequirement(kit_id="assurance", min_version="1.0.0"),
     )
+    # Both alternatives have one owner. Its upgrade may retire one, and
+    # removal of that sole owner still fails the manifest requirement.
+    with_both = _instance(tmp_path / "with-both", assurance_both, plant_union)
+    upgraded = _add(with_both, assurance_control_only)
+    assert upgraded.status == "accepted"
+    actions = {item.identity: item.action for item in upgraded.plan}
+    assert actions["SubjectKind:assurance.requirement"] == "retire"
+    with pytest.raises(RequestRefusedError) as required:
+        _remove(with_both, "assurance")
+    assert required.value.error_code == "cruxible.kit.remove_required"
     with_control = _instance(tmp_path / "with-control", assurance_control_only)
     assert _add(with_control, plant_union).status == "accepted"
     with_neither = _instance(tmp_path / "with-neither", assurance_other_only)
@@ -1215,6 +1226,100 @@ def test_upgrade_dropping_required_subject_kind_preserves_kind_and_key_for_depen
         ).lifecycle.state
         == "retired"
     )
+
+
+@pytest.mark.parametrize("field", ["subject<web.item>", "key<web.item>"])
+def test_retained_kit_contract_protects_its_own_kind_and_key(tmp_path: Path, field: str) -> None:
+    row = Contract.model_validate({"name": "web.row", "version": 1, "fields": {"item": field}})
+    files = {**_item_kind(), **_contract_files(row)}
+    original = build_kit(files, KitBuildRequest(kit_id="web", version="1.0.0", owns=("web.",)))
+    replacement = _kind_bundle("web", "2.0.0", "web.", "web.other")
+    host = _instance(tmp_path / "host", original)
+    kind, key, contract = "SubjectKind:web.item", "ClaimType:web.item.slug", "Contract:web.row/v1"
+
+    def check_blocked() -> None:
+        before = host.accepted_coordinate()
+        for dry_run in (True, False):
+            result = service_remove_kit(
+                host,
+                KitRemoveRequest(kit_id="web", dry_run=dry_run),
+                actor_id="owner",
+                timestamp=STAMP,
+            )
+            assert result.status == ("would_block" if dry_run else "blocked")
+            assert result.detail and kind in result.detail and contract in result.detail
+            assert "keep" in result.detail
+            for target in (kind, key):
+                with pytest.raises(RequestRefusedError) as refused:
+                    service_add_kit(
+                        host,
+                        KitAddRequest(
+                            bundle=replacement, retire_dependents=(target,), dry_run=dry_run
+                        ),
+                        actor_id="owner",
+                        timestamp=STAMP,
+                    )
+                assert refused.value.error_code == "cruxible.kit.requires_unresolved"
+                assert target in str(refused.value) and contract in str(refused.value)
+                assert kind in str(refused.value)
+                repair = refused.value.repair
+                assert isinstance(repair, HandEditRepair)
+                assert f"Drop {target} from retire_dependents" in repair.hand_edit.required_change
+        assert host.accepted_coordinate() == before
+
+    check_blocked()
+    for dry_run in (True, False):
+        result = service_add_kit(
+            host,
+            KitAddRequest(bundle=replacement, dry_run=dry_run),
+            actor_id="owner",
+            timestamp=STAMP,
+        )
+        assert result.status == ("would_propose" if dry_run else "accepted")
+        plan = {item.identity: item for item in result.plan}
+        assert all(plan[name].action == "keep" for name in (contract, kind, key))
+        assert plan[kind].dependent_count == plan[key].dependent_count == 1
+        assert contract in (plan[kind].detail or "")
+        assert kind in (plan[key].detail or "")
+    tree = host.tree_at(host.accepted_coordinate().git_oid)
+    assert {path: tree[path] for path in files} == files
+    assert files.keys() <= {entry.path for entry in _receipt(host, "web").artifacts}
+    # A repeated upgrade sees the retained paths on the new receipt.
+    check_blocked()
+
+
+def test_retained_optional_contract_does_not_prevent_kind_retirement(tmp_path: Path) -> None:
+    row = Contract.model_validate(
+        {
+            "name": "web.row",
+            "version": 1,
+            "fields": {"item": {"type": "subject<web.item>", "optional": True}},
+        }
+    )
+    original = build_kit(
+        {**_item_kind(), **_contract_files(row)},
+        KitBuildRequest(kit_id="web", version="1.0.0", owns=("web.",)),
+    )
+    replacement = _kind_bundle("web", "2.0.0", "web.", "web.other")
+    for result in (
+        _remove(_instance(tmp_path / "remove", original), "web"),
+        _add(_instance(tmp_path / "upgrade", original), replacement),
+    ):
+        assert result.status == "accepted"
+        actions = {item.identity: item.action for item in result.plan}
+        assert actions["Contract:web.row/v1"] == "keep"
+        assert actions["SubjectKind:web.item"] == actions["ClaimType:web.item.slug"] == "retire"
+
+
+def test_explicitly_kept_field_preserves_its_dropped_kind_and_key(tmp_path: Path) -> None:
+    host = _instance(tmp_path / "host", _assurance_with_statement("1.0.0"))
+    replacement = _kind_bundle("assurance", "2.0.0", "assurance.", "assurance.other")
+    result = _add(host, replacement, keep=("ClaimType:assurance.requirement.statement",))
+    assert result.status == "accepted"
+    actions = {item.identity: item.action for item in result.plan}
+    assert actions["ClaimType:assurance.requirement.statement"] == "keep"
+    assert actions["SubjectKind:assurance.requirement"] == "keep"
+    assert actions["ClaimType:assurance.requirement.slug"] == "keep"
 
 
 def test_upgrade_and_removal_protect_local_consumers_and_allow_explicit_retirement(
@@ -1505,3 +1610,13 @@ def test_upgrade_transitively_preserves_pair_kind_and_its_external_end(tmp_path:
     for kind in ("assurance.binding", "assurance.requirement"):
         sk_path = subject_kind_path(kind)
         assert parse_subject_kind(tree[sk_path], path=sk_path).lifecycle.state == "live"
+
+    # With the consumer gone, the frozen endpoint survives removal without
+    # forcing the pair or its target to stay live (R13).
+    assert _remove(consumer, "plant").status == "accepted"
+    removed = _remove(consumer, "assurance")
+    assert removed.status == "accepted"
+    actions = {item.identity: item.action for item in removed.plan}
+    assert actions["ClaimType:assurance.binding.requirement"] == "keep"
+    assert actions["SubjectKind:assurance.binding"] == "retire"
+    assert actions["SubjectKind:assurance.requirement"] == "retire"

@@ -149,7 +149,7 @@ def test_c4_no_secret_reaches_argv_or_the_child_environment(short_root: Path) ->
     }
     assert "SUPERSECRET-V5" not in json.dumps(observed)
     home = Path(observed["env"]["HOME"])
-    assert home.is_relative_to(short_root.resolve()), home
+    assert home.resolve().is_relative_to(short_root.resolve()), home
     assert not home.exists(), "the child scratch survived the invocation"
 
 

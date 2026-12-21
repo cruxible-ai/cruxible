@@ -280,6 +280,14 @@ catalog 1.0.0: 21 artifacts, 0 provider package(s), content sha256:2616b6a2…
   requires: base >= 1.0.0
 ~~~
 
+Every kit listed in `requires` must be installed at or above its recorded
+minimum version. For example, if `Ref[Requirement | Control]` names two live
+kinds owned by `assurance` and `controls` at build time, the manifest requires
+both kits. A later release of `assurance` can drop `Requirement` while
+`Control` remains live. The union needs only one live kind, but removing
+`assurance` is still refused. If one kit owns both alternatives, the manifest
+lists that kit once.
+
 Optional references do not force a `requires` entry: a polymorphic union that
 includes one of the kit's own `SubjectKind`s (or a built-in descriptor kind), an
 optional Contract `subject<...>` field, or a reference to a kind no installed
@@ -670,6 +678,10 @@ keeps its single path.
 A definition the release dropped is retired when nothing depends on it. When
 something does, it stays live until you decide: `--keep IDENTITY` keeps it,
 and `--retire-dependents IDENTITY` retires it together with its dependents.
+An immutable Contract stays live even when the release drops it. If a required
+field needs a SubjectKind, the upgrade keeps that kind and its key ClaimTypes
+live. Forcing their retirement is refused. Leave them out of
+`--retire-dependents` to proceed.
 The preview counts dependents after the release's replacements: a query that
 the same release replaces and that no longer uses the dropped type does not count.
 Definitions the release replaces carry their dependents (such as Claims and
@@ -766,6 +778,11 @@ of the installed release again replaces your edit with the release's) or
 retire it on its own first. An edit you kept on purpose at an upgrade does not
 block. Removal is refused while an installed kit requires the kit
 (`cruxible.kit.remove_required`).
+
+If one of the kit's own immutable Contracts still requires a SubjectKind that
+removal would retire, the preview names both definitions and blocks removal.
+Keep the kit installed. An optional `subject<...>` field alone does not block
+removal.
 
 Removal is also refused while live Claims or definitions you authored (Lines,
 Mandates, Triggers, Runbooks over the kit's Procedures) still depend on what it
