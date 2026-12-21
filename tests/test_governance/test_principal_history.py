@@ -721,3 +721,163 @@ def test_pre_guard_recovery_generation_replays_with_identical_coordinate(
     reopened = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
     assert reopened.accepted_coordinate() == before
     assert reopened._recovered.head.principals.require_active("reviewer") == replacement.principal
+
+
+@pytest.mark.parametrize("independent", [False, True])
+def test_recovery_principal_can_rotate_own_key_and_gains_no_other_action(
+    tmp_path: Path, independent: bool
+) -> None:
+    instance, owner, recovery = _cloud_instance(tmp_path, independent=independent)
+    rotated = _replacement_key(
+        tmp_path,
+        instance,
+        custody_name="recovery-rotated",
+        principal_id="recovery",
+        roles=("recovery",),
+    )
+    base = instance.accepted_coordinate()
+    admitted = instance.proposal_service().submit(
+        actor=AuthenticatedActor(actor_id="recovery"),
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/recovery/rotate-self",
+            proposed_base_oid=base.git_oid,
+        ),
+        candidate_tree={
+            **instance.tree_at(base.git_oid),
+            "principals/recovery.json": render_principal(rotated.principal),
+        },
+        timestamp="2026-08-12T19:10:00.000000Z",
+    )
+    from cruxible_core.service.authoring.documents import (
+        service_activate_playbill_proposal,
+        service_submit_playbill_approval,
+    )
+
+    assert admitted.candidate is not None, admitted.evaluation
+    assert admitted.candidate.law_evidence[0].result["governance_operation"] == "rotate"
+    proposal_id = admitted.admission.proposal_id
+
+    if independent:
+        # Recovery signature alone is insufficient under independent approval.
+        receipt = service_submit_playbill_approval(
+            instance,
+            proposal_id=proposal_id,
+            attestation=_sign(
+                recovery, admitted.candidate.candidate_digest, base.semantic_root
+            ).attestation,
+            authenticated_submitter="recovery",
+            activate_when_complete=False,
+        )
+        assert receipt.activation is None
+        final_receipt = service_submit_playbill_approval(
+            instance,
+            proposal_id=proposal_id,
+            attestation=_sign(
+                owner, admitted.candidate.candidate_digest, base.semantic_root
+            ).attestation,
+            authenticated_submitter="owner",
+            activate_when_complete=True,
+            may_activate=True,
+        )
+        assert final_receipt.activation is not None
+        assert final_receipt.activation.status == "accepted"
+        settled_oid = final_receipt.activation.accepted_coordinate.git_oid
+    else:
+        service_submit_playbill_approval(
+            instance,
+            proposal_id=proposal_id,
+            attestation=_sign(
+                recovery, admitted.candidate.candidate_digest, base.semantic_root
+            ).attestation,
+            authenticated_submitter="recovery",
+            activate_when_complete=False,
+        )
+        activation = service_activate_playbill_proposal(
+            instance,
+            proposal_id=proposal_id,
+            activated_by="recovery",
+        )
+        assert activation.status == "accepted"
+        settled_oid = activation.accepted_coordinate.git_oid
+
+    reopened = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
+    assert reopened.accepted_coordinate().git_oid == settled_oid
+    assert reopened._recovered.head.principals.require_active("recovery") == rotated.principal
+
+    if not independent:
+        head = reopened.accepted_coordinate()
+        head_tree = reopened.tree_at(head.git_oid)
+
+        def submit_disallowed(
+            name: str, *, actor_id: str, target_path: str, record: PrincipalRecord
+        ) -> None:
+            res = reopened.proposal_service().submit(
+                actor=AuthenticatedActor(actor_id=actor_id),
+                request=ProposalAdmissionRequest(
+                    target_ref=f"refs/proposals/{actor_id}/{name}",
+                    proposed_base_oid=head.git_oid,
+                ),
+                candidate_tree={**head_tree, target_path: render_principal(record)},
+                timestamp="2026-08-12T19:20:00.000000Z",
+            )
+            assert res.candidate is None
+            assert res.evaluation.diagnostics[0].code == (
+                "cruxible.principal.transition_unauthorized"
+            )
+
+        # Recovery actor gains no other action: cannot revoke self, revoke another,
+        # register an ordinary principal, or register a second recovery principal.
+        submit_disallowed(
+            "revoke-self",
+            actor_id="recovery",
+            target_path="principals/recovery.json",
+            record=rotated.principal.model_copy(update={"status": "revoked"}),
+        )
+        submit_disallowed(
+            "revoke-owner",
+            actor_id="recovery",
+            target_path="principals/owner.json",
+            record=owner.principal.model_copy(update={"status": "revoked"}),
+        )
+        new_ordinary = _replacement_key(
+            tmp_path, reopened, custody_name="extra-ord", principal_id="extra", roles=("reviewer",)
+        )
+        submit_disallowed(
+            "register-ordinary",
+            actor_id="recovery",
+            target_path="principals/extra.json",
+            record=new_ordinary.principal,
+        )
+        second_recovery = _replacement_key(
+            tmp_path,
+            reopened,
+            custody_name="extra-rec",
+            principal_id="recovery2",
+            roles=("recovery",),
+        )
+        submit_disallowed(
+            "register-second-recovery-by-recovery",
+            actor_id="recovery",
+            target_path="principals/recovery2.json",
+            record=second_recovery.principal,
+        )
+        # Ordinary actor still cannot register a second recovery principal or replace recovery.
+        submit_disallowed(
+            "register-second-recovery-by-owner",
+            actor_id="owner",
+            target_path="principals/recovery2.json",
+            record=second_recovery.principal,
+        )
+        another_recovery_key = _replacement_key(
+            tmp_path,
+            reopened,
+            custody_name="owner-swap-rec",
+            principal_id="recovery",
+            roles=("recovery",),
+        )
+        submit_disallowed(
+            "ordinary-replace-recovery",
+            actor_id="owner",
+            target_path="principals/recovery.json",
+            record=another_recovery_key.principal,
+        )

@@ -159,7 +159,14 @@ def evaluate_principal_lifecycle(
         allow_daemon_rotation=allow_daemon_rotation,
         replaying_accepted=replaying_accepted,
     )
-    if actor.kind == "recovery" and action != "recover":
+    if actor.kind == "recovery" and not (
+        action == "recover"
+        or (
+            action == "rotate"
+            and previous is not None
+            and previous.principal_id == actor.principal_id
+        )
+    ):
         action = None
     if action is None:
         return _refused(
