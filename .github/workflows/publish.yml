@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 env:
-  CRUXIBLE_PROVIDERS_COMMIT: 67eae5f64496f26585622c1ac7d65ee1c2c5208f
+  CRUXIBLE_PROVIDERS_COMMIT: 98738fb7500ce6306dba0ed189d2b9646de0606b
 
 jobs:
   verify-versions:
