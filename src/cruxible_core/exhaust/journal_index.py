@@ -2091,6 +2091,109 @@ class JournalIndex:
             finally:
                 conn.close()
 
+    def indexed_landed_capture_payloads(
+        self, stream: JournalStreamIdentityV1
+    ) -> tuple[tuple[str, str], ...]:
+        """Return ``(event_kind, payload_digest)`` for every indexed Capture-landing record.
+
+        Used only by the explicit admin Capture-erasure shared-body check: no
+        maintained index maps body digests to uncited run Captures, so this
+        walks ``records`` via the existing ``records_kind_position`` index for
+        ``produced_capture`` and ``terminal_egress`` records.
+
+        Fails closed with ``JournalIntegrityError`` whenever completeness
+        cannot be established (missing/stale/corrupt index during preview,
+        pending dirty markers for ``stream``, or any partition log whose stat
+        signature or byte length disagrees with the indexed partition table).
+        """
+
+        partitions = self.backend.partition_ids(stream)
+        expected_logs: dict[str, tuple[int, str]] = {}
+        for partition_id in partitions:
+            directory = self.backend._partition_directory(stream, partition_id, create=False)
+            log = directory / "records.log"
+            if log.is_symlink():
+                raise JournalIntegrityError("journal log must be a regular file")
+            if not log.exists():
+                continue
+            stat = log.stat(follow_symlinks=False)
+            if stat.st_size == 0:
+                continue
+            expected_logs[partition_id] = (
+                stat.st_size,
+                f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}",
+            )
+        if not expected_logs:
+            if self.dirty.is_symlink():
+                raise JournalIntegrityError("journal dirty marker directory must not be a symlink")
+            return ()
+
+        def _verify_and_read(conn: sqlite3.Connection) -> tuple[tuple[str, str], ...]:
+            if conn.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
+                raise JournalIntegrityError("journal index schema version mismatch")
+            if conn.execute("SELECT 1 FROM initialized").fetchone() is None:
+                raise JournalIntegrityError("journal index is not initialized")
+            if self.dirty.exists():
+                if self.dirty.is_symlink() or not self.dirty.is_dir():
+                    raise JournalIntegrityError("journal dirty marker directory is invalid")
+                for marker in self.dirty.iterdir():
+                    if marker.is_symlink() or not marker.is_file():
+                        raise JournalIntegrityError("journal dirty marker is invalid")
+                    raw = json.loads(marker.read_bytes())
+                    if JournalStreamIdentityV1.model_validate(raw["stream"]) == stream:
+                        raise JournalIntegrityError(
+                            "journal index has unindexed dirty partitions for stream"
+                        )
+            stream_id = _lookup_stream(conn, _key(stream))
+            if stream_id is None:
+                raise JournalIntegrityError("journal stream is missing from index")
+            indexed_parts = {
+                str(row["partition_id"]): (int(row["end_offset"]), str(row["signature"]))
+                for row in conn.execute(
+                    "SELECT pn.partition_id AS partition_id, p.end_offset, p.signature "
+                    "FROM partitions p JOIN partition_names pn ON pn.id=p.part_id "
+                    "WHERE p.stream_id=?",
+                    (stream_id,),
+                ).fetchall()
+            }
+            for partition_id, (size, sig) in expected_logs.items():
+                recorded = indexed_parts.get(partition_id)
+                if recorded is None or recorded != (size, sig):
+                    raise JournalIntegrityError(
+                        f"journal partition {partition_id} is not completely indexed"
+                    )
+            found: list[tuple[str, str]] = []
+            for kind in ("produced_capture", "terminal_egress"):
+                rows = conn.execute(
+                    "SELECT payload_digest FROM records INDEXED BY records_kind_position "
+                    "WHERE stream_id=? AND event_kind=? ORDER BY id ASC",
+                    (stream_id, kind),
+                ).fetchall()
+                for row in rows:
+                    found.append((kind, _unpack_digest(row["payload_digest"])))
+            return tuple(found)
+
+        if not is_previewing():
+            self.catch_up(stream, tuple(expected_logs))
+            with self.connection() as conn:
+                return _verify_and_read(conn)
+
+        with _LOCK:
+            if self.path.is_symlink() or not self.path.is_file():
+                raise JournalIntegrityError("journal index is missing or not a regular file")
+            wal = Path(f"{self.path}-wal")
+            active = wal.exists() and wal.stat().st_size > 0
+            if active and not Path(f"{self.path}-shm").exists():
+                raise JournalIntegrityError("journal index WAL lacks its SHM file")
+            mode = "mode=ro" if active else "mode=ro&immutable=1"
+            conn = sqlite3.connect(f"{self.path.resolve().as_uri()}?{mode}", uri=True)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("BEGIN")
+                return _verify_and_read(conn)
+            finally:
+                conn.close()
+
     def located_records(
         self,
         stream: JournalStreamIdentityV1,
