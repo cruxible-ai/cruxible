@@ -612,6 +612,7 @@ def _check_landed_run_captures(
     instance: PlaybillInstance,
     *,
     digest: str,
+    from_run: bool,
     target_rule: str,
     bodies: tuple[str, ...],
     contract_erasure_rule: Callable[[str], str | None],
@@ -642,7 +643,14 @@ def _check_landed_run_captures(
             digest=digest,
         )
     if not journal_root.exists():
-        return
+        if not from_run:
+            return
+        raise _refuse(
+            "cruxible.capture.erasure_unavailable",
+            f"Capture {digest} was recorded by a run, and the procedure-run journal is missing",
+            repair_line="Restore the procedure-run journal and retry erasure",
+            digest=digest,
+        )
     if not journal_root.is_dir():
         raise _refuse(
             "cruxible.capture.erasure_unavailable",
@@ -653,7 +661,9 @@ def _check_landed_run_captures(
     journal = LocalJournalBackend(journal_root)
     stream = procedure_run_stream(instance)
     try:
-        landed_payloads = journal.index.indexed_landed_capture_payloads(stream)
+        landed_payloads = journal.index.indexed_landed_capture_payloads(
+            stream, has_records=from_run
+        )
     except (CruxibleError, OSError, ValueError, sqlite3.DatabaseError) as exc:
         raise _refuse(
             "cruxible.capture.erasure_unavailable",
@@ -1022,6 +1032,7 @@ def _checked(
         _check_landed_run_captures(
             instance,
             digest=digest,
+            from_run=envelope.run_coordinate.run_id.startswith("RUN-"),
             target_rule=target_rule,
             bodies=bodies,
             contract_erasure_rule=_contract_erasure_rule,

@@ -1427,3 +1427,61 @@ def test_erasure_fails_closed_when_landed_capture_completeness_unverifiable(
     assert refused.value.error_code == "cruxible.capture.erasure_unavailable"
     assert world.instance.body_store().verify(world.body)
     assert not _records(world)
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("damage", ["log", "short_log", "empty_log", "partitions", "journal"])
+def test_erasure_refuses_when_run_history_is_lost(
+    world: ErasureWorld, damage: str, dry_run: bool
+) -> None:
+    """A lost journal is not an empty one: what it recorded may still need the bytes."""
+    import shutil
+
+    preview = _erase(world)
+    assert preview.status == "would_erase"
+    journal_root = (
+        world.instance.root / world.instance.descriptor.storage.exhaust / "procedure-runs"
+    )
+    (log,) = journal_root.glob("streams/*/*/records.log")
+    if damage == "log":
+        log.unlink()
+    elif damage == "short_log":
+        log.write_bytes(log.read_bytes()[: log.stat().st_size // 2])
+    elif damage == "empty_log":
+        log.write_bytes(b"")
+    elif damage == "partitions":
+        shutil.rmtree(log.parent)
+    else:
+        shutil.rmtree(journal_root)
+
+    with pytest.raises(CaptureEraseRefusedError) as refused:
+        _erase(world, dry_run=dry_run, **({} if dry_run else {"at": preview.coordinate.digest}))
+    assert refused.value.error_code == "cruxible.capture.erasure_unavailable"
+    assert world.instance.body_store().verify(world.body)
+    assert not _records(world)
+
+
+def test_lost_history_check_accepts_empty_and_grown_journals(world: ErasureWorld) -> None:
+    """Only missing records refuse: an unused stream and an unindexed append both read."""
+    import json
+
+    from cruxible_core.exhaust.backends import LocalJournalBackend
+    from cruxible_core.service.discovery.runs import procedure_run_stream
+    from cruxible_core.storage.preview_fence import previewing
+
+    journal_root = (
+        world.instance.root / world.instance.descriptor.storage.exhaust / "procedure-runs"
+    )
+    index = LocalJournalBackend(journal_root).index
+    stream = procedure_run_stream(world.instance)
+    unused = stream.model_copy(update={"stream_id": "unused"})
+    landed = index.indexed_landed_capture_payloads(stream, has_records=True)
+    assert landed
+    assert index.indexed_landed_capture_payloads(unused) == ()
+
+    # An append whose index entry is still pending: a write catches up, a preview refuses.
+    (identity,) = journal_root.glob("streams/*/*/identity.json")
+    index.mark_dirty(stream, json.loads(identity.read_bytes())["partition_id"])
+    with previewing(), pytest.raises(Exception, match="unindexed dirty partitions"):
+        index.indexed_landed_capture_payloads(stream, has_records=True)
+    assert index.indexed_landed_capture_payloads(stream, has_records=True) == landed
