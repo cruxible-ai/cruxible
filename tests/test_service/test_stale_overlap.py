@@ -1629,6 +1629,8 @@ def test_prepare_approval_checks_reviewed_digest_before_landing_for_late_signer(
         for entry in service_list_playbill_proposals(instance).entries
     ]
     head_before = instance.accepted_coordinate()
+    # The registration's own ref upkeep runs after it; let it finish first.
+    instance.settled_workspace_advertisement()
     refs_before = dict(instance._ledger.mirror_refs())
 
     with pytest.raises(ReviewedCandidateChanged) as mismatch:
