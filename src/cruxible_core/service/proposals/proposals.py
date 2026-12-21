@@ -1829,7 +1829,10 @@ def cannot_rebase(source: ProposalResult, *, late_signer: bool = False) -> tuple
     set. A signer registered after the base (``late_signer``) lands no kit
     change at all: a kit change was planned against the instance as it was
     then (ownership, requirements, provider pins, local edits), and only its
-    author's fresh ``kit add`` or ``kit remove`` commit remakes it.
+    author's fresh ``kit add`` or ``kit remove`` commit remakes it. The same
+    holds at any landing for a kit change that revises or retires a SubjectKind:
+    which kinds a retained definition still needs was judged at its base, and
+    another change may have retired the others since.
     """
 
     leaf = _target_leaf(source)
@@ -1857,9 +1860,18 @@ def cannot_rebase(source: ProposalResult, *, late_signer: bool = False) -> tuple
             "base, and has no retained input to rebuild it",
             "makes the change again at the current head",
         )
-    if late_signer and leaf.startswith("kit-"):
+    if leaf.startswith("kit-") and (late_signer or _changes_subject_kind(source)):
         return kit()
     return None
+
+
+def _changes_subject_kind(source: ProposalResult) -> bool:
+    """Whether the change set revises, retires or deletes a SubjectKind it did not create."""
+
+    return source.candidate is not None and any(
+        member.path.startswith("subject-kinds/") and member.disposition != "create"
+        for member in source.candidate.members
+    )
 
 
 def exact_bytes_cannot_rebase(source: ProposalResult) -> bool:

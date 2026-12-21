@@ -49,7 +49,7 @@ from cruxible_core.service.kits import (
 )
 from tests.core_support._identity_support import accept_tree
 from tests.core_support._light_capture_support import JSON_DECODING, http_contract
-from tests.core_support._subject_kind_support import keyed_subject_kind
+from tests.core_support._subject_kind_support import keyed_subject_kind, minted_subject_kind
 
 # These tests install their own small kit named base: no bundled base kit at creation.
 from tests.core_support._support import initialize_without_base_kit as initialize_local
@@ -1722,3 +1722,74 @@ def test_sequential_kit_changes_cannot_retire_last_live_kind_for_retained_contra
         )
         assert blocked_web.status == expected_status
         assert blocked_web.detail and "Contract:web.row/v1" in blocked_web.detail
+
+
+def _minted_bundle(kit_id: str, version: str, kind: str, *contracts: Contract) -> KitBundle:
+    tree = {subject_kind_path(kind): render_subject_kind(minted_subject_kind(kind))}
+    tree.update(_contract_files(*contracts))
+    return build_kit(tree, KitBuildRequest(kit_id=kit_id, version=version, owns=(f"{kit_id}.",)))
+
+
+@pytest.mark.parametrize("change", ["remove", "upgrade"])
+@pytest.mark.parametrize("first", ["outside", "shop"])
+def test_delayed_kit_changes_cannot_together_retire_every_kind_a_contract_needs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, first: str
+) -> None:
+    """Two kit changes judged at one base, approved in turn: the second is remade at the head.
+
+    Minted kinds carry no ClaimType, so nothing else makes the second one stale.
+    """
+    from cruxible_client.contracts.subject_kinds import parse_subject_kind
+
+    row = Contract.model_validate(
+        {"name": "shop.row", "version": 1, "fields": {"item": "subject<outside.item | shop.item>"}}
+    )
+    worlds, world, consumer = _independent_consumer(tmp_path, monkeypatch)
+    try:
+        for bundle in (
+            _minted_bundle("outside", "1.0.0", "outside.item"),
+            _minted_bundle("shop", "1.0.0", "shop.item", row),
+        ):
+            assert bundle.manifest.requires == ()
+            added = _add_as_operator(consumer, bundle)
+            assert added.status == "proposed", added.detail
+            world.approve(added.proposal_id)
+
+        def propose(kit_id: str):
+            if change == "remove":
+                return _remove_as_operator(consumer, kit_id)
+            return _add_as_operator(consumer, _minted_bundle(kit_id, "2.0.0", f"{kit_id}.other"))
+
+        second = "shop" if first == "outside" else "outside"
+        pending = {kit_id: propose(kit_id) for kit_id in (first, second)}
+        for result in pending.values():
+            assert result.status == "proposed"
+            assert any(
+                item.action == "retire" and item.identity.startswith("SubjectKind:")
+                for item in result.plan
+            )
+        world.approve(pending[first].proposal_id)
+        head = consumer.accepted_coordinate().git_oid
+
+        path = f"/api/v1/{world.instance_id}/proposals/{pending[second].proposal_id}"
+        challenge = world.http.post(f"{path}/approval-challenge", json={"signer_id": "reviewer"})
+        refused = (
+            challenge
+            if challenge.status_code != 200
+            else _approval(world, pending[second].proposal_id)
+        )
+        assert refused.status_code >= 400, refused.text
+        assert "requires_resubmission" in refused.text
+        assert consumer.accepted_coordinate().git_oid == head
+
+        tree = consumer.tree_at(head)
+        live = {
+            kind: parse_subject_kind(
+                tree[subject_kind_path(kind)], path=subject_kind_path(kind)
+            ).lifecycle.state
+            for kind in ("outside.item", "shop.item")
+        }
+        assert live == {f"{first}.item": "retired", f"{second}.item": "live"}
+    finally:
+        for _ in worlds:
+            pass
