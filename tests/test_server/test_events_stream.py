@@ -380,3 +380,232 @@ def test_sse_shutdown_during_frame_yield_returns_immediately(playbill_http, monk
             http.app.state.stopping = False
 
     asyncio.run(asyncio.wait_for(consume(), 2.0))
+
+
+@pytest.mark.parametrize(
+    ("action", "wake", "stream"),
+    [
+        ("revoke", True, True),
+        ("rotate", False, True),
+        ("principal", True, True),
+        ("revoke", True, False),
+    ],
+)
+def test_event_wait_rechecks_authority_before_next_page_or_heartbeat(
+    playbill_http, monkeypatch, action, wake, stream
+):
+    from cruxible_core.runtime.permissions import PermissionMode
+    from cruxible_core.server.credentials import get_runtime_credential_store
+    from cruxible_core.server.routes import events as events_route
+    from cruxible_core.service import identity
+
+    http, iid, _ = playbill_http
+    ring = InstanceEventRing.for_instance(get_playbill_manager().get(iid))
+    store = get_runtime_credential_store()
+    created = store.create_credential(
+        instance_id=iid,
+        label="listener",
+        permission_mode=PermissionMode.READ_ONLY,
+        principal_id="reviewer",
+    )
+    monkeypatch.setenv("CRUXIBLE_SERVER_AUTH", "true")
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(events_route, "_STREAM_SLOTS", slots)
+    wakes = 0
+
+    async def change_access(*args, **kwargs):
+        nonlocal wakes
+        wakes += 1
+        assert wakes == 1, "the server continued waiting after revocation"
+        if action == "principal":
+            # Change only the accepted standing. The credential row is still active.
+            monkeypatch.setattr(identity, "principal_standing", lambda *_: "revoked")
+        elif action == "rotate":
+            store.rotate_credential(instance_id=iid, credential_id=created.record.credential_id)
+        else:
+            store.revoke_credential(instance_id=iid, credential_id=created.record.credential_id)
+        if wake:
+            ring.append("proposal_approved")
+        return wake
+
+    monkeypatch.setattr(EVENT_HUB, "wait_for", change_access)
+    response = http.get(
+        f"/api/v1/{iid}/events",
+        params={"stream": stream, "wait": 10, "after": ring.read_after(None).cursor},
+        headers={"Authorization": f"Bearer {created.token}"},
+    )
+    assert wakes == 1
+    if stream:
+        assert response.status_code == 200
+        assert response.text == ": ready\n\n"
+    else:
+        assert response.status_code == 401
+        assert response.json()["error_code"] == "cruxible.events.authorization_lost"
+    assert store.get(created.record.credential_id).revoked_at is not None
+    assert slots.acquire(blocking=False)
+
+
+def test_event_stream_capacity_is_fail_fast_and_bad_cursor_releases_slot(
+    playbill_http, monkeypatch
+):
+    from cruxible_core.server.routes import events as events_route
+
+    http, iid, _ = playbill_http
+    url = f"/api/v1/{iid}/events"
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(events_route, "_STREAM_SLOTS", slots)
+    with slots:
+        for response in (
+            http.get(url, params={"stream": True}),
+            http.get(url, headers={"Accept": "text/event-stream"}),
+        ):
+            assert response.status_code == 429
+            assert response.json()["error_code"] == "cruxible.events.busy"
+        assert http.get(url).status_code == 200
+    assert http.get(url, params={"stream": True, "limit": 0}).status_code == 422
+    assert http.get(url, params={"stream": True, "after": "invalid"}).status_code == 400
+    assert slots.acquire(blocking=False)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_claimed_event_reader_stops_when_the_instance_is_unavailable(monkeypatch, missing):
+    from cruxible_client.contracts.errors import BootstrapError
+    from cruxible_core.errors import InstanceNotFoundError
+    from cruxible_core.server import auth
+
+    context = auth.ResolvedAuthContext(
+        credential_id=None,
+        credential_label=None,
+        credential_type="principal_claim",
+        instance_scope=None,
+        role=None,
+        effective_permission_mode=None,
+        principal_id="reviewer",
+    )
+
+    def unavailable(instance_id):
+        if missing:
+            raise InstanceNotFoundError(instance_id)
+        raise BootstrapError("instance could not reopen")
+
+    monkeypatch.setattr(auth, "is_server_auth_enabled", lambda: False)
+    monkeypatch.setattr(get_playbill_manager(), "get", unavailable)
+    assert not auth.event_reader_active(context, "inst_events")
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_bound_runtime_credential_event_reader_stops_when_instance_unavailable(
+    playbill_http, monkeypatch, missing
+):
+    from cruxible_client.contracts.errors import BootstrapError
+    from cruxible_core.errors import InstanceNotFoundError
+    from cruxible_core.runtime.permissions import PermissionMode
+    from cruxible_core.server import auth
+    from cruxible_core.server.credentials import get_runtime_credential_store
+
+    _, iid, _ = playbill_http
+    store = get_runtime_credential_store()
+    created = store.create_credential(
+        instance_id=iid,
+        label="bound-listener",
+        permission_mode=PermissionMode.READ_ONLY,
+        principal_id="reviewer",
+    )
+    context = auth.ResolvedAuthContext(
+        credential_id=created.record.credential_id,
+        credential_label=created.record.label,
+        credential_type="runtime_credential",
+        instance_scope=iid,
+        role=None,
+        effective_permission_mode=PermissionMode.READ_ONLY,
+        principal_id="reviewer",
+    )
+
+    def unavailable(instance_id):
+        if missing:
+            raise InstanceNotFoundError(instance_id)
+        raise BootstrapError("instance could not reopen")
+
+    monkeypatch.setenv("CRUXIBLE_SERVER_AUTH", "true")
+    monkeypatch.setattr(get_playbill_manager(), "get", unavailable)
+    assert not auth.event_reader_active(context, iid)
+
+
+@pytest.mark.parametrize("phase", ["worker", "handoff", "sending"])
+def test_cancelled_sse_request_releases_capacity_at_every_handoff(tmp_path, monkeypatch, phase):
+    import fastapi.routing
+
+    from cruxible_core.server.routes import events as events_route
+
+    # Exercise the ASGI task running the route, without an outer middleware
+    # task group that can shield the worker from direct task cancellation.
+    app = fastapi.FastAPI()
+    app.include_router(events_route.router)
+    app.state.stopping = False
+    iid = "inst_cancel"
+    ring = InstanceEventRing(tmp_path, iid)
+    monkeypatch.setattr(events_route, "resolve_server_instance_id", lambda name: name)
+    monkeypatch.setattr(
+        events_route.playbill_api, "playbill_read_events", lambda _, **kw: ring.read_after(**kw)
+    )
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(events_route, "_STREAM_SLOTS", slots)
+
+    async def cancel():
+        loop = asyncio.get_running_loop()
+        paused = asyncio.Event()
+        resume = threading.Event()
+        finished = threading.Event()
+        read = events_route._Subscription.read
+        run_endpoint = fastapi.routing.run_endpoint_function
+
+        def pause_worker(sub):
+            read(sub)
+            loop.call_soon_threadsafe(paused.set)
+            assert resume.wait(5)
+            finished.set()
+
+        async def pause_before_response(**kwargs):
+            response = await run_endpoint(**kwargs)
+            paused.set()
+            await asyncio.Future()  # Suspend after the route returns and before ASGI calls it.
+            return response
+
+        if phase == "worker":
+            monkeypatch.setattr(events_route._Subscription, "read", pause_worker)
+        elif phase == "handoff":
+            monkeypatch.setattr(fastapi.routing, "run_endpoint_function", pause_before_response)
+
+        async def receive():
+            await asyncio.Future()
+
+        async def send(message):
+            assert phase == "sending" and message["type"] == "http.response.start"
+            paused.set()
+            await asyncio.Future()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "GET",
+            "path": f"/api/v1/{iid}/events",
+            "query_string": b"stream=true",
+            "headers": [],
+        }
+        task = asyncio.create_task(app(scope, receive, send))
+        try:
+            await asyncio.wait_for(paused.wait(), 3)
+            assert not slots.acquire(blocking=False)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert slots.acquire(blocking=False)
+        finally:
+            resume.set()
+            task.cancel()
+        if phase == "worker":
+            assert await asyncio.to_thread(finished.wait, 3)
+        assert not slots.acquire(blocking=False), "a late callback released the same slot twice"
+
+    asyncio.run(asyncio.wait_for(cancel(), 8))

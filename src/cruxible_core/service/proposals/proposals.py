@@ -54,7 +54,7 @@ from cruxible_core.proposals.proposals import (
     ProposalWithdrawalRecord,
 )
 from cruxible_core.runtime.instance import PlaybillInstance
-from cruxible_core.runtime.permissions import PermissionMode
+from cruxible_core.runtime.permissions import PermissionMode, check_policy_change
 from cruxible_core.service.authoring.documents import (
     AcceptedCoordinate,
     ProposalInspection,
@@ -1658,6 +1658,11 @@ def _readmit(
         raise ProposalReadmitNotAuthor(proposal_id, author=source.admission.actor_id)
     from cruxible_core.service.proposals.recompile import recompiled_successor
 
+    check_policy_change(
+        "cruxible_proposal_readmit",
+        instance_id=instance.descriptor.instance_id,
+        candidate=source.candidate,
+    )
     successor = recompiled_successor(instance, source)
     if successor.admission.proposal_id != source.admission.proposal_id:
         status = service_playbill_proposal_status(
@@ -1824,7 +1829,10 @@ def cannot_rebase(source: ProposalResult, *, late_signer: bool = False) -> tuple
     set. A signer registered after the base (``late_signer``) lands no kit
     change at all: a kit change was planned against the instance as it was
     then (ownership, requirements, provider pins, local edits), and only its
-    author's fresh ``kit add`` or ``kit remove`` commit remakes it.
+    author's fresh ``kit add`` or ``kit remove`` commit remakes it. The same
+    holds at any landing for a kit change that revises or retires a SubjectKind:
+    which kinds a retained definition still needs was judged at its base, and
+    another change may have retired the others since.
     """
 
     leaf = _target_leaf(source)
@@ -1852,9 +1860,18 @@ def cannot_rebase(source: ProposalResult, *, late_signer: bool = False) -> tuple
             "base, and has no retained input to rebuild it",
             "makes the change again at the current head",
         )
-    if late_signer and leaf.startswith("kit-"):
+    if leaf.startswith("kit-") and (late_signer or _changes_subject_kind(source)):
         return kit()
     return None
+
+
+def _changes_subject_kind(source: ProposalResult) -> bool:
+    """Whether the change set revises, retires or deletes a SubjectKind it did not create."""
+
+    return source.candidate is not None and any(
+        member.path.startswith("subject-kinds/") and member.disposition != "create"
+        for member in source.candidate.members
+    )
 
 
 def exact_bytes_cannot_rebase(source: ProposalResult) -> bool:

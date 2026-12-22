@@ -92,7 +92,10 @@ from cruxible_core.providers.provider_process_leases import (
     PROVIDER_RUNTIME_DIRECTORY_UNAVAILABLE,
     ProviderLocalRuntimeRefused,
 )
-from cruxible_core.runtime.execution_policy import enforce_customer_code_execution_supported
+from cruxible_core.runtime.execution_policy import (
+    effective_allowed_provider_builds,
+    enforce_customer_code_execution_supported,
+)
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.runtime.provider_runtime import (
     PROVIDER_RUNTIME_CONFIG_PATH,
@@ -284,16 +287,6 @@ def _operator_operational_config(operator: ProviderRuntimeOperator) -> Any:
             _refuse_unavailable_lane(operator)
             raise
     return operator.config
-
-
-def _allowed_builds_from_config(config: Any) -> frozenset[AllowedProviderBuildKey] | None:
-    keys_fn = getattr(config, "allowed_provider_build_keys", None)
-    if callable(keys_fn):
-        return cast("frozenset[AllowedProviderBuildKey] | None", keys_fn())
-    raw = getattr(config, "allowed_provider_builds", None)
-    if raw is None:
-        return None
-    return frozenset(item.key() for item in raw)
 
 
 def _refuse_disallowed_provider_build(detail: str) -> None:
@@ -889,7 +882,7 @@ def service_install_provider(
     instance.require_writable()
     enforce_customer_code_execution_supported()
     op_config = _operator_operational_config(operator)
-    allowed_builds = _allowed_builds_from_config(op_config)
+    allowed_builds = effective_allowed_provider_builds(op_config)
     if allowed_builds is not None and not allowed_builds:
         _require_allowed_partial(allowed_builds)
     source: str | dict[str, str] | None = None
@@ -1458,6 +1451,7 @@ def _prepare_installation(
                 raise ConfigError("provider checkout changed during build; retry installation")
 
             prepared = prepare_provider_package(
+                allowed_builds=allowed_builds,
                 wheel=wheel,
                 lock_path=lock_path,
                 dependency_wheels=dependencies,
@@ -1784,9 +1778,15 @@ def _operation_readiness(
                 implementation.entrypoint in prepared_entrypoints
                 and operator.process_leases is not None
             ):
+                from cruxible_core.runtime.execution_policy import hosted_build_class
+
                 output = run_package_probe(
                     deployment,
                     operator.process_leases,
+                    reviewed_local=hosted_build_class(
+                        provider, effective_allowed_provider_builds(operator.config)
+                    )
+                    == "first_party_local",
                     build_digest=provider_digest(provider).tagged,
                     implementation_digest=prepared_entrypoints[implementation.entrypoint],
                     value={"entrypoint": requirement.probe_entrypoint},

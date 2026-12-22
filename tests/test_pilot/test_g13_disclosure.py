@@ -584,8 +584,13 @@ def test_a_capture_first_cited_after_its_kind_succeeds_keeps_its_versions_access
         parse_capture_contract,
         render_capture_contract,
     )
-    from cruxible_core.service.authoring.documents import AcceptedCoordinate
+    from cruxible_client.contracts.errors import ProposalStale
+    from cruxible_core.service.authoring.documents import (
+        AcceptedCoordinate,
+        service_activate_playbill_proposal,
+    )
     from cruxible_core.service.discovery.coverage import build_accepted_evidence_index_v2
+    from cruxible_core.service.proposals.proposals import service_readmit_playbill_proposal
     from tests.core_support._identity_support import accept_tree
 
     instance, _root, state, digest = _restricted(tmp_path)
@@ -599,7 +604,23 @@ def test_a_capture_first_cited_after_its_kind_succeeds_keeps_its_versions_access
     )
     accept_tree(instance, {path: render_capture_contract(successor)}, name="kind-successor")
     assert capture_contract_digest(successor) != capture_contract_digest(current)
-    activate(instance, state)  # the first citation of a Capture under the superseded version
+    # The CaptureContract moved at the head, so activation requires explicit author readmission.
+    with pytest.raises(ProposalStale) as exc_info:
+        activate(instance, state)
+    assert exc_info.value.reason == "changed_since_base"
+    proposal_id = state.terminal_egress[0].proposal_id
+    assert proposal_id is not None
+    actor_id = instance.proposal_evidence().read_admission(proposal_id).actor_id
+    readmitted = service_readmit_playbill_proposal(
+        instance, proposal_id=proposal_id, actor_id=actor_id
+    )
+    assert readmitted.proposal is not None
+    # Activate the readmitted first citation of the Capture under the superseded version.
+    service_activate_playbill_proposal(
+        instance,
+        proposal_id=readmitted.proposal.proposal.admission.proposal_id,
+        activated_by="owner",
+    )
     at = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
     for access in (READER, KEY):
         card = json.loads(_get(instance, "Capture:" + digest, access))["card"]

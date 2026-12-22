@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
@@ -13,7 +15,7 @@ from click.testing import CliRunner
 
 from cruxible_client import contracts
 from cruxible_client.transport.http import CruxibleClient
-from cruxible_core.cli.commands import hook, watch
+from cruxible_core.cli.commands import _event_cursor, hook, watch
 from cruxible_core.cli.main import cli
 from cruxible_core.exhaust.events import InstanceEventRing
 
@@ -70,13 +72,17 @@ def test_hook_timeout_and_error_are_silent(tmp_path, monkeypatch):
     gate = threading.Event()
     page = contracts.InstanceEventsResponseV1(instance_id="i", cursor="c", events=())
 
-    def slow(*args):
+    done = threading.Event()
+
+    def slow(directory, cursor_file, publish):
         gate.wait(3)
-        return path, page
+        publish(path, page)
+        done.set()
 
     monkeypatch.setattr(hook, "_check_events", slow)
     result = runner.invoke(cli, args)
     gate.set()
+    assert done.wait(3)
     assert result.exit_code == 0 and result.output == "" and not path.exists()
 
 
@@ -174,8 +180,6 @@ with open(sys.argv[1],'w') as f:
 
 
 def test_cursor_refuses_symlinks_and_hook_check_self_heals_corrupt_cursor(tmp_path, monkeypatch):
-    from cruxible_core.cli.commands import _event_cursor
-
     real = tmp_path / "real.json"
     real.write_text('{"cursor": "ev1:abc:1"}', encoding="utf-8")
     link = tmp_path / "link.json"
@@ -397,3 +401,102 @@ def test_hook_check_formats_envelopes_and_gates_antigravity_invocations(tmp_path
         ],
     )
     assert json.loads(cln_quiet.output) == {"cancel": False}
+
+
+def test_hook_serializes_load_read_and_atomic_replace(tmp_path, monkeypatch):
+    import fcntl
+
+    path = tmp_path / "cursor"
+    target = hook.AttentionTarget("inst_example", tmp_path, "http://test", None)
+    monkeypatch.setattr(hook, "attention_target", lambda cwd: target)
+    # Observe contention on two separately opened descriptors, without relying
+    # on the order in which the two threads are scheduled.
+    first_read = threading.Event()
+    contended = threading.Event()
+    flock = fcntl.flock
+
+    def observed_lock(fd, flags):
+        try:
+            flock(fd, flags | fcntl.LOCK_NB)
+        except BlockingIOError:
+            contended.set()
+            flock(fd, flags)
+
+    monkeypatch.setattr(fcntl, "flock", observed_lock)
+    calls = []
+
+    def read(self, iid, *, after, wait):
+        calls.append(after)
+        if after is None:
+            first_read.set()
+            assert contended.wait(5)
+        return contracts.InstanceEventsResponseV1(
+            instance_id=iid, cursor="one" if after is None else "two", events=()
+        )
+
+    monkeypatch.setattr(CruxibleClient, "read_events", read)
+
+    def check():
+        hook._check_events(
+            tmp_path, path, lambda p, page: _event_cursor.save_cursor(p, page.cursor)
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(check)
+        assert first_read.wait(5)
+        second = pool.submit(check)
+        first.result(timeout=10)
+        second.result(timeout=10)
+    assert calls == [None, "one"]
+    assert _event_cursor.load_cursor(path) == "two"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_cursor_refuses_fifo_without_waiting_for_a_writer(tmp_path, monkeypatch):
+    path = tmp_path / "cursor"
+    os.mkfifo(path)
+    real_open = os.open
+
+    def checked_open(name, flags, *args, **kwargs):
+        if name == path:
+            assert flags & os.O_NONBLOCK
+        return real_open(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", checked_open)
+    with pytest.raises(PermissionError, match="regular file"):
+        _event_cursor.load_cursor(path)
+
+
+def test_cursor_parent_requires_owner_and_exclusive_write_access(tmp_path, monkeypatch):
+    directory = tmp_path / "shared"
+    directory.mkdir()
+    path = directory / "cursor"
+    for mode in (0o770, 0o707):
+        directory.chmod(mode)
+        with pytest.raises(PermissionError, match="writable only by you"):
+            _event_cursor.save_cursor(path, "new")
+    directory.chmod(0o700)
+    owner = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: owner + 1)
+    with pytest.raises(PermissionError, match="owned by you"):
+        _event_cursor.save_cursor(path, "new")
+    assert not path.exists()
+
+
+def test_watch_does_not_overwrite_a_concurrently_advanced_cursor(tmp_path, monkeypatch):
+    path = tmp_path / "cursor"
+    _event_cursor.save_cursor(path, "start")
+
+    class Client:
+        def iter_events(self, instance_id, *, after, **kwargs):
+            assert after == "start"
+            with _event_cursor.cursor_lock(path):
+                _event_cursor.save_cursor(path, "latest")
+            yield {"cursor": "earlier"}
+
+    monkeypatch.setattr(watch, "_get_client", Client)
+    monkeypatch.setattr(watch, "_require_instance_id", lambda: "inst_example")
+    result = CliRunner().invoke(cli, ["watch", "--cursor-file", str(path), "--once"])
+    assert result.exit_code == 1
+    assert "Another reader moved" in result.output
+    assert _event_cursor.load_cursor(path) == "latest"

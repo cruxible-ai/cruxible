@@ -22,9 +22,9 @@ from cruxible_core.server.route_paths import (
     PLAYBILL_WORKSPACE_ATTACH_PATH,
     PLAYBILL_WORKSPACE_DETACH_PATH,
 )
-from cruxible_core.server.routes import resolve_server_instance_id
+from cruxible_core.server.routes import PermissionRoute, before_body, resolve_server_instance_id
 
-router = APIRouter(prefix="/api/v1", tags=["hosts"])
+router = APIRouter(route_class=PermissionRoute, prefix="/api/v1", tags=["hosts"])
 
 
 @router.get(PLAYBILL_HOST_SHOW_PATH, response_model=contracts.HostInspection)
@@ -39,6 +39,7 @@ def show_playbill_host(instance_id: str) -> contracts.HostInspection:
     response_model=contracts.HostResult,
     response_model_exclude={"git_workspace_note"},
 )
+@before_body("cruxible_host_create")
 def create_playbill_host(
     req: HostCreateRequest,
     request: Request,
@@ -63,6 +64,7 @@ def _local_socket(request: Request) -> bool:
     PLAYBILL_WORKSPACE_ATTACH_PATH,
     response_model=contracts.HostWorkspaceAttachResult,
 )
+@before_body("cruxible_host_workspace_attach")
 def playbill_host_workspace_attach(
     instance_id: str,
     req: HostWorkspaceAttachRequest,
@@ -83,6 +85,7 @@ def playbill_host_workspace_attach(
     PLAYBILL_WORKSPACE_DETACH_PATH,
     response_model=contracts.WorkspaceDetachResult,
 )
+@before_body("cruxible_host_workspace_detach")
 async def playbill_host_workspace_detach(
     instance_id: str,
     request: Request,
@@ -130,6 +133,7 @@ def playbill_host_workspace_registration(
 
 
 @router.post(PLAYBILL_FLOOR_DELIVERY_PATH, response_model=contracts.HostWorkspaceRegistration)
+@before_body("cruxible_workspace_floor_delivery")
 async def set_playbill_floor_delivery(
     instance_id: str,
     req: contracts.FloorDeliveryRequest,

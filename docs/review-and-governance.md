@@ -335,18 +335,19 @@ cruxible principal add reviewer --key-dir ~/keys/reviewer --signer-key OWNER_KEY
 cruxible write policy.json --because "Require independent approval."
 ~~~
 
-`principal add` registers the reviewer (`graph_write` is the tier that may
-submit approvals when the daemon runs with auth), and the second step submits
-the approval policy as an ordinary authoring input; the example's mode is
-`independent_approval_required`. Add the reviewer first: once the policy
-lands, the owner can no longer land a change alone. Running `cruxible init`
+Run both commands as an `admin`. The first registers the reviewer with
+`graph_write`, the tier that may submit approvals when the daemon runs with
+auth. The second proposes `independent_approval_required`. Register the
+reviewer first. Once the policy takes effect, the owner can no longer
+land a change alone. Running `cruxible init`
 again on an initialized instance answers that it is already initialized and
 changes nothing.
 
 A change of policy is itself governed by the policy in force. Under
-`self_approval_allowed` the owner's submit lands at once; under
-`independent_approval_required` a submit that returns to self-approval stops
-at a proposal and waits for the reviewer.
+`self_approval_allowed` the admin owner's change lands at once. Under
+`independent_approval_required`, a different principal must approve the
+return to self-approval. A `graph_write` reviewer can sign with
+`proposal approve --hold`. An `admin` then activates the proposal.
 
 One owner approving their own changes stays an option: a plain `cruxible init
 --principal-id owner` sets `self_approval_allowed`, and every write lands at
@@ -389,7 +390,7 @@ Two different things answer "who is this":
 | `read_only` | Read, query, and see the work queues |
 | `governed_write` | Also write values, author definitions and propose |
 | `graph_write` | Also approve and activate |
-| `admin` | Also operator acts: credentials, hosts, principals, the ledger mirror, compiler upgrades, provider installs |
+| `admin` | Also manages credentials, hosts, principals, the ledger mirror, compiler upgrades and provider installs, and authors and activates approval and procedure runtime policies |
 
 A daemon on a Unix socket runs without authentication by default: every
 process of your user account is trusted equally, there are no tokens, and the

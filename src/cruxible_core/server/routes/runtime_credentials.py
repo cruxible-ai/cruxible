@@ -23,10 +23,10 @@ from cruxible_core.server.request_models import (
     RuntimeCredentialCreateRequest,
     RuntimeCredentialRotateRequest,
 )
-from cruxible_core.server.routes import resolve_server_instance_id
+from cruxible_core.server.routes import PermissionRoute, before_body, resolve_server_instance_id
 from cruxible_core.service.change_preview import state_change_scope
 
-router = APIRouter(prefix="/api/v1", tags=["runtime-credentials"])
+router = APIRouter(route_class=PermissionRoute, prefix="/api/v1", tags=["runtime-credentials"])
 
 
 def _authorize_runtime_credentials(instance_id: str) -> str:
@@ -60,6 +60,7 @@ def _record_to_contract(
     "/{instance_id}/runtime/credentials",
     response_model=contracts.RuntimeCredentialResult,
 )
+@before_body("cruxible_runtime_credentials")
 def create_runtime_credential(
     instance_id: str,
     req: RuntimeCredentialCreateRequest,
@@ -107,6 +108,7 @@ def list_runtime_credentials(
     "/{instance_id}/runtime/credentials/{credential_id}/revoke",
     response_model=contracts.RuntimeCredentialResult,
 )
+@before_body("cruxible_runtime_credentials")
 def revoke_runtime_credential_route(
     instance_id: str,
     credential_id: str,
@@ -143,6 +145,7 @@ def revoke_runtime_credential_route(
     "/{instance_id}/runtime/credentials/{credential_id}/rotate",
     response_model=contracts.RuntimeCredentialResult,
 )
+@before_body("cruxible_runtime_credentials")
 def rotate_runtime_credential(
     instance_id: str,
     credential_id: str,

@@ -92,6 +92,7 @@ __all__ = [
     "ErrorResponse",
     "STANDARD_ERROR_RESPONSES",
     "error_to_response",
+    "request_fault_code",
     "response_to_error",
 ]
 
@@ -266,6 +267,41 @@ def _status_for_error(exc: CoreError) -> int:
     return 500
 
 
+def _wire_error_code(exc: CoreError, status: int) -> str | None:
+    """Qualify HTTP request faults without rewriting stored codes or repair keys."""
+    raw = getattr(exc, "error_code", None)
+    if not 400 <= status < 500:
+        return raw if isinstance(raw, str) else None
+    if not raw:
+        raw = getattr(exc, "code", None)
+    if isinstance(raw, str) and raw:
+        code = normalize_code(raw)
+        if code.startswith("cruxible."):
+            return code
+        if "." in code:
+            return f"cruxible.{code}"
+        if isinstance(exc, ProcedureSurfaceError):
+            return f"cruxible.procedure.{code}"
+        if isinstance(exc, CustomerCodeExecutionUnsupportedError | HostedProfileUnknownError):
+            return f"cruxible.host.{code}"
+        return f"cruxible.request.{code}"
+    return request_fault_code(status)
+
+
+def request_fault_code(status: int) -> str:
+    """Fallback for request faults with no more specific domain code."""
+    return {
+        400: "cruxible.request.invalid",
+        401: "cruxible.auth.unauthenticated",
+        403: "cruxible.permission.denied",
+        404: "cruxible.request.not_found",
+        405: "cruxible.request.method_not_allowed",
+        409: "cruxible.request.conflict",
+        413: "cruxible.request.body_too_large",
+        422: "cruxible.request.invalid",
+    }.get(status, "cruxible.request.refused")
+
+
 def error_to_response(exc: CoreError) -> tuple[int, ErrorResponse]:
     """Convert a CoreError into an HTTP status code and structured payload."""
     context: dict[str, Any] = {}
@@ -274,7 +310,7 @@ def error_to_response(exc: CoreError) -> tuple[int, ErrorResponse]:
     if isinstance(exc, BuildCapacityError):
         context["retryable"] = True
     errors: list[str] = []
-    error_code = getattr(exc, "error_code", None)
+    status = _status_for_error(exc)
 
     if isinstance(exc, ConfigError | DataValidationError):
         errors = list(exc.errors)
@@ -352,7 +388,7 @@ def error_to_response(exc: CoreError) -> tuple[int, ErrorResponse]:
     body = ErrorResponse(
         error_type=exc.__class__.__name__,
         message=_message_for_error(exc),
-        error_code=error_code if isinstance(error_code, str) else None,
+        error_code=_wire_error_code(exc, status),
         errors=errors,
         context=context,
         # Admission misuse is an internal programming fault, not caller input
@@ -363,4 +399,4 @@ def error_to_response(exc: CoreError) -> tuple[int, ErrorResponse]:
             else _repair_for_error(exc)
         ),
     )
-    return _status_for_error(exc), body
+    return status, body

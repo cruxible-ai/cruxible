@@ -405,32 +405,36 @@ def inspect_cas_python_dependencies(tree: ast.Module) -> CasPythonAstCheckResult
                     )
                 )
             return
-        if isinstance(node, ast.Attribute):
-            if node.attr in _FORBIDDEN_RUNTIME_ATTRS:
-                dynamic.append(
-                    CasPythonDependencyIssue(
-                        kind="dynamic_loading",
-                        lineno=getattr(node, "lineno", 1),
-                        symbol=node.attr,
-                        detail=f"forbidden dynamic-loading attribute '.{node.attr}'",
+        # Class patterns perform attribute reads too. Their keyword names
+        # are strings, so iter_child_nodes alone cannot see those lookups.
+        if isinstance(node, (ast.Attribute, ast.MatchClass)):
+            attrs = (node.attr,) if isinstance(node, ast.Attribute) else node.kwd_attrs
+            for attr in attrs:
+                if attr in _FORBIDDEN_RUNTIME_ATTRS:
+                    dynamic.append(
+                        CasPythonDependencyIssue(
+                            kind="dynamic_loading",
+                            lineno=getattr(node, "lineno", 1),
+                            symbol=attr,
+                            detail=f"forbidden dynamic-loading attribute '.{attr}'",
+                        )
                     )
-                )
-            _check_expr(node.value, in_type_checking=False, tc_names=tc_names, t_mods=t_mods)
-            return
-        if isinstance(node, ast.Subscript):
-            if (
-                isinstance(node.slice, ast.Constant)
-                and isinstance(node.slice.value, str)
-                and node.slice.value in _FORBIDDEN_DYNAMIC_STRINGS
-            ):
-                dynamic.append(
-                    CasPythonDependencyIssue(
-                        kind="dynamic_loading",
-                        lineno=getattr(node, "lineno", 1),
-                        symbol=node.slice.value,
-                        detail=f"forbidden dynamic lookup [{node.slice.value!r}]",
+        if isinstance(node, (ast.Subscript, ast.MatchMapping)):
+            keys = (node.slice,) if isinstance(node, ast.Subscript) else node.keys
+            for key in keys:
+                if (
+                    isinstance(key, ast.Constant)
+                    and isinstance(key.value, str)
+                    and key.value in _FORBIDDEN_DYNAMIC_STRINGS
+                ):
+                    dynamic.append(
+                        CasPythonDependencyIssue(
+                            kind="dynamic_loading",
+                            lineno=getattr(node, "lineno", 1),
+                            symbol=key.value,
+                            detail=f"forbidden dynamic lookup [{key.value!r}]",
+                        )
                     )
-                )
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in ("getattr", "setattr"):
                 if len(node.args) >= 1 and isinstance(node.args[0], ast.Name):
@@ -873,6 +877,12 @@ def inspect_cas_python_dependencies(tree: ast.Module) -> CasPythonAstCheckResult
             surviving_tm = set(t_mods)
             for case in stmt.cases:
                 c_tc, c_tm = set(tc_names), set(t_mods)
+                _check_expr(
+                    case.pattern,
+                    in_type_checking=in_type_checking,
+                    tc_names=c_tc,
+                    t_mods=c_tm,
+                )
                 _invalidate(_target_names(case.pattern), c_tc, c_tm)
                 if case.guard is not None:
                     _check_expr(

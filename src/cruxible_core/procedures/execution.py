@@ -374,6 +374,7 @@ from cruxible_core.providers.provider_runtime_contract import (
     ProviderRuntimeRunContext,
     ProviderRuntimeWireError,
 )
+from cruxible_core.providers.remote_fence import RemoteRecoveryRequired
 from cruxible_core.runtime.phase_timing import line_run_phase
 from cruxible_core.storage.capture_envelope_index import ENVELOPE_HEAD, capture_content_key
 from cruxible_core.storage.cas import BodyAccessContext, ContentAddressedBodyStore
@@ -2905,9 +2906,12 @@ def _capture_conversion_failure(node_id: str, field: str, exc: BaseException) ->
 
 
 class _InternalFailure(Exception):
-    def __init__(self, code: str, *, details: object | None = None) -> None:
+    def __init__(
+        self, code: str, *, details: object | None = None, message: str | None = None
+    ) -> None:
         super().__init__(code)
         self.code = code
+        self.message = " ".join(message.split())[:_CONVERSION_DETAIL_MAX_CHARS] if message else None
         self.details = normalize_canonical({} if details is None else details)
 
 
@@ -3550,7 +3554,10 @@ class ProcedureExecutor:
             status = "failed"
             failure_code = exc.code
             failure_details = exc.details
-            failure_message = "Procedure execution failed."
+            failure_message = exc.message or "Procedure execution failed."
+        except RemoteRecoveryRequired:
+            # Recovery owns the open start until the remote fence is confirmed.
+            raise
         except ExecutionError:
             status = "failed"
             failure_code = "unexpected_exception"
@@ -7932,7 +7939,9 @@ class ProcedureExecutor:
                     cause=_provider_failure_cause(outcome, node_id=node_id),
                 ) from exc
             raise _InternalFailure(
-                outcome.code or "provider_protocol_violation", details=outcome.detail
+                outcome.code or "provider_protocol_violation",
+                details=outcome.detail,
+                message=outcome.message,
             ) from exc
         budget = occurrence.budget_translation
         no_budget_message = "No Procedure wall-clock budget remains before Provider spawn."
@@ -7994,6 +8003,15 @@ class ProcedureExecutor:
                     "accepted_coordinate": admission.accepted_coordinate.model_dump(mode="json"),
                     "occurrence_path": occurrence.occurrence_path,
                     "invocation_id": invocation_id,
+                    **(
+                        {
+                            "admission_digest": admission.admission_binding_digest,
+                            "call_ordinal": state.provider_calls,
+                            "authorization_ref": admission.admission_binding_digest,
+                        }
+                        if occurrence.local_execution.fence_scope == "remote"
+                        else {}
+                    ),
                     "evaluation_time": format_datetime(admission.occurrence_evaluation_time),
                 },
                 input=provider_input,
@@ -8054,6 +8072,8 @@ class ProcedureExecutor:
                 observer_backend=(
                     "core.in-process"
                     if occurrence.local_execution.fence_scope == "in_process"
+                    else "core.remote"
+                    if occurrence.local_execution.fence_scope == "remote"
                     else "child-self-report"
                 ),
                 observer_grade="attribution",
@@ -8176,7 +8196,9 @@ class ProcedureExecutor:
                     cause=_provider_failure_cause(outcome, node_id=node_id),
                 )
             raise _InternalFailure(
-                outcome.code or "provider_protocol_violation", details=outcome.detail
+                outcome.code or "provider_protocol_violation",
+                details=outcome.detail,
+                message=outcome.message,
             )
         assert output is not None
         if occurrence.occurrence_kind == "call":

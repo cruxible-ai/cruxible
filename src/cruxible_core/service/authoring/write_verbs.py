@@ -9826,6 +9826,7 @@ def targeted_slot_recompile_guard(
     base: AcceptedProjectionCoordinate,
     head: AcceptedProjectionCoordinate,
     coexisting_many_members: AbstractSet[str] = frozenset(),
+    verified_slots: set[tuple[str, str, str | None]] | None = None,
 ) -> tuple[str | None, tuple[str, ...]]:
     """Re-verify targeted ``many``-slot concurrency guards during proposal recompilation.
 
@@ -9833,10 +9834,13 @@ def targeted_slot_recompile_guard(
     operational ``coexisting_many_members`` persisted on the authoring intent
     event (never guessing ``AddChange`` vs ``SetChange`` from base-slot
     occupancy) plus O(1) blob reads and composite indexed lookups at ``base``
-    and ``head``.
+    and ``head``. When ``verified_slots`` is supplied, adds only ``many`` slots
+    for which every member touching that slot in the intent passed targeted
+    value-level verification.
     """
     from cruxible_client.contracts.claim_types import claim_type_path, parse_claim_type
     from cruxible_client.contracts.claims import NoneClaimObject
+    from cruxible_core.indexes.sqlite import ProjectionEvicted
 
     payload = intent.payload
     if not isinstance(payload, ChangeSetAuthoringPayload):
@@ -9847,6 +9851,8 @@ def targeted_slot_recompile_guard(
         if isinstance(exp, AuthoringSlotExpectation)
     }
     coexisting_ids: list[str] = []
+    candidate_verified: set[tuple[str, str, str | None]] = set()
+    unverified_slots: set[tuple[str, str, str | None]] = set()
     moved = base.git_oid != head.git_oid
 
     for member in payload.members:
@@ -9863,13 +9869,16 @@ def targeted_slot_recompile_guard(
                 base_claim.statement.qualifier,
             )
             if slot_key in pinned_slots:
+                unverified_slots.add(slot_key)
                 continue
             ct_path = claim_type_path(base_claim.statement.predicate)
             raw_ct = instance.blob_at(base.git_oid, ct_path)
             if raw_ct is None:
+                unverified_slots.add(slot_key)
                 continue
             claim_type = parse_claim_type(raw_ct, path=ct_path)
             if claim_type.cardinality != "many":
+                unverified_slots.add(slot_key)
                 continue
             raw_head = instance.blob_at(head.git_oid, claim_path(member.retires))
             if raw_head is None:
@@ -9884,9 +9893,14 @@ def targeted_slot_recompile_guard(
                     f"{member.retires} changed or was retired at the head since its base",
                     (),
                 )
-            if _claim_live_evidence_at(instance, base, member.retires) != _claim_live_evidence_at(
-                instance, head, member.retires
-            ):
+            try:
+                base_evidence = _claim_live_evidence_at(instance, base, member.retires)
+            except ProjectionEvicted:
+                return (
+                    f"{member.retires} base projection was evicted and could not be verified",
+                    (),
+                )
+            if base_evidence != _claim_live_evidence_at(instance, head, member.retires):
                 return (
                     f"{member.retires} evidence attachments changed at the head since its base",
                     (),
@@ -9895,15 +9909,22 @@ def targeted_slot_recompile_guard(
             if isinstance(stmt_obj, (SubjectClaimObject, LiteralClaimObject)):
                 shown = _shown_value_from_claim_object(stmt_obj)
                 wanted = _value_key(shown)
-                at_base = _slot_claims_for_value_type_at(
-                    instance,
-                    base,
-                    slot_key[0],
-                    slot_key[1],
-                    claim_type.value,
-                    shown,
-                    qualifier=slot_key[2],
-                )
+                try:
+                    at_base = _slot_claims_for_value_type_at(
+                        instance,
+                        base,
+                        slot_key[0],
+                        slot_key[1],
+                        claim_type.value,
+                        shown,
+                        qualifier=slot_key[2],
+                    )
+                except ProjectionEvicted:
+                    return (
+                        f"{slot_key[1]} base projection was evicted; "
+                        "targeted retirement could not be verified at the head",
+                        (),
+                    )
                 at_head = _slot_claims_for_value_type_at(
                     instance,
                     head,
@@ -9923,6 +9944,7 @@ def targeted_slot_recompile_guard(
                         f"{slot_key[1]} ({_brief_shown(shown)}) changed at the head since its base",
                         (),
                     )
+                candidate_verified.add(slot_key)
             elif isinstance(stmt_obj, NoneClaimObject) and claim_type.inverse is not None:
                 from cruxible_core.indexes.claim_units import object_unit_text
                 from cruxible_core.indexes.typed_state import _object_fields
@@ -9937,18 +9959,27 @@ def targeted_slot_recompile_guard(
                         or ""
                     )
                 )
-                if _slot_unit_none_claims_at(
-                    instance, base, slot_key[0], slot_key[1], unit, slot_key[2]
-                ) != _slot_unit_none_claims_at(
+                try:
+                    base_none = _slot_unit_none_claims_at(
+                        instance, base, slot_key[0], slot_key[1], unit, slot_key[2]
+                    )
+                except ProjectionEvicted:
+                    return (
+                        f"{slot_key[1]} base projection was evicted; "
+                        "inverse unit could not be verified at the head",
+                        (),
+                    )
+                if base_none != _slot_unit_none_claims_at(
                     instance, head, slot_key[0], slot_key[1], unit, slot_key[2]
                 ):
                     return (
                         f"{slot_key[1]} inverse unit changed at the head since its base",
                         (),
                     )
+                unverified_slots.add(slot_key)
+            else:
+                unverified_slots.add(slot_key)
         elif isinstance(member, ClaimAuthoringPayload):
-            if member.revises is not None:
-                continue
             if member.statement.subject.selector.scheme == "subject-creation-v1":
                 continue
             slot_key = (
@@ -9956,22 +9987,30 @@ def targeted_slot_recompile_guard(
                 member.statement.predicate,
                 member.statement.qualifier,
             )
+            if member.revises is not None:
+                unverified_slots.add(slot_key)
+                continue
             if slot_key in pinned_slots:
+                unverified_slots.add(slot_key)
                 continue
             draft_obj = member.statement.object
             if draft_obj.kind == "none":
+                unverified_slots.add(slot_key)
                 continue
             member_id = authoring_member_identity(member)
             if member_id not in coexisting_many_members:
+                unverified_slots.add(slot_key)
                 continue
             ct_path = claim_type_path(member.statement.predicate)
             raw_ct = instance.blob_at(base.git_oid, ct_path) or instance.blob_at(
                 head.git_oid, ct_path
             )
             if raw_ct is None:
+                unverified_slots.add(slot_key)
                 continue
             claim_type = parse_claim_type(raw_ct, path=ct_path)
             if claim_type.cardinality != "many":
+                unverified_slots.add(slot_key)
                 continue
             if moved:
                 pending_obj = (
@@ -9981,15 +10020,22 @@ def targeted_slot_recompile_guard(
                 if not pending_obj:
                     shown = _shown_value_from_claim_object(draft_obj)
                     wanted = _value_key(shown)
-                    at_base = _slot_claims_for_value_type_at(
-                        instance,
-                        base,
-                        slot_key[0],
-                        slot_key[1],
-                        claim_type.value,
-                        shown,
-                        qualifier=slot_key[2],
-                    )
+                    try:
+                        at_base = _slot_claims_for_value_type_at(
+                            instance,
+                            base,
+                            slot_key[0],
+                            slot_key[1],
+                            claim_type.value,
+                            shown,
+                            qualifier=slot_key[2],
+                        )
+                    except ProjectionEvicted:
+                        return (
+                            f"{slot_key[1]} base projection was evicted; "
+                            "targeted add could not be verified at the head",
+                            (),
+                        )
                     at_head = _slot_claims_for_value_type_at(
                         instance,
                         head,
@@ -10010,19 +10056,37 @@ def targeted_slot_recompile_guard(
                             "since its base",
                             (),
                         )
-                none_unit = _inverse_unit_for_object(instance, base, claim_type, draft_obj)
+                try:
+                    none_unit = _inverse_unit_for_object(instance, base, claim_type, draft_obj)
+                    add_base_none = (
+                        None
+                        if none_unit is None
+                        else _slot_unit_none_claims_at(
+                            instance, base, slot_key[0], slot_key[1], none_unit, slot_key[2]
+                        )
+                    )
+                except ProjectionEvicted:
+                    return (
+                        f"{slot_key[1]} base projection was evicted; "
+                        "inverse unit could not be verified at the head",
+                        (),
+                    )
                 if none_unit is not None:
-                    if _slot_unit_none_claims_at(
-                        instance, base, slot_key[0], slot_key[1], none_unit, slot_key[2]
-                    ) != _slot_unit_none_claims_at(
+                    if add_base_none != _slot_unit_none_claims_at(
                         instance, head, slot_key[0], slot_key[1], none_unit, slot_key[2]
                     ):
                         return (
                             f"{slot_key[1]} inverse unit changed at the head since its base",
                             (),
                         )
+                if not pending_obj:
+                    candidate_verified.add(slot_key)
+                else:
+                    unverified_slots.add(slot_key)
             coexisting_ids.append(authoring_member_identity(member))
 
+    if verified_slots is not None:
+        verified_slots.update(candidate_verified - unverified_slots)
     return None, tuple(coexisting_ids)
 
 

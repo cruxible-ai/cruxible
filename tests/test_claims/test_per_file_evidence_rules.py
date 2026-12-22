@@ -138,8 +138,8 @@ def test_evidence_lists_shaped_contracts_for_the_fields_roles() -> None:
         tree={},
     )
     assert _rules(lowered) == [
-        ("derivation", ("derivation",), "derivational", ("acme.quote",), ("procedure_output",)),
-        ("evidence", ("observation",), "direct", ("acme.quote",), ("procedure_output",)),
+        ("derivation", ("derivation",), "derivational", ("acme.quote",), ()),
+        ("evidence", ("observation",), "direct", ("acme.quote",), ()),
         (
             "self",
             ("observation",),
@@ -148,26 +148,36 @@ def test_evidence_lists_shaped_contracts_for_the_fields_roles() -> None:
             ("workspace_file",),
         ),
     ]
-    # A named procedure contract and a successor output both have one direct rule.
-    for name in ("acme.quote", "acme.reduce.v2"):
-        assert [
-            rule.rule_id
-            for rule in lowered.evidence_admission_policy.rules
-            if "observation" in rule.claim_roles
-            and rule.admits_source(
-                identity=f"CaptureContract:{name}", logical_source=None, shape="procedure_output"
-            )
-        ] == ["evidence"]
-    # captured: a shaped payload only, no own words and no workspace citations.
+    # Explicit contract allowlists admit only the named contracts, never an
+    # unrelated procedure_output contract by family.
+    assert [
+        rule.rule_id
+        for rule in lowered.evidence_admission_policy.rules
+        if "observation" in rule.claim_roles
+        and rule.admits_source(
+            identity="CaptureContract:acme.quote", logical_source=None, shape="procedure_output"
+        )
+    ] == ["evidence"]
+    assert [
+        rule.rule_id
+        for rule in lowered.evidence_admission_policy.rules
+        if "observation" in rule.claim_roles
+        and rule.admits_source(
+            identity="CaptureContract:acme.reduce.v2", logical_source=None, shape="procedure_output"
+        )
+    ] == []
+    # captured: a shaped payload only, no own words, workspace citations, or
+    # unnamed procedure_output contracts.
     captured = lower_claim_type_input(
         ClaimTypeInputRecord.model_validate({**_RECORD, "evidence": ["acme.quote"]}), tree={}
     )
     assert captured.evidence_requirement == "captured"
-    assert _rules(captured) == [
-        ("evidence", ("observation",), "direct", ("acme.quote",), ("procedure_output",))
-    ]
+    assert _rules(captured) == [("evidence", ("observation",), "direct", ("acme.quote",), ())]
     (rule,) = captured.evidence_admission_policy.rules
     assert rule.admits_source(
+        identity="CaptureContract:acme.quote", logical_source=None, shape="foreign_span"
+    )
+    assert not rule.admits_source(
         identity="CaptureContract:acme.reduce.v2", logical_source=None, shape="procedure_output"
     )
     assert not rule.admits_source(
@@ -175,6 +185,44 @@ def test_evidence_lists_shaped_contracts_for_the_fields_roles() -> None:
     )
     with pytest.raises(ClaimTypeEvidenceRulesRequired, match=r"evidence: \[<contract name>"):
         lower_claim_type_input(ClaimTypeInputRecord.model_validate(_RECORD), tree={})
+
+
+def test_sdk_field_contracts_allowlist_excludes_unrelated_procedure_output() -> None:
+    """Enforces dev.law/explicit-evidence-contracts-strict-admission on SDK Field(contracts=...)."""
+
+    from typing import Annotated, ClassVar
+
+    from cruxible_client import Field, Subject
+    from cruxible_client.authoring.schema import subject_schema_inputs
+    from cruxible_client.contracts.authoring.inputs import ClaimTypeInput
+
+    class _Check(Subject):
+        kind: ClassVar[str] = "assurance.check"
+        slug: Annotated[str, Field(key=True)]
+        verdict: Annotated[
+            str | None,
+            Field(role="observation", contracts=("assurance.run",)),
+        ] = None
+
+    members = subject_schema_inputs((_Check,))
+    verdict_types = [
+        item.claim_type
+        for item in members
+        if isinstance(item, ClaimTypeInput)
+        and item.claim_type.predicate == "assurance.check.verdict"
+    ]
+    assert len(verdict_types) == 1
+    lowered = verdict_types[0]
+    assert _rules(lowered) == [("evidence", ("observation",), "direct", ("assurance.run",), ())]
+    (rule,) = lowered.evidence_admission_policy.rules
+    assert rule.admits_source(
+        identity="CaptureContract:assurance.run", logical_source=None, shape="foreign_span"
+    )
+    assert not rule.admits_source(
+        identity="CaptureContract:other.pipeline.derived.v1",
+        logical_source=None,
+        shape="procedure_output",
+    )
 
 
 def test_retired_and_conflicting_short_forms_refuse_naming_evidence() -> None:

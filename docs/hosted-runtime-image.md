@@ -53,7 +53,7 @@ secret layer.
 
 ### Provider lane precondition
 
-The daemon runs Provider code in child processes it reaches over Unix control
+The daemon runs local Provider packages in child processes reached over Unix control
 sockets, and a Unix socket path holds at most 103 bytes. The daemon puts them
 under `<state-root>/c` when that fits, which `/var/lib/cruxible` does;
 otherwise it needs a private per-user runtime directory, `XDG_RUNTIME_DIR` on
@@ -199,24 +199,40 @@ obtain a new one.
 
 ## Shared Profile Customer Code Policy
 
-Set `CRUXIBLE_HOSTED_SERVER_PROFILE=shared` for runtimes that may host
-untrusted or multi-tenant material. In this profile the daemon executes no
-Provider code at all: `procedure run`, `line run` and `provider install` refuse
-with the public-safe error code `customer_code_execution_unsupported` and the
-detail `isolation backend not implemented`, and the refusal happens before any
-tenant secret is resolved and before any child process exists.
+Set `CRUXIBLE_HOSTED_SERVER_PROFILE=shared` on a host that accepts untrusted
+material. Activation verifies bounded CAS references without building a local
+environment. Cruxible ships no isolated executor. Without a registered backend,
+the served run and install verbs refuse with `customer_code_execution_unsupported`
+before resolving secrets or starting a child.
 
-Execution is permitted only when an isolated executor is REGISTERED in the
-running build, not when one is merely named in the environment. Registration
-goes through the typed seam in `runtime/execution_policy.py`:
-`register_isolated_executor()` takes an object publishing an
-`IsolatedExecutorRegistration` record -- a `backend_id`, the exact
-`implementation_digest` doing the isolating, and its `capabilities` -- and
-`registered_isolated_executors()` reports what this process has. Cruxible registers
-none, so `CRUXIBLE_HOSTED_ISOLATED_EXECUTION_BACKEND` cannot re-enable execution
-today. The variable is the selector: it names which REGISTERED
-backend to use, and a value naming an unregistered backend refuses with that
-backend named in the detail.
+Set `CRUXIBLE_HOSTED_ISOLATED_EXECUTION_BACKEND` to the registered backend ID.
+A callable executor publishes an `IsolatedExecutorRegistrationV2` through
+`registration()`. The daemon checks the protocol, health, fencing, artifact kind and
+resource limits before `prepare()` pins a binding. Legacy registration metadata
+remains visible in discovery and cannot dispatch a CAS build.
+
+For hosted v8 Python and wheel artifacts, only the selected executor may
+materialize or execute code. Cruxible records an idempotency key before calling
+`execute()`. If the result is lost, `reconcile()` and, when needed, `cancel()`
+must confirm termination before recovery closes the invocation. A timeout
+alone leaves the attempt unresolved. Remote Replay requires at least
+`governed_write` and permits only pure, offline calls without secrets.
+
+Configure `isolated_resources` in `<state-root>/daemon/provider-runtime.json`
+to replace the default resource profile. Set all six integer fields. Optional
+requirements include `architecture`, `region`, `accelerator_type`,
+`accelerator_count`, `accelerator_memory_mb` and a sorted, unique
+`required_capabilities` list. An unsupported request refuses without downgrade.
+
+```json
+{
+  "isolated_resources": {
+    "vcpus": 1, "memory_mb": 512, "disk_mb": 1024,
+    "timeout_seconds": 30, "max_output_bytes": 1048576,
+    "max_transfer_bytes": 67108864
+  }
+}
+```
 
 ### Packaging an executor for discovery
 
@@ -228,44 +244,22 @@ advertises the entry-point group `cruxible.isolated_executors`:
 container = "my_executor_package:ContainerExecutor"
 ```
 
-The daemon iterates that group ONCE at start, before it serves anything, loads
-each object — a class is constructed with no arguments; an instance is taken as
-it is — and registers what it publishes. This is the path for an out-of-tree
-executor; a distribution that is installed but does not advertise here is not
-registered, because a backend nothing declares is a backend nothing audited.
-`register_isolated_executor()` remains the in-process seam for an embedded host
-that builds the executor itself.
+At startup the daemon constructs advertised classes without arguments and
+retains callable instances. An embedded host can use
+`register_isolated_executor()` directly. An import failure, invalid registration
+or duplicate backend ID stops discovery of the entire group with
+`isolated_executor_discovery_failed`. Check `server status` for the registered
+IDs.
 
-Discovery FAILS CLOSED, and it is all-or-nothing. An entry point that cannot be
-imported, an object that does not implement the seam, an executor that cannot be
-constructed, and a `backend_id` that collides with one already registered are
-the same outcome: the daemon **refuses to start**, with error code
-`isolated_executor_discovery_failed` naming the entry point's name, its target,
-its group and the distribution that advertises it, and nothing in the group is
-registered — not even the executors whose entry points loaded first. A bad
-advertisement is a startup failure to repair, not a Provider lane that comes up
-degraded. `server status` reports the registered backend ids on
-the Provider lane, so an operator can confirm what a started daemon discovered.
+Install only trusted distributions. To pin expected registrations, set
+`CRUXIBLE_HOSTED_TRUSTED_EXECUTORS` to a JSON object mapping each allowed
+entry-point name to its expected `sha256:` implementation digest. The daemon checks
+the name before import, then verifies the backend ID and reported digest
+against that mapping. The image builder remains responsible for authenticating
+installed code because the plugin supplies its own digest.
 
-**The trust boundary is installation, and nothing else.** Any distribution on
-the daemon's `sys.path` that writes this group into its entry-point metadata
-gets its object loaded, and the `IsolatedExecutorRegistration` that object
-reports about ITSELF becomes the evidence that unlocks Provider execution under
-the shared profile. There is no provenance check, no allow-list, no signature
-and no digest pin on a discovered executor. That is defensible because anyone
-who can install a distribution into the daemon's environment can already replace
-the daemon, and it matches the Cloud model where the executor ships inside the
-tenant image — but it means the image build, not the daemon, is what decides
-which executor is trusted.
-
-A non-empty `CRUXIBLE_HOSTED_SERVER_PROFILE` this build does not declare —
-a misspelling, or a profile from a newer image — refuses typed with
-`hosted_profile_unknown` rather than being read as "not shared". Both refusals
-reach HTTP as `403` and reconstruct as their typed client classes.
-
-Runtimes that must execute Provider code run without
-`CRUXIBLE_HOSTED_SERVER_PROFILE` set: that is the ordinary single-tenant
-profile, and it is unchanged.
+An unrecognized profile refuses with `hosted_profile_unknown`. Leaving
+`CRUXIBLE_HOSTED_SERVER_PROFILE` unset retains single-tenant behavior.
 
 ## Provider Build Allowlist
 
@@ -285,7 +279,9 @@ configure `allowed_provider_builds` in `<state-root>/daemon/provider-runtime.jso
 }
 ```
 
-Unset (`null`), the daemon keeps the local unrestricted default. When set
+A hosted local package needs an exact allowlist entry. The allowlist cannot
+authorize local execution of hosted CAS artifacts. In the single-tenant
+profile, `null` retains the unrestricted local default. When set
 (including `[]`), the daemon fails closed at provider install (index, wheel
 transfer, repository, and already-prepared/already-installed reuse), kit add
 (including already-installed or reused stand-in providers), and runtime
@@ -333,6 +329,11 @@ Optional limits sit beside it: `upload_max_bytes` (default 16 MiB per file),
 `upload_session_seconds` (default 3600) and `upload_max_open_sessions` (default
 8 per instance). Without `upload_root` the daemon refuses uploads
 (`cruxible.upload.not_configured`).
+
+An upload declaration can carry up to 512 KiB of JSON. For an inline CAS
+write to `POST .../bodies`, the daemon allows the base64 encoding of
+`upload_max_bytes` plus 4 KiB for JSON framing. It enforces the decoded
+byte limit separately. Oversized requests receive HTTP 413 before JSON parsing.
 
 An upload is three kinds of request, each at GOVERNED_WRITE by a principal that
 can write here: `POST /api/v1/{instance}/uploads` opens a session for an exact

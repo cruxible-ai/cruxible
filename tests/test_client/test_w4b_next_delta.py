@@ -370,6 +370,17 @@ def test_sdk_vs_cli_next_delta_parity(
     gen, cx, http_client, instance_id, workspace = _make_world(tmp_path, monkeypatch)
     fixed_iso = "2026-12-14T12:00:00.000000Z"
 
+    def _claim_handles(page: dict[str, Any]) -> set[str]:
+        from cruxible_client.contracts.claim_handles import (
+            CLAIM_FULL_RE,
+            short_claim_handles_in_text,
+        )
+
+        identities = [item["subject_identity"] for item in page["items"]]
+        for identity in identities:
+            assert identity.startswith("Claim:") and CLAIM_FULL_RE.fullmatch(identity[6:]), identity
+        return {short_claim_handles_in_text(identity[6:]) for identity in identities}
+
     def _run_cli(*extra_args: str) -> dict[str, Any]:
         monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: http_client)
         res = CliRunner().invoke(
@@ -397,17 +408,17 @@ def test_sdk_vs_cli_next_delta_parity(
         _add_conflict(cx, "parity-2")
         _await_consumers(cx)
 
-        # 1. Baseline full queue (both CLI and SDK).
+        # 1. Baseline full queue: CLI --json emits full Claim IDs while SDK humanizes slots,
+        # and both identify the exact same canonical work items via item_id.
         cli_base = _run_cli()
         sdk_base = cx.next()
-        assert {i["subject_identity"] for i in cli_base["items"]} == {
-            i.subject_identity for i in sdk_base.items
-        }
+        assert c1 in _claim_handles(cli_base)
+        assert {i["item_id"] for i in cli_base["items"]} == {i.item_id for i in sdk_base.items}
 
         # 2. Mutate: resolve parity-1, add conflicts on parity-3 and parity-4.
         _resolve_conflict(cx, c1)
-        s3, _ = _add_conflict(cx, "parity-3")
-        s4, _ = _add_conflict(cx, "parity-4")
+        s3, c3 = _add_conflict(cx, "parity-3")
+        s4, c4 = _add_conflict(cx, "parity-4")
         _await_consumers(cx)
 
         # 3. Delta additions + removals parity.
@@ -415,13 +426,12 @@ def test_sdk_vs_cli_next_delta_parity(
         sdk_delta = cx.next(since_result_digest=sdk_base.result_digest)
         assert cli_delta["delta_since"] == cli_base["result_digest"]
         assert sdk_delta.delta_since == sdk_base.result_digest
-        assert (
-            {i["subject_identity"] for i in cli_delta["items"]}
-            == {i.subject_identity for i in sdk_delta.added}
-            == {s3, s4}
-        )
+        assert _claim_handles(cli_delta) == {c3, c4}
+        assert {i.subject_identity for i in sdk_delta.added} == {s3, s4}
+        assert {i["item_id"] for i in cli_delta["items"]} == {i.item_id for i in sdk_delta.added}
         assert len(cli_delta.get("removed_item_ids", ())) == 1
         assert len(sdk_delta.removed) == 1
+        assert cli_delta["removed_item_ids"] == list(sdk_delta.removed)
 
         # 4. Continuation pagination parity (limit=1).
         cli_p1 = _run_cli("--delta", cli_base["result_digest"], "--limit", "1")
@@ -440,8 +450,11 @@ def test_sdk_vs_cli_next_delta_parity(
             limit=1,
             cursor=sdk_p1.next_cursor,
         )
-        assert [i["subject_identity"] for i in [*cli_p1["items"], *cli_p2["items"]]] == [
-            i.subject_identity for i in [*sdk_p1.added, *sdk_p2.added]
+        assert [i["item_id"] for i in [*cli_p1["items"], *cli_p2["items"]]] == [
+            i["item_id"] for i in cli_delta["items"]
+        ]
+        assert [i.item_id for i in [*sdk_p1.added, *sdk_p2.added]] == [
+            i.item_id for i in sdk_delta.added
         ]
         assert cli_p2["next_cursor"] is None and sdk_p2.next_cursor is None
         assert cli_p2.get("removed_item_ids", []) == [] and sdk_p2.removed == ()
@@ -452,9 +465,7 @@ def test_sdk_vs_cli_next_delta_parity(
         sdk_miss = cx.next(since_result_digest=unknown)
         assert cli_miss["delta_since"] is None and sdk_miss.delta_since is None
         assert sdk_miss.delta_unavailable is True
-        assert {i["subject_identity"] for i in cli_miss["items"]} == {
-            i.subject_identity for i in sdk_miss.items
-        }
+        assert {i["item_id"] for i in cli_miss["items"]} == {i.item_id for i in sdk_miss.items}
     finally:
         _close_world(gen)
 

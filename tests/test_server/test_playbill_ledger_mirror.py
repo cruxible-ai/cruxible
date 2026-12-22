@@ -6,10 +6,13 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from cruxible_core.governance.keys import generate_client_principal_key
 from cruxible_core.server.registry import get_registry
+
+pytestmark = pytest.mark.usefixtures("local_mirror_root")
 
 
 def _bare(path: Path) -> Path:
@@ -166,3 +169,14 @@ def test_init_refuses_a_malformed_mirror_before_any_state_exists(
     assert refused.status_code == 400, refused.text
     assert "cruxible.ledger.mirror_url_invalid" in refused.text
     assert not (managed / "instance.json").exists()
+
+
+def test_mirror_preview_refuses_managed_state_even_with_local_development_enabled(
+    playbill_http: tuple[TestClient, str, Path],
+) -> None:
+    client, instance_id, _reviewer = playbill_http
+    managed = get_registry().state_root / "instances" / "another" / "ledger.git"
+    response = client.post(f"/api/v1/{instance_id}/ledger/mirror", json={"url": managed.as_uri()})
+    assert response.status_code == 400, response.text
+    assert "cruxible.ledger.mirror_url_invalid" in response.text
+    assert _mirror_url(client, instance_id) is None

@@ -518,6 +518,7 @@ class CitedText:
 
     def citation(self, raw: Mapping[str, Any], spans: list[list[Any]]) -> ReviewCitation:
         from cruxible_client.contracts.errors import ReadRefusalError
+        from cruxible_client.contracts.source_references import ExternalSourceReference
         from cruxible_core.storage.capture_metadata import capture_envelope
 
         digest = str(raw["capture"])
@@ -548,9 +549,17 @@ class CitedText:
         commitment = getattr(commitment_obj, "digest", None)
         declared_length = getattr(commitment_obj, "byte_length", None)
         ranges = [(int(span[1]), int(span[2])) for span in spans if span[0] == commitment]
+        # The envelope proves the excerpt, not the origin of the local file.
+        # Qualify the review label only. Keep the accepted citation origin for
+        # evidence filtering and never modify the signed citation.
+        asserted = (
+            isinstance(source_ref, ExternalSourceReference)
+            and source_ref.replayability == "attested_only"
+            and isinstance(window, Mapping)
+        )
         common: dict[str, Any] = {
             "capture": handle,
-            "origin": origin,
+            "origin": f"{origin}:proposer_asserted" if asserted else origin,
             "source": source,
             "section": section or None,
             "anchor": None if section else anchor,
@@ -600,13 +609,16 @@ def review_change(
     cited: CitedText,
     reason: Callable[[str], str | None],
     withheld: bool,
+    full_ids: bool = False,
 ) -> ReviewChange:
     """One stored change row as a page shows it, with its citations and item reason."""
 
     from cruxible_client.contracts.claim_handles import short_claim_id
     from cruxible_core.service.claims.shorten_payloads import _shorten_change_outcome
 
-    change = _shorten_change_outcome(ChangeOutcome.model_validate(data["change"]))
+    change = ChangeOutcome.model_validate(data["change"])
+    if not full_ids:
+        change = _shorten_change_outcome(change)
     if withheld:
         change = change.model_copy(update={"after": None, "verdict": None})
     citations = list(data.get("citations", ()))
@@ -622,7 +634,9 @@ def review_change(
         citations=shown,
         citations_more=max(0, len(citations) - REVIEW_CITATIONS_MAX),
         based_on=tuple(
-            ReviewBasedOn.model_validate({**item, "claim": short_claim_id(str(item["claim"]))})
+            ReviewBasedOn.model_validate(
+                item if full_ids else {**item, "claim": short_claim_id(str(item["claim"]))}
+            )
             for item in data.get("based_on", ())
         ),
     )

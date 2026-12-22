@@ -79,6 +79,7 @@ from cruxible_core.query.backends import ClaimFactRowV1, claim_row_visibility
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.service.discovery.claim_lines import claim_line, live_predicates
 from cruxible_core.service.discovery.query import build_accepted_query_facts
+from cruxible_core.storage.read_positions import read_available_body
 
 _ALL_VERDICTS: tuple[EvidenceRelativeClaimVerdictV1, ...] = (
     "contradicted",
@@ -387,7 +388,13 @@ def _logical_source_keys(
     store = instance.body_store()
     for capture in captures:
         try:
-            envelope = parse_capture_envelope(store.read(capture.capture_digest, access=access))
+            content = read_available_body(store, capture.capture_digest, access=access)
+            if content is None:
+                # Retain the accepted reference without attributing a source
+                # we cannot read. Replay status follows the landing position.
+                result[capture.capture_digest] = None
+                continue
+            envelope = parse_capture_envelope(content)
         except (OSError, CruxibleError, ValueError) as exc:
             raise AuditError(
                 f"supporting Capture cannot be reproduced: {capture.capture_digest}"

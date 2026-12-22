@@ -32,6 +32,14 @@ def test_protocol_list_serves_exact_20_tool_surface(
         async with _protocol_session(server) as session:
             await session.initialize()
             listed = await session.list_tools()
+            # Bound the complete protocol response, including descriptions,
+            # argument schemas, and every tool's advertised result schema.
+            payload = listed.model_dump_json(by_alias=True, exclude_none=True).encode()
+            assert len(payload) <= 48 * 1024, len(payload)
+            get = next(tool for tool in listed.tools if tool.name == "cruxible_get")
+            assert get.outputSchema is not None
+            assert "coordinate" in get.outputSchema["required"]
+            assert "$defs" not in get.outputSchema
             return {tool.name for tool in listed.tools}
 
     names = _run(exercise())

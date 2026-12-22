@@ -2965,3 +2965,19 @@ def test_wanted_identities_pinner_check_o1_vm_steps(
     assert steps_large <= steps_small + 10, (
         f"pinner EXISTS probe scaled with pinners: 10->{steps_small} vs 1000->{steps_large}"
     )
+
+
+def test_macos_relocatable_python_uses_per_environment_interpreter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_core.providers import package_materialization as materialization
+
+    monkeypatch.setattr(materialization.sys, "platform", "darwin")
+    for prefix, expected in (("/install", None), ("/opt/python", tmp_path / "runtimes")):
+        args = f"'--host=aarch64-apple-darwin' '--prefix={prefix}'"
+        monkeypatch.setattr(
+            materialization.sysconfig, "get_config_var", lambda key, value=args: value
+        )
+        assert materialization._shared_runtime_dir(tmp_path) == expected
+    monkeypatch.setattr(materialization.sys, "platform", "linux")
+    assert materialization._shared_runtime_dir(tmp_path) is None

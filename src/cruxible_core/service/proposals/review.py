@@ -576,6 +576,7 @@ def service_review_playbill_proposal(
     groups: bool = True,
     include_changes: bool = True,
     include_blast_radius: bool = True,
+    full_ids: bool = False,
 ) -> ProposalReview | ProposalReviewSummary:
     """Return bounded summary pages, or the full immutable review with detail=True.
 
@@ -614,6 +615,7 @@ def service_review_playbill_proposal(
             groups=groups,
             include_changes=include_changes,
             include_blast_radius=include_blast_radius,
+            full_ids=full_ids,
         )
     inspection = service_inspect_playbill_proposal(instance, proposal_id=proposal_id)
     proposal = inspection.proposal
@@ -693,6 +695,7 @@ def service_review_playbill_proposal(
         )
     )
     from cruxible_core.providers.cas_code import build_reviewed_provider_code_diffs
+    from cruxible_core.runtime.permissions import changes_instance_policy
 
     provider_and_line_paths = tuple(
         member.path
@@ -764,6 +767,7 @@ def service_review_playbill_proposal(
             instance,
             members=reviewed_members,
             candidate_tree=candidate_tree,
+            full_ids=full_ids,
         ),
         redactions=redactions,
         projection_advisory=_projection_advisory(
@@ -784,7 +788,7 @@ def service_review_playbill_proposal(
             admission=proposal.admission,
             members=reviewed_members,
         ),
-        requires_admin=requires_admin,
+        requires_admin=requires_admin or changes_instance_policy(candidate),
         code_diffs=code_diffs,
     )
 
@@ -864,6 +868,15 @@ def service_prepare_playbill_approval(
     if review.parent_semantic_root != head_root:
         # Nothing to sign for: an accepted proposal's change is already in state.
         refuse_accepted(instance, review.proposal_id, review.candidate_digest)
+    if reviewed_candidate_digest is not None and (
+        review.candidate_digest != reviewed_candidate_digest
+    ):
+        raise ReviewedCandidateChanged(
+            review.proposal_id,
+            reviewed_candidate_digest=reviewed_candidate_digest,
+            current_proposal_id=review.proposal_id,
+            current_candidate_digest=str(review.candidate_digest),
+        )
     generation = instance.generation_for_semantic_root(review.parent_semantic_root)
     if review.parent_semantic_root != head_root and not _active_in(
         generation.principals, signer_id
@@ -904,15 +917,6 @@ def service_prepare_playbill_approval(
             return service_prepare_playbill_approval(
                 instance, proposal_id=landed.proposal_id, signer_id=signer_id, access=access
             )
-    if reviewed_candidate_digest is not None and (
-        review.candidate_digest != reviewed_candidate_digest
-    ):
-        raise ReviewedCandidateChanged(
-            review.proposal_id,
-            reviewed_candidate_digest=reviewed_candidate_digest,
-            current_proposal_id=review.proposal_id,
-            current_candidate_digest=str(review.candidate_digest),
-        )
     principal = generation.principals.require_active(signer_id)
     _refuse_ineligible_signer(principal, review)
     required_workspace_sources: tuple[str, ...] = ()
@@ -987,6 +991,7 @@ def _review_blast_radius(
     *,
     members: tuple[ReviewedMember, ...],
     candidate_tree: Mapping[str, bytes],
+    full_ids: bool,
 ) -> BlastRadius | None:
     from cruxible_core.service.discovery.blast_radius import (
         proposal_blast_radius,
@@ -1019,7 +1024,7 @@ def _review_blast_radius(
     from cruxible_core.service.claims.shorten_payloads import shorten_blast_radius
 
     blast = proposal_blast_radius(instance, targets)
-    return None if blast is None else shorten_blast_radius(blast)
+    return blast if full_ids or blast is None else shorten_blast_radius(blast)
 
 
 __all__ = [

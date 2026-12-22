@@ -1235,6 +1235,14 @@ def _replay_playbill_procedure_run_readonly(
     operator: ProviderRuntimeOperatorProtocol,
 ) -> ProcedureRunReplayResult:
     bundle = _load_historical_run_bundle(instance, run_id=run_id, access=access)
+    if any(o.local_execution.fence_scope == "remote" for o in bundle.occurrences_by_node.values()):
+        from cruxible_core.runtime.permissions import PermissionMode, check_permission
+
+        check_permission(
+            "cruxible_procedure_run",
+            instance_id=instance.descriptor.instance_id,
+            required_override=PermissionMode.GOVERNED_WRITE,
+        )
     with instance.historical_read(bundle.bound_internal):
         return _replay_bundle(
             instance, run_id=run_id, bundle=bundle, access=access, operator=operator
@@ -1420,6 +1428,23 @@ def _replay_bundle(
                         ),
                         "occurrence_path": occ.occurrence_path,
                         "invocation_id": invocation_id,
+                        **(
+                            {
+                                "admission_digest": admission.admission_binding_digest,
+                                "call_ordinal": derive_ordinal,
+                                "authorization_ref": typed_digest(
+                                    Sha256Value,
+                                    "isolated-replay-authorization-v1",
+                                    {
+                                        "admission": admission.admission_binding_digest,
+                                        "principal": access.principal_id,
+                                        "invocation": invocation_id,
+                                    },
+                                ).tagged,
+                            }
+                            if occ.local_execution.fence_scope == "remote"
+                            else {}
+                        ),
                         "evaluation_time": format_datetime(admission.occurrence_evaluation_time),
                     },
                     input=provider_input,

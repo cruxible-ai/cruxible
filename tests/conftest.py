@@ -54,6 +54,13 @@ _WHEEL_TEST_ENV = "CRUXIBLE_RUN_WHEEL_TESTS"
 _TRUE_ENV_VALUES = {"1", "true", "yes", "on"}
 
 
+@pytest.fixture
+def local_mirror_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow only this test's temporary Git repositories as local mirrors."""
+
+    monkeypatch.setenv("CRUXIBLE_LOCAL_MIRROR_ROOT", str(tmp_path))
+
+
 @pytest.fixture(scope="session", autouse=True)
 def isolate_server_state_root(
     tmp_path_factory: pytest.TempPathFactory,

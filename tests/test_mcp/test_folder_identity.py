@@ -261,11 +261,17 @@ def _refusal(instance_id: str) -> FolderIdentityRefused:
     assert refused.value.repair_commands
     # The CLI with no remembered principal runs the same check before its first
     # daemon call and refuses with the same code and repair.
-    result = CliRunner().invoke(cli, ["whoami", "--json"])
+    result = CliRunner().invoke(cli, ["whoami"])
     assert result.exit_code == 1, result.output
     assert f"{refused.value.error_code}:" in result.stderr
     for command in refused.value.repair_commands:
         assert f"Repair: {command}" in result.stderr
+    structured = CliRunner().invoke(cli, ["whoami", "--json"])
+    assert structured.exit_code == 1 and not structured.stderr, structured.output
+    payload = json.loads(structured.stdout)
+    assert payload["error_code"] == refused.value.error_code
+    assert payload["repair"] == refused.value.repair_commands[0]
+    assert payload.get("repairs", [payload["repair"]]) == list(refused.value.repair_commands)
     return refused.value
 
 

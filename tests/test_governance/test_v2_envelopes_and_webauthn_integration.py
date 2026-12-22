@@ -18,7 +18,6 @@ import struct
 from pathlib import Path
 
 import pytest
-from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
@@ -79,6 +78,7 @@ from cruxible_core.service.authoring.documents import (
 )
 from cruxible_core.service.proposals.review import service_prepare_playbill_approval
 from cruxible_core.storage.cas import BodyAccessContext
+from tests.test_governance._webauthn import sign_es256
 
 
 def _make_p256_principal(
@@ -116,6 +116,7 @@ def _sign_webauthn_bytes(
     origin_override: str | None = None,
     rp_id_override: str | None = None,
     credential_id_override: str | None = None,
+    legacy_high_s: bool = False,
 ) -> tuple[WebAuthnAssertionEvidence, str]:
     assert principal.webauthn is not None
     rp_id = rp_id_override or principal.webauthn.rp_id
@@ -134,7 +135,7 @@ def _sign_webauthn_bytes(
         separators=(",", ":"),
     ).encode("utf-8")
     signed_data = auth_data + hashlib.sha256(client_data_raw).digest()
-    der_sig = private_key.sign(signed_data, ec.ECDSA(hashes.SHA256()))
+    der_sig = sign_es256(private_key, signed_data, legacy_high_s=legacy_high_s)
     return (
         WebAuthnAssertionEvidence(
             credential_id=cred_id,
@@ -153,6 +154,7 @@ def _sign_webauthn_approval(
     flags: int = 0x05,
     origin_override: str | None = None,
     rp_id_override: str | None = None,
+    legacy_high_s: bool = False,
 ) -> ApprovalAttestationV2:
     evidence, sig = _sign_webauthn_bytes(
         private_key=private_key,
@@ -162,6 +164,7 @@ def _sign_webauthn_approval(
         flags=flags,
         origin_override=origin_override,
         rp_id_override=rp_id_override,
+        legacy_high_s=legacy_high_s,
     )
     return ApprovalAttestationV2(
         signer_id=statement.signer_id,
@@ -286,7 +289,12 @@ def test_v2_envelope_model_validation_rejects_mismatched_fields() -> None:
         )
 
 
-def test_webauthn_es256_approval_end_to_end_and_offline_cold_replay(tmp_path: Path) -> None:
+@pytest.mark.parametrize("legacy_high_s", [False, True])
+def test_webauthn_es256_approval_end_to_end_and_offline_cold_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_high_s: bool,
+) -> None:
     keys_dir = tmp_path / "client-keys"
     owner = generate_client_principal_key(
         keys_dir,
@@ -405,15 +413,38 @@ def test_webauthn_es256_approval_end_to_end_and_offline_cold_replay(tmp_path: Pa
         private_key=approver_key,
         principal=approver,
         statement=challenge.statement,
+        legacy_high_s=legacy_high_s,
     )
-    receipt = service_submit_playbill_approval(
-        instance,
-        proposal_id=proposal_id,
-        attestation=valid_webauthn,
-        authenticated_submitter="approver-passkey",
-        activate_when_complete=True,
-        may_activate=True,
-    )
+
+    def submit():
+        return service_submit_playbill_approval(
+            instance,
+            proposal_id=proposal_id,
+            attestation=valid_webauthn,
+            authenticated_submitter="approver-passkey",
+            activate_when_complete=True,
+            may_activate=True,
+        )
+
+    if legacy_high_s:
+        from cruxible_core.service.authoring import documents
+
+        with pytest.raises(ApprovalIntegrityError, match="low-S"):
+            submit()
+        assert not instance.proposal_evidence().read_approvals(challenge.statement.payload_digest)
+        # Produce a real signed generation under the pre-guard submission rule.
+        # Both reopens and all subsequent settlements use the normal verifier.
+        verifier = documents.verify_approval
+
+        def historical_verifier(*args, **kwargs):
+            kwargs.pop("require_low_s", None)
+            return verifier(*args, **kwargs)
+
+        with monkeypatch.context() as old:
+            old.setattr(documents, "verify_approval", historical_verifier)
+            receipt = submit()
+    else:
+        receipt = submit()
     assert receipt.tag == "playbill-approval-receipt-v1"
     assert receipt.activation is not None
     assert receipt.activation.status == "accepted"
@@ -430,6 +461,7 @@ def test_webauthn_es256_approval_end_to_end_and_offline_cold_replay(tmp_path: Pa
     assert len(replayed_head.record.approvals) == 1
     assert isinstance(replayed_head.record.approvals[0].attestation, ApprovalAttestationV2)
     assert replayed_head.record.approvals[0].attestation.algorithm == "webauthn-es256-v1"
+    assert replayed_head.record.approvals[0].attestation == valid_webauthn
 
     # Also verify a v2 Ed25519 approval works end-to-end on the same instance.
     signer_v2 = LocalEd25519ApprovalSigner.from_key(

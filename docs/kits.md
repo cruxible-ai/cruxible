@@ -265,8 +265,12 @@ it works with:
 ~~~
 
 `kit build` writes this for you. A Procedure whose slot names `web.fetch@1`
-pins a capability the base kit owns, so building its kit leaves that pin out of
-the bundle and records the base kit at the version installed where you build:
+pins a capability the base kit owns, and a ClaimType, Contract, QueryDefinition,
+or Procedure with a required reference to another installed kit's `SubjectKind`
+(such as `Ref[ExternalKind]`, `list[Ref[ExternalKind]]`, `key<ExternalKind>`, or
+an external-only `allowed_subject_kinds`) depends on that kit's `SubjectKind`.
+Building leaves those external definitions out of the bundle and records each
+owning kit at the version installed where you build:
 
 ~~~text
 $ cruxible kit build --id catalog --version 1.0.0 --owns catalog. --out ./catalog-1.0.0
@@ -274,13 +278,28 @@ catalog 1.0.0: 21 artifacts, 0 provider package(s), content sha256:2616b6a2…
   requires: base >= 1.0.0
 ~~~
 
-`kit add` checks each requirement before anything else, and `kit remove`
-refuses to take away a kit another one needs:
+Every kit listed in `requires` must be installed at or above its recorded
+minimum version. For example, if `Ref[Requirement | Control]` names two live
+kinds owned by `assurance` and `controls` at build time, the manifest requires
+both kits. A later release of `assurance` can drop `Requirement` while
+`Control` remains live. The union needs only one live kind, but removing
+`assurance` is still refused. If one kit owns both alternatives, the manifest
+lists that kit once.
+
+Optional references do not force a `requires` entry: a polymorphic union that
+includes one of the kit's own `SubjectKind`s (or a built-in descriptor kind), an
+optional Contract `subject<...>` field, or a reference to a kind no installed
+kit owns remains optional across build, install, upgrade, and removal.
+
+`kit add` checks each requirement before anything else (preview and commit
+alike), upgrades of a required kit preserve any dropped `SubjectKind` (and its
+key ClaimTypes) that a live dependent still requires, and `kit remove` refuses
+to take away a kit another one needs:
 
 | Refusal | When | Repair |
 |---|---|---|
 | `cruxible.kit.requires_missing` | A required kit is not installed, or is older than `min_version`; also when a change would take a required kit below it. | Add or upgrade the required kit first (the message names the command). |
-| `cruxible.kit.requires_unresolved` | A pin the bundle left out does not resolve here: a Contract or capability at the exact digest the kit was built against, or a CaptureKind by name, live. | Install the required kit's release that holds it, or restore the definition. |
+| `cruxible.kit.requires_unresolved` | A left-out definition does not resolve here: a Contract or capability at the exact digest the kit was built against, a CaptureKind or required `SubjectKind` live by name, or an upgrade/forced retirement (`--retire-dependents`) that would retire a definition an installed kit requires. | Install the required kit's release that holds it, keep the definition live, or remove the dependent kit first. |
 | `cruxible.kit.remove_required` | `kit remove` of a kit an installed kit requires. | Remove the dependent kit first. |
 
 ~~~text
@@ -657,6 +676,10 @@ keeps its single path.
 A definition the release dropped is retired when nothing depends on it. When
 something does, it stays live until you decide: `--keep IDENTITY` keeps it,
 and `--retire-dependents IDENTITY` retires it together with its dependents.
+An immutable Contract stays live even when the release drops it. If a required
+field needs a SubjectKind, the upgrade keeps that kind and its key ClaimTypes
+live. Forcing their retirement is refused. Leave them out of
+`--retire-dependents` to proceed.
 The preview counts dependents after the release's replacements: a query that
 the same release replaces and that no longer uses the dropped type does not count.
 Definitions the release replaces carry their dependents (such as Claims and
@@ -753,6 +776,11 @@ of the installed release again replaces your edit with the release's) or
 retire it on its own first. An edit you kept on purpose at an upgrade does not
 block. Removal is refused while an installed kit requires the kit
 (`cruxible.kit.remove_required`).
+
+If one of the kit's own immutable Contracts still requires a SubjectKind that
+removal would retire, the preview names both definitions and blocks removal.
+Keep the kit installed. An optional `subject<...>` field alone does not block
+removal.
 
 Removal is also refused while live Claims or definitions you authored (Lines,
 Mandates, Triggers, Runbooks over the kit's Procedures) still depend on what it

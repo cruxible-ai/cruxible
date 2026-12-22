@@ -227,12 +227,14 @@ def verify_approval(
     candidate: SemanticCandidate,
     principals: PrincipalRegistrySnapshot,
     purpose: ApprovalPurpose = "ordinary-artifact",
+    require_low_s: bool = False,
 ) -> VerifiedApproval:
     """Verify one public attestation against the exact signing-root registry.
 
     The expected payload digest is taken under the candidate's own tag
     domain, so an attestation cannot be replayed over a different candidate
-    that happens to carry the same five values.
+    that happens to carry the same five values. Only new submissions require
+    low-S. Store reads and accepted history must verify the original bytes.
     """
 
     attestation = submission.attestation
@@ -287,6 +289,7 @@ def verify_approval(
                     evidence=attestation.webauthn,
                     public_key_hex=principal.public_key,
                     binding=principal.webauthn,
+                    require_low_s=require_low_s,
                 )
             except ValueError as exc:
                 raise ApprovalIntegrityError(

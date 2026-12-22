@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -650,7 +651,6 @@ def test_r1_erasure_preview_is_o1_and_creates_no_wal_shm_sidecars(
     """
     import hashlib
     import sqlite3
-    from typing import Any
 
     from cruxible_client.contracts.projection import AcceptedCoordinate
     from cruxible_core.evidence import capture_erasures as ce_mod
@@ -822,7 +822,6 @@ def test_r2_captures_with_prefix_stays_bounded_under_repeated_erasures(
     captures_with_prefix(limit=2) linear in preview or non-preview mode.
     """
     import sqlite3
-    from typing import Any
 
     from cruxible_client.contracts.projection import AcceptedCoordinate
     from cruxible_core.storage.preview_fence import previewing
@@ -914,3 +913,575 @@ def test_r2_captures_with_prefix_stays_bounded_under_repeated_erasures(
     res_both_p, _ = _measure_prefix_steps(preview=True)
     res_both_n, _ = _measure_prefix_steps(preview=False)
     assert res_both_p == res_both_n == (repeated_cap, second_cap)
+
+
+def test_uncited_capture_needs_exact_daemon_production(
+    world: ErasureWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_core.exhaust.journal_index import JournalIndex
+    from tests.support.capture_erasure_world import rescan
+
+    fresh = rescan(world)
+    monkeypatch.setattr(
+        JournalIndex, "_open_preview_memory", lambda *a: pytest.fail("copied the journal")
+    )
+    assert _erase(world, capture=fresh).status == "would_erase"
+    monkeypatch.setattr(JournalIndex, "indexed_capture_proof", lambda *a, **kw: ())
+    with pytest.raises(CaptureEraseRefusedError) as refused:
+        _erase(world, capture=fresh)
+    assert refused.value.error_code == "cruxible.capture.erasure_unavailable"
+    assert not _records(world)
+
+
+def test_non_snapshot_capture_cannot_erase_a_document(world: ErasureWorld) -> None:
+    from cruxible_client.contracts.documents import (
+        DocumentLifecycle,
+        DocumentShell,
+        document_path,
+        render_document,
+    )
+    from tests.core_support._candidate_support import submit_member_candidate
+    from tests.core_support._knowledge_loop_support import accept_proposal
+
+    doc = DocumentShell(
+        identity="document:shared-doc",
+        document_kind="policy",
+        title="Retained record",
+        media_type="text/plain",
+        body_digest=world.body,
+        governance_scope=("project.work_item",),
+        lifecycle=DocumentLifecycle(revision=1),
+    )
+    inspection = submit_member_candidate(
+        world.instance,
+        members={document_path("shared-doc"): render_document(doc)},
+        actor_id="owner",
+        proposal_name="shared-doc",
+        proposal_family="document",
+        timestamp="2026-12-02T12:00:00.000000Z",
+    )
+    accept_proposal(world.instance, world.owner, inspection)
+    with pytest.raises(CaptureEraseRefusedError, match="Document") as refused:
+        _erase(world)
+    assert refused.value.error_code == "cruxible.capture.erasure_prohibited"
+    assert world.instance.body_store().verify(world.body)
+
+
+def _replay_records() -> list[tuple[str, bytes]]:
+    from cruxible_client.contracts.canonical import canonical_bytes
+    from cruxible_client.contracts.captures import (
+        INPUT_MANIFEST_V2,
+        DeriveReducer,
+        InputReceiptSetManifest,
+        render_derive_reducer,
+        render_input_receipt_set_manifest,
+    )
+    from cruxible_client.contracts.workspace_file import (
+        SourceReadManifestEntry,
+        render_source_read_manifest_entries,
+    )
+    from cruxible_core.exhaust.promotions import ExhaustReceiptSetManifestV1
+    from cruxible_core.exhaust.records import journal_payload_bytes
+
+    digest = "sha256:" + "a" * 64
+    inputs = InputReceiptSetManifest(input_capture_digests=(digest,))
+    reads = InputReceiptSetManifest(tag=INPUT_MANIFEST_V2, input_accepted_read_digests=(digest,))
+    reducer = DeriveReducer(
+        provider_artifact_digest=digest,
+        operation_signature_digest=digest,
+        implementation_digest=digest,
+        input_template_digest=digest,
+    )
+    entry = SourceReadManifestEntry(relative_path="data/a", bytes_digest=digest, byte_length=1)
+    exhaust = ExhaustReceiptSetManifestV1(
+        stream_id="test",
+        partition_id="main",
+        first_sequence=1,
+        last_sequence=1,
+        record_digests=(digest,),
+        payload_digests=(digest,),
+    )
+    return [
+        ("journal payload", journal_payload_bytes({"record": "retained"})),
+        ("input receipt-set manifest", render_input_receipt_set_manifest(inputs)),
+        ("input receipt-set manifest", render_input_receipt_set_manifest(reads)),
+        ("derive reducer", render_derive_reducer(reducer)),
+        ("source-read manifest entries", render_source_read_manifest_entries([entry])),
+        ("exhaust receipt-set manifest", canonical_bytes(exhaust.model_dump(mode="json"))),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("label", "content"),
+    [("Capture envelope", None), *_replay_records()],
+    ids=["envelope", "journal", "inputs-v1", "inputs-v2", "reducer", "entries", "exhaust"],
+)
+def test_erasure_preserves_immutable_records(
+    world: ErasureWorld, label: str, content: bytes | None
+) -> None:
+    from tests.support.capture_erasure_world import run_source
+
+    store = world.instance.body_store()
+    data = store.read(world.capture, access=READ) if content is None else content
+    (world.root / "data/osv-advisory.json").write_bytes(data)
+    capture = run_source(world.instance, world.root)
+    with pytest.raises(CaptureEraseRefusedError, match=label) as refused:
+        _erase(world, capture=capture)
+    assert refused.value.error_code == "cruxible.capture.erasure_prohibited"
+    assert store.verify(store.digest_bytes(data).tagged)
+    assert not _records(world)
+
+
+def test_immutable_record_prefix_alone_does_not_protect_an_ordinary_body(world: ErasureWorld):
+    from cruxible_core.service.evidence.capture_erasure import _protected_record
+
+    store = world.instance.body_store()
+    for _, data in _replay_records():
+        # A noncanonical spelling and a truncated lookalike share the real prefix.
+        for ordinary in (data + b"\n", data[:-1]):
+            assert _protected_record(world.instance, store.store(ordinary).digest) is None
+
+
+def test_erasure_preserves_split_journal_and_compressed_replay_bodies(
+    world: ErasureWorld,
+) -> None:
+    import zlib
+    from datetime import timedelta
+
+    from cruxible_client.contracts.canonical import canonical_bytes
+    from cruxible_client.contracts.captures import parse_capture_envelope
+    from cruxible_core.evidence.claim_reobservations import OBSERVED_CONTENTS_BODY
+    from cruxible_core.exhaust.line_inbox import POSTING_ITEMS_BODY
+    from cruxible_core.procedures.terminal_dependencies import TERMINAL_ITEM_CHUNK_V2
+    from cruxible_core.procedures.terminal_payloads import (
+        ADMISSION_LINE_COMMITMENTS_V1_TAG,
+        DERIVED_SOURCE_REQUEST_BODY_V2,
+    )
+    from cruxible_core.service.evidence.capture_erasure import _protected_record
+    from tests.test_procedures.test_procedure_source_runs import NOW, _run
+
+    line_commitments = canonical_bytes(
+        {
+            "acquisition_plan_line": {"sources": []},
+            "tag": ADMISSION_LINE_COMMITMENTS_V1_TAG,
+        }
+    )
+    compressed_line_commitments = b"cruxible-z1\n" + zlib.compress(line_commitments, level=6)
+    derived_request = canonical_bytes(
+        {"request": {"path": "data/a"}, "tag": DERIVED_SOURCE_REQUEST_BODY_V2}
+    )
+    compressed_derived_request = b"cruxible-z1\n" + zlib.compress(derived_request, level=6)
+    # Starts with {"entries": (same prefix as SourceReadManifestEntries) so it
+    # must fall through model validation to the tagged-record check.
+    terminal_chunk = canonical_bytes({"entries": [["k", "v"]], "tag": TERMINAL_ITEM_CHUNK_V2})
+    inbox_body = canonical_bytes({"items": [], "tag": POSTING_ITEMS_BODY})
+    reobs_body = canonical_bytes({"contents": [], "tag": OBSERVED_CONTENTS_BODY})
+    state_tap_v3 = canonical_bytes(
+        {"result_body_digest": "sha256:" + "a" * 64, "tag": "playbill-state-tap-material-v3"}
+    )
+    legacy_attestation = canonical_bytes({"claim": "c", "tag": "playbill-claim-attestation-v1"})
+
+    store = world.instance.body_store()
+    # End-to-end erasure refusal on plain, compressed, and {"entries":...} replay bodies.
+    for index, sample in enumerate(
+        (line_commitments, compressed_line_commitments, terminal_chunk), start=1
+    ):
+        (world.root / "data/osv-advisory.json").write_bytes(sample)
+        state, _ = _run(
+            world.instance,
+            world.root,
+            evaluation_time=NOW + timedelta(hours=2 * index),
+        )
+        assert state.status == "succeeded", state.terminal
+        capture = state.source_observations[0].capture_digest
+        assert capture is not None
+        envelope = parse_capture_envelope(store.read(capture, access=READ))
+        expected_digest = store.digest_bytes(sample).tagged
+        assert envelope.commitment.digest == expected_digest
+        with pytest.raises(CaptureEraseRefusedError, match="journal replay body") as refused:
+            _erase(world, capture=capture)
+        assert refused.value.error_code == "cruxible.capture.erasure_prohibited"
+        assert store.verify(expected_digest)
+    assert not _records(world)
+
+    for sample in (
+        derived_request,
+        compressed_derived_request,
+        inbox_body,
+        reobs_body,
+        state_tap_v3,
+        legacy_attestation,
+    ):
+        protected = _protected_record(world.instance, store.store(sample).digest)
+        assert protected == "journal replay body"
+
+    # Noncanonical, unknown-tag, corrupt, or trailing-byte compressed payloads stay erasable.
+    ordinary_samples = (
+        b'{"tag": "' + ADMISSION_LINE_COMMITMENTS_V1_TAG.encode() + b'"}',
+        canonical_bytes({"tag": "playbill-user-custom-v1", "value": 1}),
+        line_commitments + b"\n",
+        b"cruxible-z1\nnot-valid-zlib",
+        compressed_line_commitments + b"trailing",
+        b"cruxible-z1\n" + zlib.compress(line_commitments + b"\n", level=6),
+    )
+    for ordinary in ordinary_samples:
+        assert _protected_record(world.instance, store.store(ordinary).digest) is None
+
+
+def test_erasure_respects_provider_ownership(
+    world: ErasureWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_core.service.evidence import capture_erasure
+
+    monkeypatch.setattr(
+        capture_erasure,
+        "accepted_provider_paths_for_cas_digests",
+        lambda instance, head, bodies: {world.body: frozenset({"providers/sample.json"})},
+    )
+    with pytest.raises(CaptureEraseRefusedError, match="Provider code"):
+        _erase(world)
+    assert not _records(world)
+
+
+def test_shared_body_replay_needs_the_verified_captures_own_authority(
+    world: ErasureWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cruxible_client.contracts.captures import (
+        AcceptedCaptureContract,
+        capture_contract_digest,
+        parse_capture_envelope,
+    )
+    from cruxible_client.contracts.claims import _governed_erasures
+    from tests.core_support._light_capture_support import file_contract
+    from tests.test_procedures.test_procedure_source_runs import world_layout
+
+    def accepted(contract):
+        return AcceptedCaptureContract(
+            path=capture_contract_path(contract.identity.name),
+            contract=contract,
+            artifact_digest=capture_contract_digest(contract).tagged,
+        )
+
+    authorized = accepted(world_layout(world.contract))
+    prohibited = accepted(file_contract(name="test.permanent"))
+    contracts = {item.artifact_digest: [item] for item in (authorized, prohibited)}
+    envelope = parse_capture_envelope(world.instance.body_store().read(world.capture, access=READ))
+    _erase(world, dry_run=False, at=_erase(world).coordinate.digest)
+    recorded = CaptureErasureStore(world.instance).for_bodies
+    for owner, expected in ((authorized, {world.body}), (prohibited, set())):
+        assert (
+            _governed_erasures(
+                envelope.model_copy(update={"capture_contract_digest": owner.artifact_digest}),
+                records=recorded,
+                contracts_for_digest=contracts.__getitem__,
+                erasure_contract=None,
+            )
+            == expected
+        )
+
+    resolver = world.instance.capture_verification_context()
+    actual = recorded((world.body,))[world.body]
+    assert resolver.body_erasures((world.body,)) == {world.body: actual}
+    wrong = actual.model_copy(
+        update={
+            "record": actual.record.model_copy(
+                update={"capture_contract_digest": prohibited.artifact_digest}
+            )
+        }
+    )
+    monkeypatch.setattr(CaptureErasureStore, "for_bodies", lambda *_: {world.body: wrong})
+    assert resolver.body_erasures((world.body,)) == {}
+
+
+def _land_uncited_run_capture(
+    world: ErasureWorld,
+    *,
+    contract_name: str,
+    procedure_name: str,
+    erasure: bool,
+    evaluation_time: Any,
+) -> tuple[str, Any]:
+    """Accept a second contract + Procedure reading the same file and run it uncited."""
+    from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactPin
+    from cruxible_client.contracts.captures import (
+        capture_contract_digest,
+        parse_capture_envelope,
+        render_capture_contract,
+    )
+    from cruxible_client.contracts.procedures.artifacts import (
+        ProcedureArtifact,
+        compute_procedure_definition_digest,
+        procedure_path,
+        render_procedure,
+    )
+    from cruxible_client.contracts.procedures.models import CallNode, ProjectNode
+    from cruxible_core.service.procedures.procedure_runs import (
+        ProcedureRunRequest,
+        service_run_playbill_procedure,
+    )
+    from tests.core_support._candidate_support import submit_member_candidate
+    from tests.core_support._knowledge_loop_support import accept_proposal
+    from tests.core_support._light_capture_support import file_contract
+    from tests.support.capabilities import head_tree, pinned_slot, workspace_file_capability
+    from tests.support.procedures import (
+        contract_pin,
+        named,
+        procedure_definition,
+        procedure_hard_caps,
+        revalidated,
+    )
+    from tests.test_procedures.test_procedure_source_runs import (
+        SOURCE_ALIAS,
+        SOURCE_CAPTURE,
+        _actor,
+        _contracts,
+        _Operator,
+        _policy,
+        _reader,
+        _source_request,
+        _WorkspaceInvoker,
+    )
+
+    extra_contract = file_contract(name=contract_name, erasure=erasure)
+    extra_contract_digest = capture_contract_digest(extra_contract).tagged
+    input_contract, output_contract = _contracts()
+    capture_pin = ArtifactPin(
+        role="capture-contract",
+        target=extra_contract.identity,
+        artifact_digest=extra_contract_digest,
+    )
+    definition = procedure_definition(
+        name=procedure_name,
+        description="Read the same advisory file under a second CaptureContract.",
+        contract_in=named(contract_pin("contract-in", input_contract)),
+        contract_out=named(contract_pin("contract-out", output_contract)),
+        slots={"read": pinned_slot(workspace_file_capability(head_tree(world.instance)))},
+        nodes=(
+            CallNode(
+                node_id="read",
+                captures={"capture": named(capture_pin)},
+                slot="read",
+                input=_source_request(world.instance, world.root).model_dump(mode="json"),
+                as_=SOURCE_ALIAS,
+                next="shape",
+            ),
+            ProjectNode(
+                node_id="shape",
+                fields={"severity": f"$steps.{SOURCE_ALIAS}.capture"},
+                as_="result",
+            ),
+        ),
+        hard_caps=procedure_hard_caps(preset="source"),
+    )
+    proc = revalidated(
+        ProcedureArtifact(
+            identity=ArtifactIdentity(kind="Procedure", name=procedure_name),
+            definition=definition,
+            definition_digest=compute_procedure_definition_digest(definition).tagged,
+            activation_policy="drain",
+        )
+    )
+    inspection = submit_member_candidate(
+        world.instance,
+        members={
+            capture_contract_path(extra_contract.identity.name): render_capture_contract(
+                extra_contract
+            ),
+            procedure_path(procedure_name): render_procedure(proc),
+        },
+        actor_id="owner",
+        proposal_name=f"add-{procedure_name}",
+        proposal_family="procedure",
+        timestamp="2026-09-12T12:15:00.000000Z",
+    )
+    accept_proposal(world.instance, world.owner, inspection)
+    state = service_run_playbill_procedure(
+        world.instance,
+        name=procedure_name,
+        request=ProcedureRunRequest(
+            input={},
+            evaluation_time=evaluation_time,
+            acquisition={SOURCE_CAPTURE: _policy()},
+        ),
+        actor_context=_actor(world.instance).model_copy(update={"timestamp": evaluation_time}),
+        provider_runtime_operator=_Operator(_WorkspaceInvoker()),  # type: ignore[arg-type]
+        workspace_file_reader=_reader(world.instance, world.root),
+    )
+    assert state.status == "succeeded", state.terminal
+    cap_digest = state.source_observations[0].capture_digest
+    assert cap_digest is not None
+    env = parse_capture_envelope(world.instance.body_store().read(cap_digest, access=READ))
+    assert env.commitment.digest == world.body
+    return cap_digest, extra_contract
+
+
+def test_uncited_run_capture_under_prohibiting_contract_blocks_shared_body_erasure(
+    world: ErasureWorld,
+) -> None:
+    """An uncited run Capture sharing a body under a prohibiting contract blocks erasure."""
+    from tests.test_procedures.test_procedure_source_runs import NOW
+
+    # Same erasure rule on an uncited run Capture must NOT block erasure preview.
+    same_rule_cap, _ = _land_uncited_run_capture(
+        world,
+        contract_name="test.also-erasable",
+        procedure_name="osv-also-erasable",
+        erasure=True,
+        evaluation_time=NOW + timedelta(minutes=10),
+    )
+    assert same_rule_cap != world.capture
+    assert _erase(world).status == "would_erase"
+
+    # Now land an uncited run Capture under a prohibiting contract sharing the exact same body.
+    perm_cap, _perm_contract = _land_uncited_run_capture(
+        world,
+        contract_name="test.permanent",
+        procedure_name="osv-permanent",
+        erasure=False,
+        evaluation_time=NOW + timedelta(minutes=20),
+    )
+    assert perm_cap != world.capture
+    with world.instance.bind_accepted_projection(world.instance.accepted_coordinate()) as proj:
+        cited_row = proj.typed.connection.execute(
+            "SELECT 1 FROM captures WHERE capture_digest=?", (perm_cap,)
+        ).fetchone()
+    assert cited_row is None  # genuinely uncited
+
+    with pytest.raises(CaptureEraseRefusedError) as refused:
+        _erase(world)
+    assert refused.value.error_code == "cruxible.capture.erasure_prohibited"
+    assert world.instance.body_store().verify(world.body)
+    assert not _records(world)
+
+
+def test_already_erased_uncited_capture_does_not_block_erasure(
+    world: ErasureWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An already-erased uncited Capture does not block erasing a later Capture of those bytes."""
+    from cruxible_client.contracts.captures import capture_contract_digest
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+    from cruxible_core.service.evidence import capture_erasure as ce_mod
+    from tests.test_procedures.test_procedure_source_runs import NOW
+
+    other_cap, other_contract = _land_uncited_run_capture(
+        world,
+        contract_name="test.other-rule",
+        procedure_name="osv-other-rule",
+        erasure=True,
+        evaluation_time=NOW + timedelta(minutes=10),
+    )
+    other_contract_digest = capture_contract_digest(other_contract).tagged
+    real_rule = ce_mod._erasure_rule
+
+    # Give the other contract a distinct erasure rule so it would block unless already erased.
+    def distinct_rule(c: Any) -> str | None:
+        if c.identity.name == "test.other-rule":
+            return "sha256:" + "d" * 64
+        return real_rule(c)
+
+    monkeypatch.setattr(ce_mod, "_erasure_rule", distinct_rule)
+    with pytest.raises(CaptureEraseRefusedError) as blocked:
+        _erase(world)
+    assert blocked.value.error_code == "cruxible.capture.erasure_prohibited"
+
+    # Once other_cap is recorded as already erased for world.body, it must no longer block.
+    CaptureErasureStore(world.instance).record(
+        CaptureErasureRecord(
+            capture_digest=other_cap,
+            capture_contract=other_contract.identity.qualified,
+            capture_contract_digest=other_contract_digest,
+            erasure_rule_digest="sha256:" + "d" * 64,
+            body_digests=(world.body,),
+            erased_by="owner",
+            erased_at=world.instance.recording_clock(),
+            because="Already erased earlier.",
+        ),
+        actor_id="owner",
+        coordinate=AcceptedCoordinate.from_internal(world.instance.accepted_coordinate()),
+    )
+    preview = _erase(world)
+    assert preview.status == "would_erase"
+    erased = _erase(world, dry_run=False, at=preview.coordinate.digest)
+    assert erased.status == "erased"
+
+
+def test_erasure_fails_closed_when_landed_capture_completeness_unverifiable(
+    world: ErasureWorld,
+) -> None:
+    """Missing or incomplete procedure-run index fails closed instead of erasing blindly."""
+    journal_root = (
+        world.instance.root / world.instance.descriptor.storage.exhaust / "procedure-runs"
+    )
+    index_path = journal_root / "event-index.sqlite3"
+    assert index_path.is_file()
+    assert _erase(world).status == "would_erase"
+
+    # Removing the journal index makes preview unable to establish completeness -> fail closed.
+    index_path.unlink()
+    for suffix in ("-wal", "-shm"):
+        (journal_root / f"event-index.sqlite3{suffix}").unlink(missing_ok=True)
+    with pytest.raises(CaptureEraseRefusedError) as refused:
+        _erase(world)
+    assert refused.value.error_code == "cruxible.capture.erasure_unavailable"
+    assert world.instance.body_store().verify(world.body)
+    assert not _records(world)
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("damage", ["log", "short_log", "empty_log", "partitions", "journal"])
+def test_erasure_refuses_when_run_history_is_lost(
+    world: ErasureWorld, damage: str, dry_run: bool
+) -> None:
+    """A lost journal is not an empty one: what it recorded may still need the bytes."""
+    import shutil
+
+    preview = _erase(world)
+    assert preview.status == "would_erase"
+    journal_root = (
+        world.instance.root / world.instance.descriptor.storage.exhaust / "procedure-runs"
+    )
+    (log,) = journal_root.glob("streams/*/*/records.log")
+    if damage == "log":
+        log.unlink()
+    elif damage == "short_log":
+        log.write_bytes(log.read_bytes()[: log.stat().st_size // 2])
+    elif damage == "empty_log":
+        log.write_bytes(b"")
+    elif damage == "partitions":
+        shutil.rmtree(log.parent)
+    else:
+        shutil.rmtree(journal_root)
+
+    with pytest.raises(CaptureEraseRefusedError) as refused:
+        _erase(world, dry_run=dry_run, **({} if dry_run else {"at": preview.coordinate.digest}))
+    assert refused.value.error_code == "cruxible.capture.erasure_unavailable"
+    assert world.instance.body_store().verify(world.body)
+    assert not _records(world)
+
+
+def test_lost_history_check_accepts_empty_and_grown_journals(world: ErasureWorld) -> None:
+    """Only missing records refuse: an unused stream and an unindexed append both read."""
+    import json
+
+    from cruxible_core.exhaust.backends import LocalJournalBackend
+    from cruxible_core.service.discovery.runs import procedure_run_stream
+    from cruxible_core.storage.preview_fence import previewing
+
+    journal_root = (
+        world.instance.root / world.instance.descriptor.storage.exhaust / "procedure-runs"
+    )
+    index = LocalJournalBackend(journal_root).index
+    stream = procedure_run_stream(world.instance)
+    unused = stream.model_copy(update={"stream_id": "unused"})
+    landed = index.indexed_landed_capture_payloads(stream, has_records=True)
+    assert landed
+    assert index.indexed_landed_capture_payloads(unused) == ()
+
+    # An append whose index entry is still pending: a write catches up, a preview refuses.
+    (identity,) = journal_root.glob("streams/*/*/identity.json")
+    index.mark_dirty(stream, json.loads(identity.read_bytes())["partition_id"])
+    with previewing(), pytest.raises(Exception, match="unindexed dirty partitions"):
+        index.indexed_landed_capture_payloads(stream, has_records=True)
+    assert index.indexed_landed_capture_payloads(stream, has_records=True) == landed

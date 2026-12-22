@@ -85,6 +85,8 @@ def test_write_help_names_example_and_schema() -> None:
     result = CliRunner().invoke(cli, ["write", "--help"])
     assert result.exit_code == 0
     assert "--example" in result.output and "--schema" in result.output
+    assert ".cruxible/schema.py" in result.output
+    assert "world.pyi" not in result.output
     both = CliRunner().invoke(cli, ["write", "--example", "--schema"])
     assert both.exit_code != 0 and "not both" in both.output
 

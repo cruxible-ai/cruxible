@@ -643,6 +643,75 @@ def test_read_model_strict_synthesis_constant_claim_type_requests_across_vocabul
         sys.modules.pop(mod_name, None)
 
 
+@pytest.mark.parametrize("module", ["schema", ".models", "schema_types"])
+def test_split_schema_rows_follow_pending_transaction_types(
+    playbill_http: tuple[TestClient, str, Path],  # noqa: F811
+    tmp_path: Path,
+    module: str,
+) -> None:
+    from cruxible_client.authoring.schema import compile_subject_schema
+    from cruxible_client.authoring.schema_stub import render_schema_stub, write_schema_stub_to
+    from cruxible_client.contracts.orient import OrientSubjectKind
+
+    client, instance_id, _ = playbill_http
+    cx = _connect(client, instance_id, tmp_path)
+    if module.startswith("."):
+        (tmp_path / "__init__.py").touch()
+    compilation = compile_subject_schema([TicketV1])
+    stub = render_schema_stub(
+        [ct.claim_type.model_dump(mode="json") for ct in compilation.claim_types],
+        subject_kinds=[
+            OrientSubjectKind(kind="w3c2c.ticket", rule="keys", keys=("w3c2c.ticket.slug",))
+        ],
+    )
+    main, companion = write_schema_stub_to(
+        tmp_path / ("models.py" if module == ".models" else "schema.py"), stub
+    )
+    assert companion is not None
+    original = (main.read_bytes(), companion.read_bytes())
+    reducer = tmp_path / "ticket_reducer.py"
+    reducer.write_text(
+        "from __future__ import annotations\n"
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        f"    from {module} import TicketRow as Row\n"
+        "def resolve(feed) -> list[Row]:\n"
+        "    return [{'slug': feed.json()['slug'], 'status': 'closed'}]\n",
+        encoding="utf-8",
+    )
+    mod = _load_module(reducer, "w3c2c_split_schema")
+    try:
+        pipe = Pipeline(
+            "w3c2c.resolve",
+            inputs={"feed": Read.file("feed.json")},
+            output=Emit("w3c2c.ticket"),
+            fn=mod.resolve,
+        )
+        with cx.tx(because="Stage the new typed output and its reducer together") as tx:
+            tx.schema(TicketV1)
+            tx.stage(pipe)
+        assert tx.receipt is not None and tx.receipt.status == "accepted"
+        cx.refresh()
+        drift = pipe.plan(cx).type_drift
+        assert drift is not None and drift.status == "current"
+        assert drift.referenced_symbols == ("TicketRow",)
+        with pytest.raises(PipelineError, match="escalated") as stale:
+            with cx.tx(because="The annotation does not match the new enum") as edit:
+                edit.schema(TicketV2)
+                edit.stage(pipe)
+        assert "cruxible stub --out" in str(stale.value)
+        assert (main.read_bytes(), companion.read_bytes()) == original
+        if module == "schema":
+            companion.write_bytes(original[1].replace(b', "TicketRow"]', b"]"))
+            hidden = pipe.plan(cx).type_drift
+            assert hidden is not None and hidden.status == "missing"
+        companion.unlink()
+        missing = pipe.plan(cx).type_drift
+        assert missing is not None and missing.status == "missing"
+    finally:
+        sys.modules.pop(mod.__name__, None)
+
+
 def test_stage_batches_wide_model_schema_with_pending_field(
     playbill_http: tuple[TestClient, str, Path],  # noqa: F811
     tmp_path: Path,

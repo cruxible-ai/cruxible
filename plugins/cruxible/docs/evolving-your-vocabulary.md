@@ -1,4 +1,4 @@
-<!-- Bundled from cruxible 0.8.2 docs/evolving-your-vocabulary.md. -->
+<!-- Bundled from cruxible 0.8.3 docs/evolving-your-vocabulary.md. -->
 
 # Evolving your vocabulary
 
@@ -360,8 +360,7 @@ that holds `{` and `:` so YAML reads it as one string (`'string{max_len:
 |---|---|---|
 | `string{...}` | Text. Bounds: `min_len`, `max_len` (a field's string allows at most 256), `pattern` (a regular expression). | `'string{min_len: 1, max_len: 64}'` |
 | `int{min..max}` | A whole number; either bound may be left out. | `int{0..120}`, `'int{0..}'` |
-| `decimal{min..max}` | An exact decimal number. | `'decimal{0..}'` |
-| `number{min..max}` | A floating-point number. | `number` |
+| `number{min..max}` | A number. The `set` and `write` commands take whole numbers for this scalar type. | `number` |
 | `bool` | `true` or `false`. | `bool` |
 | `date` | A calendar date, `2026-11-12`. | `date` |
 | `datetime` | An instant with its offset. | `datetime` |
@@ -376,7 +375,11 @@ that holds `{` and `:` so YAML reads it as one string (`'string{max_len:
 There is no `json`, `object` or `map` type: a field holds a declared shape.
 Prose belongs in a document section the field cites, not in a long string. A
 number with a unit is clearest as an integer in the smallest unit
-(`price_cents`).
+(`price_cents`). To preserve decimal text, use a pattern such as
+`value: 'string{pattern: "^-?[0-9]+([.][0-9]+)?$"}'`. Vocabulary plan and
+apply refuse new scalar `decimal` fields because `set` and `write` cannot
+store fractions in them. An existing `decimal` field can still be exported
+and kept unchanged.
 
 ### Ranked enums
 

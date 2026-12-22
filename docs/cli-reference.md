@@ -129,7 +129,10 @@ git --git-dir=./offline/instances/inst_example/ledger.git log --oneline main
 cruxible login --logout
 ~~~
 
-Open the displayed URL and enter the short code. With `--json`, instructions
+Use HTTPS for the Cloud API. HTTP is allowed for loopback testing only.
+Login checks that the verification URL has the same origin as the API and
+opens a browser only for HTTPS. Open the displayed URL and enter the short
+code. With `--json`, instructions
 go to stderr and the browser stays closed. Login saves a session per API in
 `~/.cruxible/cloud/sessions.json` (mode `0600`). The last login selects the
 default API. Logout forgets the local session for the selected API. Deploy
@@ -144,8 +147,12 @@ Archives up to 8 MiB travel inline by default. Larger ones are staged first,
 up to 128 MiB. Set `--inline-max-bytes 0` to stage every archive, including
 during a dry run.
 
-`cruxible pull` verifies the archive and signed history before writing. The default
-filename is `<instance_id>-gen-<G>.tar.gz`. For pull and local export,
+`cruxible pull` verifies the archive and signed history before writing. Use
+`--trust-root FILE` with an independently obtained genesis trust root, or
+`--expected-sha256 DIGEST` with the archive SHA-256 (64 hex digits, optionally
+prefixed by `sha256:`). Both pins must match if you supply both. An unpinned
+pull warns because the exporter supplies the trust root and archive hash.
+The default filename is `<instance_id>-gen-<G>.tar.gz`. For pull and local export,
 `--at` accepts a generation number, a unique Git OID prefix of at least 12
 hex digits, a tagged semantic or generation root, or `head` (the default).
 Use an empty directory for `--unpack`. The restored ledger supports offline
@@ -640,7 +647,8 @@ has tag `cruxible-provider-runtime-operational-config-v1` and these entries:
 | `deployments` | `[]` | Digest-keyed local Provider deployment records. |
 | `provider_repository` | `null` | Operator-configured provider repository used by `provider list` and name-based installs. |
 | `provider_index_urls` | `[]` | Explicit allowed package indexes and download origins, in lookup order. Without these, an install by name and a transferred wheel resolve from PyPI, and a repository install must supply locked dependency wheels. |
-| `allowed_provider_builds` | `null` | Optional daemon-wide provider-build allowlist of exact `{package, version, wheel_sha256, lock_sha256}` entries. Unset (`null`) keeps the local unrestricted default; set (including `[]`) fails closed at install, kit reuse, and runtime bind for every non-builtin provider not listed with all four exact values. |
+| `isolated_resources` | `null` | Optional hosted CAS resource profile. The default requests 1 vCPU, 512 MiB of memory, 1024 MiB of disk, 30 seconds, 1 MiB of output and 64 MiB of transfer. Unsupported requests refuse before preparation. |
+| `allowed_provider_builds` | `null` | Optional daemon-wide provider-build allowlist of exact `{package, version, wheel_sha256, lock_sha256}` entries. The single-tenant default (`null`) allows local packages. Hosted mode requires an exact entry. With a list (including `[]`), install, kit reuse, and local runtime bind refuse unlisted packages. Hosted CAS builds always require an isolated executor. |
 | `workspace_allowed_roots` | `[]` | Canonical absolute roots that widen `workspace.file` beyond an attached workspace; these are daemon-local authority and never come from an environment variable. The daemon state root, its trust, custody, Provider-secret, and instance substrate stay refused inside any allowed root. |
 | `upload_root` | `null` | A daemon-owned directory where evidence uploads are staged; it must not overlap the state, registry, instance or trust directories. Unset, uploads are refused as not configured. |
 | `upload_max_bytes` | `16777216` | The largest file one evidence upload may carry (at most 1 GiB). |
@@ -1290,16 +1298,19 @@ as do a preview and `--timeout 0`. A destination change interrupts the old wait.
 A success acknowledges that snapshot at that time, not permanent remote durability.
 Missing local status is rebuilt; it is not ledger authority.
 
-The URL never carries a credential. `https://user:token@host/...` is refused,
-as is plain `http://`, `ext::` and anything whose host or user begins with a
-dash (`ssh://-oProxyCommand@host/x` puts it where the transport reads its own
-arguments); the four
-accepted shapes are `https://`, `ssh://`, `user@host:path` and an absolute local
-path (or its `file:///` spelling). The daemon reads its own token from
-`CRUXIBLE_MIRROR_TOKEN` in its environment and sends it as an HTTP
-Basic `Authorization` header built through Git's environment-config protocol, so
-it appears in no command line, no config file and no error message. SSH and
-local remotes use no token at all: SSH authenticates as the daemon itself.
+Use a credential-free HTTPS or SSH URL, including `user@host:path` for SSH.
+The daemon refuses plaintext HTTP and disables redirects and Git hooks.
+For authenticated HTTPS publication, set both `CRUXIBLE_MIRROR_TOKEN` and
+`CRUXIBLE_MIRROR_TOKEN_URL` in the daemon environment. The latter must match
+the complete HTTPS repository URL exactly, including the port and path. Git
+receives an origin-scoped header only for that URL. SSH uses the daemon's
+own identity.
+
+For local development only, set `CRUXIBLE_LOCAL_MIRROR_ROOT` to an absolute
+directory containing trusted bare repositories. Absolute paths and plain
+`file:///` URLs must resolve inside that directory and outside daemon state.
+Removing the setting disables local publication. You can still clear an old
+binding with `ledger set-mirror --clear`.
 
 Create the remote in the ledger's own object format — `git init --bare
 --object-format=sha1` or `sha256`, matching `cruxible init --object-format` —
@@ -1515,14 +1526,17 @@ provider files under `providers/`. A Procedure moves its pins through its
 graph (its definition digest is recomputed).
 
 Required kits. A kit's manifest may list `requires: [{kit_id, min_version}]`.
-`build` leaves out of the bundle every pin to a definition another installed
-kit owns (the base kit's capabilities, say) and records that kit at the
-version installed here. `add` refuses `cruxible.kit.requires_missing` unless
-each required kit is installed at `min_version` or later (also when a change
-would take a required kit below it), and `cruxible.kit.requires_unresolved`
-unless each left-out pin resolves here (a Contract or capability at its exact
-digest, a CaptureKind by name, live); `remove` refuses
-`cruxible.kit.remove_required` while an installed kit requires the kit.
+`build` leaves out pins and required external `SubjectKind` references to any
+installed kit's definitions and records that kit's version. For a required union
+of external kinds, `build` lists each kit supplying a live alternative once.
+All listed kits must be installed at their minimum versions or later, even
+though one live alternative satisfies the union. Unions naming a kind in the
+kit being built, optional Contract `subject<...>` fields and unowned kinds stay
+optional. `add` refuses `cruxible.kit.requires_missing` below `min_version` and
+`cruxible.kit.requires_unresolved` when a left-out pin or required `SubjectKind`
+is absent (or `--retire-dependents` would break a dependent kit); upgrades keep
+dropped `SubjectKind`s and key ClaimTypes live while dependents need them.
+`remove` refuses `cruxible.kit.remove_required` (and blocks local dependents).
 `status` and the `add` preview print each requirement and whether it is met
 (`requires base >= 1.0.0: met (installed 1.0.0)`, or `not met (not
 installed)`). `base`, the kit Cruxible bundles, resolves to the bundled
@@ -3086,7 +3100,8 @@ tier allow, like any change set.
 Manual `run --occurrence-id` only asserts the id derived at admission, including
 that admission's daemon evaluation instant. A later retry derives a different
 manual id. Select retained pending work with `line dispatch --occurrence-id ID`,
-using an id shown by `line evaluate` or `get Line:NAME`.
+using an id shown by `line evaluate` or `get Line:NAME`. The dispatch request,
+including any resolution note, can carry up to 512 KiB of JSON.
 `run --parameters` overrides the Line's parameters for that one run, checked
 against the Procedure's params Contract. A run on other parameters than the
 Line's runs without the Line's mandate, so it can propose but never settle.
@@ -3873,6 +3888,8 @@ concrete. Prose outside every window is the author's own and stays citable.
 ### Declaring a projection block
 
 `block repin --claim ID --claim ID ...` is how a projection block is created.
+Each ID can be a full Claim ID or a unique handle such as `CLM-123456abcdef`.
+The stamp records the full ID at the selected coordinate.
 Write the marker pair by hand around the prose you want governed (see
 [Projection block markers](#projection-block-markers)), then repin it naming
 every backing: the client re-reads and re-proves each Claim at the
@@ -5551,12 +5568,16 @@ A proposal behind the head is stale only when the head changed what it touches
 since its base (`stale_paths`, above). A path the head now holds exactly as the
 proposal proposes it is no conflict: two pending writes that cite the same new
 file each carry its CaptureContract, and the second stays open when the first
-lands. Otherwise `proposal approve` and
-`proposal activate` land the same change set at the head: its own bytes are
+lands. Overlapping changes require the author's explicit `proposal readmit`.
+The daemon verifies the original signature before an approval can supersede
+its source. When recompilation changes members, the successor needs fresh
+review even if its policy requires no signatures. For an unchanged set,
+`proposal approve` and `proposal activate` can land it at the head. Its bytes are
 readmitted there under its author (the admission's `readmits` link names the
 source, proposed at its base, and the head it landed at), the source closes as
 superseded, and the result is the typed `cruxible-proposal-recompiled-v1` with
-`members_identical: true`. Activation counts approvals first: an unapproved
+`members_identical: true`. Before landing a non-stale change, activation
+counts approvals. An unapproved
 proposal refuses `cruxible.approval.requirement_unsatisfied` (naming the
 eligible signers, repair `proposal approve`) before anything is landed,
 readmitted or withdrawn, whether its base moved or not. An approval signs
@@ -5789,11 +5810,20 @@ candidate digests, the originating Line, `Why:` (the change set's rationale),
 the required tier and approvals, findings, counts per Subject kind, then the
 value changes and the definitions.
 
+Changing the approval policy or Procedure runtime policy requires ADMIN to
+author, readmit, and activate. Review displays `[ADMIN REQUIRED]` for these
+changes. An eligible graph-write reviewer can still sign a current candidate.
+An administrator must activate it under the approvals required by its parent.
+
 Each value change is printed as `write` prints it (op, Subject, field, value,
 Claim and verdict), with its role when not normative. Under it come up to
 three citations (`cites CAP-<12 hex> SOURCE#SECTION`, `(own words)` for the
-writer's own words) with the cited text, cut at 600 characters; cited text
-that is exactly the `Why:` line says so instead of repeating it. A citation
+writer's own words) with the cited text, cut at 600 characters. A local working
+selection adds `:proposer_asserted` to the review's `origin` label in JSON.
+The daemon can verify the retained excerpt's bytes. The proposer attests to
+the file origin, which the daemon cannot verify. The underlying citation stays
+unchanged. Cited text that is exactly the `Why:` line says so instead of
+repeating it. A citation
 whose Capture body was erased prints `erased by WHO at WHEN: WHY`; a body
 missing or damaged here prints `unavailable`; a reader without body access sees
 `cited text withheld`. A Procedure item's own reason prints as `because:`.
@@ -5890,13 +5920,20 @@ once the change is active. Registration neither
 grants authority immediately nor sends a private key to the daemon. Other
 non-creator principals may record additional voluntary approvals. `--kind`
 is explicit and may be `ordinary` or `recovery`; the daemon kind is
-instance-owned. Recovery principals cannot approve ordinary Document candidates.
+instance-owned. Only an active recovery principal may replace another client's
+key, including a revoked key. Ordinary principals can rotate their own keys.
+An instance created without recovery can enroll its first recovery principal
+through a governed registration. Ordinary principals cannot add another
+recovery key, replace the configured key or revoke it. Recovery principals
+cannot approve ordinary Document candidates.
 With `--algorithm webauthn-es256-v1`, `principal add` registers a hardware or
 passkey NIST P-256 public key pinned to `--rp-id`, `--origin`, and
 `--credential-id` (with user verification required by default unless
 `--no-user-verification` is explicitly governed); no private key enters the CLI
 or daemon, and approval/credential-mint assertions verify offline against the
-governed principal record. `principal rotate daemon --name NAME` asks the
+governed principal record. New WebAuthn approvals require a low-S P-256
+signature in canonical DER. Clients must submit this form. Historical
+approvals verify against their original bytes. `principal rotate daemon --name NAME` asks the
 daemon to stage a fresh Ed25519 signing key inside managed custody (never
 client `--key-dir`) and submit a governed `principals/daemon.json` succession
 proposal; once approved and activated, the rotation generation is signed by the
@@ -6120,6 +6157,13 @@ accepted logical ledger views (`claims`, `subjects`, `claim_types`,
 `subject_kinds`, `pins`, `sources`, `capture_contracts`, `citations`, and
 per-kind `v_<kind>` views). Exploratory inspection only — raw views are never
 governed pipeline inputs.
+
+The JSON request, including parameters, can carry up to 2 MiB.
+Each query can return up to 64 columns and 2 MiB of JSON. SQLite limits a
+single value or encoded record to 256 KiB and a compound SELECT to 16 terms.
+`EXPLAIN` is unavailable. Use `v_<kind>` if the short name conflicts with
+an internal view. The daemon runs up to four SQL requests at once. Retry
+`cruxible.sql.busy` after an active query completes.
 
 `cruxible sql` shares the exact endpoint, authorizer, redaction, row/byte
 limits, and historical `--at` resolution of SDK `cx.sql(...)` and MCP

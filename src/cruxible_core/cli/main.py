@@ -11,7 +11,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import click
 
@@ -437,6 +437,60 @@ def _is_permission_denied(exc: BaseException) -> bool:
     return isinstance(exc, (ClientPermissionDenied, CorePermissionDenied))
 
 
+def _json_command_error(exc: Exception) -> NoReturn:
+    """Supply the shared refusal envelope when a verb has no more specific one."""
+    import httpx
+    from pydantic import ValidationError
+
+    from cruxible_client.contracts.validation_messages import validation_summary
+    from cruxible_client.errors import AuthenticationError, CoreError, ServerUnreachableError
+    from cruxible_core.cli.commands._common import _emit_json_refusal, _emit_json_refusal_error
+    from cruxible_core.cli.payloads import model_field_errors
+
+    if isinstance(exc, ServerUnreachableError | httpx.TransportError):
+        starting = _starting_daemon_note_for_local_socket(exc)
+        message = (
+            str(exc)
+            if isinstance(exc, ServerUnreachableError)
+            else f"could not reach Cruxible server at {_active_transport_label(exc)}: {exc}"
+        )
+        _emit_json_refusal(
+            code="cruxible.cli.server_unreachable",
+            message=starting or message,
+            repair=None if starting else "cruxible server start",
+        )
+    if isinstance(exc, CoreError):
+        code = "cruxible.cli.refused"
+        if isinstance(exc, AuthenticationError):
+            code = "cruxible.auth.unauthenticated"
+        elif _is_permission_denied(exc):
+            code = "cruxible.permission.denied"
+        _emit_json_refusal_error(exc, default_code=code)
+    if isinstance(exc, click.ClickException):
+        _emit_json_refusal(
+            code="cruxible.cli.usage"
+            if isinstance(exc, click.UsageError)
+            else "cruxible.cli.refused",
+            message=exc.format_message(),
+            exit_code=exc.exit_code,
+        )
+    if os.environ.get("CRUXIBLE_DEBUG"):
+        raise exc
+    if isinstance(exc, ValidationError):
+        _emit_json_refusal(
+            code="cruxible.cli.invalid_input",
+            message=validation_summary(exc),
+            errors=model_field_errors(exc),
+        )
+    if isinstance(exc, OSError):
+        _emit_json_refusal(code="cruxible.cli.io_error", message=str(exc))
+    _emit_json_refusal(
+        code="cruxible.cli.unexpected_error",
+        message=f"{exc.__class__.__name__}: {exc}",
+        repair="Rerun with CRUXIBLE_DEBUG=1 to see where it failed.",
+    )
+
+
 def handle_errors(f: Any) -> Any:
     """Decorator that catches any Cruxible error and prints a friendly message.
 
@@ -481,6 +535,11 @@ def handle_errors(f: Any) -> Any:
                 permission_denied_message,
             )
             from cruxible_client.errors import CoreError as ClientCoreError
+
+            if (kwargs.get("output_json") or kwargs.get("as_json")) and not isinstance(
+                exc, click.exceptions.Exit | click.Abort
+            ):
+                _json_command_error(exc)
 
             if isinstance(exc, ServerUnreachableError):
                 starting = _starting_daemon_note_for_local_socket(exc)
@@ -1491,7 +1550,7 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
             "recover": _command(
                 "playbill",
                 "recover_principal",
-                "Propose a new principal key (recovery when another principal acts).",
+                "Replace a lost key as an active recovery principal.",
             ),
             "revoke": _command("playbill", "revoke_principal", "Propose principal revocation."),
         },

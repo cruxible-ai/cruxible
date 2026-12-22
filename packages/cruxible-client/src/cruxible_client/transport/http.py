@@ -1353,6 +1353,7 @@ class CruxibleClient:
         groups: bool = True,
         include_changes: bool = True,
         include_blast_radius: bool = True,
+        full_ids: bool = False,
     ) -> contracts.ProposalReviewResponse:
         payload: dict[str, Any] = {
             "detail": detail,
@@ -1385,6 +1386,7 @@ class CruxibleClient:
             payload["include_blast_radius"] = False
         response = self._client.post(
             f"/api/v1/{instance_id}/proposals/{proposal_id}/review",
+            params={"full_ids": "true"} if full_ids else None,
             json=payload,
         )
         self._check_error(response)

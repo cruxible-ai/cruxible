@@ -1,6 +1,7 @@
 """Narrow C: fixed history boundaries, sparse occurrences and disposable storage."""
 
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 
 import pytest
@@ -243,6 +244,165 @@ def test_instance_projection_parity_and_warm_no_history_source_work(seeded, monk
     from cruxible_core.service.proposals.proposals import service_list_playbill_proposals
 
     assert service_list_playbill_proposals(instance).entries
+
+
+def test_startup_keeps_a_healthy_or_busy_history_and_refuses_unsafe_companions(
+    tmp_path, monkeypatch
+):
+    from cruxible_client.contracts.errors import ProjectionIntegrityError
+
+    index = AcceptedHistoryIndex(tmp_path / "history.sqlite3")
+    assert not index.discard_corrupt_file_on_open()
+    assert not index.path.exists()
+    db = sqlite3.connect(index.path)
+    try:
+        db.execute("CREATE TABLE retained (value INTEGER)")
+    finally:
+        db.close()
+    original = index.path.read_bytes()
+    assert not index.discard_corrupt_file_on_open()
+
+    def locked(*args, **kwargs):
+        error = sqlite3.OperationalError("database is locked")
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", locked)
+        with pytest.raises(ProjectionIntegrityError, match="cannot check"):
+            index.discard_corrupt_file_on_open()
+    companion = tmp_path / "history.sqlite3-shm"
+    companion.symlink_to(index.path)
+    with pytest.raises(ProjectionIntegrityError, match="regular files"):
+        index.discard_corrupt_file_on_open()
+    assert companion.is_symlink()
+    assert index.path.read_bytes() == original
+
+
+def _crash_image(tmp_path, *, orphan_shm=False):
+    """Freeze committed WAL frames before the last writer can checkpoint them."""
+    path = tmp_path / "history.sqlite3"
+    source = tmp_path / "writer.sqlite3"
+    with closing(sqlite3.connect(source)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        db.executescript(
+            "CREATE TABLE retained (n INTEGER); INSERT INTO retained VALUES (1);"
+            "CREATE TABLE other (n INTEGER); PRAGMA wal_checkpoint(TRUNCATE);"
+            "INSERT INTO retained VALUES (2), (3);"
+        )
+        page = db.execute("SELECT rootpage FROM sqlite_master WHERE name='other'").fetchone()[0]
+        offset = (page - 1) * db.execute("PRAGMA page_size").fetchone()[0]
+        for suffix in ("", "-wal", "-shm") if orphan_shm else ("", "-wal"):
+            path.with_name(path.name + suffix).write_bytes(
+                source.with_name(source.name + suffix).read_bytes()
+            )
+    assert (tmp_path / "history.sqlite3-wal").stat().st_size > 32
+    return path, offset
+
+
+def _readonly_refusal(patch, code):
+    # Some SQLite builds can recreate the WAL index read-only. Simulate only
+    # the extended SQLite refusal. The writable retry uses real recovery.
+    connect = sqlite3.connect
+    calls = []
+
+    def connect_history(database, **kwargs):
+        calls.append((database, kwargs))
+        if database.endswith("?mode=ro"):
+            error = sqlite3.OperationalError("read-only history")
+            error.sqlite_errorcode = code
+            raise error
+        return connect(database, **kwargs)
+
+    patch.setattr(sqlite3, "connect", connect_history)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "orphan_shm, code",
+    [
+        (False, None),
+        (True, None),
+        (False, sqlite3.SQLITE_READONLY_RECOVERY),
+        (False, sqlite3.SQLITE_READONLY_ROLLBACK),
+        (False, sqlite3.SQLITE_READONLY_CANTINIT),
+    ],
+)
+def test_startup_preserves_committed_uncheckpointed_wal_rows(
+    tmp_path, monkeypatch, orphan_shm, code
+):
+    path, _ = _crash_image(tmp_path, orphan_shm=orphan_shm)
+    with monkeypatch.context() as patch:
+        if code is not None:
+            calls = _readonly_refusal(patch, code)
+        assert not AcceptedHistoryIndex(path).discard_corrupt_file_on_open()
+        if code is not None:
+            assert calls == [
+                (path.as_uri() + "?mode=" + mode, {"uri": True, "timeout": 0})
+                for mode in ("ro", "rw")
+            ]
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT n FROM retained ORDER BY n").fetchall() == [(1,), (2,), (3,)]
+
+
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_READONLY, sqlite3.SQLITE_IOERR])
+def test_startup_never_retries_unrelated_open_failures(tmp_path, monkeypatch, code):
+    from cruxible_client.contracts.errors import ProjectionIntegrityError
+
+    path, _ = _crash_image(tmp_path)
+    calls = _readonly_refusal(monkeypatch, code)
+    with pytest.raises(ProjectionIntegrityError, match="cannot check"):
+        AcceptedHistoryIndex(path).discard_corrupt_file_on_open()
+    assert calls == [(path.as_uri() + "?mode=ro", {"uri": True, "timeout": 0})]
+    assert path.is_file() and (tmp_path / "history.sqlite3-wal").is_file()
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_startup_refuses_to_discard_a_changed_history(tmp_path, monkeypatch, recovery):
+    from cruxible_client.contracts.errors import ProjectionIntegrityError
+
+    path = tmp_path / "history.sqlite3"
+    path.write_bytes(b"damaged index")
+    index = AcceptedHistoryIndex(path)
+    connect = sqlite3.connect
+
+    def changed(database, **kwargs):
+        if recovery:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(b"replacement")
+            replacement.replace(path)
+        else:
+            path.write_bytes(b"changed in place")
+        return connect(database, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", changed)
+    if recovery:
+        _readonly_refusal(monkeypatch, sqlite3.SQLITE_READONLY_RECOVERY)
+    with pytest.raises(ProjectionIntegrityError, match="changed during startup"):
+        index.discard_corrupt_file_on_open()
+    assert path.read_bytes() == (b"replacement" if recovery else b"changed in place")
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_startup_rebuilds_corrupt_wal_history_without_stale_verification(
+    tmp_path, seeded, monkeypatch, recovery
+):
+    path, offset = _crash_image(tmp_path)
+    with path.open("r+b") as file:
+        file.seek(offset)
+        file.write(b"damaged page")
+    stamp = tmp_path / "history.sqlite3.verified.json"
+    stamp.write_bytes(b"stale")
+    index = AcceptedHistoryIndex(path)
+    with monkeypatch.context() as patch:
+        if recovery:
+            _readonly_refusal(patch, sqlite3.SQLITE_READONLY_RECOVERY)
+        assert index.discard_corrupt_file_on_open()
+    assert not list(tmp_path.glob("history.sqlite3*"))
+    with index.read(seeded._recovered, lambda n, _prior: [envelope(str(n))]) as reader:
+        assert reader.generation(reader.sequence).git_oid == seeded._recovered.head.oid
+    assert stamp.is_file() and stamp.read_bytes() != b"stale"
+    index.close()
 
 
 def test_schema_tampering_and_symlinks_refuse(tmp_path, seeded):

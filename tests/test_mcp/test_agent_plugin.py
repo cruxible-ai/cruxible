@@ -120,7 +120,7 @@ def test_plugin_config_starts_mcp_autostarts_scratch_daemon_and_orients(filename
     scratch = short_temporary_directory("cxp")
     state = scratch / "s"
     workspace = scratch / "w"
-    workspace.mkdir()
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True)
     executable = Path(sys.executable).parent / "cruxible"
     assert executable.is_file(), "the existing test environment needs the cruxible entry point"
     env = {

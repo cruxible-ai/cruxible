@@ -71,6 +71,7 @@ def test_raw_locks_have_distinct_sealed_deployments_and_survive_restart(
     first = install_provider_wheel(client, instance_id, lock=first_lock, **arguments)
     assert first.status == "ready" and first.registered and first.build is not None
     operator = manager.provider_runtime_operator()
+    shared_runtime_dir = operator.state_root / "provider-environments" / "runtimes"
     (old_config,) = operator.config.deployments
     old_deployment = operator.deployments[old_config.deployment_digest]
     original_inventory = _inventory(old_deployment.environment_path)
@@ -123,7 +124,9 @@ def test_raw_locks_have_distinct_sealed_deployments_and_survive_restart(
         assert seal["lock_sha256"] == package.lock.lock_sha256
         assert seal["materialization_digest"] == materialization
         assert (
-            verify_provider_installation(provider, deployment)
+            verify_provider_installation(
+                provider, deployment, shared_runtime_dir=shared_runtime_dir
+            )
             == deployment.installation_verification
         )
     assert len(set(expected_ids)) == len(set(paths)) == 2
@@ -169,6 +172,8 @@ def test_raw_locks_have_distinct_sealed_deployments_and_survive_restart(
                     seal["lock_sha256"] = "sha256:" + "f" * 64
                     path.write_bytes(canonical_bytes(seal))
                 with pytest.raises(ProviderLocalRuntimeRefused):
-                    verify_provider_installation(provider, deployment)
+                    verify_provider_installation(
+                        provider, deployment, shared_runtime_dir=shared_runtime_dir
+                    )
             finally:
                 path.write_bytes(retained)

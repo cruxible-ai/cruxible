@@ -53,7 +53,7 @@ from cruxible_client.contracts.errors import (
     SettlementIntegrityError,
     SigningKeyError,
 )
-from cruxible_client.contracts.ledger_mirror import validate_mirror_url
+from cruxible_client.contracts.ledger_mirror import LedgerMirrorUrlInvalid
 from cruxible_client.contracts.principals import (
     PrincipalRegistrySnapshot,
     parse_principal_record,
@@ -183,6 +183,7 @@ from cruxible_core.ledger.ledger_mirror import (
     LedgerMirrorStateV1,
     clear_mirror_state,
     mirror_credential_environment,
+    mirror_destination,
     mirror_lock,
     read_mirror_state,
     write_mirror_state,
@@ -1248,6 +1249,12 @@ class PlaybillInstance:
             promotion_verifier,
         )
         if not is_previewing():
+            if instance._accepted_history_index.discard_corrupt_file_on_open():
+                _log.warning("rebuilding_corrupt_history_index", instance_id=descriptor.instance_id)
+                # Normal synchronization derives the index from the verified
+                # ledger and checks the head before the daemon can serve it.
+                with instance.accepted_history_reader():
+                    pass
             # Creation's base kit add, when its record says it has not finished
             # (one failed file open otherwise).
             from cruxible_core.kits.base_kit import resume_pending_base_kit
@@ -1560,6 +1567,10 @@ class PlaybillInstance:
             / "work-leases.sqlite"
         )
 
+    def _mirror_state_root(self) -> Path:
+        # A standalone instance owns its root. Managed hosts share one state root.
+        return self.root.parent.parent if self.root.parent.name == "instances" else self.root
+
     def ledger_mirror_url(self) -> str | None:
         """Return where this ledger publishes itself, or None if it publishes nowhere."""
 
@@ -1579,7 +1590,7 @@ class PlaybillInstance:
         """
 
         self.require_writable()
-        validated = validate_mirror_url(url)
+        mirror_destination(url, state_root=self._mirror_state_root())
         if is_previewing():
             # R12: the URL is checked and nothing is bound or sent.
             return None
@@ -1588,7 +1599,7 @@ class PlaybillInstance:
         with self._ledger.activation_lock():
             if confirm_head is not None:
                 confirm_head(self._ledger.read_main())
-            self._rewrite_descriptor(mirror_url=validated)
+            self._rewrite_descriptor(mirror_url=url)
         return self.publish_ledger_mirror()
 
     def clear_ledger_mirror(
@@ -1863,11 +1874,14 @@ class PlaybillInstance:
                 detail = self._ledger.push_mirror(
                     state.url,
                     environment=mirror_credential_environment(state.url),
+                    state_root=self._mirror_state_root(),
                     snapshot=snapshot,
                     expected_remote=state.published_refs,
                     previous_attempt=state.attempted_refs,
                     retired_proposal=self._retired_mirror_proposal,
                 )
+            except LedgerMirrorUrlInvalid as exc:
+                detail = str(exc)[:500]
             except Exception as exc:  # noqa: BLE001 - remote failure never refuses local work
                 detail = f"publication failed: {type(exc).__name__}"[:500]
             with mirror_lock(self.root):
@@ -4044,9 +4058,14 @@ class PlaybillInstance:
         """
 
         self.require_writable()
-        if any(member.artifact_kind == "compiler-upgrade" for member in candidate.members):
-            from cruxible_core.runtime.permissions import check_permission
+        from cruxible_core.runtime.permissions import check_permission, check_policy_change
 
+        check_policy_change(
+            "cruxible_proposal_activate",
+            instance_id=self.descriptor.instance_id,
+            candidate=candidate,
+        )
+        if any(member.artifact_kind == "compiler-upgrade" for member in candidate.members):
             check_permission("cruxible_compiler_upgrade", instance_id=self.descriptor.instance_id)
         return prepare_generation(
             self._ledger,

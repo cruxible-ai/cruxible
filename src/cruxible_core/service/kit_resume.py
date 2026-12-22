@@ -321,15 +321,14 @@ def _resume(instance: PlaybillInstance, kit_id: str) -> KitChangeResult | None:
         return None
     try:
         from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
+        from cruxible_core.runtime.execution_policy import effective_allowed_provider_builds
         from cruxible_core.service.procedures.provider_installation import (
             _resolve_operator_for_instance,
         )
 
         operator = _resolve_operator_for_instance(instance)
-        allowed_provider_builds = (
-            None
-            if operator is None
-            else operator.require_operational_config().allowed_provider_build_keys()
+        allowed_provider_builds = effective_allowed_provider_builds(
+            None if operator is None else operator.require_operational_config()
         )
         with _resuming():
             result = service_add_kit(

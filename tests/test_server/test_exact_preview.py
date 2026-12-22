@@ -475,7 +475,14 @@ def test_a_cold_preview_opens_without_writing_or_refuses_a_repair_by_name(
     proposals = _api(instance_id, "/principals/proposals")
     body = {"principal": _principal(tmp_path, "coldcomer"), "proposal_name": "add-coldcomer"}
 
-    get_playbill_manager().clear()
+    # Settle initialization first, including a fresh fixture's base kit
+    # checkpoint. A clean cold preview must not have that repair pending.
+    manager = get_playbill_manager()
+    manager.get(instance_id).settled_workspace_advertisement()
+    manager.flush_replay_checkpoints()
+    manager.clear()
+    _ok(client.get(_api(instance_id, "/head")))
+    manager.clear()
     clean = _ok(
         assert_writes_nothing([tmp_path], lambda: client.post(url, json={"reason": "cold"}))
     )
@@ -704,6 +711,7 @@ def test_decommissioning_previews_by_default_and_commits_only_with_its_coordinat
     assert done["status"] == "decommissioned"
 
 
+@pytest.mark.usefixtures("local_mirror_root")
 def test_binding_and_publishing_a_ledger_mirror_preview_and_write_nothing(
     playbill_http: tuple[TestClient, str, Path], tmp_path: Path
 ) -> None:

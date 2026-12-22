@@ -149,7 +149,7 @@ def test_c4_no_secret_reaches_argv_or_the_child_environment(short_root: Path) ->
     }
     assert "SUPERSECRET-V5" not in json.dumps(observed)
     home = Path(observed["env"]["HOME"])
-    assert home.is_relative_to(short_root.resolve()), home
+    assert home.resolve().is_relative_to(short_root.resolve()), home
     assert not home.exists(), "the child scratch survived the invocation"
 
 
@@ -600,8 +600,7 @@ def test_l8_fence_scope_is_required_and_fixed() -> None:
     assert field.is_required()
     from typing import get_args
 
-    # A subprocess Provider's fence, or a core built-in run in the daemon itself.
-    assert get_args(field.annotation) == ("process_group+descendant_sweep", "in_process")
+    assert get_args(field.annotation) == ("process_group+descendant_sweep", "in_process", "remote")
     assert "best-effort cross-session" in (field.description or "")
 
 

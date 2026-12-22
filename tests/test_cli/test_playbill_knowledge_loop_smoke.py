@@ -701,8 +701,6 @@ def test_cli_drives_the_whole_knowledge_loop_on_a_served_instance(
     )["proof"]
     assert claim_type_proof["predicate"] == PREDICATE
 
-    from cruxible_client.contracts.claim_handles import short_claim_id
-
     claims = cruxible.json("query", SUBJECT_KIND, "--claims", "--inline")
     assert {
         claim["claim"].removeprefix("Claim:")
@@ -710,7 +708,7 @@ def test_cli_drives_the_whole_knowledge_loop_on_a_served_instance(
         for field, cell in row["claims"].items()
         if field != "slug"  # each work item's key Claim, from its creation
         for claim in cell
-    } == {short_claim_id(identity.removeprefix("Claim:")) for identity in claim_identities}
+    } == {identity.removeprefix("Claim:") for identity in claim_identities}
     assert (
         cruxible.json("get", claim_identities[0], "--detail", "proof-full", "--inline")["proof"][
             "envelope"

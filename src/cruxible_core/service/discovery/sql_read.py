@@ -26,8 +26,8 @@ Security and MVCC compatibility invariants
   fail-closed redaction) inside the nonce-backed ``citations`` view whenever
   ``can_read_restricted`` is false, so restricted locators and spans cannot be
   filtered or leaked via ``WHERE`` or subqueries.
-- Bounds execution with ``threading.Timer(..., raw_conn.interrupt)``, ``limit + 1``
-  truncation probing, single-statement execution, and a 2 MiB response byte cap.
+- Bounds concurrent executions, expression and result sizes, TEMP pages and
+  execution time. The interrupt is disarmed before releasing the pooled reader.
 - Restores every original MVCC ``TEMP VIEW`` definition cleanly in ``finally:``.
 """
 
@@ -44,6 +44,7 @@ from cruxible_client.contracts.errors import ReadRefusalError
 from cruxible_client.contracts.primitives import canonical_json
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.sql_read import (
+    SQL_MAX_PARAMS,
     SQL_MAX_RESPONSE_BYTES,
     SqlParam,
     SqlReadRequest,
@@ -52,6 +53,14 @@ from cruxible_client.contracts.sql_read import (
 from cruxible_core.runtime.direct_ledger import run_with_direct_ledger_fallback, scope_for_sql
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.service.read_refusals import resolve_read_coordinate
+
+# Limit work inside SQLite, before Python can see and budget the first row.
+# A 64-column SELECT can materialize at most 16 MiB of scalar result data.
+_SQL_MAX_VALUE_BYTES = 256 * 1024
+_SQL_MAX_COLUMNS = 64
+_SQL_MAX_COMPOUND = 16
+_SQL_MAX_TEMP_BYTES = 16 * 1024 * 1024
+_SQL_SLOTS = threading.BoundedSemaphore(4)
 
 _SQLITE_RECURSIVE = getattr(sqlite3, "SQLITE_RECURSIVE", 33)
 _SAFE_KIND_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
@@ -471,21 +480,13 @@ def _tokenize_sql_for_analysis(sql: str) -> list[tuple[str, str]]:
     return tokens
 
 
-def _extract_sql_identifiers(sql: str) -> frozenset[str]:
-    """Extract lowercase SQLite identifiers, skipping string literals and comments."""
-    return frozenset(
-        val for kind, val in _tokenize_sql_for_analysis(sql) if kind in ("ident", "quoted_ident")
-    )
-
-
-def _extract_declared_cte_names(sql: str) -> frozenset[str]:
+def _extract_declared_cte_names(tokens: Sequence[tuple[str, str]]) -> frozenset[str]:
     """Extract lowercase CTE names declared via ``WITH [RECURSIVE] name [(...)] AS (...)``.
 
     Used as a positive allowlist for unqualified ephemeral CTE probes so SQLite
     builds lacking ``PRAGMA module_list`` can never treat eponymous virtual tables
     (such as ``json_each`` or ``dbstat``) as ephemeral CTEs.
     """
-    tokens = _tokenize_sql_for_analysis(sql)
     ctes: set[str] = set()
     n = len(tokens)
 
@@ -696,6 +697,7 @@ def _disambiguate_columns(raw_names: Sequence[str]) -> tuple[str, ...]:
 def _discover_referenced_kind_views(
     conn: sqlite3.Connection,
     tokens: frozenset[str],
+    existing_names: set[str],
 ) -> list[tuple[str, str]]:
     """Return ``[(view_name, kind_name), ...]`` for live SubjectKinds referenced in ``tokens``."""
     try:
@@ -704,7 +706,9 @@ def _discover_referenced_kind_views(
         ).fetchall()
     except sqlite3.Error:
         return []
-    taken = set(_RESERVED_VIEW_NAMES)
+    # Reserve the connection's actual schema too. This includes private MVCC
+    # views added since the public list was written. v_<kind> remains available.
+    taken = existing_names.union(_RESERVED_VIEW_NAMES)
     matched: list[tuple[str, str]] = []
     for (identity,) in rows:
         if not isinstance(identity, str):
@@ -820,8 +824,17 @@ def execute_bounded_sql(
     """Execute one CTE-safe, authorizer-confined read-only SQL query."""
     statement = _normalize_single_sql(sql)
     _validate_sql_params(params)
-    tokens = _extract_sql_identifiers(statement)
-    declared_cte_names = _extract_declared_cte_names(statement)
+    # EXPLAIN invokes the same authorizer actions as its underlying statement.
+    # Check the leading keyword separately, ignoring SQLite comments and BOMs.
+    analyzed = _tokenize_sql_for_analysis(statement.replace("\ufeff", " "))
+    if not analyzed or analyzed[0] not in (("ident", "select"), ("ident", "with")):
+        raise ReadRefusalError(
+            "cruxible.sql.disallowed",
+            "Only a single SELECT or WITH ... SELECT is permitted.",
+            repair_line="Pass a SELECT query without EXPLAIN or other commands.",
+        )
+    tokens = frozenset(val for kind, val in analyzed if kind in ("ident", "quoted_ident"))
+    declared_cte_names = _extract_declared_cte_names(analyzed)
     if _NONCE_SENTINEL in statement.lower() or any(t.startswith(_NONCE_SENTINEL) for t in tokens):
         raise ReadRefusalError(
             "cruxible.sql.disallowed",
@@ -846,21 +859,33 @@ def execute_bounded_sql(
     created_nonce_views: list[str] = []  # nonce-prefixed backing temp views
     allowed_public_cols: dict[str, frozenset[str]] = {}
     trusted_nonce_views: set[str] = set()
-    prev_length_limit: int | None = None
+    previous_limits: dict[int, int] = {}
+    previous_temp_pages: int | None = None
+    value_limit = max(1, min(_SQL_MAX_VALUE_BYTES, max_response_bytes))
 
     timed_out = threading.Event()
     timer: threading.Timer | None = None
 
+    interrupt_lock = threading.Lock()
+
     def _interrupt() -> None:
-        timed_out.set()
-        raw_conn.interrupt()
+        with interrupt_lock:
+            if timer is not None:
+                timed_out.set()
+                raw_conn.interrupt()
 
     try:
         mvcc_base_selects = _temp_view_select_map(raw_conn, _BASE_LOGICAL_TABLES)
         main_base_tables = _existing_main_tables(raw_conn, _BASE_LOGICAL_TABLES)
 
         # 1. Discover any referenced per-kind views BEFORE swapping temp.subject_kinds.
-        kind_views = _discover_referenced_kind_views(raw_conn, tokens)
+        db_object_names: set[str] = set(_KNOWN_SQLITE_VIRTUAL_TABLES) | {
+            str(row[0]).lower()
+            for row in raw_conn.execute(
+                "SELECT name FROM sqlite_master UNION ALL SELECT name FROM sqlite_temp_master"
+            ).fetchall()
+        }
+        kind_views = _discover_referenced_kind_views(raw_conn, tokens, db_object_names)
 
         # 2. Wrap ONLY referenced base logical views behind per-query 128-bit nonce TEMP VIEWs.
         #    When a view exists as an MVCC TEMP VIEW, preserve its exact SELECT definition
@@ -949,12 +974,8 @@ def execute_bounded_sql(
         # so unqualified ``SQLITE_READ(name, "", None, None)`` probes for
         # MATERIALIZED/recursive CTEs can NEVER resolve to any real database object
         # or eponymous virtual table.
-        db_object_names: set[str] = set(_KNOWN_SQLITE_VIRTUAL_TABLES) | {
-            str(row[0]).lower()
-            for row in raw_conn.execute(
-                "SELECT name FROM sqlite_master UNION ALL SELECT name FROM sqlite_temp_master"
-            ).fetchall()
-        }
+        db_object_names.update(trusted_nonce_views)
+        db_object_names.update(allowed_public_cols)
         try:
             db_object_names.update(
                 str(row[0]).lower() for row in raw_conn.execute("PRAGMA module_list").fetchall()
@@ -1019,14 +1040,24 @@ def execute_bounded_sql(
                 return _deny()
             return _deny()
 
-        # Clamp SQLite per-value byte length before execution so expressions like
-        # replace()/group_concat() cannot allocate multi-megabyte values in RAM.
-        if hasattr(raw_conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH"):
-            limit_id = sqlite3.SQLITE_LIMIT_LENGTH
-            current_limit = raw_conn.setlimit(limit_id, -1)
-            clamped = max(1, min(current_limit, max_response_bytes))
-            if clamped < current_limit:
-                prev_length_limit = raw_conn.setlimit(limit_id, clamped)
+        # Never relax a tighter limit on a borrowed connection. TEMP here
+        # names the connection-local schema, never the accepted projection.
+        page_size = raw_conn.execute("PRAGMA temp.page_size").fetchone()[0]
+        temp_pages = raw_conn.execute("PRAGMA temp.max_page_count").fetchone()[0]
+        max_pages = max(1, _SQL_MAX_TEMP_BYTES // page_size)
+        if temp_pages > max_pages:
+            previous_temp_pages = temp_pages
+            raw_conn.execute(f"PRAGMA temp.max_page_count = {max_pages}").fetchone()
+
+        for category, cap in (
+            (sqlite3.SQLITE_LIMIT_LENGTH, value_limit),
+            (sqlite3.SQLITE_LIMIT_COLUMN, _SQL_MAX_COLUMNS),
+            (sqlite3.SQLITE_LIMIT_COMPOUND_SELECT, _SQL_MAX_COMPOUND),
+            (sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 128),
+            (sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, SQL_MAX_PARAMS),
+        ):
+            if raw_conn.getlimit(category) > cap:
+                previous_limits[category] = raw_conn.setlimit(category, cap)
 
         timer = threading.Timer(timeout_ms / 1000.0, _interrupt)
         timer.daemon = True
@@ -1081,6 +1112,16 @@ def execute_bounded_sql(
                             ),
                         )
                     row_dict[col] = val
+                # Avoid constructing a large JSON string for a row whose text
+                # alone already exceeds the remaining UTF-8 response budget.
+                if sum(len(v) for v in row_dict.values() if isinstance(v, str)) > (
+                    max_response_bytes - total_bytes
+                ):
+                    raise ReadRefusalError(
+                        "cruxible.sql.response_too_large",
+                        f"SQL result exceeded maximum response size of {max_response_bytes} bytes.",
+                        repair_line="Select fewer columns, filter rows, or pass a smaller limit.",
+                    )
                 row_bytes = len(canonical_json(row_dict).encode("utf-8"))
                 sep_bytes = 1 if result_rows else 0
                 if total_bytes + sep_bytes + row_bytes > max_response_bytes:
@@ -1100,7 +1141,7 @@ def execute_bounded_sql(
             if "too big" in msg.lower():
                 raise ReadRefusalError(
                     "cruxible.sql.response_too_large",
-                    f"SQL value exceeded maximum response size of {max_response_bytes} bytes.",
+                    f"SQL value or record exceeded the {value_limit}-byte SQLite limit.",
                     repair_line="Select fewer columns, shorter substrings, or a smaller limit.",
                 ) from exc
             raise ReadRefusalError(
@@ -1120,7 +1161,7 @@ def execute_bounded_sql(
             if "too big" in msg.lower():
                 raise ReadRefusalError(
                     "cruxible.sql.response_too_large",
-                    f"SQL value exceeded maximum response size of {max_response_bytes} bytes.",
+                    f"SQL value or record exceeded the {value_limit}-byte SQLite limit.",
                     repair_line="Select fewer columns, shorter substrings, or a smaller limit.",
                 ) from exc
             if denied or "not authorized" in msg.lower() or "prohibited" in msg.lower():
@@ -1169,19 +1210,24 @@ def execute_bounded_sql(
 
         return columns, tuple(result_rows), truncated
     finally:
-        if timer is not None:
-            timer.cancel()
+        # cancel() alone does not stop an already-dispatched callback. Wait
+        # for an in-flight interrupt and disarm any late callback under the lock.
+        with interrupt_lock:
+            if timer is not None:
+                timer.cancel()
+                timer = None
         raw_conn.set_authorizer(None)
-        if (
-            prev_length_limit is not None
-            and hasattr(raw_conn, "setlimit")
-            and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH")
-        ):
-            try:
-                raw_conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, prev_length_limit)
-            except sqlite3.Error:
-                pass
         cleanup_failed = False
+        for category, previous in previous_limits.items():
+            try:
+                raw_conn.setlimit(category, previous)
+            except sqlite3.Error:
+                cleanup_failed = True
+        if previous_temp_pages is not None:
+            try:
+                raw_conn.execute(f"PRAGMA temp.max_page_count = {previous_temp_pages}").fetchone()
+            except sqlite3.Error:
+                cleanup_failed = True
         # Drop temporary public views we created purely for this query.
         for view_name in reversed(created_public_views):
             try:
@@ -1212,6 +1258,25 @@ def service_playbill_sql(
     can_read_restricted: bool,
 ) -> SqlReadResponse:
     """Run one bounded, CTE-safe read-only SQL query at an accepted coordinate."""
+    if not _SQL_SLOTS.acquire(blocking=False):
+        raise ReadRefusalError(
+            "cruxible.sql.busy",
+            "Concurrent SQL request limit reached.",
+            http_status=429,
+            repair_line="Retry after an active query finishes.",
+        )
+    try:
+        return _run_admitted_sql(instance, request=request, can_read_restricted=can_read_restricted)
+    finally:
+        _SQL_SLOTS.release()
+
+
+def _run_admitted_sql(
+    instance: PlaybillInstance,
+    *,
+    request: SqlReadRequest,
+    can_read_restricted: bool,
+) -> SqlReadResponse:
     coordinate = resolve_read_coordinate(instance, at=request.at)
     public_coord = AcceptedCoordinate(
         git_oid=coordinate.git_oid,

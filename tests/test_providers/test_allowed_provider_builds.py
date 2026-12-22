@@ -843,6 +843,7 @@ def test_line_run_refuses_already_installed_disallowed_provider_at_admission_and
 
 def test_kit_add_enforces_allowlist_for_already_installed_and_reused_providers(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     op = operation("compute")
     build = operation_build(provider_id="demo-provider", operations=(op,))
@@ -869,6 +870,24 @@ def test_kit_add_enforces_allowlist_for_already_installed_and_reused_providers(
     )
     bundle = KitBundle(manifest=manifest, artifacts=())
     req = KitAddRequest(bundle=bundle, dry_run=True)
+
+    from types import SimpleNamespace
+
+    from cruxible_core.runtime import playbill_api
+
+    operator = SimpleNamespace(require_operational_config=ProviderRuntimeOperationalConfigV1)
+    manager = SimpleNamespace(get=lambda _: instance, provider_runtime_operator=lambda: operator)
+    monkeypatch.setattr(playbill_api, "get_playbill_manager", lambda: manager)
+    monkeypatch.setattr(playbill_api, "_attributed_actor_id", lambda _: "owner")
+    with monkeypatch.context() as patch:
+        patch.setenv("CRUXIBLE_HOSTED_SERVER_PROFILE", "shared")
+        with pytest.raises(RequestRefusedError) as hosted:
+            playbill_api.playbill_kit_add(instance.descriptor.instance_id, req)
+        assert hosted.value.error_code == "cruxible.provider.build_not_allowed"
+    assert (
+        playbill_api.playbill_kit_add(instance.descriptor.instance_id, req).providers[0].action
+        == "unchanged"
+    )
 
     # 1. Already-installed provider build in the ledger is refused when not in allowlist.
     with pytest.raises(RequestRefusedError) as exc:

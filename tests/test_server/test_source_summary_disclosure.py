@@ -80,6 +80,7 @@ def _seed_open_and_restricted_sources(
                     grade="observed",
                     max_bytes=4096,
                     body_access="restricted",
+                    erasable=True,
                 ),
             ),
             SourceInput(
@@ -344,15 +345,27 @@ def test_erased_restricted_capture_matches_c14_visibility_across_tiers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     http, instance_id, _key = playbill_http
-    _open_digest, restricted_digest, _cited_digest = _seed_open_and_restricted_sources(
+    _open_digest, restricted_digest, cited_digest = _seed_open_and_restricted_sources(
         http, instance_id, tmp_path
     )
 
-    # Erase the restricted Capture body (preview then commit under default admin mode).
-    preview = http.post(
+    # An uncited source admission is not accepted instance provenance for erasure.
+    uncited_preview = http.post(
         f"/api/v1/{instance_id}/captures/erase",
         json={
             "capture_digest": restricted_digest,
+            "because": "Attempt to erase uncited admission.",
+            "dry_run": True,
+        },
+    )
+    assert uncited_preview.status_code == 409, uncited_preview.text
+    assert uncited_preview.json()["error_code"] == "cruxible.capture.erasure_unavailable"
+
+    # Erase the accepted cited restricted Capture body (preview then commit under admin mode).
+    preview = http.post(
+        f"/api/v1/{instance_id}/captures/erase",
+        json={
+            "capture_digest": cited_digest,
             "because": "Rotated secret payload.",
             "dry_run": True,
         },
@@ -361,7 +374,7 @@ def test_erased_restricted_capture_matches_c14_visibility_across_tiers(
     committed = http.post(
         f"/api/v1/{instance_id}/captures/erase",
         json={
-            "capture_digest": restricted_digest,
+            "capture_digest": cited_digest,
             "because": "Rotated secret payload.",
             "dry_run": False,
             "at": preview.json()["coordinate"]["digest"],
@@ -375,7 +388,7 @@ def test_erased_restricted_capture_matches_c14_visibility_across_tiers(
     try:
         orient_ro = http.get(f"/api/v1/{instance_id}/orient", params={"section": "sources"})
         assert orient_ro.status_code == 200, orient_ro.text
-        latest_ro = _sources_by_name(orient_ro.json())["src-restricted"]["latest"]
+        latest_ro = _sources_by_name(orient_ro.json())["src-restricted-cited"]["latest"]
         assert "erased" not in latest_ro
         assert "status_detail" not in latest_ro
         assert "observed_at" not in latest_ro
@@ -383,7 +396,7 @@ def test_erased_restricted_capture_matches_c14_visibility_across_tiers(
 
         card_ro = http.post(
             f"/api/v1/{instance_id}/get",
-            json={"ref": f"Capture:{restricted_digest}"},
+            json={"ref": f"Capture:{cited_digest}"},
         )
         assert card_ro.status_code == 200, card_ro.text
         assert "erased" not in card_ro.json()["card"]
@@ -399,14 +412,14 @@ def test_erased_restricted_capture_matches_c14_visibility_across_tiers(
     try:
         orient_gw = http.get(f"/api/v1/{instance_id}/orient", params={"section": "sources"})
         assert orient_gw.status_code == 200, orient_gw.text
-        latest_gw = _sources_by_name(orient_gw.json())["src-restricted"]["latest"]
+        latest_gw = _sources_by_name(orient_gw.json())["src-restricted-cited"]["latest"]
         assert latest_gw["status"] == "unavailable"
         assert "erased" in latest_gw["status_detail"]
         assert latest_gw["erased"]["because"] == "Rotated secret payload."
 
         card_gw = http.post(
             f"/api/v1/{instance_id}/get",
-            json={"ref": f"Capture:{restricted_digest}"},
+            json={"ref": f"Capture:{cited_digest}"},
         )
         assert card_gw.status_code == 200, card_gw.text
         card_gw_body = card_gw.json()["card"]

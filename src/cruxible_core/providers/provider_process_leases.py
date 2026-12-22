@@ -182,9 +182,12 @@ def _current_boot_id() -> str:
     if value:
         return value
     if platform.system() == "Darwin":
+        native = _darwin_boot_id()
+        if native is not None:
+            return native
         try:
             completed = subprocess.run(
-                ["sysctl", "-n", "kern.boottime"],
+                ["/usr/sbin/sysctl", "-n", "kern.boottime"],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -206,6 +209,7 @@ def _current_boot_id() -> str:
 _DARWIN_PROC_PIDTBSDINFO = 3
 _DARWIN_PROC_PIDTBSDINFO_SIZE = 136
 _DARWIN_CTL_KERN = 1
+_DARWIN_KERN_BOOTTIME = 21
 _DARWIN_KERN_PROCARGS2 = 49
 
 
@@ -239,6 +243,28 @@ def _darwin_libsystem() -> ctypes.CDLL | None:
     ]
     lib.sysctl.restype = ctypes.c_int
     return lib
+
+
+class _DarwinTimeval(ctypes.Structure):
+    _fields_ = [("sec", ctypes.c_long), ("usec", ctypes.c_int)]
+
+
+def _darwin_boot_id() -> str | None:
+    """Read KERN_BOOTTIME without a child, retaining sysctl's lease spelling."""
+    lib = _darwin_libsystem()
+    if lib is None:
+        return None
+    mib = (ctypes.c_int * 2)(_DARWIN_CTL_KERN, _DARWIN_KERN_BOOTTIME)
+    boot = _DarwinTimeval()
+    size = ctypes.c_size_t(ctypes.sizeof(boot))
+    try:
+        if lib.sysctl(mib, 2, ctypes.byref(boot), ctypes.byref(size), None, 0) != 0:
+            return None
+        if size.value != ctypes.sizeof(boot) or boot.sec <= 0 or not 0 <= boot.usec < 1_000_000:
+            return None
+        return f"{{ sec = {boot.sec}, usec = {boot.usec} }} {time.ctime(boot.sec)}"
+    except (OSError, OverflowError, ValueError):
+        return None
 
 
 def _darwin_bsdinfo(pid: int) -> tuple[int, int, int, int, int, str] | None:
@@ -358,8 +384,8 @@ def _process_start_time(pid: int) -> str:
 
     Linux procfs carries a jiffy token. The portable ``ps lstart`` fallback is
     whole-second precise, so same-second PID reuse remains a documented local
-    fence limit until a host adapter supplies a finer token. Inside a Darwin
-    Seatbelt sandbox where setuid ``ps`` raises PermissionError, libproc
+    fence limit until a host adapter supplies a finer token. On Darwin, if
+    ``ps`` is unavailable or execution is denied, libproc
     ``PROC_PIDTBSDINFO`` supplies a microsecond-precise start token.
     """
 
@@ -373,21 +399,17 @@ def _process_start_time(pid: int) -> str:
         fields = raw[close + 2 :].split() if close >= 0 else []
         if len(fields) > 19:
             return fields[19]
+    darwin = platform.system() == "Darwin"
     try:
         completed = subprocess.run(
-            ["ps", "-o", "lstart=", "-p", str(pid)],
+            ["/bin/ps" if darwin else "ps", "-o", "lstart=", "-p", str(pid)],
             capture_output=True,
             text=True,
             check=False,
         )
-    except PermissionError as exc:
-        if platform.system() == "Darwin":
-            return _darwin_libproc_start_time(pid)
-        raise ProviderLocalRuntimeRefused(
-            "provider_process_lease_invalid",
-            "the operating-system process start time is unavailable",
-        ) from exc
     except OSError as exc:
+        if darwin:
+            return _darwin_libproc_start_time(pid)
         raise ProviderLocalRuntimeRefused(
             "provider_process_lease_invalid",
             "the operating-system process start time is unavailable",
@@ -402,21 +424,17 @@ def _process_start_time(pid: int) -> str:
 
 
 def _process_rows() -> tuple[_ProviderProcessRow, ...]:
+    darwin = platform.system() == "Darwin"
     try:
         completed = subprocess.run(
-            ["ps", "-ww", "-Ao", "pid=,ppid=,pgid=,sess=,command="],
+            ["/bin/ps" if darwin else "ps", "-ww", "-Ao", "pid=,ppid=,pgid=,sess=,command="],
             capture_output=True,
             text=True,
             check=False,
         )
-    except PermissionError as exc:
-        if platform.system() == "Darwin":
-            return _darwin_libproc_process_rows()
-        raise ProviderLocalRuntimeRefused(
-            "provider_process_lease_invalid",
-            "the operating-system process table is unavailable",
-        ) from exc
     except OSError as exc:
+        if darwin:
+            return _darwin_libproc_process_rows()
         raise ProviderLocalRuntimeRefused(
             "provider_process_lease_invalid",
             "the operating-system process table is unavailable",
@@ -435,7 +453,7 @@ def _process_rows() -> tuple[_ProviderProcessRow, ...]:
             process_id, parent_id, group_id, session_id = (int(item) for item in fields[:4])
         except ValueError:
             continue
-        if platform.system() == "Darwin":
+        if darwin:
             # Darwin's `ps` accepts `sess` but renders zero rather than the
             # POSIX session id. Query the kernel so a session sweep can never
             # collapse into a machine-wide candidate set.
@@ -1035,6 +1053,16 @@ class ProviderProcessLeaseStore:
         except ProviderLocalRuntimeRefused as exc:
             current_boot_id = None
             boot_identity_failure = exc
+            # Publishing the next child needs the boot identity even when
+            # recovery has no pending records. Use the normal lane rearm path.
+            could_not_clean.append(
+                ProviderProcessRecoveryFailureV1(
+                    record_name="boot-identity",
+                    invocation_id=None,
+                    code="provider_process_lease_invalid",
+                    message=str(exc),
+                )
+            )
         aggregate_deadline = time.monotonic() + self.recovery_aggregate_timeout_seconds
         for record_path in sorted(self.root.glob("*.json"), key=lambda item: item.name.encode()):
             invocation_id: str | None = None

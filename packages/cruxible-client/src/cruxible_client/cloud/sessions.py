@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import tempfile
+from ipaddress import ip_address
 from pathlib import Path
 
 import httpx
@@ -25,6 +26,13 @@ def normalize_api_url(url: str) -> str:
         or "\\" in url
     ):
         raise ValueError("Expected an HTTP(S) API URL without credentials, query or fragment")
+    if parsed.scheme == "http" and parsed.host != "localhost":
+        try:
+            loopback = ip_address(parsed.host).is_loopback
+        except ValueError:
+            loopback = False
+        if not loopback:
+            raise ValueError("Use HTTPS for the Cloud API. HTTP is limited to loopback hosts.")
     return str(parsed).rstrip("/")
 
 

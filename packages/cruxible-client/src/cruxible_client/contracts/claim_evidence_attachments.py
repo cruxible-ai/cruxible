@@ -721,6 +721,7 @@ def evaluate_claim_evidence_law(
                 records=erasure_records,
                 contracts_for_digest=_contracts_for_digest,
                 erasure_contract=erasure_contract,
+                replaying_accepted=not require_new_citation_proof,
             )
             if destroyed:
                 for contract_candidate in _contracts_for_digest(named):

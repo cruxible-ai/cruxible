@@ -213,14 +213,14 @@ def test_a_complete_scan_reopens_only_the_negative_claim(live: dict[str, Any]) -
     (finding,) = [
         item
         for item in items
-        if item["subject_identity"] == f"{SUBJECT}#first_match"
+        if item["subject_identity"] == f"Claim:{absence_id}"
         and item.get("detail", {}).get("claim_id") == absence_id
     ]
     assert finding["reason"] == "claim_contradicting_evidence_available", finding
     assert finding["detail"]["attestation_basis"] == "new_capture", finding
     assert finding["detail"]["capture_digest"] == changed, finding
     assert not any(
-        item["subject_identity"] in {passage_id, f"{SUBJECT}#pool_ceiling"}
+        item["subject_identity"] in {f"Claim:{passage_id}", passage_id, f"{SUBJECT}#pool_ceiling"}
         or item.get("detail", {}).get("claim") == passage_id
         or item.get("detail", {}).get("claim_id") == passage_id
         for item in items
@@ -228,8 +228,8 @@ def test_a_complete_scan_reopens_only_the_negative_claim(live: dict[str, Any]) -
 
     (src / "pool.py").write_text("MAX_POOL = 30\n", encoding="utf-8")
     assert any(
-        item["subject_identity"] == f"{SUBJECT}#pool_ceiling"
-        and item.get("detail", {}).get("accepted_claim_identity") == passage_id
+        item["subject_identity"] == f"Claim:{passage_id}"
+        and item.get("detail", {}).get("accepted_claim_identity") == f"Claim:{passage_id}"
         and item["reason"] == "citation_drifted"
         for item in next_items()
     )

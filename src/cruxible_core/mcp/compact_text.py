@@ -1,7 +1,7 @@
 """Compact ``content[0].text`` and ``structuredContent`` rendering for MCP tool results.
 
-Every Cruxible MCP tool publishes a typed Pydantic ``outputSchema`` and returns
-valid ``structuredContent`` conforming to it. FastMCP's default serialization
+Every Cruxible MCP tool retains its typed Pydantic return model and advertises
+a compact object schema for ``structuredContent``. FastMCP's default serialization
 repeats coordinates, format tags, prose echoes, and healthy status telemetry on
 every call across both ``content[0].text`` (read by unstructured clients) and
 ``structuredContent`` (read directly by MCP 2025-06-18 structured clients such
@@ -14,7 +14,6 @@ untouched.
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -1105,66 +1104,29 @@ def compact_output_schema(
     tool_name: str,
     schema: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """Relax only elided optional keys on advertised MCP output schemas.
+    """Advertise the result envelope without copying the model graph to every client.
 
-    Keeps every tool's ``outputSchema`` object-rooted and strongly typed while
-    allowing compacted ``structuredContent`` payloads to omit healthy status
-    telemetry, redundant coordinates, repeated repair templates, policy
-    artifact digests, and row-duplicated ``QueryClaim.value`` echoes.
+    FastMCP still uses each complete output model to validate and serialize the
+    result. The catalog needs the object shape and the required keys that
+    survive compaction. Keep the actionable write warning variants discoverable.
     """
 
     if schema is None:
         return None
+    result: dict[str, Any] = {"type": "object"}
     if tool_name == "cruxible_next":
-        updated = copy.deepcopy(schema)
-        updated["required"] = ["coordinate", "items", "total_items"]
-        defs = updated.get("$defs")
-        if isinstance(defs, dict):
-            if "AcceptedCoordinate" in defs:
-                defs["AcceptedCoordinate"]["required"] = ["git_oid"]
-            if "NextStatus" in defs:
-                defs["NextStatus"]["required"] = []
-            if "NextItem" in defs:
-                defs["NextItem"]["required"] = ["severity", "reason", "subject_identity"]
-            if "NextFinding" in defs:
-                defs["NextFinding"]["required"] = ["subject_identity"]
-            if "NextRepair" in defs:
-                defs["NextRepair"]["required"] = ["operation"]
-        return updated
-    if tool_name in _QUERY_RESULT_TOOLS:
-        updated = copy.deepcopy(schema)
-        defs = updated.get("$defs")
-        if isinstance(defs, dict):
-            if "QueryClaim" in defs and isinstance(defs["QueryClaim"].get("required"), list):
-                defs["QueryClaim"]["required"] = [
-                    key for key in defs["QueryClaim"]["required"] if key != "value"
-                ]
-            if "QueryReceipt" in defs:
-                defs["QueryReceipt"]["required"] = ["mode", "coordinate", "evaluation_time"]
-            if "AcceptedCoordinate" in defs:
-                defs["AcceptedCoordinate"]["required"] = ["git_oid"]
-        return updated
-    if tool_name == "cruxible_orient":
-        updated = copy.deepcopy(schema)
-        defs = updated.get("$defs")
-        if isinstance(defs, dict):
-            if "AcceptedCoordinate" in defs:
-                defs["AcceptedCoordinate"]["required"] = ["git_oid"]
-            if "PolicyInForce" in defs and isinstance(defs["PolicyInForce"].get("required"), list):
-                defs["PolicyInForce"]["required"] = [
-                    key
-                    for key in defs["PolicyInForce"]["required"]
-                    if key != "declaring_artifact_digest"
-                ]
-        return updated
-    if tool_name == "cruxible_get":
-        updated = copy.deepcopy(schema)
-        defs = updated.get("$defs")
-        if isinstance(defs, dict):
-            if "AcceptedCoordinate" in defs:
-                defs["AcceptedCoordinate"]["required"] = ["git_oid"]
-        return updated
-    return schema
+        result["required"] = ["coordinate", "items", "total_items"]
+    elif schema.get("required"):
+        result["required"] = schema["required"]
+    if tool_name in _WRITE_OUTCOME_TOOLS:
+        from pydantic import TypeAdapter
+
+        from cruxible_client.contracts.write import WriteWarning
+
+        warnings = TypeAdapter(tuple[WriteWarning, ...]).json_schema(mode="serialization")
+        result["$defs"] = warnings.pop("$defs")
+        result["properties"] = {"warnings": warnings}
+    return result
 
 
 def compact_mcp_payload(tool_name: str, payload: Any) -> Any:

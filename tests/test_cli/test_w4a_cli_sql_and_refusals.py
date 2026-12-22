@@ -129,6 +129,32 @@ def _invoke_cli(
     )
 
 
+@pytest.mark.parametrize(
+    ("command", "code"),
+    [
+        (("proposal", "activate", "sha256:" + "e" * 64), "cruxible.proposal_not_found"),
+        (("lease", "claim", "missing"), "cruxible.request.invalid"),
+        (("lease", "claim", "sha256:" + "e" * 64, "--ttl", "0"), "cruxible.next.lease_ttl_invalid"),
+    ],
+)
+def test_json_commands_return_a_single_daemon_refusal(
+    live_world: tuple[TestClient, str, Path, Cruxible],
+    monkeypatch: pytest.MonkeyPatch,
+    command: tuple[str, ...],
+    code: str,
+) -> None:
+    http, instance_id, _, _ = live_world
+    result = _invoke_cli(http, instance_id, monkeypatch, *command, "--json")
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "refused" and payload["refused"] is True
+    assert payload["error_code"] == code, payload
+    if command[0] == "proposal":
+        assert payload["repair"] == "cruxible proposal list"
+    assert payload["message"]
+    assert not result.stderr
+
+
 def test_cli_sql_help_is_thin_and_does_not_load_playbill_or_heavy_contracts() -> None:
     snippet = """
 import io, json, sys
@@ -969,6 +995,10 @@ def test_audited_cli_handlers_exit_nonzero_on_refused_and_blocked_outcomes(
     from cruxible_client.contracts.types import PrincipalRecord
     from cruxible_core.cli.commands import playbill as playbill_cmd
 
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("CRUXIBLE_WORKSPACE", str(workspace))
+
     coord = contracts.AcceptedCoordinate(
         git_oid="a" * 40,
         semantic_root="sha256:" + "1" * 64,
@@ -1521,6 +1551,7 @@ def test_principal_add_refused_skips_approval_and_settings_with_and_without_sign
 
     ws = tmp_path / "ws"
     ws.mkdir()
+    monkeypatch.setenv("CRUXIBLE_WORKSPACE", str(ws))
     ctx_path = tmp_path / "cli_context.json"
     monkeypatch.setenv("CRUXIBLE_CLI_CONTEXT_PATH", str(ctx_path))
     monkeypatch.chdir(ws)

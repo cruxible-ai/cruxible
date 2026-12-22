@@ -109,14 +109,18 @@ from cruxible_core.server.playbill_request_models import (
     WorkLeaseReleaseRequest,
     WorkLeaseRenewRequest,
 )
-from cruxible_core.server.routes import resolve_server_instance_id
+from cruxible_core.server.routes import PermissionRoute, before_body, resolve_server_instance_id
 from cruxible_core.service.procedures.procedure_runs import (
     LineRunRequest,
     ProcedureReadinessRequestV1,
     ProcedureRunRequest,
 )
 
-router = APIRouter(prefix="/api/v1", tags=["state"])
+router = APIRouter(route_class=PermissionRoute, prefix="/api/v1", tags=["state"])
+
+# Upload declarations and dispatch carry metadata only. SQL can also bind values.
+_METADATA_JSON_BYTES = 512 * 1024
+_SQL_JSON_BYTES = 2 * 1024 * 1024
 
 
 def _coordinate(
@@ -147,6 +151,7 @@ def _coordinate(
     response_model=contracts.InitResult,
     response_model_exclude={"git_workspace_note"},
 )
+@before_body("cruxible_init")
 def playbill_init(
     instance_id: str,
     req: InitRequest,
@@ -171,6 +176,7 @@ def playbill_init(
     "/{instance_id}/instance/decommission",
     response_model=contracts.InstanceDecommissionResult,
 )
+@before_body("cruxible_instance_decommission")
 def instance_decommission(
     instance_id: str,
     req: InstanceDecommissionRequest,
@@ -187,6 +193,7 @@ def instance_decommission(
     "/{instance_id}/instance/rebuild-next",
     response_model=contracts.NextRebuildResult,
 )
+@before_body("cruxible_instance_rebuild_next")
 def instance_rebuild_next(instance_id: str) -> contracts.NextRebuildResult:
     return playbill_api.playbill_instance_rebuild_next(resolve_server_instance_id(instance_id))
 
@@ -195,6 +202,7 @@ def instance_rebuild_next(instance_id: str) -> contracts.NextRebuildResult:
     "/{instance_id}/ledger/mirror",
     response_model=contracts.LedgerMirror,
 )
+@before_body("cruxible_ledger_set_mirror")
 def set_ledger_mirror(
     instance_id: str,
     req: LedgerMirrorRequest,
@@ -211,6 +219,7 @@ def set_ledger_mirror(
     "/{instance_id}/ledger/mirror/clear",
     response_model=contracts.LedgerMirrorCleared,
 )
+@before_body("cruxible_ledger_set_mirror")
 def clear_ledger_mirror(
     instance_id: str,
     req: LedgerMirrorClearRequest,
@@ -226,6 +235,7 @@ def clear_ledger_mirror(
     "/{instance_id}/ledger/publish",
     response_model=contracts.LedgerMirror,
 )
+@before_body("cruxible_ledger_publish")
 def publish_ledger(
     instance_id: str,
     req: LedgerPublishRequest,
@@ -244,23 +254,27 @@ def provider_catalog(instance_id: str) -> ProviderCatalog:
 
 
 @router.post("/{instance_id}/providers/install", response_model=ProviderInstallResult)
+@before_body("cruxible_provider_install")
 def provider_install(instance_id: str, request: ProviderInstallRequest) -> ProviderInstallResult:
     return playbill_api.playbill_provider_install(resolve_server_instance_id(instance_id), request)
 
 
 @router.post("/{instance_id}/providers/retire", response_model=ProviderRetireResult)
+@before_body("cruxible_provider_retire")
 def provider_retire(instance_id: str, request: ProviderRetireRequest) -> ProviderRetireResult:
     resolved = resolve_server_instance_id(instance_id)
     return playbill_api.playbill_provider_retire(resolved, request)
 
 
 @router.post("/{instance_id}/providers/move", response_model=ProviderMoveResult)
+@before_body("cruxible_provider_move")
 def provider_move(instance_id: str, request: ProviderMoveRequest) -> ProviderMoveResult:
     resolved = resolve_server_instance_id(instance_id)
     return playbill_api.playbill_provider_move(resolved, request)
 
 
 @router.post("/{instance_id}/kits/build", response_model=KitBuildResult)
+@before_body("cruxible_kit_build")
 def kit_build(instance_id: str, request: KitBuildRequest) -> KitBuildResult:
     return playbill_api.playbill_kit_build(resolve_server_instance_id(instance_id), request)
 
@@ -278,11 +292,13 @@ def kit_status(
 
 
 @router.post("/{instance_id}/kits", response_model=KitChangeResult)
+@before_body("cruxible_kit_add")
 def kit_add(instance_id: str, request: KitAddRequest) -> KitChangeResult:
     return playbill_api.playbill_kit_add(resolve_server_instance_id(instance_id), request)
 
 
 @router.post("/{instance_id}/kits/remove", response_model=KitChangeResult)
+@before_body("cruxible_kit_remove")
 def kit_remove(instance_id: str, request: KitRemoveRequest) -> KitChangeResult:
     return playbill_api.playbill_kit_remove(resolve_server_instance_id(instance_id), request)
 
@@ -291,6 +307,7 @@ def kit_remove(instance_id: str, request: KitRemoveRequest) -> KitChangeResult:
     "/{instance_id}/bodies",
     response_model=contracts.CasObjectResult,
 )
+@before_body("cruxible_body_store", json_limit="inline")
 def store_body(
     instance_id: str,
     req: StoreBodyRequest,
@@ -301,6 +318,7 @@ def store_body(
 
 
 @router.post("/{instance_id}/uploads", response_model=CaptureUploadSession)
+@before_body("cruxible_body_store", json_limit=_METADATA_JSON_BYTES)
 def capture_upload_open(instance_id: str, req: CaptureUploadOpenRequest) -> CaptureUploadSession:
     return playbill_api.playbill_capture_upload_open(resolve_server_instance_id(instance_id), req)
 
@@ -313,6 +331,7 @@ def capture_upload_status(instance_id: str, upload_id: str) -> CaptureUploadSess
 
 
 @router.post("/{instance_id}/uploads/{upload_id}/parts/{part}", response_model=CaptureUploadSession)
+@before_body("cruxible_body_store")
 def capture_upload_part(
     instance_id: str,
     upload_id: str,
@@ -329,6 +348,7 @@ def capture_upload_part(
 @router.post(
     "/{instance_id}/uploads/{upload_id}/complete", response_model=CaptureUploadCompleteResult
 )
+@before_body("cruxible_body_store")
 def capture_upload_complete(
     instance_id: str, upload_id: str, req: CaptureUploadCompleteRequest
 ) -> CaptureUploadCompleteResult:
@@ -340,6 +360,7 @@ def capture_upload_complete(
 @router.post(
     "/{instance_id}/uploads/{upload_id}/complete-cas", response_model=contracts.CasObjectResult
 )
+@before_body("cruxible_body_store")
 def capture_upload_complete_cas(instance_id: str, upload_id: str) -> contracts.CasObjectResult:
     return playbill_api.playbill_capture_upload_complete_cas(
         resolve_server_instance_id(instance_id), upload_id
@@ -395,6 +416,7 @@ def list_sources(
     "/{instance_id}/sources/{source_id}/admit-capture",
     response_model=SourceCaptureAdmissionResult,
 )
+@before_body("cruxible_body_store")
 def admit_source_capture(
     instance_id: str,
     source_id: str,
@@ -411,6 +433,7 @@ def admit_source_capture(
     "/{instance_id}/documents/proposals",
     response_model=contracts.ProposalInspection,
 )
+@before_body("cruxible_propose")
 def propose_document(
     instance_id: str,
     req: ProposeDocumentRequest,
@@ -431,6 +454,7 @@ def propose_document(
     "/{instance_id}/compiler/proposals",
     response_model=contracts.ProposalInspection,
 )
+@before_body("cruxible_compiler_upgrade")
 def propose_compiler_upgrade(
     instance_id: str,
     req: CompilerUpgradeRequest,
@@ -449,6 +473,7 @@ def propose_compiler_upgrade(
     "/{instance_id}/principals/proposals",
     response_model=contracts.ProposalInspection,
 )
+@before_body("cruxible_principal_change")
 def propose_principal(
     instance_id: str,
     req: ProposePrincipalRequest,
@@ -467,6 +492,7 @@ def propose_principal(
     "/{instance_id}/principals/daemon/rotate",
     response_model=contracts.ProposalInspection,
 )
+@before_body("cruxible_principal_change")
 def propose_daemon_key_rotation(
     instance_id: str,
     req: RotateDaemonKeyRequest,
@@ -611,6 +637,7 @@ def resolve_proposal_selector(
     "/{instance_id}/proposals/{proposal_id}/readmit",
     response_model=contracts.ProposalReadmitResult,
 )
+@before_body("cruxible_propose")
 def readmit_proposal(
     instance_id: str,
     proposal_id: str,
@@ -628,6 +655,7 @@ def readmit_proposal(
     "/{instance_id}/proposals/{proposal_id}/withdraw",
     response_model=contracts.ProposalWithdrawResult,
 )
+@before_body("cruxible_propose")
 def withdraw_proposal(
     instance_id: str,
     proposal_id: str,
@@ -647,6 +675,7 @@ def withdraw_proposal(
     "/{instance_id}/proposals/{proposal_id}/reject",
     response_model=contracts.ProposalRejectResult,
 )
+@before_body("cruxible_proposal_reject")
 def reject_proposal(
     instance_id: str,
     proposal_id: str,
@@ -670,6 +699,7 @@ def review_proposal(
     instance_id: str,
     proposal_id: str,
     req: ReviewRequest,
+    full_ids: bool = False,
 ) -> contracts.ProposalReviewResponse:
     return playbill_api.playbill_review_proposal(
         resolve_server_instance_id(instance_id),
@@ -689,6 +719,7 @@ def review_proposal(
         groups=req.groups,
         include_changes=req.include_changes,
         include_blast_radius=req.include_blast_radius,
+        full_ids=full_ids,
         workspace_observation=(
             None
             if req.workspace_observation is None
@@ -728,6 +759,7 @@ def prepare_approval(
 # let one unreachable remote stall every request the daemon is serving. The push
 # has its own deadline as well; both bounds are needed, because a bounded stall
 # on the loop is still a stall of the whole process.
+@before_body("cruxible_proposal_approve_submit")
 def submit_approval(
     instance_id: str,
     proposal_id: str,
@@ -747,6 +779,7 @@ def submit_approval(
     "/{instance_id}/proposals/{proposal_id}/activate",
     response_model=contracts.ProposalActivationResult,
 )
+@before_body("cruxible_proposal_activate")
 def activate_proposal(
     instance_id: str,
     proposal_id: str,
@@ -765,6 +798,7 @@ def read_capture(instance_id: str, request: CaptureReadRequest) -> CaptureRead:
 
 
 @router.post("/{instance_id}/captures/erase", response_model=CaptureEraseResult)
+@before_body("cruxible_capture_erase")
 def erase_capture(instance_id: str, request: CaptureEraseRequest) -> CaptureEraseResult:
     """Erase one Capture's retained body; previews unless committed with ``at``."""
 
@@ -804,6 +838,7 @@ def check_files(
     "/{instance_id}/files/proposals",
     response_model=contracts.ProposalInspection,
 )
+@before_body("cruxible_propose")
 def propose_files(
     instance_id: str,
     req: FileProposeRequest,
@@ -823,6 +858,7 @@ def propose_files(
     "/{instance_id}/claim-types/migrations",
     response_model=contracts.ClaimTypeMigrationResponse,
 )
+@before_body("cruxible_propose")
 def migrate_claim_type(
     instance_id: str,
     req: ClaimTypeMigrationRequest,
@@ -837,6 +873,7 @@ def migrate_claim_type(
     "/{instance_id}/claim-attestations/evidence",
     response_model=ClaimAttestationEvidenceResult,
 )
+@before_body("cruxible_claim_attest")
 def prepare_claim_attestation_evidence(
     instance_id: str,
     req: ClaimAttestationEvidenceRequest,
@@ -851,6 +888,7 @@ def prepare_claim_attestation_evidence(
     "/{instance_id}/claim-attestations",
     response_model=ClaimAttestationAppendResult,
 )
+@before_body("cruxible_claim_attest")
 def append_claim_attestation(
     instance_id: str,
     req: ClaimAttestationAppendRequest,
@@ -877,6 +915,7 @@ def list_predictions(
     "/{instance_id}/predictions",
     response_model=contracts.PredictResult,
 )
+@before_body("cruxible_prediction_propose")
 def predict(
     instance_id: str,
     req: contracts.PredictRequest,
@@ -891,6 +930,7 @@ def predict(
     "/{instance_id}/predictions/{prediction_id}/settlements",
     response_model=contracts.SettleResult,
 )
+@before_body("cruxible_prediction_settle")
 def settle_prediction(
     instance_id: str,
     prediction_id: str,
@@ -907,6 +947,7 @@ def settle_prediction(
     "/{instance_id}/actions/run",
     response_model=contracts.ActionRunResult,
 )
+@before_body("cruxible_action_run")
 def run_action(
     instance_id: str,
     req: contracts.ActionRunRequest,
@@ -921,6 +962,7 @@ def run_action(
     "/{instance_id}/blocks/observe",
     response_model=contracts.BlockObserveResult,
 )
+@before_body("cruxible_block_observe")
 def observe_playbill_blocks(
     instance_id: str,
     req: BlockObserveRequest,
@@ -935,6 +977,7 @@ def observe_playbill_blocks(
     "/{instance_id}/blocks/declare",
     response_model=contracts.BlockDeclareResult,
 )
+@before_body("cruxible_block_declare")
 def declare_playbill_block(
     instance_id: str,
     req: BlockDeclareRequest,
@@ -949,6 +992,7 @@ def declare_playbill_block(
     "/{instance_id}/blocks/depublish",
     response_model=contracts.BlockDepublishResult,
 )
+@before_body("cruxible_block_depublish")
 def depublish_playbill_block(
     instance_id: str,
     req: BlockDepublishRequest,
@@ -992,12 +1036,14 @@ def get_batch(instance_id: str, req: GetBatchRequest, extended: bool = False) ->
 
 
 @router.post("/{instance_id}/write", response_model=WriteOutcome)
+@before_body("cruxible_write")
 def write(instance_id: str, req: WriteRequest) -> WriteOutcome:
     """Apply definitions, document edits, and value changes as one atomic change set."""
     return playbill_api.playbill_write(resolve_server_instance_id(instance_id), request=req)
 
 
 @router.post("/{instance_id}/repin", response_model=RepinOutcome)
+@before_body("cruxible_repin")
 def repin(instance_id: str, req: RepinRequest) -> RepinOutcome:
     """Re-pin stale based-on Claims onto current upstream versions."""
     return playbill_api.playbill_repin(resolve_server_instance_id(instance_id), request=req)
@@ -1045,6 +1091,7 @@ def query_playbill(
 
 
 @router.post("/{instance_id}/sql", response_model=contracts.SqlReadResponse)
+@before_body("cruxible_sql", json_limit=_SQL_JSON_BYTES)
 def sql_playbill(
     instance_id: str,
     req: contracts.SqlReadRequest,
@@ -1077,6 +1124,7 @@ def procedure_readiness(
     "/{instance_id}/procedures/{name}/runs",
     response_model=contracts.ProcedureRunState,
 )
+@before_body("cruxible_procedure_run")
 def run_procedure(
     instance_id: str,
     name: str,
@@ -1090,6 +1138,7 @@ def run_procedure(
 
 
 @router.post("/{instance_id}/lines/{line}/enable", response_model=contracts.LineEnablement)
+@before_body("cruxible_line_enable")
 def enable_line(
     instance_id: str, line: str, req: ChangeControlRequest | None = None
 ) -> contracts.LineEnablement:
@@ -1100,6 +1149,7 @@ def enable_line(
 
 
 @router.post("/{instance_id}/lines/{line}/disable", response_model=contracts.LineEnablement)
+@before_body("cruxible_line_disable")
 def disable_line(
     instance_id: str, line: str, req: ChangeControlRequest | None = None
 ) -> contracts.LineEnablement:
@@ -1146,6 +1196,7 @@ def get_inbox_item(instance_id: str, item_id: str) -> contracts.InboxItem:
 
 
 @router.post("/{instance_id}/inbox/{item_id}/ack", response_model=contracts.InboxDispositionResult)
+@before_body("cruxible_inbox_ack")
 def ack_inbox_item(
     instance_id: str, item_id: str, req: contracts.InboxAckRequest | None = None
 ) -> contracts.InboxDispositionResult:
@@ -1157,6 +1208,7 @@ def ack_inbox_item(
 @router.post(
     "/{instance_id}/inbox/{item_id}/dismiss", response_model=contracts.InboxDispositionResult
 )
+@before_body("cruxible_inbox_dismiss")
 def dismiss_inbox_item(
     instance_id: str, item_id: str, req: contracts.InboxDismissRequest
 ) -> contracts.InboxDispositionResult:
@@ -1166,6 +1218,7 @@ def dismiss_inbox_item(
 
 
 @router.post("/{instance_id}/inbox/{item_id}/link", response_model=contracts.InboxDispositionResult)
+@before_body("cruxible_inbox_link")
 def link_inbox_item(
     instance_id: str, item_id: str, req: contracts.InboxLinkRequest
 ) -> contracts.InboxDispositionResult:
@@ -1175,6 +1228,7 @@ def link_inbox_item(
 
 
 @router.post("/{instance_id}/lines/{line}/dispatch", response_model=contracts.LineDispatchResult)
+@before_body("cruxible_line_dispatch", json_limit=_METADATA_JSON_BYTES)
 def dispatch_line(
     instance_id: str, line: str, req: contracts.LineDispatchRequest
 ) -> contracts.LineDispatchResult:
@@ -1187,6 +1241,7 @@ def dispatch_line(
     "/{instance_id}/lines/{line}/runs",
     response_model=contracts.ProcedureRunState,
 )
+@before_body("cruxible_line_run")
 def run_line(
     instance_id: str,
     line: str,
@@ -1200,6 +1255,7 @@ def run_line(
 
 
 @router.post("/{instance_id}/runbooks/{name}/runs", response_model=RunbookRunResult)
+@before_body("cruxible_runbook_run")
 def run_runbook(instance_id: str, name: str) -> RunbookRunResult:
     return playbill_api.playbill_runbook_run(resolve_server_instance_id(instance_id), name)
 
@@ -1257,6 +1313,7 @@ def procedure_run_replay_inputs(
     "/{instance_id}/procedures/{name}/measurements",
     response_model=contracts.ProcedureMeasureResult,
 )
+@before_body("cruxible_procedure_measure")
 def procedure_measure(
     instance_id: str,
     name: str,
@@ -1273,6 +1330,7 @@ def procedure_measure(
     "/{instance_id}/procedures/{name}/resolution-dispositions",
     response_model=contracts.ProcedureResolutionDispositionResult,
 )
+@before_body("cruxible_procedure_dispose")
 def procedure_dispose(
     instance_id: str,
     name: str,
@@ -1300,6 +1358,7 @@ def procedure_readings(
 
 
 @router.post("/{instance_id}/next/claim", response_model=contracts.WorkLeaseResult)
+@before_body("cruxible_next_claim")
 def next_claim(instance_id: str, req: WorkLeaseClaimRequest) -> contracts.WorkLeaseResult:
     return playbill_api.playbill_next_claim(
         resolve_server_instance_id(instance_id), req.item_id, ttl_seconds=req.ttl_seconds
@@ -1307,6 +1366,7 @@ def next_claim(instance_id: str, req: WorkLeaseClaimRequest) -> contracts.WorkLe
 
 
 @router.post("/{instance_id}/next/renew", response_model=contracts.WorkLeaseResult)
+@before_body("cruxible_next_renew")
 def next_renew(instance_id: str, req: WorkLeaseRenewRequest) -> contracts.WorkLeaseResult:
     return playbill_api.playbill_next_renew(
         resolve_server_instance_id(instance_id),
@@ -1317,6 +1377,7 @@ def next_renew(instance_id: str, req: WorkLeaseRenewRequest) -> contracts.WorkLe
 
 
 @router.post("/{instance_id}/next/release", response_model=contracts.WorkLeaseResult)
+@before_body("cruxible_next_release")
 def next_release(instance_id: str, req: WorkLeaseReleaseRequest) -> contracts.WorkLeaseResult:
     return playbill_api.playbill_next_release(
         resolve_server_instance_id(instance_id),
@@ -1332,6 +1393,7 @@ def get_work_lease_policy(instance_id: str) -> contracts.WorkLeasePolicy:
 
 
 @router.post("/{instance_id}/next/lease-policy", response_model=contracts.WorkLeasePolicy)
+@before_body("cruxible_work_lease_policy")
 def set_work_lease_policy(
     instance_id: str, req: contracts.WorkLeasePolicy
 ) -> contracts.WorkLeasePolicy:

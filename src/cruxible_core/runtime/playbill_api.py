@@ -61,10 +61,7 @@ from cruxible_client.contracts.kits import (
     KitRemoveRequest,
     KitStatus,
 )
-from cruxible_client.contracts.ledger_mirror import (
-    LedgerMirrorUnset,
-    validate_mirror_url,
-)
+from cruxible_client.contracts.ledger_mirror import LedgerMirrorUnset
 from cruxible_client.contracts.orient import (
     ORIENT_DEFAULT_LIMIT,
     OrientResult,
@@ -144,10 +141,11 @@ from cruxible_core.exhaust.consumption import (
 from cruxible_core.exhaust.events import InstanceEventRing, emit_event
 from cruxible_core.governance.actor_context import GovernedActorContext
 from cruxible_core.indexes.projection import AcceptedCoordinate
-from cruxible_core.ledger.ledger_mirror import LedgerMirrorStateV1
+from cruxible_core.ledger.ledger_mirror import LedgerMirrorStateV1, mirror_destination
 from cruxible_core.proposals.proposals import AuthenticatedActor
 from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
 from cruxible_core.runtime.execution_policy import (
+    effective_allowed_provider_builds,
     enforce_customer_code_execution_supported,
 )
 from cruxible_core.runtime.host_api import attach_workspace, attachable_workspace
@@ -547,7 +545,7 @@ def playbill_init(
         # Validated before any state exists. A malformed remote is the operator's
         # typo, and finding it after bootstrap would leave a live instance whose
         # only repair is a verb they have not been told about yet.
-        validate_mirror_url(mirror_url)
+        mirror_destination(mirror_url, state_root=get_registry().state_root)
     # An unbound operator credential (the bootstrap claim) designates the owner:
     # it is the operator, and it acts as no principal. Every other caller must
     # itself be one of the owners it names.
@@ -759,6 +757,7 @@ def playbill_ledger_set_mirror(
     """
 
     check_permission("cruxible_ledger_set_mirror", instance_id=instance_id)
+    mirror_destination(url, state_root=get_registry().state_root)
     with change_entry(dry_run, "irreversible"):
         _require_writer(instance_id)
         instance = get_playbill_manager().get(instance_id)
@@ -963,8 +962,8 @@ def playbill_kit_add(instance_id: str, request: KitAddRequest) -> KitChangeResul
     manager = get_playbill_manager()
     operator = manager.provider_runtime_operator()
     try:
-        allowed_provider_builds = (
-            operator.require_operational_config().allowed_provider_build_keys()
+        allowed_provider_builds = effective_allowed_provider_builds(
+            operator.require_operational_config()
         )
     except ProviderLocalRuntimeRefused:
         from cruxible_core.service.procedures.provider_installation import _refuse_unavailable_lane
@@ -1650,6 +1649,7 @@ def playbill_review_proposal(
     groups: bool = True,
     include_changes: bool = True,
     include_blast_radius: bool = True,
+    full_ids: bool = False,
 ) -> contracts.ProposalReviewResponse:
     check_permission("cruxible_proposal_review", instance_id=instance_id)
     access = _access(instance_id, include_body=bool(include_body))
@@ -1687,6 +1687,7 @@ def playbill_review_proposal(
         groups=groups,
         include_changes=include_changes,
         include_blast_radius=include_blast_radius,
+        full_ids=full_ids,
         **({} if item_reasons_limit is None else {"item_reasons_limit": item_reasons_limit}),
     )
     if isinstance(result, contracts.ProposalReviewSummary):
@@ -1977,7 +1978,20 @@ def _write_outcome(instance_id: str, request: WriteRequest) -> WriteOutcome:
 def playbill_write(instance_id: str, *, request: WriteRequest) -> WriteOutcome:
     """Apply definitions, document edits, and value changes as one atomic change set."""
 
-    check_permission("cruxible_write", instance_id=instance_id)
+    from cruxible_client.contracts.authoring.inputs import (
+        ApprovalPolicyInput,
+        ProcedureRuntimePolicyInput,
+    )
+
+    policy = any(
+        isinstance(item, (ApprovalPolicyInput, ProcedureRuntimePolicyInput))
+        for item in request.definitions
+    )
+    check_permission(
+        "cruxible_write",
+        instance_id=instance_id,
+        required_override=PermissionMode.ADMIN if policy else None,
+    )
     return _write_outcome(instance_id, request)
 
 

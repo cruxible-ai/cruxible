@@ -230,3 +230,17 @@ def test_session_symlink_loose_mode_and_auth_precedence(
         load_sessions(link_path)
     with pytest.raises(ValueError, match="private regular file"):
         save_session(URL, DeviceSessionGrantResponse.model_validate(GRANT), path=link_path)
+
+
+@pytest.mark.parametrize(
+    "url", ["http://cloud.test", "http://localhost.example", "http://192.0.2.1"]
+)
+def test_cloud_requires_tls_away_from_loopback(url: str) -> None:
+    with pytest.raises(ValueError, match="HTTPS"):
+        CruxibleCloudClient(url)
+
+
+@pytest.mark.parametrize("url", ["http://localhost:8000", "http://127.0.0.1", "http://[::1]"])
+def test_local_cloud_can_use_loopback_http(url: str) -> None:
+    with CruxibleCloudClient(url) as client:
+        assert client.api_base_url == url

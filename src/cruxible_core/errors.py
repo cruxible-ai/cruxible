@@ -276,6 +276,8 @@ class ProviderSecretResolverDiscoveryError(CoreError):
 class InstanceNotFoundError(CoreError):
     """Cruxible instance not found."""
 
+    error_code = "cruxible.instance.not_found"
+
     def __init__(self, instance_id: str):
         self.instance_id = instance_id
         super().__init__(f"Instance '{instance_id}' not found")
@@ -308,6 +310,8 @@ class InstanceLocationRefusedError(CoreError):
 class RuntimeCredentialNotFoundError(CoreError):
     """Runtime credential ID not found in the server credential store."""
 
+    error_code = "cruxible.runtime_credential.not_found"
+
     def __init__(self, credential_id: str):
         self.credential_id = credential_id
         super().__init__(f"Runtime credential '{credential_id}' not found")
@@ -316,7 +320,7 @@ class RuntimeCredentialNotFoundError(CoreError):
 class AuthenticationError(CoreError):
     """HTTP/API request is unauthenticated or uses an invalid credential."""
 
-    pass
+    error_code = "cruxible.auth.unauthenticated"
 
 
 BootstrapClaimRefusalCode = Literal[
@@ -421,6 +425,8 @@ class PrincipalRefusedError(CoreError):
 class InstanceScopeError(CoreError):
     """Runtime credential scope does not match the requested instance."""
 
+    error_code = "cruxible.auth.instance_scope_mismatch"
+
     def __init__(self, instance_id: str, credential_scope: str):
         self.instance_id = instance_id
         self.credential_scope = credential_scope
@@ -432,6 +438,8 @@ class InstanceScopeError(CoreError):
 
 class DaemonOperationScopeError(InstanceScopeError):
     """An instance-scoped credential attempted one daemon-wide operation."""
+
+    error_code = "cruxible.auth.daemon_scope_required"
 
     def __init__(self, operation: str, credential_scope: str):
         self.operation = operation
@@ -445,6 +453,8 @@ class DaemonOperationScopeError(InstanceScopeError):
 
 class PermissionDeniedError(CoreError):
     """Operation denied due to insufficient effective permission mode."""
+
+    error_code = "cruxible.permission.denied"
 
     def __init__(
         self,

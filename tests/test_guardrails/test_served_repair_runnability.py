@@ -93,7 +93,6 @@ EXPECTED_UNDECLARED_REFUSAL_CODES = frozenset(
         "provider_process_group_survived_recovery",
         "provider_process_lease_echo_failed",
         "provider_process_lease_echo_mismatch",
-        "provider_process_lease_invalid",
         "provider_process_lease_missing",
         "provider_protocol_violation",
         "provider_refusal_taxonomy_unknown",

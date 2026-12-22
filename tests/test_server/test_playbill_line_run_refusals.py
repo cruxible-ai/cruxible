@@ -38,6 +38,7 @@ from cruxible_core.proposals.proposals import AuthenticatedActor, ProposalAdmiss
 from cruxible_core.proposals.settlement import ChangeActorBinding
 from cruxible_core.runtime.playbill_manager import get_playbill_manager
 from cruxible_core.server.config import get_server_state_root
+from cruxible_core.server.errors import error_to_response
 from cruxible_core.service.procedures.procedure_runs import (
     PROCEDURE_RUN_CONFIG_PATH,
     ProcedureRunOperationalConfigV1,
@@ -97,6 +98,30 @@ def _body(digest: str) -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        procedure_run_service.ProcedureNotFound("missing"),
+        procedure_run_service.ProcedureRetired("retired"),
+        procedure_run_service.ProcedureRunNotCurrent("not current"),
+        procedure_run_service.ProcedureRunNotFound("missing"),
+        procedure_run_service.ProcedureRunRecoveryRequired("recover"),
+        procedure_run_service.LineRunNotAccepted("not accepted"),
+        procedure_run_service.LineMandateRequired("daily", "report"),
+        procedure_run_service.LineRunIdentityMismatch("identity mismatch"),
+        procedure_run_service.LineRunEvaluationInstantSkewed("clock mismatch"),
+    ],
+)
+def test_procedure_refusals_serve_their_full_code_and_keep_the_repair(
+    error: procedure_run_service.ProcedureSurfaceError,
+) -> None:
+    status, body = error_to_response(error)
+    assert 400 <= status < 500
+    assert body.error_code == error.error_code == error.code
+    assert error.code.startswith("cruxible.")
+    assert body.repair is not None
+
+
 def test_an_unaccepted_line_refuses_typed_over_http_instead_of_a_daemon_fault(
     playbill_http: tuple[TestClient, str, Path],
 ) -> None:
@@ -109,7 +134,7 @@ def test_an_unaccepted_line_refuses_typed_over_http_instead_of_a_daemon_fault(
 
     assert response.status_code == 404, response.text
     payload = response.json()
-    assert payload["error_code"] == "line_not_accepted"
+    assert payload["error_code"] == "cruxible.line.run.line_not_accepted"
     assert payload["repair"] == {
         "hand_edit": {
             "target": "refusal/line_not_accepted",
@@ -130,7 +155,7 @@ def test_a_route_body_identity_mismatch_refuses_typed_over_http(
 
     assert response.status_code == 400, response.text
     payload = response.json()
-    assert payload["error_code"] == "line_identity_mismatch"
+    assert payload["error_code"] == "cruxible.line.run.line_identity_mismatch"
     assert payload["repair"] == RUNNABLE_REFUSAL_REPAIRS["line_identity_mismatch"].model_dump(
         mode="json"
     )
@@ -155,6 +180,7 @@ def test_the_sibling_procedure_run_route_refuses_typed_in_the_same_family(
     assert response.status_code == 404, response.text
     payload = response.json()
     assert payload["error_type"] == "ProcedureNotFound"
+    assert payload["error_code"] == "cruxible.procedure.not_found"
     assert payload["message"] != "internal server error"
     assert payload["repair"] == {
         "operation": "cruxible.orient",
@@ -188,6 +214,7 @@ def test_an_unknown_procedure_names_the_nearest_accepted_ones_and_the_repair(
     assert response.status_code == 404, response.text
     payload = response.json()
     assert payload["error_type"] == "ProcedureNotFound"
+    assert payload["error_code"] == "cruxible.procedure.not_found"
     assert payload["context"] == {
         "procedure": "served-line-triag",
         "nearest": ["served-line-triage"],
@@ -222,7 +249,7 @@ def test_an_instant_outside_the_daemon_skew_bound_refuses_typed_over_http(
 
     assert response.status_code == 400, response.text
     payload = response.json()
-    assert payload["error_code"] == "evaluation_instant_skewed"
+    assert payload["error_code"] == "cruxible.line.run.evaluation_instant_skewed"
     assert payload["repair"] == RUNNABLE_REFUSAL_REPAIRS["evaluation_instant_skewed"].model_dump(
         mode="json"
     )
@@ -251,7 +278,7 @@ def test_the_daemon_not_the_caller_configures_the_evaluation_instant_skew(
     # A minute of drift is inside the default bound, so the run reaches the Line.
     admitted = client.post(f"/api/v1/{instance_id}/lines/{_ABSENT}/runs", json=body)
     assert admitted.status_code == 404, admitted.text
-    assert admitted.json()["error_code"] == "line_not_accepted"
+    assert admitted.json()["error_code"] == "cruxible.line.run.line_not_accepted"
 
     config_path = get_server_state_root() / PROCEDURE_RUN_CONFIG_PATH
     config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -267,7 +294,7 @@ def test_the_daemon_not_the_caller_configures_the_evaluation_instant_skew(
     refused = client.post(f"/api/v1/{instance_id}/lines/{_ABSENT}/runs", json=body)
     assert refused.status_code == 400, refused.text
     payload = refused.json()
-    assert payload["error_code"] == "evaluation_instant_skewed"
+    assert payload["error_code"] == "cruxible.line.run.evaluation_instant_skewed"
     assert "1s daemon clock skew bound" in payload["message"]
     assert payload["repair"] == RUNNABLE_REFUSAL_REPAIRS["evaluation_instant_skewed"].model_dump(
         mode="json"

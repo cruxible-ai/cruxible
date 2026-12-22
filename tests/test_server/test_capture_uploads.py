@@ -7,6 +7,7 @@ Procedure's ``workspace.file`` read on a fresh instance with no workspace attach
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -480,6 +481,88 @@ def test_a_part_body_is_bounded_before_it_is_buffered() -> None:
     assert (status, inner.reached, len(inner.body)) == (200, True, UPLOAD_PART_SIZE)
 
 
+def test_json_body_limit_stops_at_the_first_chunk_over_budget() -> None:
+    from fastapi import HTTPException, Request
+
+    from cruxible_core.server.upload_part_limit import bounded_json_request
+
+    async def handler(scope, receive, send):  # noqa: ANN001, ANN202
+        try:
+            request = bounded_json_request(Request(scope, receive), 16)
+            assert await request.body() == b"\0" * 16
+            status = 200
+        except HTTPException as exc:
+            status = exc.status_code
+        await send({"type": "http.response.start", "status": status})
+
+    assert _drive(handler, chunks=8, chunk=2) == (200, 8)
+    assert _drive(handler, chunks=64, chunk=2) == (413, 9)
+    for length in (b"17", b"-1", b"invalid"):
+        assert _drive(handler, chunks=1, chunk=1, headers=[(b"content-length", length)]) == (413, 0)
+
+
+def test_bounded_json_request_preserves_the_asgi_send_channel() -> None:
+    import asyncio
+
+    from fastapi import Request
+    from starlette.types import Message
+
+    from cruxible_core.server.upload_part_limit import bounded_json_request
+
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    scope = {"type": "http", "headers": [], "extensions": {"http.response.push": {}}}
+    limited = bounded_json_request(Request(scope, send=send), 16)
+    asyncio.run(limited.send_push_promise("/events"))
+    assert sent == [{"type": "http.response.push", "path": "/events", "headers": []}]
+
+
+def test_json_payload_limits_run_after_permission_before_validation(
+    upload_host: tuple[CruxibleClient, str, Path],
+) -> None:
+    from cruxible_core.server.auth import EFFECTIVE_PERMISSION_MODE_HEADER
+
+    transport, instance_id, _root = upload_host
+    http = transport._client
+    prefix = f"/api/v1/{instance_id}"
+    headers = {"content-length": str(2**32), "content-type": "application/json"}
+    for tail in ("bodies", "uploads", "lines/test/dispatch", "sql"):
+        refused = http.post(f"{prefix}/{tail}", headers=headers, content=b"unparsed")
+        assert refused.status_code == 413, refused.text
+        assert refused.json()["error_code"] == "cruxible.request.body_too_large"
+        assert "unparsed" not in refused.text
+    denied = http.post(
+        f"{prefix}/bodies",
+        headers={**headers, EFFECTIVE_PERMISSION_MODE_HEADER: "read_only"},
+        content=b"unparsed",
+    )
+    assert denied.status_code == 403
+
+
+@pytest.mark.parametrize("upload_host", [{"upload_max_bytes": 3072}], indirect=True)
+def test_inline_budget_preserves_base64_at_the_operator_limit(
+    upload_host: tuple[CruxibleClient, str, Path],
+) -> None:
+    transport, instance_id, _root = upload_host
+    assert transport.store_body(instance_id, b"x" * 3072).byte_length == 3072
+    http = transport._client
+    route = f"/api/v1/{instance_id}/bodies"
+    # A small overrun still reaches the precise decoded-length check.
+    too_long = http.post(route, json={"content_base64": base64.b64encode(b"x" * 3073).decode()})
+    assert too_long.status_code == 400 and "3072" in too_long.text
+    # Even a syntactically valid short value cannot grow its outer JSON without bound.
+    padded = http.post(
+        route,
+        headers={"content-type": "application/json"},
+        content=iter([b" " * 4096, b" " * 4096, b'{"content_base64":"eA=="}']),
+    )
+    assert padded.status_code == 413
+    assert padded.json()["error_code"] == "cruxible.request.body_too_large"
+
+
 @pytest.mark.parametrize(
     "tail",
     [
@@ -588,7 +671,7 @@ def upload_host(
     if getattr(request, "param", True):
         (state / "daemon").mkdir(parents=True)
         (state / "daemon" / "provider-runtime.json").write_text(
-            json.dumps({"upload_root": str(upload_root.resolve())})
+            json.dumps({"upload_root": str(upload_root.resolve()), **getattr(request, "param", {})})
         )
     monkeypatch.setenv("CRUXIBLE_STATE_ROOT", str(state))
     monkeypatch.delenv("CRUXIBLE_SERVER_AUTH", raising=False)

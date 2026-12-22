@@ -265,21 +265,24 @@ def test_write_get_and_the_claim_commands_round_trip_a_claim_handle(daemon: Path
     _accepted_kind(daemon)
     _ok("set", "project.work_item/wi-1", "slug", "wi-1", "--because", "First.")
     _ok("set", "project.work_item/wi-2", "slug", "wi-2", "--because", "Second.")
-    handle = _json(_ok("get", "project.work_item/wi-1", "--json"))["card"]["claims"][0]["claim"]
+    json_claim = _json(_ok("get", "project.work_item/wi-1", "--json"))["card"]["claims"][0]["claim"]
     claim = _json(_ok("get", "project.work_item/wi-1", "--full-ids", "--json"))["card"]["claims"][
         0
     ]["claim"]
-    assert re.fullmatch(r"CLM-[0-9a-f]{12}", handle), handle
-    assert FULL_CLAIM.fullmatch(claim) and claim.startswith(handle)
+    assert FULL_CLAIM.fullmatch(claim) and json_claim == claim
+    handle = claim[:16]
 
     card = _ok("get", handle).stdout
     assert f"{handle}  verdict=" in card and claim not in card
     assert f"next: cruxible get {handle} --detail evidence" in card
     assert claim in _ok("get", handle, "--full-ids").stdout
-    assert _json(_ok("get", handle, "--json"))["card"]["claim"] == handle
+    assert _json(_ok("get", handle, "--json"))["card"]["claim"] == claim
     assert _json(_ok("get", handle, "--full-ids", "--json"))["card"]["claim"] == claim
     history = _ok("get", "project.work_item/wi-1", "--detail", "history").stdout
     assert f"[{handle}]" in history and not FULL_OID.search(history)
+    for flag in ("--full-ids", "--json"):
+        assert claim in _ok("get", "project.work_item/wi-1", "--detail", "history", flag).stdout
+        assert claim in _ok("query", "project.work_item", "--claims", flag).stdout
 
     # set --based-on, retire and their text take the handle back.
     pinned = _run(
@@ -305,7 +308,7 @@ def test_write_get_and_the_claim_commands_round_trip_a_claim_handle(daemon: Path
     as_json = json.loads(
         _ok("set", "project.work_item/wi-2", "slug", "wi-5", "--because", "Fifth.", "--json").stdout
     )
-    assert re.fullmatch(r"CLM-[0-9a-f]{12}", as_json["changes"][0]["claim"])
+    assert FULL_CLAIM.fullmatch(as_json["changes"][0]["claim"])
     as_full_json = json.loads(
         _ok(
             "set",
@@ -323,6 +326,33 @@ def test_write_get_and_the_claim_commands_round_trip_a_claim_handle(daemon: Path
     retired = _run("retire", handle, "--because", "Wrong.")
     assert retired.exit_code == 0, retired.output
     assert f"retire project.work_item/wi-1 slug: wi-1  [{handle}]" in retired.stdout
+
+
+def test_block_repin_resolves_a_claim_handle_and_stamps_the_full_id(daemon: Path) -> None:  # noqa: F811
+    from tests.test_client.test_playbill_projection_repin import _workspace
+
+    _accepted_kind(daemon)
+    _ok("set", "project.work_item/wi-1", "slug", "wi-1", "--because", "First.")
+    claim = _json(_ok("get", "project.work_item/wi-1", "--json"))["card"]["claims"][0]["claim"]
+    assert FULL_CLAIM.fullmatch(claim)
+    workspace = daemon / "pages"
+    workspace.mkdir()
+    page = _workspace(workspace)
+    result = _json(
+        _ok(
+            "block",
+            "repin",
+            page.name,
+            "summary",
+            "--claim",
+            claim[:16],
+            "--workspace-root",
+            str(workspace),
+            "--json",
+            principal="owner",
+        )
+    )
+    assert result["backing"][0]["identity"]["name"] == claim
 
 
 def test_an_unknown_claim_handle_refuses_before_any_write(daemon: Path) -> None:  # noqa: F811

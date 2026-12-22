@@ -229,6 +229,10 @@ def test_a_change_to_what_it_touches_makes_it_stale_and_names_the_path(
         _approve(instance, reviewer, source_id)
     assert refused.value.reason == "changed_since_base"
     assert expected in str(refused.value)
+    with pytest.raises(ProposalStale) as activation:
+        service_activate_playbill_proposal(instance, proposal_id=source_id, activated_by="reviewer")
+    assert activation.value.reason == "changed_since_base"
+    assert expected in str(activation.value)
     assert instance.proposal_evidence().read_withdrawal(source_id) is None
 
 
@@ -1471,3 +1475,201 @@ def test_a_list_page_loads_closing_reasons_for_its_own_rows_only(
 
     with pytest.raises(ListCursorStale):
         service_list_playbill_proposals(instance, status="settled", limit=1, cursor=cursor)
+
+
+def test_evicted_base_projection_falls_back_in_listing_and_refuses_recompile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An evicted base projection marks that proposal stale instead of breaking the listing."""
+    from cruxible_client.contracts.write import WriteOutcome, WriteRequest
+    from cruxible_core.indexes.sqlite import ProjectionIntegrityError
+    from cruxible_core.runtime.retention import RetentionSettings
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from tests.core_support._write_support import caller
+    from tests.test_indexes.test_projection_retention import _manifest_oids
+
+    instance = seed_write_surface(tmp_path)[0]
+    instance.retention = RetentionSettings(generations=2)
+    wi1 = f"{KIND}/wi-1"
+
+    def _w(*changes: dict[str, object], accept: str = "if_allowed") -> WriteOutcome:
+        return service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {
+                    "because": "Evicted base staleness test.",
+                    "accept": accept,
+                    "changes": list(changes),
+                }
+            ),
+            caller=caller(),
+        )
+
+    assert _w({"op": "add", "subject": wi1, "field": "labels", "value": "seed"}).status == (
+        "accepted"
+    )
+    evicted_base_oid = instance.accepted_coordinate().git_oid
+    evicted_outcome = _w(
+        {"op": "add", "subject": wi1, "field": "labels", "value": "evicted-val"},
+        accept="never",
+    )
+    assert evicted_outcome.proposal is not None
+    evicted_pid = evicted_outcome.proposal.proposal_id
+
+    for label in ("sib-1", "sib-2", "sib-3"):
+        assert _w({"op": "add", "subject": wi1, "field": "labels", "value": label}).status == (
+            "accepted"
+        )
+
+    healthy_base_oid = instance.accepted_coordinate().git_oid
+    healthy_outcome = _w(
+        {"op": "add", "subject": wi1, "field": "labels", "value": "healthy-val"},
+        accept="never",
+    )
+    assert healthy_outcome.proposal is not None
+    healthy_pid = healthy_outcome.proposal.proposal_id
+
+    assert _w({"op": "add", "subject": wi1, "field": "labels", "value": "sib-4"}).status == (
+        "accepted"
+    )
+    instance.evict_projection_pieces()
+    retained = _manifest_oids(instance)
+    assert evicted_base_oid not in retained
+    assert healthy_base_oid in retained
+
+    # Listing must never rebuild historical projections.
+    monkeypatch.setattr(
+        instance.historical_projections,
+        "bind_historical_projection",
+        lambda **kwargs: pytest.fail("unexpected historical projection build during listing"),
+    )
+
+    listing = service_list_playbill_proposals(instance)
+    by_id = {entry.proposal_id: entry for entry in listing.entries}
+    assert by_id[evicted_pid].status == "awaiting_readmit"
+    assert by_id[evicted_pid].stale_paths
+    assert by_id[healthy_pid].status == "open"
+    assert by_id[healthy_pid].stale_paths == ()
+
+    # Recompile path returns typed ProposalStale instead of raising ProjectionEvicted.
+    with pytest.raises(ProposalStale) as exc_info:
+        service_activate_playbill_proposal(instance, proposal_id=evicted_pid, activated_by="owner")
+    assert exc_info.value.reason == "changed_since_base"
+
+    # Non-eviction ProjectionIntegrityError must not be swallowed.
+    real_bind = instance.bind_accepted_projection
+
+    def failing_bind(coordinate):  # type: ignore[no-untyped-def]
+        if coordinate.git_oid == healthy_base_oid:
+            raise ProjectionIntegrityError("corrupt projection")
+        return real_bind(coordinate)
+
+    monkeypatch.setattr(instance, "bind_accepted_projection", failing_bind)
+    with pytest.raises(ProjectionIntegrityError, match="corrupt projection"):
+        service_list_playbill_proposals(instance)
+
+
+def test_prepare_approval_checks_reviewed_digest_before_landing_for_late_signer(
+    tmp_path: Path,
+) -> None:
+    """A mismatched reviewed_candidate_digest refuses before land_for_signer mutates state."""
+    from cruxible_client.contracts.errors import ReviewedCandidateChanged
+    from cruxible_core.governance.keys import generate_client_principal_key
+    from cruxible_core.service.authoring.documents import (
+        service_propose_playbill_principal_change,
+    )
+
+    instance, owner = seed_write_surface(tmp_path, self_approval=False)
+    reviewer = client_material(tmp_path, instance)
+    source_id = _pending(instance, _set(f"{KIND}/wi-1", "title", "before late signer"))
+    source = _proposal_result(instance, source_id)
+    assert source.candidate is not None
+    reviewed = source.candidate.candidate_digest
+
+    late = generate_client_principal_key(
+        tmp_path / "late-keys",
+        principal_id="late",
+        kind="ordinary",
+        forbidden_roots=(instance.root,),
+    )
+    registration = service_propose_playbill_principal_change(
+        instance,
+        principal=late.principal,
+        actor_id="owner",
+        proposal_name="register-late-digest-check",
+        timestamp="2026-09-29T12:40:00.000000Z",
+    ).proposal
+    assert registration.candidate is not None
+    for material in (owner, reviewer):
+        service_submit_playbill_approval(
+            instance,
+            proposal_id=registration.admission.proposal_id,
+            attestation=_sign(
+                material,
+                registration.candidate.candidate_digest,
+                registration.candidate.candidate.parent_semantic_root,
+            ).attestation,
+            authenticated_submitter=material.principal.principal_id,
+            activate_when_complete=True,
+            may_activate=True,
+        )
+
+    wrong = "sha256:" + "a" * 64
+    access = BodyAccessContext(principal_id="late", can_read_body=True)
+    land_called = False
+
+    def record_land() -> str:
+        nonlocal land_called
+        land_called = True
+        return "late"
+
+    proposals_before = [
+        (entry.proposal_id, entry.status, entry.superseded_by)
+        for entry in service_list_playbill_proposals(instance).entries
+    ]
+    head_before = instance.accepted_coordinate()
+    # The registration's own ref upkeep runs after it; let it finish first.
+    instance.settled_workspace_advertisement()
+    refs_before = dict(instance._ledger.mirror_refs())
+
+    with pytest.raises(ReviewedCandidateChanged) as mismatch:
+        service_prepare_playbill_approval(
+            instance,
+            proposal_id=source_id,
+            signer_id="late",
+            access=access,
+            land=record_land,
+            reviewed_candidate_digest=wrong,
+        )
+
+    assert not land_called
+    assert mismatch.value.current_proposal_id == source_id
+    assert mismatch.value.current_candidate_digest == reviewed
+    assert mismatch.value.reviewed_candidate_digest == wrong
+    assert [
+        (entry.proposal_id, entry.status, entry.superseded_by)
+        for entry in service_list_playbill_proposals(instance).entries
+    ] == proposals_before
+    assert instance.accepted_coordinate() == head_before
+    assert dict(instance._ledger.mirror_refs()) == refs_before
+
+    # Matching digest preserves today's behavior: lands a successor and names it.
+    with pytest.raises(ReviewedCandidateChanged) as matched:
+        service_prepare_playbill_approval(
+            instance,
+            proposal_id=source_id,
+            signer_id="late",
+            access=access,
+            land=record_land,
+            reviewed_candidate_digest=reviewed,
+        )
+
+    assert land_called
+    successor_id = matched.value.current_proposal_id
+    assert successor_id != source_id
+    assert matched.value.reviewed_candidate_digest == reviewed
+    assert matched.value.members_identical is True
+    assert service_playbill_proposal_status(instance, proposal_id=source_id).superseded_by == (
+        successor_id
+    )

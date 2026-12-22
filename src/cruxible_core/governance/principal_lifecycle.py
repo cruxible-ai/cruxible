@@ -58,6 +58,7 @@ def _classify(
     *,
     actor: PrincipalRecord,
     allow_daemon_rotation: bool = True,
+    replaying_accepted: bool = False,
 ) -> PrincipalLifecycleAction | None:
     if previous is None:
         if proposed.status != "active" or proposed.kind == "daemon":
@@ -80,6 +81,14 @@ def _classify(
         return "recover" if actor.kind == "recovery" else "rotate"
     if previous.kind != proposed.kind:
         return None
+    # Historical generations classified any other actor's key change as
+    # recovery. Keep their law evidence reproducible, but require recovery
+    # authority at admission and again when settling a pending proposal.
+    if not replaying_accepted and actor.kind != "recovery":
+        if previous.kind == "recovery":
+            return None
+        if proposed.status == "active" and actor.principal_id != previous.principal_id:
+            return None
     if previous.status == "active" and proposed.status == "active":
         if previous == proposed:
             return None
@@ -114,6 +123,7 @@ def evaluate_principal_lifecycle(
     actor_id: str | None,
     allow_daemon_rotation: bool = True,
     allow_webauthn: bool = True,
+    replaying_accepted: bool = False,
 ) -> PrincipalLifecycleEvaluation:
     """Evaluate one control-plane principal mutation under parent-root key state."""
 
@@ -147,19 +157,40 @@ def evaluate_principal_lifecycle(
         proposed,
         actor=actor,
         allow_daemon_rotation=allow_daemon_rotation,
+        replaying_accepted=replaying_accepted,
     )
-    if actor.kind == "recovery" and action != "recover":
+    if actor.kind == "recovery" and not (
+        action == "recover"
+        or (
+            action == "rotate"
+            and previous is not None
+            and previous.principal_id == actor.principal_id
+        )
+    ):
         action = None
     if action is None:
         return _refused(
             "cruxible.principal.transition_unauthorized",
             "Principal transition is outside registration, self-rotation, "
-            "revocation, or recovery policy.",
+            "revocation, or recovery policy. Only an active recovery principal may "
+            "replace another principal's key.",
         )
     # The change set is exactly this one principal (the caller's scope rule), so
     # the candidate registry is the parent registry with this record applied:
     # no scan of the candidate tree for principal files.
-    records = {record.principal_id: record for record in principals.principals}
+    # The initial governed enrollment remains available on instances created
+    # without recovery. Check the parent as we copy it, without another scan.
+    enroll_recovery = (
+        not replaying_accepted and action == "register" and proposed.kind == "recovery"
+    )
+    records = {}
+    for record in principals.principals:
+        if enroll_recovery and record.kind == "recovery":
+            return _refused(
+                "cruxible.principal.transition_unauthorized",
+                "A recovery principal is already configured. Use the existing recovery key.",
+            )
+        records[record.principal_id] = record
     records[proposed.principal_id] = proposed
     try:
         candidate_principals = PrincipalRegistrySnapshot(

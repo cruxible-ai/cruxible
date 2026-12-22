@@ -23,6 +23,19 @@ COORDINATE = contracts.AcceptedCoordinate(
 )
 
 
+def test_signer_without_a_caller_names_the_real_global_selector(tmp_path: Path) -> None:
+    from cruxible_client.contracts.errors import SigningKeyError
+    from cruxible_core.cli.commands.playbill import _preflight_principal_signer_key
+
+    with pytest.raises(SigningKeyError) as error:
+        _preflight_principal_signer_key(
+            existing=(), signer_id=None, private_key_path=tmp_path / "unused"
+        )
+    help_text = CliRunner().invoke(cli, ["--help"]).output
+    for selector in ("--principal-id", "CRUXIBLE_PRINCIPAL_ID"):
+        assert selector in str(error.value) and selector in help_text
+
+
 def test_cli_principal_add_keeps_private_key_client_side_and_proposes_public_record(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -30,6 +43,7 @@ def test_cli_principal_add_keeps_private_key_client_side_and_proposes_public_rec
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     monkeypatch.chdir(workspace)
+    monkeypatch.setenv("CRUXIBLE_WORKSPACE", str(workspace))
     custody = tmp_path / "reviewer-custody"
     submitted: list[dict[str, Any]] = []
 
@@ -93,6 +107,7 @@ def test_cli_principal_add_rejects_existing_identity_before_generating_keys(
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     monkeypatch.chdir(workspace)
+    monkeypatch.setenv("CRUXIBLE_WORKSPACE", str(workspace))
     custody = tmp_path / "reviewer-custody"
 
     class StubClient:
@@ -156,15 +171,14 @@ def test_rotate_and_recover_help_say_the_acting_principal_decides() -> None:
     registry = CLI_COMMANDS["principal"].commands
     assert registry is not None
     assert "rotation when that principal acts" in registry["rotate"].help
-    assert "recovery when another principal acts" in registry["recover"].help
+    assert "active recovery principal" in registry["recover"].help
     runner = CliRunner()
     for command in ("rotate", "recover"):
         result = runner.invoke(cli, ["principal", command, "--help"], terminal_width=200)
         assert result.exit_code == 0, result.output
         text = " ".join(result.output.split())
         assert "when you are PRINCIPAL_ID" in text and "a rotation" in text
-        assert "a recovery" in text
-        assert "recovery identity" not in text
+        assert "a recovery" in text and "active recovery principal" in text
 
 
 def test_the_global_principal_id_reaches_the_client_and_whoami_says_it_is_a_claim(
@@ -236,6 +250,7 @@ def test_principal_rotate_writes_the_settings_file_beside_the_new_key(
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     monkeypatch.chdir(workspace)
+    monkeypatch.setenv("CRUXIBLE_WORKSPACE", str(workspace))
     monkeypatch.setenv("CRUXIBLE_CLI_CONTEXT_PATH", str(tmp_path / "context.json"))
     url, instance = "https://principals.example.test", "inst_principals"
     old_dir, new_dir = tmp_path / "old-custody", tmp_path / "new-custody"

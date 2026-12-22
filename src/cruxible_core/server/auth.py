@@ -27,7 +27,7 @@ from cruxible_client.contracts.principals import (
     is_canonical_principal_id,
 )
 from cruxible_client.contracts.repairs import RepairOperation
-from cruxible_core.errors import PrincipalRefusalCode, PrincipalRefusedError
+from cruxible_core.errors import InstanceNotFoundError, PrincipalRefusalCode, PrincipalRefusedError
 from cruxible_core.runtime.permissions import (
     PermissionMode,
     clamp_to_capability_ceiling,
@@ -184,7 +184,7 @@ def set_current_operation_id(operation_id: str) -> None:
 def _unauthorized_response(
     message: str = "Unauthorized",
     *,
-    error_code: str | None = None,
+    error_code: str = "cruxible.auth.authorization_invalid",
     repair: RepairOperation | None = None,
 ) -> JSONResponse:
     return JSONResponse(
@@ -297,6 +297,48 @@ def _bound_principal_refusal(credential: RuntimeCredentialRecord) -> PrincipalRe
     return refusal
 
 
+def event_reader_active(context: ResolvedAuthContext | None, instance_id: str) -> bool:
+    """Recheck a long-lived read without retaining the plaintext bearer.
+
+    Rotation retires the original id. The request's context alone cannot tell
+    us that the credential or its bound principal was revoked while waiting.
+    """
+    if context is None:
+        return not is_server_auth_enabled()
+    if context.credential_type == "principal_claim":
+        if is_server_auth_enabled() or context.principal_id is None:
+            return False
+        try:
+            instance = get_playbill_manager().get(instance_id)
+            return principal_refusal(instance, context.principal_id, configured=True) is None
+        except (BootstrapError, InstanceNotFoundError):
+            return False
+    if context.credential_type != "runtime_credential" or context.credential_id is None:
+        return False
+    record = get_runtime_credential_store().get(context.credential_id)
+    if (
+        record is None
+        or record.revoked_at is not None
+        or record.instance_id != context.instance_scope
+        or record.instance_id != instance_id
+        or record.principal_id != context.principal_id
+    ):
+        return False
+    if record.principal_id is None:
+        return True
+    try:
+        instance = get_playbill_manager().get(instance_id)
+    except (BootstrapError, InstanceNotFoundError):
+        return False
+    refusal = principal_refusal(instance, record.principal_id, configured=True)
+    if refusal is not None:
+        get_runtime_credential_store().revoke_credentials_of_principal(
+            instance_id=record.instance_id, principal_id=record.principal_id
+        )
+        return False
+    return True
+
+
 def _principal_claim_refusal(request: Request) -> PrincipalRefusedError | None:
     """Refuse a principal claim no registry could hold, before it names anyone."""
 
@@ -316,7 +358,7 @@ def _unauthorized_request_response(
     request: Request,
     message: str = "Unauthorized",
     *,
-    error_code: str | None = None,
+    error_code: str = "cruxible.auth.authorization_invalid",
     repair: RepairOperation | None = None,
 ) -> JSONResponse:
     response = _unauthorized_response(message, error_code=error_code, repair=repair)
@@ -341,6 +383,7 @@ def _forbidden_origin_response(request: Request) -> JSONResponse:
         status_code=403,
         content=ErrorResponse(
             error_type="OriginNotAllowedError",
+            error_code="cruxible.auth.origin_not_allowed",
             message="Cross-origin browser requests are not allowed",
         ).model_dump(mode="json"),
     )
@@ -565,7 +608,11 @@ async def token_auth_middleware(
                 )
 
     if bearer_token is None and auth_enabled:
-        return _unauthorized_request_response(request, MISSING_BEARER_CREDENTIAL_MESSAGE)
+        return _unauthorized_request_response(
+            request,
+            MISSING_BEARER_CREDENTIAL_MESSAGE,
+            error_code="cruxible.auth.credential_missing",
+        )
     claim_refusal = _principal_claim_refusal(request)
     if claim_refusal is not None:
         return _identity_refusal_response(request, claim_refusal)
@@ -607,7 +654,9 @@ async def token_auth_middleware(
     requested = request.headers.get(EFFECTIVE_PERMISSION_MODE_HEADER)
     requested_mode = _requested_permission_ceiling(requested)
     if requested is not None and requested_mode is None:
-        return _unauthorized_request_response(request)
+        return _unauthorized_request_response(
+            request, error_code="cruxible.auth.permission_ceiling_invalid"
+        )
 
     effective_mode: PermissionMode | None = None
     if resolved_context is not None and resolved_context.effective_permission_mode is not None:

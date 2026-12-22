@@ -1322,7 +1322,8 @@ def test_shutdown_close_forbids_cache_repopulation_and_timer_reaps_idle_entries(
         auto_dir = h.manifest_path.parent
     assert auto_dir.exists()
     deadline = time.monotonic() + 3.0
-    while auto_dir.exists() and time.monotonic() < deadline:
+    # The timer releases the byte charge under lock after removing the directory.
+    while (auto_dir.exists() or auto_mgr.stats().total_temp_bytes) and time.monotonic() < deadline:
         time.sleep(0.02)
     assert not auto_dir.exists()
     assert auto_mgr.stats().total_temp_bytes == 0

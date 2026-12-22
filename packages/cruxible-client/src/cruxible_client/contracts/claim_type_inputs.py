@@ -1006,7 +1006,6 @@ def default_evidence_policy(
                 "rule_id": "evidence",
                 "claim_roles": claim_roles,
                 "capture_contracts": shaped,
-                "capture_contract_families": ["procedure_output"],
                 "admission": "direct",
                 "subject_binding": "exact_claim_subject",
             }
@@ -1017,7 +1016,6 @@ def default_evidence_policy(
                 "rule_id": "derivation",
                 "claim_roles": ["derivation"],
                 "capture_contracts": shaped,
-                "capture_contract_families": ["procedure_output"],
                 "admission": "derivational",
                 "subject_binding": "exact_claim_subject",
             }

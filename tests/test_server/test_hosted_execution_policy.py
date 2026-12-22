@@ -127,7 +127,7 @@ def test_the_unknown_profile_refusal_maps_to_a_typed_403_and_a_typed_client_erro
 
     assert status == 403
     assert body.error_type == "HostedProfileUnknownError"
-    assert body.error_code == "hosted_profile_unknown"
+    assert body.error_code == "cruxible.host.hosted_profile_unknown"
     reconstructed = response_to_error(status, body)
     assert isinstance(reconstructed, ClientRefusal)
     assert reconstructed.profile == "shared-pool"
@@ -211,7 +211,7 @@ def test_the_refusal_maps_to_a_typed_403_and_a_typed_client_error() -> None:
 
     assert status == 403
     assert body.error_type == "CustomerCodeExecutionUnsupportedError"
-    assert body.error_code == "customer_code_execution_unsupported"
+    assert body.error_code == "cruxible.host.customer_code_execution_unsupported"
     assert isinstance(response_to_error(status, body), ClientRefusal)
 
 
@@ -302,6 +302,10 @@ def test_a_registered_executor_is_what_permits_shared_profile_execution(
     assert registered_isolated_executors() == {"stub-isolation": record}
     assert customer_code_execution_supported() is True
     enforce_customer_code_execution_supported()
+    with pytest.raises(CustomerCodeExecutionUnsupportedError):
+        policy_module.selected_executor()
+    monkeypatch.setenv("CRUXIBLE_HOSTED_TRUSTED_EXECUTORS", "{}")
+    assert not customer_code_execution_supported()
 
 
 def test_a_second_executor_cannot_silently_take_over_a_backend_id(

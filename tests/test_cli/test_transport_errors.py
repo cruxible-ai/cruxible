@@ -7,6 +7,7 @@ non-zero -- never a raw httpx traceback (agent/UX-hostile).
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import httpx
@@ -62,6 +63,45 @@ def test_server_status_against_dead_port_emits_friendly_error(
     assert result.exit_code == 1
     assert f"Error: could not reach Cruxible server at {dead_url}:" in result.output
     assert "Traceback (most recent call last)" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_code", "exit_code"),
+    [
+        ("transport", "cruxible.cli.server_unreachable", 1),
+        ("validation", "cruxible.cli.invalid_input", 1),
+        ("usage", "cruxible.cli.usage", 2),
+    ],
+)
+def test_shared_json_error_handler(
+    runner: CliRunner, failure: str, expected_code: str, exit_code: int
+) -> None:
+    import click
+    from pydantic import TypeAdapter
+
+    from cruxible_core.cli.main import handle_errors
+
+    @click.command()
+    @click.option("--json", "output_json", is_flag=True)
+    @handle_errors
+    def command(output_json: bool) -> None:
+        if failure == "transport":
+            raise ServerUnreachableError("http://server.invalid", "unavailable")
+        if failure == "usage":
+            raise click.UsageError("missing argument")
+        TypeAdapter(list[int]).validate_python(["bad"])
+
+    result = runner.invoke(command, ["--json"])
+    assert result.exit_code == exit_code
+    assert not result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["error_code"] == expected_code
+    assert payload["message"] and payload["refused"]
+    if failure == "transport":
+        assert payload["repair"] == "cruxible server start"
+    if failure == "validation":
+        assert payload["errors"]
+        assert "input_value" not in result.stdout
 
 
 def test_client_wraps_transport_error_as_server_unreachable(

@@ -184,7 +184,7 @@ def validate_webauthn_origin(origin: str, *, rp_id: str) -> str:
     return origin
 
 
-def validate_p256_der_signature_b64url(value: str) -> bytes:
+def validate_p256_der_signature_b64url(value: str, *, require_low_s: bool = False) -> bytes:
     """Validate canonical unpadded base64url encoding of a strict ASN.1 DER P-256 signature."""
 
     raw = b64url_decode_strict(
@@ -199,6 +199,8 @@ def validate_p256_der_signature_b64url(value: str) -> bytes:
         raise ValueError("WebAuthn ES256 signature is not valid ASN.1 DER ECDSA") from exc
     if r <= 0 or s <= 0:
         raise ValueError("WebAuthn ES256 signature components must be positive")
+    if require_low_s and s > ec.SECP256R1().group_order // 2:
+        raise ValueError("New WebAuthn ES256 approvals require a canonical low-S signature")
     if encode_dss_signature(r, s) != raw:
         raise ValueError("WebAuthn ES256 signature must be strictly canonical ASN.1 DER")
     return raw
@@ -288,6 +290,7 @@ def verify_webauthn_es256_assertion(
     evidence: WebAuthnAssertionEvidence,
     public_key_hex: str,
     binding: WebAuthnCredentialBinding,
+    require_low_s: bool = False,
 ) -> None:
     """Verify a WebAuthn ES256 assertion completely offline against governed principal anchors.
 
@@ -365,7 +368,9 @@ def verify_webauthn_es256_assertion(
     if "topOrigin" in client_data:
         raise ValueError("WebAuthn topOrigin assertions are forbidden")
 
-    signature_der = validate_p256_der_signature_b64url(signature_b64url)
+    signature_der = validate_p256_der_signature_b64url(
+        signature_b64url, require_low_s=require_low_s
+    )
     validate_p256_public_key_hex(public_key_hex)
     public_key = ec.EllipticCurvePublicKey.from_encoded_point(
         ec.SECP256R1(), bytes.fromhex(public_key_hex)

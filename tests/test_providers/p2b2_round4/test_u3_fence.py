@@ -441,6 +441,32 @@ def test_the_wrapper_clears_inheritance_before_any_provider_code(short_root: Pat
     assert clear < bind
 
 
+def test_darwin_child_cleanup_selects_ps_without_path(short_root: Path) -> None:
+    """Exercise the emitted wrapper, with a stub that records the process-table command."""
+
+    package = short_root / "cruxible_provider_runtime"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "child.py").write_text(
+        "import subprocess, sys\n"
+        "sys.platform = 'darwin'\n"
+        "def record(argv, **kwargs):\n"
+        "    print(argv[0])\n"
+        "    return subprocess.CompletedProcess(argv, 0, 'header\\n')\n"
+        "subprocess.run = record\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", _CHILD_FENCE_WRAPPER, unique_invocation_id(), "s", "demo", "-1"],
+        cwd=short_root,
+        env={**os.environ, "PATH": "", "PYTHONPATH": str(short_root)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert result.stdout.strip() == "/bin/ps"
+
+
 def test_an_execd_grandchild_of_the_real_wrapper_cannot_read_the_secret(
     short_root: Path,
 ) -> None:

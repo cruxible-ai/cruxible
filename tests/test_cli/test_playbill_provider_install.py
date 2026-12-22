@@ -1,7 +1,9 @@
 """CLI provider install carries change control and the control domain to the request."""
 
+import json
 from types import SimpleNamespace
 
+import click
 import pytest
 from click.testing import CliRunner
 
@@ -30,6 +32,28 @@ def provider_cli(monkeypatch, tmp_path):
     monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: client)
     args = ["--server-url", "http://unused.invalid", "--instance-id", "inst_test", "provider"]
     return args, requests
+
+
+@pytest.mark.parametrize(
+    ("command", "groups"),
+    [
+        (["retire", "demo/" + "a" * 64], ("provider",)),
+        (["move", "demo", "--to", "newest"], ("provider", "line")),
+    ],
+)
+def test_provider_repairs_name_served_lists(provider_cli, monkeypatch, command, groups):
+    def refuse(*args, **kwargs):
+        raise click.ClickException("refused")
+
+    monkeypatch.setattr("cruxible_core.cli.commands.playbill._server_call", refuse)
+    args, _ = provider_cli
+    runner = CliRunner()
+    result = runner.invoke(cli, [*args, *command, "--json"])
+    assert result.exit_code == 1
+    repair = json.loads(result.stdout)["repair"]
+    for group in groups:
+        assert f"cruxible {group} list" in repair
+        assert runner.invoke(cli, [group, "list", "--help"]).exit_code == 0
 
 
 def test_install_by_name_passes_at_and_control_domain(provider_cli):

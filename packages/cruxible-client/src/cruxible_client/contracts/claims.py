@@ -59,11 +59,13 @@ from cruxible_client.contracts.captures import (
     capture_components,
     capture_contract_digest,
     capture_contract_is_self_asserted,
+    capture_digest,
     capture_erasure_authorized,
     capture_is_coordinator_self_source,
     capture_is_direct_selection_bound,
     capture_is_direct_self_source,
     capture_retained_body_digests,
+    capture_retention_policy,
     classify_capture_reuse,
     coordinator_location_valid,
     foreign_source_contract_id,
@@ -2428,6 +2430,7 @@ def _governed_erasures(
     records: Callable[[tuple[str, ...]], Mapping[str, RecordedCaptureErasure]],
     contracts_for_digest: Callable[[str], Sequence[AcceptedCaptureContract]],
     erasure_contract: Callable[[RecordedCaptureErasure], AcceptedCaptureContract | None] | None,
+    replaying_accepted: bool = False,
 ) -> frozenset[str]:
     """This Capture's retained bodies an authorized erasure record names.
 
@@ -2437,7 +2440,8 @@ def _governed_erasures(
     under the erasure authority of the contract version it names (this
     Capture's own, or, for a shared body, another Capture's), resolved as of the
     erasure's own accepted head (``erasure_contract``) or, failing that, in this
-    judgment's dependencies.
+    judgment's dependencies. The verified Capture's own contract must also
+    permit destruction under the rule, even for identical shared bytes.
     """
 
     retained = capture_retained_body_digests(envelope)
@@ -2446,18 +2450,33 @@ def _governed_erasures(
     authorized: dict[int, bool] = {}
     destroyed: set[str] = set()
     for body, item in records(retained).items():
-        if body not in retained:
+        if body not in retained or body not in item.record.body_digests:
             continue
         if item.sequence not in authorized:
             record = item.record
             candidates = list(contracts_for_digest(record.capture_contract_digest))
             if erasure_contract is not None and (authority := erasure_contract(item)) is not None:
                 candidates.append(authority)
-            authorized[item.sequence] = any(
-                capture_erasure_authorized(
-                    record, found.contract, contract_digest=found.artifact_digest
+            # Older generations may already have lost shared bytes under another
+            # Capture's rule. Preserve those judgments only during recovery. A record
+            # naming this very Capture must always match its contract.
+            shared = record.capture_digest != capture_digest(envelope).tagged
+            owner_permits = any(
+                found.artifact_digest == envelope.capture_contract_digest
+                and (policy := capture_retention_policy(found.contract)).erasure
+                == "authorized_by_rule"
+                and policy.erasure_rule_digest == record.erasure_rule_digest
+                for found in contracts_for_digest(envelope.capture_contract_digest)
+            )
+            authorized[item.sequence] = (
+                (shared or record.capture_contract_digest == envelope.capture_contract_digest)
+                and (owner_permits or (replaying_accepted and shared))
+                and any(
+                    capture_erasure_authorized(
+                        record, found.contract, contract_digest=found.artifact_digest
+                    )
+                    for found in candidates
                 )
-                for found in candidates
             )
         if authorized[item.sequence]:
             destroyed.add(body)
@@ -3505,6 +3524,7 @@ def evaluate_claim_law(
                 records=erasure_records,
                 contracts_for_digest=_contracts_for_digest,
                 erasure_contract=erasure_contract,
+                replaying_accepted=not require_new_citation_proof,
             )
             if destroyed:
                 for contract_candidate in _contracts_for_digest(named):

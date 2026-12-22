@@ -368,7 +368,10 @@ class Descriptor(StrictModel):
     def _mirror_url(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        return validate_mirror_url(value)
+        # Old local bindings and pre-0.8.3 out-of-range HTTPS ports remain
+        # readable and clearable. The daemon checks its current transport policy
+        # at both binding and publication.
+        return validate_mirror_url(value, allow_local=True, allow_legacy_port=True)
 
 
 class PrincipalInspection(StrictModel):

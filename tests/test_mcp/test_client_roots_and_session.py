@@ -132,8 +132,7 @@ def test_codex_plugin_cache_cwd_uses_client_roots_and_refuses_without_roots(
     (plugin_cache / "mcp.json").write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
 
     project_a = world["folder"]
-    project_b = tmp_path / "project-b"
-    project_b.mkdir()
+    project_b = world["other"]
 
     def _cli_init(folder: Path) -> str:
         monkeypatch.chdir(folder)

@@ -19,6 +19,7 @@ from cruxible_client.advanced import (
     LocalEd25519ApprovalSigner,
     ReviewedProposal,
 )
+from cruxible_client.authoring.sdk import ClaimView
 from cruxible_client.authoring.signing import ApprovalSigner
 
 SUBJECT = "sdk.demo/patch-sla"
@@ -56,7 +57,7 @@ def run(
     )
     source.write_text("Patch within forty-eight hours.\n", encoding="utf-8")
 
-    def settle(proposal_id: str | None):
+    def settle(proposal_id: str | None) -> ClaimView:
         if proposal_id is None:
             raise ValueError("Submission did not produce a proposal")
         proposal = cx.proposal(proposal_id)

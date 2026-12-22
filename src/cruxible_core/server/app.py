@@ -17,10 +17,13 @@ from typing import IO, Any
 
 import structlog
 from fastapi import APIRouter, FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from fastapi.utils import generate_unique_id
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import Response
 from starlette.routing import BaseRoute
 from starlette.types import ASGIApp
 
@@ -57,6 +60,7 @@ from cruxible_core.server.errors import (
     STANDARD_ERROR_RESPONSES,
     ErrorResponse,
     error_to_response,
+    request_fault_code,
 )
 from cruxible_core.server.registry import get_registry
 from cruxible_core.server.request_context import HTTPRequestContextMiddleware
@@ -84,7 +88,7 @@ _log = structlog.get_logger("cruxible.server.app")
 # instead. See wi-daemon-network-security-hardening (#5).
 _DB_CONSTRAINT_MESSAGE = "database constraint violation"
 _DB_ERROR_MESSAGE = "database error"
-REQUEST_INVALID_CODE = "request.invalid"
+REQUEST_INVALID_CODE = request_fault_code(422)
 
 # Pydantic tags every datetime/date failure with a type starting "datetime" or
 # "date" (datetime_parsing, datetime_type, date_from_datetime_parsing, ...).
@@ -188,6 +192,7 @@ def create_app() -> FastAPI:
         app_kwargs["telemetry"] = {"tracing": False, "metrics": False, "logs": False}
     app = _HTTPRequestContextApp(**app_kwargs)
     app.state.stopping = False
+    app.state.upload_max_bytes = manager.cached_provider_runtime_operator().config.upload_max_bytes
     # Added first, so it sits inside the auth middleware: a part body is bounded
     # after the caller is authenticated and before FastAPI buffers it.
     app.add_middleware(UploadPartBodyLimit)
@@ -207,6 +212,20 @@ def create_app() -> FastAPI:
         request.state.error_type = exc.__class__.__name__
         status_code, body = error_to_response(exc)
         return JSONResponse(status_code=status_code, content=body.model_dump(mode="json"))
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error_handler(request: Request, exc: StarletteHTTPException) -> Response:
+        if not request.url.path.startswith("/api/v1/") or not 400 <= exc.status_code < 500:
+            return await http_exception_handler(request, exc)
+        request.state.error_type = "HTTPRequestError"
+        body = ErrorResponse(
+            error_type="HTTPRequestError",
+            message=str(exc.detail),
+            error_code=request_fault_code(exc.status_code),
+        )
+        return JSONResponse(
+            status_code=exc.status_code, content=body.model_dump(mode="json"), headers=exc.headers
+        )
 
     @app.exception_handler(RequestValidationError)
     async def request_validation_error_handler(
@@ -276,6 +295,7 @@ def create_app() -> FastAPI:
         )
         body = ErrorResponse(
             error_type="DatabaseIntegrityError",
+            error_code="cruxible.database.constraint_violation",
             message=_DB_CONSTRAINT_MESSAGE,
         )
         return JSONResponse(status_code=409, content=body.model_dump(mode="json"))

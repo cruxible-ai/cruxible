@@ -561,7 +561,8 @@ def test_principal_add_refuses_signer_key_for_unbound_caller_before_side_effects
         principal=None,
     )
     assert result.exit_code != 0
-    assert "without an active caller principal" in result.output
+    assert "Signing with --signer-key requires an active caller principal" in result.output
+    assert "--principal-id" in result.output
     assert not agent_dir.exists()
     assert (
         json.loads(_run("proposal", "list", "--json", principal=None).stdout)["entries"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -32,7 +33,8 @@ def _mcp_repair(refusal: ReviewedCandidateChanged) -> str:
 
 def _world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *signers: str) -> dict[str, Any]:
     workspace = tmp_path / "workspace"
-    workspace.mkdir()
+    # Model a separate project even when pytest runs beneath a Git checkout.
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True)
     keys = tmp_path / "keys"
     principals = {
         signer: generate_client_principal_key(

@@ -142,7 +142,8 @@ _WARM_INTERNAL_META_KEYS = frozenset(
         "blast_radius_summary_at",
         "blast_radius_summary",
         "provider_code_cache_version",
-        "provider_requires_admin",
+        "provider_requires_admin",  # Pre-policy cached metadata, ignored on rebuild.
+        "activation_requires_admin",
         "provider_code_diffs",
         "provider_code_diff_paths",
     }
@@ -662,6 +663,9 @@ def _build_provider_code_cache(
 ) -> dict[str, Any]:
     """Compute provider code review metadata ONCE during cold summary build."""
 
+    from cruxible_core.runtime.permissions import changes_instance_policy
+
+    policy_admin = changes_instance_policy(candidate)
     provider_paths = tuple(
         member.path
         for member in candidate.members
@@ -670,7 +674,7 @@ def _build_provider_code_cache(
     if not provider_paths:
         return {
             "provider_code_cache_version": _PROVIDER_CODE_CACHE_VERSION,
-            "provider_requires_admin": False,
+            "activation_requires_admin": policy_admin,
             "provider_code_diffs": [],
             "provider_code_diff_paths": {},
         }
@@ -704,7 +708,7 @@ def _build_provider_code_cache(
     }
     return {
         "provider_code_cache_version": _PROVIDER_CODE_CACHE_VERSION,
-        "provider_requires_admin": requires_admin,
+        "activation_requires_admin": requires_admin or policy_admin,
         "provider_code_diffs": diff_list,
         "provider_code_diff_paths": diff_paths,
     }
@@ -890,6 +894,7 @@ def service_review_summary(
     groups: bool = True,
     include_changes: bool = True,
     include_blast_radius: bool = True,
+    full_ids: bool = False,
 ) -> ProposalReviewSummary:
     """Read bounded groups/rows; ``access`` decides restricted-derived values (C14).
 
@@ -1072,6 +1077,7 @@ def service_review_summary(
         if warm_meta is not None:
             provider_warm_hit = (
                 warm_meta.get("provider_code_cache_version") == _PROVIDER_CODE_CACHE_VERSION
+                and "activation_requires_admin" in warm_meta
             )
             blast_ready = bool(warm_meta.get("blast_radius_ready", False))
             blast_empty = bool(warm_meta.get("blast_radius_empty", False))
@@ -1120,7 +1126,7 @@ def service_review_summary(
             change_count = int(warm_meta.get("change_count", 0))
             definition_count = int(warm_meta.get("definition_count", 0))
             guided_defs = warm_meta.get("guided_definitions", ())
-            cached_requires_admin = bool(warm_meta.get("provider_requires_admin", False))
+            cached_requires_admin = bool(warm_meta.get("activation_requires_admin", False))
             cached_code_diffs = warm_meta.get("provider_code_diffs", ())
             cached_code_diff_paths = warm_meta.get("provider_code_diff_paths", {})
             metadata = {
@@ -1143,7 +1149,10 @@ def service_review_summary(
             guided_defs = cold_meta.get("guided_definitions", ())
             cited_captures = cold_meta.get("cited_captures")
 
-            if cold_meta.get("provider_code_cache_version") != _PROVIDER_CODE_CACHE_VERSION:
+            if (
+                cold_meta.get("provider_code_cache_version") != _PROVIDER_CODE_CACHE_VERSION
+                or "activation_requires_admin" not in cold_meta
+            ):
                 if hasattr(evidence, "read_candidate"):
                     rebuilt_cache = _build_provider_code_cache(
                         instance,
@@ -1153,11 +1162,11 @@ def service_review_summary(
                         proposal_id=admission.proposal_id,
                     )
                     cold_updates.update(rebuilt_cache)
-                    cached_requires_admin = bool(rebuilt_cache["provider_requires_admin"])
+                    cached_requires_admin = bool(rebuilt_cache["activation_requires_admin"])
                     cached_code_diffs = rebuilt_cache["provider_code_diffs"]
                     cached_code_diff_paths = rebuilt_cache["provider_code_diff_paths"]
             else:
-                cached_requires_admin = bool(cold_meta.get("provider_requires_admin", False))
+                cached_requires_admin = bool(cold_meta.get("activation_requires_admin", False))
                 cached_code_diffs = cold_meta.get("provider_code_diffs", ())
                 cached_code_diff_paths = cold_meta.get("provider_code_diff_paths", {})
 
@@ -1348,7 +1357,8 @@ def service_review_summary(
 
         if blast_radius is not None:
             if include_blast_radius:
-                blast_radius = shorten_blast_radius(blast_radius)
+                if not full_ids:
+                    blast_radius = shorten_blast_radius(blast_radius)
             else:
                 blast_radius = BlastRadius(
                     direct_count=blast_radius.direct_count,
@@ -1445,6 +1455,7 @@ def service_review_summary(
         [json.loads(data) for _, data in change_records[:changes_limit]],
         access,
         evidence_only=evidence_only,
+        full_ids=full_ids,
     )
 
 
@@ -1456,6 +1467,7 @@ def _with_changes(
     access: BodyAccessContext | None,
     *,
     evidence_only: bool,
+    full_ids: bool,
 ) -> ProposalReviewSummary:
     """The page's value changes, each with its citations and item reason.
 
@@ -1489,7 +1501,8 @@ def _with_changes(
         evidence_only=evidence_only,
     )
     built_changes = [
-        review_change(row, cited=cited, reason=reason, withheld=withheld) for row in rows
+        review_change(row, cited=cited, reason=reason, withheld=withheld, full_ids=full_ids)
+        for row in rows
     ]
     hoisted_changes, citation_pool, text_pool = _hoist_repeated_citations(built_changes)
     return summary.model_copy(

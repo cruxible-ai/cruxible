@@ -13,7 +13,7 @@ import click
 from cruxible_client.contracts.events import InstanceEventType, InstanceEventV1
 from cruxible_client.errors import ServerUnreachableError
 from cruxible_core.cli.commands._common import _get_client, _require_instance_id
-from cruxible_core.cli.commands._event_cursor import load_cursor, save_cursor
+from cruxible_core.cli.commands._event_cursor import cursor_lock, load_cursor, save_cursor
 from cruxible_core.cli.main import handle_errors
 
 
@@ -63,6 +63,23 @@ def watch(
     """Stream instance events from now or after a saved cursor."""
     instance_id = _require_instance_id()
     delay = reconnect_delay
+    override = after is not None
+
+    def advance(previous: str | None, new: str) -> str:
+        nonlocal override
+        if cursor_file is not None:
+            # Never hold a directory lock over an SSE wait or a user's command.
+            # Refuse a stale update instead of comparing opaque event cursors.
+            with cursor_lock(cursor_file):
+                if not override and load_cursor(cursor_file) not in (previous, new):
+                    raise ValueError(
+                        f"Another reader moved {cursor_file}. Restart watch with its own "
+                        "--cursor-file."
+                    )
+                save_cursor(cursor_file, new)
+                override = False
+        return new
+
     try:
         cursor = after if after is not None else load_cursor(cursor_file)
         while True:
@@ -73,22 +90,18 @@ def watch(
                     raise click.UsageError("Choose a daemon with --server-url or --server-socket.")
                 # Reconnect can race even the first event, so seed before opening SSE.
                 if cursor is None:
-                    cursor = client.read_events(instance_id).cursor
-                    if cursor_file:
-                        save_cursor(cursor_file, cursor)
+                    cursor = advance(cursor, client.read_events(instance_id).cursor)
                 for event in client.iter_events(
                     instance_id, after=cursor, types=types, timeout=STREAM_READ_TIMEOUT_S
                 ):
                     received = True
                     delay = reconnect_delay
                     if isinstance(event, dict):
-                        cursor = event["cursor"]
+                        cursor = advance(cursor, event["cursor"])
                         click.echo("Events missed. Run `cruxible next` to refresh.", err=True)
                     else:
                         _deliver(event, command, output_json)
-                        cursor = event.cursor
-                    if cursor_file:
-                        save_cursor(cursor_file, cursor)
+                        cursor = advance(cursor, event.cursor)
                     if once and not isinstance(event, dict):
                         return
             except ServerUnreachableError as exc:

@@ -158,6 +158,10 @@ if TYPE_CHECKING:
     from cruxible_client.contracts.canonical import Sha256Value
     from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
     from cruxible_client.contracts.capture_reads import BodyRestricted
+    from cruxible_client.contracts.cas_python_shim import (
+        cas_python_module_name,
+        render_cas_python_shim,
+    )
     from cruxible_client.contracts.change_control import StateCoordinate
     from cruxible_client.contracts.claim_evidence import (
         ClaimsDiagnostic,
@@ -197,6 +201,19 @@ if TYPE_CHECKING:
         GateOutcome,
         GateOutcomeCause,
         GateOutcomeStatus,
+    )
+    from cruxible_client.contracts.isolated_execution import (
+        ExecutionAttempt,
+        ExecutionBinding,
+        ExecutionInput,
+        ExecutionPlanRequest,
+        ExecutionRequest,
+        ExecutionResult,
+        ExecutionStatus,
+        IsolatedExecutorCapabilities,
+        IsolatedExecutorRegistrationV2,
+        IsolatedResourceProfile,
+        read_isolated_cas_input,
     )
     from cruxible_client.contracts.line_dispatch import (
         LineDispatchItem,
@@ -634,6 +651,28 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "cruxible_client.contracts.resolution_contracts",
         "InvestigationBinding",
     ),
+    "ExecutionAttempt": ("cruxible_client.contracts.isolated_execution", "ExecutionAttempt"),
+    "ExecutionBinding": ("cruxible_client.contracts.isolated_execution", "ExecutionBinding"),
+    "ExecutionInput": ("cruxible_client.contracts.isolated_execution", "ExecutionInput"),
+    "ExecutionPlanRequest": (
+        "cruxible_client.contracts.isolated_execution",
+        "ExecutionPlanRequest",
+    ),
+    "ExecutionRequest": ("cruxible_client.contracts.isolated_execution", "ExecutionRequest"),
+    "ExecutionResult": ("cruxible_client.contracts.isolated_execution", "ExecutionResult"),
+    "ExecutionStatus": ("cruxible_client.contracts.isolated_execution", "ExecutionStatus"),
+    "IsolatedExecutorCapabilities": (
+        "cruxible_client.contracts.isolated_execution",
+        "IsolatedExecutorCapabilities",
+    ),
+    "IsolatedExecutorRegistrationV2": (
+        "cruxible_client.contracts.isolated_execution",
+        "IsolatedExecutorRegistrationV2",
+    ),
+    "IsolatedResourceProfile": (
+        "cruxible_client.contracts.isolated_execution",
+        "IsolatedResourceProfile",
+    ),
     "IsolatedExecutorRegistration": (
         "cruxible_client.contracts._root",
         "IsolatedExecutorRegistration",
@@ -1030,9 +1069,21 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "WorkspaceFloorStatus": ("cruxible_client.contracts.projection", "WorkspaceFloorStatus"),
     "WorkspaceFloorWriteResult": ("cruxible_client.contracts._root", "WorkspaceFloorWriteResult"),
     "canonical_json": ("cruxible_client.contracts.primitives", "canonical_json"),
+    "cas_python_module_name": (
+        "cruxible_client.contracts.cas_python_shim",
+        "cas_python_module_name",
+    ),
     "is_observation_only_claim_type": (
         "cruxible_client.contracts.claim_type_structure",
         "is_observation_only_claim_type",
+    ),
+    "read_isolated_cas_input": (
+        "cruxible_client.contracts.isolated_execution",
+        "read_isolated_cas_input",
+    ),
+    "render_cas_python_shim": (
+        "cruxible_client.contracts.cas_python_shim",
+        "render_cas_python_shim",
     ),
 }
 
@@ -1189,6 +1240,16 @@ __all__ = [
     "InstalledProvider",
     "InstanceDecommissionResult",
     "InvestigationBinding",
+    "ExecutionAttempt",
+    "ExecutionBinding",
+    "ExecutionInput",
+    "ExecutionPlanRequest",
+    "ExecutionRequest",
+    "ExecutionResult",
+    "ExecutionStatus",
+    "IsolatedExecutorCapabilities",
+    "IsolatedExecutorRegistrationV2",
+    "IsolatedResourceProfile",
     "IsolatedExecutorRegistration",
     "LedgerMirror",
     "LedgerMirrorCleared",
@@ -1400,7 +1461,10 @@ __all__ = [
     "WorkspaceFloorStatus",
     "WorkspaceFloorWriteResult",
     "canonical_json",
+    "cas_python_module_name",
     "is_observation_only_claim_type",
+    "read_isolated_cas_input",
+    "render_cas_python_shim",
 ]
 
 

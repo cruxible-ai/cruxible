@@ -1,8 +1,8 @@
 # Data and network
 
 This inventory covers Cruxible 0.8.x. It was checked against the
-[0.8.2 source](https://github.com/cruxible-ai/cruxible/tree/v0.8.2) and
-the provider runtime pinned in `uv.lock` (`cruxible-provider-runtime==0.7.0`).
+[0.8.3 source](https://github.com/cruxible-ai/cruxible/tree/v0.8.3) and
+the provider runtime pinned in `uv.lock` (`cruxible-provider-runtime==0.7.1`).
 The security kit example below has its own version. Check the installed kit,
 provider builds and enabled Lines when assessing a deployment.
 
@@ -95,7 +95,7 @@ check leaves explicit downloads and provider traffic enabled.
 privileges. The runtime records endpoints contacted through instrumented
 clients. A provider can use other network clients, so receipts alone cannot
 establish that no other traffic occurred. See the
-[runtime's egress model](https://github.com/cruxible-ai/cruxible-providers/blob/cruxible-provider-runtime-v0.7.0/packages/cruxible-provider-runtime/src/cruxible_provider_runtime/egress.py).
+[runtime's egress model](https://github.com/cruxible-ai/cruxible-providers/blob/cruxible-provider-runtime-v0.7.1/packages/cruxible-provider-runtime/src/cruxible_provider_runtime/egress.py).
 
 ### Security kit providers
 
@@ -136,6 +136,7 @@ redirects. Other operations and provider versions can have different policies.
 - **Registry and mirror credentials.** The client selects
   `CRUXIBLE_REGISTRY_USERNAME` and `CRUXIBLE_REGISTRY_PASSWORD` for the host
   specified by `CRUXIBLE_REGISTRY`. The mirror uses `CRUXIBLE_MIRROR_TOKEN`
+  only for the exact HTTPS repository in `CRUXIBLE_MIRROR_TOKEN_URL`
   (`client:artifacts/registry.py`, `client:contracts/ledger_mirror.py`).
 - **Cloud sessions and API keys.** `cruxible login` saves session tokens in
   `~/.cruxible/cloud/sessions.json` (mode 0600). `CRUXIBLE_CLOUD_API_KEY` and

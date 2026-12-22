@@ -760,26 +760,19 @@ def test_sql_response_budget_streams_clamps_values_and_accounts_for_full_envelop
     finally:
         conn.close()
 
-    # 3. End-to-end envelope accounting: a single row whose payload + full SqlReadResponse
-    #    shell crosses SQL_MAX_RESPONSE_BYTES is refused, while one fitting underneath succeeds
-    #    with total serialized response bytes strictly <= SQL_MAX_RESPONSE_BYTES.
+    # 3. Account for the full envelope across individually bounded values.
     client, instance_id, _key = playbill_http
     cx = _make_sdk(client, instance_id, tmp_path / "ws")
-
-    # Construct a string near SQL_MAX_RESPONSE_BYTES inside SQLite via replace()
-    # (parameters are capped at 64 KiB by SqlReadRequest).
+    query = (
+        "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x<16) "
+        "SELECT substr(replace(?, 'a', ?), 1, ?) AS x FROM r"
+    )
     with pytest.raises(ReadRefusalError) as over_exc:
-        cx.sql(
-            "SELECT substr(replace(?, 'a', ?), 1, ?) AS x",
-            ("a" * 2048, "b" * 1024, SQL_MAX_RESPONSE_BYTES - 10),
-        )
+        cx.sql(query, ("a" * 128, "b" * 1024, SQL_MAX_RESPONSE_BYTES // 16))
     assert over_exc.value.error_code == "cruxible.sql.response_too_large"
 
-    ok_res = cx.sql(
-        "SELECT substr(replace(?, 'a', ?), 1, ?) AS x",
-        ("a" * 2048, "b" * 1024, SQL_MAX_RESPONSE_BYTES - 4096),
-    )
-    assert ok_res.row_count == 1
+    ok_res = cx.sql(query, ("a" * 128, "b" * 1024, (SQL_MAX_RESPONSE_BYTES - 4096) // 16))
+    assert ok_res.row_count == 16
     assert len(ok_res.model_dump_json().encode("utf-8")) <= SQL_MAX_RESPONSE_BYTES
 
 
@@ -825,3 +818,119 @@ def test_sql_blocks_virtual_tables_without_pragma_module_list() -> None:
             assert rows_q == ({"x": 1},), quoted_cte_sql
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "EXPLAIN SELECT 1",
+        "/* query */ -- comment\n ExPlAiN QUERY PLAN SELECT * FROM claims",
+        "\ufeff; EXPLAIN SELECT 1",
+    ],
+)
+def test_sql_refuses_explain_before_expanding_views(statement: str) -> None:
+    conn = sqlite3.connect(":memory:")
+    try:
+        with pytest.raises(ReadRefusalError) as refusal:
+            execute_bounded_sql(conn, sql=statement)
+        assert refusal.value.error_code == "cruxible.sql.disallowed"
+    finally:
+        conn.close()
+
+
+def test_sql_clamps_work_before_fetch_and_restores_borrowed_limits() -> None:
+    from cruxible_core.service.discovery import sql_read
+
+    conn = sqlite3.connect(":memory:")
+    categories = (
+        sqlite3.SQLITE_LIMIT_LENGTH,
+        sqlite3.SQLITE_LIMIT_COLUMN,
+        sqlite3.SQLITE_LIMIT_COMPOUND_SELECT,
+        sqlite3.SQLITE_LIMIT_EXPR_DEPTH,
+        sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER,
+    )
+    try:
+        conn.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 90)
+        previous = [conn.getlimit(category) for category in categories]
+        previous_temp = conn.execute("PRAGMA temp.max_page_count").fetchone()
+        for query, params in (
+            ("SELECT " + ",".join(["1"] * (sql_read._SQL_MAX_COLUMNS + 1)), ()),
+            (" UNION ALL ".join(["SELECT 1"] * (sql_read._SQL_MAX_COMPOUND + 1)), ()),
+            ("SELECT ?1 || ?1 || ?1 || ?1 || ?1 AS big ORDER BY big", ("a" * 65536,)),
+        ):
+            with pytest.raises(ReadRefusalError) as refusal:
+                execute_bounded_sql(conn, sql=query, params=params)
+            assert refusal.value.error_code in {
+                "cruxible.sql.invalid",
+                "cruxible.sql.response_too_large",
+            }
+            assert [conn.getlimit(category) for category in categories] == previous
+            assert conn.execute("PRAGMA temp.max_page_count").fetchone() == previous_temp
+            assert execute_bounded_sql(conn, sql="SELECT 1 AS n")[1] == ({"n": 1},)
+    finally:
+        conn.close()
+
+
+def test_late_sql_timeout_cannot_interrupt_the_next_borrower(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cruxible_core.service.discovery import sql_read
+
+    callbacks = []
+
+    class LateTimer:
+        def __init__(self, interval, function):
+            callbacks.append(function)
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            pass  # Callback has already been dispatched.
+
+    class Reader(sqlite3.Connection):
+        def interrupt(self) -> None:
+            pytest.fail("a previous request interrupted this reader")
+
+    monkeypatch.setattr(sql_read.threading, "Timer", LateTimer)
+    conn = sqlite3.connect(":memory:", factory=Reader)
+    try:
+        execute_bounded_sql(conn, sql="SELECT 1")
+        callbacks[0]()
+        assert execute_bounded_sql(conn, sql="SELECT 2 AS n")[1] == ({"n": 2},)
+    finally:
+        conn.close()
+
+
+def test_sql_capacity_refuses_immediately_and_releases_on_error(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_core.service.discovery import sql_read
+
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+    slots = sql_read.threading.BoundedSemaphore(1)
+    monkeypatch.setattr(sql_read, "_SQL_SLOTS", slots)
+    with slots:
+        response = client.post(f"/api/v1/{instance_id}/sql", json={"sql": "SELECT 1"})
+        assert response.status_code == 429
+        assert "cruxible.sql.busy" in response.text
+    with pytest.raises(ReadRefusalError):
+        cx.sql("EXPLAIN SELECT 1")
+    assert cx.sql("SELECT 1 AS n").rows == ({"n": 1},)
+
+
+def test_kind_name_matching_private_mvcc_view_keeps_prefixed_alias(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    class Member(Subject):
+        kind: ClassVar[str] = "members"
+        title: str
+
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+    with cx.tx(because="Install a kind named like a private view") as tx:
+        tx.schema(Member)
+    with pytest.raises(ReadRefusalError):
+        cx.sql("SELECT * FROM members")
+    assert cx.sql("SELECT COUNT(*) AS n FROM v_members").rows == ({"n": 0},)
