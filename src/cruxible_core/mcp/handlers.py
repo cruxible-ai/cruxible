@@ -1071,6 +1071,7 @@ def handle_playbill_next_release(
 def handle_playbill_next(
     instance_id: str,
     *,
+    ref: str | None = None,
     evaluation_time: str | None = None,
     access_profile: Mapping[str, Any] | None = None,
     expiring_within: Mapping[str, Any] | None = None,
@@ -1101,30 +1102,41 @@ def handle_playbill_next(
     tools = tuple(sorted(session_tool_names()))
 
     def remote(client: CruxibleClient) -> contracts.NextResult:
-        observation = observe_next_workspace(
-            workspace,
-            skip_uncited_v1_sources=hasattr(client, "list_sources"),
+        observation = (
+            None
+            if ref is not None
+            else observe_next_workspace(
+                workspace,
+                skip_uncited_v1_sources=hasattr(client, "list_sources"),
+            )
         )
+        observe_kwargs: dict[str, Any] = {
+            "observation": observation,
+            "access_profile": profile,
+        }
+        if ref is not None:
+            observe_kwargs["ref"] = ref
         observed, coordinate = observe_next_workspace_with_coverage(
             client,
             instance_id,
             workspace,
-            observation=observation,
-            access_profile=profile,
+            **observe_kwargs,
         )
-        return client.next(
-            instance_id,
-            evaluation_time=stamped,
-            access_profile=profile,
-            at=coordinate,
-            expiring_within=expiring_within,
-            workspace_observation=observed,
-            since_result_digest=since_result_digest,
-            include_claimed=include_claimed,
-            limit=limit,
-            cursor=cursor,
-            caller_surface="mcp",
-            caller_tools=tools,
-        )
+        next_kwargs: dict[str, Any] = {
+            "evaluation_time": stamped,
+            "access_profile": profile,
+            "at": coordinate,
+            "expiring_within": expiring_within,
+            "workspace_observation": observed,
+            "since_result_digest": since_result_digest,
+            "include_claimed": include_claimed,
+            "limit": limit,
+            "cursor": cursor,
+            "caller_surface": "mcp",
+            "caller_tools": tools,
+        }
+        if ref is not None:
+            next_kwargs["ref"] = ref
+        return client.next(instance_id, **next_kwargs)
 
     return _daemon_call(remote, operation_name="cruxible_next")

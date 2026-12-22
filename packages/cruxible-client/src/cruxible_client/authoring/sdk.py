@@ -764,6 +764,8 @@ class NextPage:
     leased_count: int = 0
     #: Whether leased items were included in this page (``include_claimed=True``).
     include_claimed: bool = False
+    #: Canonical target identity when narrowed to one Subject or Claim, else ``None``.
+    ref: str | None = None
 
     @property
     def is_delta(self) -> bool:
@@ -5215,6 +5217,7 @@ class Cruxible:
 
     def next(
         self,
+        ref: str | TypedRef | ClaimView | KnowledgeCard | Any | None = None,
         *,
         expiring_within: Duration | None = None,
         since_result_digest: str | None = None,
@@ -5225,6 +5228,11 @@ class Cruxible:
         skip_workspace_scan: bool = False,
     ) -> NextPage:
         """Read the repair queue, or an incremental delta since a previous ``result_digest``.
+
+        Pass ``ref`` (one Subject ref, Claim ID/handle, ``kind/id#field``, typed
+        ``Ref``, ``ClaimView``, or read Subject model) to narrow the queue to
+        that Subject (its Claims and rows about the Subject itself) or that
+        Claim, scanning only the workspace files its live Claims cite.
 
         The queue covers accepted state and this workspace. For a second clock
         poll after a full scan, ``skip_workspace_scan=True`` omits local observations
@@ -5252,6 +5260,31 @@ class Cruxible:
         Next: run an item's ``repair.command``, continue with ``cursor=page.next_cursor``,
         or poll again with ``since_result_digest=page.result_digest``.
         """
+
+        ref_text: str | None = None
+        if ref is not None:
+            from cruxible_client.authoring.schema import Subject as _SubjectBase
+
+            if isinstance(ref, str):
+                ref_text = ref
+            elif isinstance(ref, ClaimView):
+                ref_text = ref.claim
+            elif isinstance(ref, KnowledgeCard):
+                ref_text = ref.identity
+            elif isinstance(ref, TypedRef):
+                if ref.kind is RefKind.SUBJECT:
+                    ref_text = ref.address
+                elif ref.kind is RefKind.CLAIM:
+                    ref_text = ref.address
+                else:
+                    ref_text = f"{ref.kind.value}:{ref.address}"
+            elif isinstance(ref, _SubjectBase):
+                ref_text = f"{ref.__cruxible_kind__}/{ref.id}"
+            else:
+                raise TypeError(
+                    f"next(ref=...) expects a Subject or Claim ref string, Ref, ClaimView, or "
+                    f"Subject instance, got {type(ref).__name__}"
+                )
 
         if on_unavailable_delta not in ("full", "raise"):
             raise ValueError(
@@ -5332,7 +5365,7 @@ class Cruxible:
 
             workspace_observation = (
                 None
-                if observe_next_workspace is _ws_mod.observe_next_workspace
+                if ref_text is not None or observe_next_workspace is _ws_mod.observe_next_workspace
                 else observe_next_workspace(self._workspace_root)
             )
             observation, scanned_coordinate = observe_next_workspace_with_coverage(
@@ -5345,6 +5378,7 @@ class Cruxible:
                 # Only procedure-projection-only workspaces need a separate head
                 # binding. Resolve metadata, not a whole-world orientation page.
                 resolve_coordinate=lambda: self._client.whoami(self._instance_id).coordinate,
+                ref=ref_text,
             )
         evaluation_time = self._evaluation_time()
         paged_mode = limit is not None or cursor is not None
@@ -5367,6 +5401,8 @@ class Cruxible:
                 # Repairs render as SDK calls, not CLI commands.
                 "caller_surface": "sdk",
             }
+            if ref_text is not None:
+                kwargs["ref"] = ref_text
             if wire_since is not None:
                 kwargs["since_result_digest"] = wire_since
             return self._client.next(self._instance_id, **kwargs)
@@ -5436,6 +5472,7 @@ class Cruxible:
             delta_unavailable_reason=unavailable_reason,
             leased_count=first_result.leased_count,
             include_claimed=include_claimed,
+            ref=first_result.ref,
         )
         if next_page.delta_unavailable and on_unavailable_delta == "raise":
             assert effective_requested_since is not None

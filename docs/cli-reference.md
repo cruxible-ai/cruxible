@@ -4049,13 +4049,19 @@ or by hand and it clears.
 ## next
 
 ~~~text
-cruxible next [--evaluation-time TS] [--access-profile FILE|-]
+cruxible next [REF] [--evaluation-time TS] [--access-profile FILE|-]
   [--expiring-within P7D] [--workspace-root DIR] [--delta DIGEST]
   [--limit N] [--cursor CURSOR] [--include-claimed] [--skip-workspace-scan]
   [--brief | --json]
 ~~~
 
-Returns the deterministic repair queue at one accepted coordinate. The client
+Returns the deterministic repair queue at one accepted coordinate. Pass an
+optional positional `REF` — one Subject (`kind/id`, `Subject:kind/id`, alias,
+or keyed ref) or one Claim (`CLM-...`, `Claim:CLM-...`, or `kind/id#field`) —
+to narrow the queue to that target (for a Subject, its Claims and any rows
+about the Subject itself) and scan only the workspace files its live Claims
+cite. A wrong, ambiguous, or non-Subject/non-Claim ref refuses with a named
+repair. The client
 stamps the current UTC evaluation time when `--evaluation-time` is omitted,
 parses `--expiring-within` ISO-8601 durations client-side without changing the
 integer-microsecond daemon wire, and observes its configured floor locally. If

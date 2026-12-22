@@ -162,15 +162,21 @@ def evidence_findings_for(
     digests = sorted(set(capture_digests))
     if not digests:
         return ()
+    rows: list[tuple[Any, ...]] = []
     with _STATE.open(instance, create=False) as connection:
         if connection is None:
             return ()
-        rows = connection.execute(
-            "SELECT capture_digest,part,object_digest,state,checked_at FROM findings "
-            f"WHERE capture_digest IN ({','.join('?' for _ in digests)}) "
-            "ORDER BY capture_digest,part",
-            digests,
-        ).fetchall()
+        for start in range(0, len(digests), 500):
+            chunk = digests[start : start + 500]
+            rows.extend(
+                connection.execute(
+                    "SELECT capture_digest,part,object_digest,state,checked_at FROM findings "
+                    f"WHERE capture_digest IN ({','.join('?' for _ in chunk)}) "
+                    "ORDER BY capture_digest,part",
+                    chunk,
+                ).fetchall()
+            )
+    rows.sort(key=lambda row: (str(row[0]), str(row[1])))
     return tuple(
         EvidenceFinding(
             capture_digest=row[0],
@@ -202,6 +208,40 @@ def erased_claims(instance: Any) -> tuple[ErasedClaim, ...]:
             "SELECT claim_identity,capture_digest,checked_at FROM erased_claims "
             "ORDER BY claim_identity,capture_digest"
         ).fetchall()
+    grouped: dict[str, tuple[list[str], str]] = {}
+    for claim, capture, checked in rows:
+        captures, latest = grouped.setdefault(str(claim), ([], str(checked)))
+        captures.append(str(capture))
+        grouped[str(claim)] = (captures, max(latest, str(checked)))
+    return tuple(
+        ErasedClaim(
+            claim_identity=claim, capture_digests=tuple(captures), checked_at=_instant(checked)
+        )
+        for claim, (captures, checked) in grouped.items()
+    )
+
+
+def erased_claims_for(instance: Any, claim_identities: Iterable[str]) -> tuple[ErasedClaim, ...]:
+    """The erased-evidence rows for these Claims only: primary-key prefix seeks."""
+
+    claims = sorted(set(claim_identities))
+    if not claims:
+        return ()
+    rows: list[tuple[Any, ...]] = []
+    with _STATE.open(instance, create=False) as connection:
+        if connection is None:
+            return ()
+        for start in range(0, len(claims), 500):
+            chunk = claims[start : start + 500]
+            rows.extend(
+                connection.execute(
+                    "SELECT claim_identity,capture_digest,checked_at FROM erased_claims "
+                    f"WHERE claim_identity IN ({','.join('?' for _ in chunk)}) "
+                    "ORDER BY claim_identity,capture_digest",
+                    chunk,
+                ).fetchall()
+            )
+    rows.sort(key=lambda row: (str(row[0]), str(row[1])))
     grouped: dict[str, tuple[list[str], str]] = {}
     for claim, capture, checked in rows:
         captures, latest = grouped.setdefault(str(claim), ([], str(checked)))

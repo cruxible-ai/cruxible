@@ -1127,6 +1127,7 @@ def playbill_list_sources(
     include_retired: bool = False,
     cited_only: bool = False,
     include_unregistered_cited: bool = False,
+    ref: str | None = None,
     source_id: str | None = None,
     source_ids: Sequence[str] | None = None,
     root: str | None = None,
@@ -1135,7 +1136,7 @@ def playbill_list_sources(
     limit: int = 200,
     at: str | None = None,
 ) -> SourceListResponse:
-    """List governed SourceRegistrations (O(page) keyset or O(1) id/locator seek)."""
+    """List governed SourceRegistrations (O(page) keyset or O(1) id/locator/ref seek)."""
 
     from cruxible_client.contracts.sources import SourceListItem, SourceListResponse
     from cruxible_core.service.discovery.source_reads import (
@@ -1150,6 +1151,57 @@ def playbill_list_sources(
     check_permission("cruxible_get", instance_id=instance_id)
     instance = get_playbill_manager().get(instance_id)
     coordinate = resolve_read_coordinate(instance, at=at)
+    if ref is not None:
+        from cruxible_core.service.discovery.next import (
+            cited_source_ids_for_target,
+            resolve_next_ref,
+        )
+
+        target = resolve_next_ref(instance, coordinate, ref)
+        cited_ids = cited_source_ids_for_target(instance, coordinate, target)
+        rows, next_cursor = (
+            sources_by_ids_with_digests(
+                instance,
+                coordinate,
+                cited_ids,
+                source_class=source_class,
+                include_retired=include_retired,
+                after=after,
+                limit=max(1, min(limit, 500)),
+            )
+            if cited_ids
+            else ((), None)
+        )
+        unregistered_for_ref: tuple[str, ...] | None = None
+        if (
+            include_unregistered_cited
+            and after is None
+            and root is None
+            and (source_class is None or source_class == "workspace")
+        ):
+            if cited_ids:
+                with instance.bind_accepted_projection(coordinate) as projection:
+                    conn = projection.typed.connection
+                    registered_live: set[str] = set()
+                    for start in range(0, len(cited_ids), 500):
+                        chunk = cited_ids[start : start + 500]
+                        identities = [f"Source:{sid}" for sid in chunk]
+                        for (ident,) in conn.execute(
+                            "SELECT identity FROM sources "
+                            f"WHERE identity IN ({','.join('?' for _ in identities)}) "
+                            "AND lifecycle='live'",
+                            identities,
+                        ).fetchall():
+                            registered_live.add(str(ident).removeprefix("Source:"))
+                unregistered_for_ref = tuple(sid for sid in cited_ids if sid not in registered_live)
+            else:
+                unregistered_for_ref = ()
+        return SourceListResponse(
+            git_oid=coordinate.git_oid,
+            items=tuple(SourceListItem(source=src, artifact_digest=digest) for src, digest in rows),
+            next_cursor=next_cursor,
+            unregistered_cited_ids=unregistered_for_ref,
+        )
     if source_id is not None:
         found = source_by_id(
             instance,

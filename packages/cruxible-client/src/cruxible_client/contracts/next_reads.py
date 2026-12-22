@@ -152,6 +152,7 @@ NextRefusalCode: TypeAlias = Literal[
     "cruxible.next.cursor_mismatch",
     "cruxible.next.lease_conflict",
     "cruxible.next.lease_ttl_invalid",
+    "cruxible.next.ref_unsupported",
 ]
 
 
@@ -322,6 +323,7 @@ class NextResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     tag: Literal["playbill-next-result-v2"] = "playbill-next-result-v2"
+    ref: str | None = Field(default=None, exclude_if=lambda value: value is None)
     coordinate: AcceptedCoordinate
     evaluation_time: str
     observed_domains: list[

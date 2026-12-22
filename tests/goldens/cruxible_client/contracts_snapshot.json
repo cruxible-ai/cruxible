@@ -245,7 +245,8 @@
       "values": [
         "cruxible.next.cursor_mismatch",
         "cruxible.next.lease_conflict",
-        "cruxible.next.lease_ttl_invalid"
+        "cruxible.next.lease_ttl_invalid",
+        "cruxible.next.ref_unsupported"
       ]
     },
     "NextRepairGate": {
@@ -53259,6 +53260,26 @@
             "type": "array"
           }
         },
+        "ref": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "ref",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Ref"
+          }
+        },
         "removed_item_ids": {
           "has_default": false,
           "has_default_factory": true,
@@ -54183,6 +54204,18 @@
             },
             "title": "Observed Domains",
             "type": "array"
+          },
+          "ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Ref"
           },
           "removed_item_ids": {
             "items": {

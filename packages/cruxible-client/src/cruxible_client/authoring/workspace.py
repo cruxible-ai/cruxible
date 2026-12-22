@@ -2579,6 +2579,7 @@ def observe_next_workspace_with_coverage(
     access_profile: Mapping[str, Any] | None = None,
     resolve_coordinate: Callable[[], contracts.AcceptedCoordinate] | None = None,
     only_source_ids: Collection[str] | None = None,
+    ref: str | None = None,
 ) -> tuple[dict[str, object], contracts.AcceptedCoordinate | None]:
     """Enrich next with one existing, coordinate-bound coverage-scanner read.
 
@@ -2586,17 +2587,20 @@ def observe_next_workspace_with_coverage(
     from the existing server coverage card; the local slice check only verifies
     that card against the exact bytes it previously sent to the sole scanner.
     When ``only_source_ids`` is given, only those exact source IDs are queried,
-    read from disk, and sent for coverage resolution.
+    read from disk, and sent for coverage resolution. When ``ref`` is given (one
+    Subject or Claim ref), the daemon supplies only that target's live-cited
+    workspace source IDs, and only those files are read and resolved.
     """
 
     only_set = None if only_source_ids is None else frozenset(only_source_ids)
+    scoped_by_ref = ref is not None and only_set is None
     if observation is not None:
         base: dict[str, object] = dict(observation)
-    elif only_set is not None:
-        # Scoped workspace observation (repin planning and settlement): build the
-        # minimal valid observation envelope directly so governed workspace checks
-        # never parse files.yaml, instantiate WorkspaceFiles, or scan presentation
-        # policy over unrelated catalog entries.
+    elif only_set is not None or scoped_by_ref:
+        # Scoped workspace observation (repin planning, settlement, or single-ref
+        # next): build the minimal valid observation envelope directly so governed
+        # workspace checks never parse files.yaml, instantiate WorkspaceFiles, or
+        # scan presentation policy over unrelated catalog entries.
         base = {
             "tag": "playbill-next-workspace-observation-v1",
             "floor_status": "not_configured",
@@ -2657,7 +2661,7 @@ def observe_next_workspace_with_coverage(
                     pinned_at = pinned_coordinate.git_oid
             raw_empty_unscoped = False
             raw_first_page: dict[str, Any] | None = None
-            if only_set is None and hasattr(client, "_list_sources_raw_json"):
+            if only_set is None and not scoped_by_ref and hasattr(client, "_list_sources_raw_json"):
                 raw_page = cast(Any, client)._list_sources_raw_json(
                     instance_id,
                     source_class="workspace",
@@ -2684,6 +2688,79 @@ def observe_next_workspace_with_coverage(
                     raw_first_page = raw_page
             if raw_empty_unscoped:
                 pass
+            elif scoped_by_ref:
+                import inspect
+
+                from cruxible_client.contracts.sources import (
+                    SourceRegistration,
+                    WorkspaceSourceSpec,
+                )
+
+                list_fn = cast(Any, client).list_sources
+                ref_sig_params: Mapping[str, inspect.Parameter] = {}
+                try:
+                    ref_sig_params = inspect.signature(list_fn).parameters
+                except (TypeError, ValueError):
+                    ref_sig_params = {}
+                has_var_kw = any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in ref_sig_params.values()
+                )
+                if "ref" in ref_sig_params or has_var_kw:
+                    supports_at = "at" in ref_sig_params or has_var_kw
+                    cursor_after: str | None = None
+                    while True:
+                        ref_call_kwargs: dict[str, Any] = {
+                            "source_class": "workspace",
+                            "include_retired": False,
+                            "include_unregistered_cited": True,
+                            "ref": ref,
+                            "limit": 500,
+                        }
+                        if supports_at and pinned_at is not None:
+                            ref_call_kwargs["at"] = pinned_at
+                        if cursor_after is not None:
+                            ref_call_kwargs["after"] = cursor_after
+                        page = list_fn(instance_id, **ref_call_kwargs)
+                        page_oid = getattr(page, "git_oid", None)
+                        if isinstance(page_oid, str) and page_oid and page_oid != "0" * 40:
+                            if pinned_at is None:
+                                pinned_at = page_oid
+                            elif page_oid != pinned_at:
+                                coordinate_skew = True
+                                break
+                            if listed_git_oid is None:
+                                listed_git_oid = page_oid
+                            elif listed_git_oid != page_oid:
+                                coordinate_skew = True
+                                break
+                        elif pinned_at is not None and page_oid is not None:
+                            coordinate_skew = True
+                            break
+                        if cursor_after is None:
+                            raw_unreg = getattr(page, "unregistered_cited_ids", None)
+                            if raw_unreg is not None:
+                                unregistered_cited_supported = True
+                                unregistered_cited_ids.update(
+                                    str(item) for item in raw_unreg if isinstance(item, str)
+                                )
+                        for entry in page.items:
+                            reg = SourceRegistration.model_validate(
+                                entry.source.model_dump(mode="json")
+                            )
+                            if reg.lifecycle.state == "live":
+                                governed_resolved_ids.add(reg.source_id)
+                                if isinstance(reg.spec, WorkspaceSourceSpec):
+                                    governed[reg.source_id] = reg
+                                else:
+                                    non_workspace_live_ids.add(reg.source_id)
+                        next_cursor = getattr(page, "next_cursor", None)
+                        if not next_cursor:
+                            break
+                        cursor_after = str(next_cursor)
+                    if not coordinate_skew:
+                        only_set = frozenset(governed.keys()) | frozenset(unregistered_cited_ids)
+                else:
+                    only_set = frozenset()
             elif only_set is not None:
                 from cruxible_client.contracts.sources import (
                     SourceRegistration,
@@ -2805,6 +2882,10 @@ def observe_next_workspace_with_coverage(
             if pinned_at is not None and listed_git_oid is not None and listed_git_oid != pinned_at:
                 coordinate_skew = True
         except Exception as exc:  # noqa: BLE001 - fake/offline coverage clients fall back gracefully
+            from cruxible_client.contracts.errors import ReadRefusalError
+
+            if scoped_by_ref and isinstance(exc, ReadRefusalError):
+                raise
             if getattr(exc, "error_code", None) == "cruxible.source_file.coordinate_skew":
                 governed = {}
                 governed_resolved_ids.clear()
@@ -3097,7 +3178,7 @@ def observe_next_workspace_with_coverage(
     if (
         has_governed_workspace
         or added_local_entries
-        or (only_set is not None and has_entries_raw)
+        or (only_set is not None and (has_entries_raw or scoped_by_ref))
         or (bool(non_workspace_live_ids) and has_entries_raw)
         or isinstance(entries_raw, tuple)
     ):

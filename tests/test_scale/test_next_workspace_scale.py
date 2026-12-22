@@ -167,6 +167,7 @@ class MultiFileWorld:
     rel_paths: tuple[str, ...]
     sample_subject: str
     sample_claim: str
+    sample_cited_claim: str
     sample_source_id: str
     all_observations: tuple[Any, ...]
     single_observation: tuple[Any, ...]
@@ -348,6 +349,7 @@ def _build_world(base_dir: Path, *, name: str, file_count: int) -> MultiFileWorl
     assert outcome.status == "accepted", outcome.refusal
 
     sample_claim = ""
+    sample_cited_claim = ""
     retired_claims: list[str] = []
     for req_change, change in zip(changes, outcome.changes, strict=True):
         if change.claim is None:
@@ -355,9 +357,13 @@ def _build_world(base_dir: Path, *, name: str, file_count: int) -> MultiFileWorl
         if change.subject == f"{KIND}/item-000" and change.field == "title":
             sample_claim = change.claim
         val = req_change.get("value")
+        if change.subject == f"{KIND}/item-000" and change.field == "evidence_note":
+            if isinstance(val, str) and not val.startswith("retired-"):
+                sample_cited_claim = change.claim
         if change.field == "evidence_note" and isinstance(val, str) and val.startswith("retired-"):
             retired_claims.append(change.claim)
     assert sample_claim
+    assert sample_cited_claim
     assert len(retired_claims) == retired_count
 
     if retired_claims:
@@ -428,6 +434,7 @@ def _build_world(base_dir: Path, *, name: str, file_count: int) -> MultiFileWorl
         rel_paths=rel_paths,
         sample_subject=f"{KIND}/item-000",
         sample_claim=sample_claim,
+        sample_cited_claim=sample_cited_claim,
         sample_source_id=source_ids[0],
         all_observations=all_obs,
         single_observation=single_obs,
@@ -758,6 +765,7 @@ def _observe_via_http(
     world: MultiFileWorld,
     *,
     only_source_ids: tuple[str, ...] | None = None,
+    ref: str | None = None,
 ) -> tuple[dict[str, object], Any, dict[str, Any]]:
     payload_counter = HttpPayloadCounter(create_app())
     http = TestClient(payload_counter)
@@ -766,9 +774,13 @@ def _observe_via_http(
     try:
         profile_json = _ACCESS.model_dump(mode="json")
         base_obs = (
-            observe_next_workspace(world.workspace, only_source_ids=only_source_ids)
-            if only_source_ids is not None
-            else observe_next_workspace(world.workspace, skip_uncited_v1_sources=True)
+            None
+            if ref is not None
+            else (
+                observe_next_workspace(world.workspace, only_source_ids=only_source_ids)
+                if only_source_ids is not None
+                else observe_next_workspace(world.workspace, skip_uncited_v1_sources=True)
+            )
         )
         observed, coordinate = observe_next_workspace_with_coverage(
             client,
@@ -777,9 +789,11 @@ def _observe_via_http(
             observation=base_obs,
             access_profile=profile_json,
             only_source_ids=only_source_ids,
+            ref=ref,
         )
         result = client.next(
             world.instance_id,
+            ref=ref,
             evaluation_time=_now_iso(),
             access_profile=profile_json,
             at=coordinate,
@@ -979,6 +993,65 @@ def test_tier1_scoped_single_file_next_python_calls_is_flat(
     assert measured["large"] <= allowed, (
         f"tier1 next.scoped_single_file python_calls: "
         f"small={measured['small']}, large={measured['large']}, allowed={allowed:g}"
+    )
+
+
+@pytest.mark.parametrize("target_kind", ["subject", "cited_claim", "uncited_claim"])
+def test_narrowed_next_ref_wire_bytes_and_python_calls_are_flat(
+    mf_session: MultiFileSession, target_kind: str
+) -> None:
+    """Narrowed ``next(ref=...)`` scans only target's cited files and stays O(1) at 10x scale."""
+
+    wire_totals: dict[str, int] = {}
+    py_calls: dict[str, int] = {}
+    for world in (mf_session.small, mf_session.large):
+        if target_kind == "subject":
+            ref = world.sample_subject
+            expected_sources = [world.sample_source_id]
+            expected_ref = f"Subject:{world.sample_subject}"
+        elif target_kind == "cited_claim":
+            ref = world.sample_cited_claim
+            expected_sources = [world.sample_source_id]
+            expected_ref = f"Claim:{world.sample_cited_claim}"
+        else:
+            ref = world.sample_claim
+            expected_sources = []
+            expected_ref = f"Claim:{world.sample_claim}"
+
+        observed, http_res, wire = _observe_via_http(world, ref=ref)
+        source_obs = observed.get("source_observations")
+        assert isinstance(source_obs, list) and len(source_obs) == len(expected_sources), (
+            world.name,
+            target_kind,
+            source_obs,
+        )
+        assert observed.get("observed_source_ids") == expected_sources
+        assert http_res.ref is not None and http_res.ref.startswith(expected_ref)
+        wire_totals[world.name] = int(wire["total_bytes"])
+
+        req = NextRequest(
+            ref=ref,
+            evaluation_time=_now_iso(),
+            access_profile=_ACCESS,
+            workspace_observation=NextWorkspaceObservation.model_validate(observed),
+        )
+        playbill_api.playbill_next(world.instance_id, request=req)
+        settle_advertisement(world.instance)
+        with counting(world.root, count_python_calls=True) as window:
+            res = playbill_api.playbill_next(world.instance_id, request=req)
+        assert not window.unexplained, window.unexplained[:5]
+        assert res.ref == http_res.ref
+        py_calls[world.name] = window.counts["python_calls"]
+
+    allowed_wire = wire_totals["small"] * RATIO + PAYLOAD_BYTES_SLACK
+    assert wire_totals["large"] <= allowed_wire, (
+        f"next(ref={target_kind}) total HTTP wire bytes grew: "
+        f"small={wire_totals['small']}, large={wire_totals['large']}, allowed={allowed_wire:g}"
+    )
+    allowed_calls = py_calls["small"] * RATIO + PYTHON_CALLS_SLACK
+    assert py_calls["large"] <= allowed_calls, (
+        f"next(ref={target_kind}) python_calls grew: "
+        f"small={py_calls['small']}, large={py_calls['large']}, allowed={allowed_calls:g}"
     )
 
 
