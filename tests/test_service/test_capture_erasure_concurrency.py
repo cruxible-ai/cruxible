@@ -315,14 +315,29 @@ def test_overlap_run_first_blocks_prohibited_shared_body_erasure(
     assert not _records(world)
 
 
+def _assert_flock_held(lock_path: Path, *, context: str) -> None:
+    """Probe the OS flock on ``lock_path``; fails if no holder currently owns it."""
+
+    fd = os.open(lock_path, os.O_RDWR)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        pytest.fail(f"expected reachability.lock flock to be held ({context}), but it was free")
+    finally:
+        os.close(fd)
+
+
 def test_overlap_erase_first_run_republishes_bytes_without_losing_body(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Order 2 (deduplicated same bytes): run is in-flight while erase pauses before unlink.
 
-    Under serialization, the run waits on the publication lock until erase finishes
-    deleting the body, then stores the bytes anew and lands its produced_capture
-    with the body intact on disk (never deleted under it).
+    Under serialization, erase holds reachability.lock across check+unlink, the run
+    waits until erase completes, and then the run holds one continuous lock span across
+    CAS body store through produced_capture append with the body intact on disk.
     """
 
     world = erasure_world(tmp_path, erasure=True)
@@ -332,6 +347,7 @@ def test_overlap_erase_first_run_republishes_bytes_without_losing_body(
         procedure_name="osv-permanent-race2",
         erasure=False,
     )
+    lock_path = world.instance.body_store().reservation_root / "reachability.lock"
     preview = _erase(world)
     assert preview.status == "would_erase"
 
@@ -339,12 +355,20 @@ def test_overlap_erase_first_run_republishes_bytes_without_losing_body(
     release_provider = threading.Event()
     erase_before_unlink = threading.Event()
     allow_erase_unlink = threading.Event()
+    erase_finished = threading.Event()
     run_blocked_or_done = threading.Event()
     erase_lock_depth = [0]
+    run_lock_depth = [0]
+    run_lock_epoch = [0]
     erase_thread_id: list[int] = []
     run_thread_id: list[int] = []
 
+    store_observations: list[tuple[int, int, bool]] = []
+    append_observations: list[tuple[int, int, bool]] = []
+
     orig_erase = ContentAddressedBodyStore.erase
+    orig_store = ContentAddressedBodyStore.store
+    orig_append_events = ProcedureExecutor._append_events
     orig_locked = ProcedureMaterialReservationStore.locked
 
     def hooked_cas_erase(cas_self: ContentAddressedBodyStore, digest: str) -> bool:
@@ -352,6 +376,35 @@ def test_overlap_erase_first_run_republishes_bytes_without_losing_body(
             erase_before_unlink.set()
             assert allow_erase_unlink.wait(timeout=TIMEOUT), "timed out waiting to unlink"
         return orig_erase(cas_self, digest)
+
+    def hooked_cas_store(cas_self: ContentAddressedBodyStore, content: bytes, **kwargs: Any) -> Any:
+        if (
+            run_thread_id
+            and threading.get_ident() == run_thread_id[0]
+            and cas_self.digest_bytes(content).tagged == world.body
+        ):
+            _assert_flock_held(lock_path, context="CallNode body store")
+            store_observations.append(
+                (run_lock_depth[0], run_lock_epoch[0], erase_finished.is_set())
+            )
+        return orig_store(cas_self, content, **kwargs)
+
+    def hooked_append_events(
+        self: ProcedureExecutor, admission: Any, records: Any, events: Any
+    ) -> Any:
+        event_list = list(events)
+        if (
+            run_thread_id
+            and threading.get_ident() == run_thread_id[0]
+            and any(kind == "produced_capture" for kind, _ in event_list)
+        ):
+            # Probe BEFORE orig_append_events takes its own inner lock: proves the
+            # CallNode guard kept reachability.lock held continuously since body store.
+            _assert_flock_held(lock_path, context="CallNode produced_capture boundary")
+            append_observations.append(
+                (run_lock_depth[0], run_lock_epoch[0], erase_finished.is_set())
+            )
+        return orig_append_events(self, admission, records, event_list)
 
     @contextmanager
     def hooked_locked(store_self: ProcedureMaterialReservationStore) -> Any:
@@ -363,13 +416,21 @@ def test_overlap_erase_first_run_republishes_bytes_without_losing_body(
         with orig_locked(store_self):
             if is_erase:
                 erase_lock_depth[0] += 1
+            if is_run:
+                if run_lock_depth[0] == 0:
+                    run_lock_epoch[0] += 1
+                run_lock_depth[0] += 1
             try:
                 yield
             finally:
                 if is_erase:
                     erase_lock_depth[0] -= 1
+                if is_run:
+                    run_lock_depth[0] -= 1
 
     monkeypatch.setattr(ContentAddressedBodyStore, "erase", hooked_cas_erase)
+    monkeypatch.setattr(ContentAddressedBodyStore, "store", hooked_cas_store)
+    monkeypatch.setattr(ProcedureExecutor, "_append_events", hooked_append_events)
     monkeypatch.setattr(ProcedureMaterialReservationStore, "locked", hooked_locked)
 
     erase_result: dict[str, Any] = {}
@@ -381,6 +442,8 @@ def test_overlap_erase_first_run_republishes_bytes_without_losing_body(
             erase_result["out"] = _erase(world, dry_run=False, at=preview.coordinate.digest)
         except BaseException as exc:  # noqa: BLE001
             erase_result["exc"] = exc
+        finally:
+            erase_finished.set()
 
     def run_worker() -> None:
         run_thread_id.append(threading.get_ident())
@@ -401,11 +464,11 @@ def test_overlap_erase_first_run_republishes_bytes_without_losing_body(
     t_run.start()
     assert run_in_provider.wait(timeout=TIMEOUT), "run did not reach provider call"
 
-    # 2. Start erase while run is in provider call; erase must not block on provider work,
-    #    passes checks, and pauses right before unlinking the body.
+    # 2. Start erase while run is in provider call; erase holds flock before unlink.
     t_erase = threading.Thread(target=erase_worker, daemon=True)
     t_erase.start()
     assert erase_before_unlink.wait(timeout=TIMEOUT), "erase did not reach unlink hook"
+    _assert_flock_held(lock_path, context="erase paused before unlink")
 
     # 3. Release run from provider call into Capture publication.
     release_provider.set()
@@ -425,8 +488,21 @@ def test_overlap_erase_first_run_republishes_bytes_without_losing_body(
     cap_digest = state.source_observations[0].capture_digest
     assert cap_digest is not None
 
-    # Erase finished first; run then wrote the bytes fresh and landed produced_capture.
-    # The landed Capture MUST NOT point at bytes deleted under it.
+    # Prove CallNode held one continuous lock span across body store -> produced_capture
+    # AFTER erase finished (fails if either the erase guard or the CallNode guard is removed).
+    assert len(store_observations) == 1
+    assert len(append_observations) == 1
+    store_depth, store_epoch, erase_done_at_store = store_observations[0]
+    append_depth, append_epoch, erase_done_at_append = append_observations[0]
+    assert erase_done_at_store is True
+    assert erase_done_at_append is True
+    assert store_depth >= 2, f"expected outer CallNode + inner reservation lock, got {store_depth}"
+    assert append_depth >= 1, f"expected outer CallNode lock at append boundary, got {append_depth}"
+    assert store_epoch == append_epoch, (
+        f"lock was released between body store (epoch {store_epoch}) "
+        f"and produced_capture (epoch {append_epoch})"
+    )
+
     assert world.instance.body_store().verify(world.body)
     assert body_present(world.instance.body_store(), world.body) is True
     assert len(_records(world)) == 1
@@ -440,13 +516,16 @@ def test_overlap_erase_first_same_contract_does_not_reuse_erased_capture(
 ) -> None:
     """Erase finishes first while a same-contract run tries to re-fetch identical bytes.
 
-    The run must wait for erase, then see the erasure in held_capture, mint a fresh
-    Capture instead of reusing the erased one, and leave its body present on disk.
+    The run must wait for erase, hold one continuous lock span across body store,
+    held_capture reuse lookup, and produced_capture append, mint a fresh Capture
+    instead of reusing the erased one, and leave its body present on disk.
     """
 
+    from cruxible_core.service.procedures.capture_observations import InstanceCaptureObservations
     from tests.test_procedures.test_procedure_source_runs import NOW, _run
 
     world = erasure_world(tmp_path, erasure=True)
+    lock_path = world.instance.body_store().reservation_root / "reachability.lock"
     preview = _erase(world)
     assert preview.status == "would_erase"
 
@@ -454,12 +533,22 @@ def test_overlap_erase_first_same_contract_does_not_reuse_erased_capture(
     release_provider = threading.Event()
     erase_before_unlink = threading.Event()
     allow_erase_unlink = threading.Event()
+    erase_finished = threading.Event()
     run_blocked_or_done = threading.Event()
     erase_lock_depth = [0]
+    run_lock_depth = [0]
+    run_lock_epoch = [0]
     erase_thread_id: list[int] = []
     run_thread_id: list[int] = []
 
+    store_observations: list[tuple[int, int, bool]] = []
+    held_observations: list[tuple[int, int, bool]] = []
+    append_observations: list[tuple[int, int, bool]] = []
+
     orig_erase = ContentAddressedBodyStore.erase
+    orig_store = ContentAddressedBodyStore.store
+    orig_held = InstanceCaptureObservations.held_capture
+    orig_append_events = ProcedureExecutor._append_events
     orig_locked = ProcedureMaterialReservationStore.locked
 
     def hooked_cas_erase(cas_self: ContentAddressedBodyStore, digest: str) -> bool:
@@ -467,6 +556,43 @@ def test_overlap_erase_first_same_contract_does_not_reuse_erased_capture(
             erase_before_unlink.set()
             assert allow_erase_unlink.wait(timeout=TIMEOUT), "timed out waiting to unlink"
         return orig_erase(cas_self, digest)
+
+    def hooked_cas_store(cas_self: ContentAddressedBodyStore, content: bytes, **kwargs: Any) -> Any:
+        if (
+            run_thread_id
+            and threading.get_ident() == run_thread_id[0]
+            and cas_self.digest_bytes(content).tagged == world.body
+        ):
+            _assert_flock_held(lock_path, context="same-contract body store")
+            store_observations.append(
+                (run_lock_depth[0], run_lock_epoch[0], erase_finished.is_set())
+            )
+        return orig_store(cas_self, content, **kwargs)
+
+    def hooked_held_capture(
+        obs_self: InstanceCaptureObservations, content_key: str, *, commitment_digest: str
+    ) -> Any:
+        if run_thread_id and threading.get_ident() == run_thread_id[0]:
+            _assert_flock_held(lock_path, context="same-contract held_capture lookup")
+            held_observations.append(
+                (run_lock_depth[0], run_lock_epoch[0], erase_finished.is_set())
+            )
+        return orig_held(obs_self, content_key, commitment_digest=commitment_digest)
+
+    def hooked_append_events(
+        self: ProcedureExecutor, admission: Any, records: Any, events: Any
+    ) -> Any:
+        event_list = list(events)
+        if (
+            run_thread_id
+            and threading.get_ident() == run_thread_id[0]
+            and any(kind == "produced_capture" for kind, _ in event_list)
+        ):
+            _assert_flock_held(lock_path, context="same-contract produced_capture boundary")
+            append_observations.append(
+                (run_lock_depth[0], run_lock_epoch[0], erase_finished.is_set())
+            )
+        return orig_append_events(self, admission, records, event_list)
 
     @contextmanager
     def hooked_locked(store_self: ProcedureMaterialReservationStore) -> Any:
@@ -478,13 +604,22 @@ def test_overlap_erase_first_same_contract_does_not_reuse_erased_capture(
         with orig_locked(store_self):
             if is_erase:
                 erase_lock_depth[0] += 1
+            if is_run:
+                if run_lock_depth[0] == 0:
+                    run_lock_epoch[0] += 1
+                run_lock_depth[0] += 1
             try:
                 yield
             finally:
                 if is_erase:
                     erase_lock_depth[0] -= 1
+                if is_run:
+                    run_lock_depth[0] -= 1
 
     monkeypatch.setattr(ContentAddressedBodyStore, "erase", hooked_cas_erase)
+    monkeypatch.setattr(ContentAddressedBodyStore, "store", hooked_cas_store)
+    monkeypatch.setattr(InstanceCaptureObservations, "held_capture", hooked_held_capture)
+    monkeypatch.setattr(ProcedureExecutor, "_append_events", hooked_append_events)
     monkeypatch.setattr(ProcedureMaterialReservationStore, "locked", hooked_locked)
 
     erase_result: dict[str, Any] = {}
@@ -496,6 +631,8 @@ def test_overlap_erase_first_same_contract_does_not_reuse_erased_capture(
             erase_result["out"] = _erase(world, dry_run=False, at=preview.coordinate.digest)
         except BaseException as exc:  # noqa: BLE001
             erase_result["exc"] = exc
+        finally:
+            erase_finished.set()
 
     def run_worker() -> None:
         run_thread_id.append(threading.get_ident())
@@ -520,6 +657,7 @@ def test_overlap_erase_first_same_contract_does_not_reuse_erased_capture(
     t_erase = threading.Thread(target=erase_worker, daemon=True)
     t_erase.start()
     assert erase_before_unlink.wait(timeout=TIMEOUT)
+    _assert_flock_held(lock_path, context="same-contract erase paused before unlink")
 
     release_provider.set()
     assert run_blocked_or_done.wait(timeout=TIMEOUT)
@@ -538,30 +676,47 @@ def test_overlap_erase_first_same_contract_does_not_reuse_erased_capture(
     new_cap = state.source_observations[0].capture_digest
     assert new_cap is not None
     assert new_cap != world.capture, "run must not reuse an erased Capture"
+
+    assert len(store_observations) == 1
+    assert len(held_observations) == 1
+    assert len(append_observations) == 1
+    store_depth, store_epoch, erase_done_at_store = store_observations[0]
+    held_depth, held_epoch, erase_done_at_held = held_observations[0]
+    append_depth, append_epoch, erase_done_at_append = append_observations[0]
+    assert erase_done_at_store is True
+    assert erase_done_at_held is True
+    assert erase_done_at_append is True
+    assert store_depth >= 2
+    assert held_depth >= 1
+    assert append_depth >= 1
+    assert store_epoch == held_epoch == append_epoch
+
     assert world.instance.body_store().verify(world.body)
     assert body_present(world.instance.body_store(), world.body) is True
 
 
-def test_overlap_source_capture_admission_both_orders(
+def test_overlap_source_capture_admission_admit_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """service_admit_source_capture serializes with service_erase_capture in both orders."""
+    """Order 1: service_admit_source_capture stores body and pauses before produced_capture.
+
+    Erase waits for source admission to complete, then sees the prohibiting Capture
+    and refuses with ``cruxible.capture.erasure_prohibited``.
+    """
 
     from tests.test_procedures.test_procedure_source_runs import NOW, _actor
 
-    # --- Order 1: admit stores body and pauses before produced_capture -> erase refuses ---
-    w1_dir = tmp_path / "w1"
-    w1_dir.mkdir()
-    world1 = erasure_world(w1_dir, erasure=True)
-    contract1 = _install_remote_source_and_contract(
-        world1,
+    world = erasure_world(tmp_path, erasure=True)
+    contract = _install_remote_source_and_contract(
+        world,
         source_id="remote-perm-1",
         contract_name="test.remote-perm-1",
         erasure=False,
     )
-    body_bytes1 = world1.instance.body_store().read(world1.body, access=READ)
-    preview1 = _erase(world1)
-    assert preview1.status == "would_erase"
+    body_bytes = world.instance.body_store().read(world.body, access=READ)
+    lock_path = world.instance.body_store().reservation_root / "reachability.lock"
+    preview = _erase(world)
+    assert preview.status == "would_erase"
 
     admit_paused = threading.Event()
     allow_admit = threading.Event()
@@ -573,174 +728,259 @@ def test_overlap_source_capture_admission_both_orders(
 
     def hooked_writer_append(writer_self: ProcedureExhaustWriter, **kwargs: Any) -> Any:
         if kwargs.get("event_kind") == "produced_capture":
+            _assert_flock_held(lock_path, context="admit_first paused before produced_capture")
             admit_paused.set()
             assert allow_admit.wait(timeout=TIMEOUT)
         return orig_writer_append(writer_self, **kwargs)
 
     @contextmanager
-    def hooked_locked_1(store_self: ProcedureMaterialReservationStore) -> Any:
+    def hooked_locked(store_self: ProcedureMaterialReservationStore) -> Any:
         if erase_tid and threading.get_ident() == erase_tid[0]:
             erase_blocked_or_done.set()
         with orig_locked(store_self):
             yield
 
     monkeypatch.setattr(ProcedureExhaustWriter, "append", hooked_writer_append)
-    monkeypatch.setattr(ProcedureMaterialReservationStore, "locked", hooked_locked_1)
+    monkeypatch.setattr(ProcedureMaterialReservationStore, "locked", hooked_locked)
 
-    admit_res1: dict[str, Any] = {}
-    erase_res1: dict[str, Any] = {}
+    admit_res: dict[str, Any] = {}
+    erase_res: dict[str, Any] = {}
 
-    def admit_worker1() -> None:
+    def admit_worker() -> None:
         at = NOW + timedelta(minutes=25)
         try:
-            admit_res1["out"] = service_admit_source_capture(
-                world1.instance,
+            admit_res["out"] = service_admit_source_capture(
+                world.instance,
                 "remote-perm-1",
                 SourceCaptureAdmissionRequest(
-                    capture_contract=contract1.identity.name,
-                    content_base64=base64.b64encode(body_bytes1).decode("ascii"),
+                    capture_contract=contract.identity.name,
+                    content_base64=base64.b64encode(body_bytes).decode("ascii"),
                     observed_at=at,
                 ),
-                actor_context=_actor(world1.instance).model_copy(update={"timestamp": at}),
+                actor_context=_actor(world.instance).model_copy(update={"timestamp": at}),
                 evaluation_time=at,
             )
         except BaseException as exc:  # noqa: BLE001
-            admit_res1["exc"] = exc
+            admit_res["exc"] = exc
 
-    def erase_worker1() -> None:
+    def erase_worker() -> None:
         erase_tid.append(threading.get_ident())
         try:
-            erase_res1["out"] = _erase(world1, dry_run=False, at=preview1.coordinate.digest)
+            erase_res["out"] = _erase(world, dry_run=False, at=preview.coordinate.digest)
         except BaseException as exc:  # noqa: BLE001
-            erase_res1["exc"] = exc
+            erase_res["exc"] = exc
         finally:
             erase_blocked_or_done.set()
 
-    t_admit1 = threading.Thread(target=admit_worker1, daemon=True)
-    t_admit1.start()
+    t_admit = threading.Thread(target=admit_worker, daemon=True)
+    t_admit.start()
     assert admit_paused.wait(timeout=TIMEOUT)
 
-    t_erase1 = threading.Thread(target=erase_worker1, daemon=True)
-    t_erase1.start()
+    t_erase = threading.Thread(target=erase_worker, daemon=True)
+    t_erase.start()
     assert erase_blocked_or_done.wait(timeout=TIMEOUT)
 
     allow_admit.set()
-    t_admit1.join(timeout=TIMEOUT)
-    t_erase1.join(timeout=TIMEOUT)
-    assert "exc" not in admit_res1, admit_res1.get("exc")
-    assert isinstance(erase_res1.get("exc"), CaptureEraseRefusedError), erase_res1
-    assert erase_res1["exc"].error_code == "cruxible.capture.erasure_prohibited"
-    assert world1.instance.body_store().verify(world1.body)
+    t_admit.join(timeout=TIMEOUT)
+    t_erase.join(timeout=TIMEOUT)
+    assert "exc" not in admit_res, admit_res.get("exc")
+    assert isinstance(erase_res.get("exc"), CaptureEraseRefusedError), erase_res
+    assert erase_res["exc"].error_code == "cruxible.capture.erasure_prohibited"
+    assert world.instance.body_store().verify(world.body)
 
-    # --- Order 2: erase pauses before unlink -> admit waits, then writes bytes fresh ---
-    monkeypatch.undo()
-    w2_dir = tmp_path / "w2"
-    w2_dir.mkdir()
-    world2 = erasure_world(w2_dir, erasure=True)
-    contract2 = _install_remote_source_and_contract(
-        world2,
+
+def test_overlap_source_capture_admission_erase_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Order 2: erase pauses before unlink while remote source admission is past writer setup.
+
+    Admit is paused after ``_journal_for_write`` and ``_activate_writer`` so only the
+    source-admission publication guard can serialize ``bodies.store`` + ``produced_capture``
+    against erase. Removing the source-admission guard lets ``bodies.store`` deduplicate
+    against the doomed body before unlink and loses the body under the admitted Capture.
+    """
+
+    from cruxible_core.service.procedures import procedure_runs as pr_mod
+    from tests.test_procedures.test_procedure_source_runs import NOW, _actor
+
+    world = erasure_world(tmp_path, erasure=True)
+    contract = _install_remote_source_and_contract(
+        world,
         source_id="remote-perm-2",
         contract_name="test.remote-perm-2",
         erasure=False,
     )
-    body_bytes2 = world2.instance.body_store().read(world2.body, access=READ)
-    preview2 = _erase(world2)
-    assert preview2.status == "would_erase"
+    body_bytes = world.instance.body_store().read(world.body, access=READ)
+    lock_path = world.instance.body_store().reservation_root / "reachability.lock"
+    preview = _erase(world)
+    assert preview.status == "would_erase"
 
+    admit_after_activate = threading.Event()
+    release_admit = threading.Event()
     erase_before_unlink = threading.Event()
     allow_erase_unlink = threading.Event()
+    erase_finished = threading.Event()
     admit_blocked_or_done = threading.Event()
-    erase_lock_depth2 = [0]
-    erase_tid2: list[int] = []
-    admit_tid2: list[int] = []
+    erase_lock_depth = [0]
+    admit_lock_depth = [0]
+    admit_lock_epoch = [0]
+    erase_tid: list[int] = []
+    admit_tid: list[int] = []
 
+    store_observations: list[tuple[int, int, bool]] = []
+    append_observations: list[tuple[int, int, bool]] = []
+
+    orig_activate = pr_mod._activate_writer
     orig_erase = ContentAddressedBodyStore.erase
+    orig_store = ContentAddressedBodyStore.store
+    orig_writer_append = ProcedureExhaustWriter.append
+    orig_locked = ProcedureMaterialReservationStore.locked
 
-    def hooked_cas_erase2(cas_self: ContentAddressedBodyStore, digest: str) -> bool:
-        if digest == world2.body:
+    def hooked_activate(journal: Any, stream: Any, partition_id: str) -> None:
+        orig_activate(journal, stream, partition_id)
+        if admit_tid and threading.get_ident() == admit_tid[0]:
+            admit_after_activate.set()
+            assert release_admit.wait(timeout=TIMEOUT)
+
+    def hooked_cas_erase(cas_self: ContentAddressedBodyStore, digest: str) -> bool:
+        if digest == world.body:
             erase_before_unlink.set()
             assert allow_erase_unlink.wait(timeout=TIMEOUT)
         return orig_erase(cas_self, digest)
 
+    def hooked_cas_store(cas_self: ContentAddressedBodyStore, content: bytes, **kwargs: Any) -> Any:
+        if (
+            admit_tid
+            and threading.get_ident() == admit_tid[0]
+            and cas_self.digest_bytes(content).tagged == world.body
+        ):
+            _assert_flock_held(lock_path, context="remote source admission body store")
+            store_observations.append(
+                (admit_lock_depth[0], admit_lock_epoch[0], erase_finished.is_set())
+            )
+        return orig_store(cas_self, content, **kwargs)
+
+    def hooked_writer_append(writer_self: ProcedureExhaustWriter, **kwargs: Any) -> Any:
+        if (
+            admit_tid
+            and threading.get_ident() == admit_tid[0]
+            and kwargs.get("event_kind") == "produced_capture"
+        ):
+            _assert_flock_held(lock_path, context="remote source admission append boundary")
+            append_observations.append(
+                (admit_lock_depth[0], admit_lock_epoch[0], erase_finished.is_set())
+            )
+        return orig_writer_append(writer_self, **kwargs)
+
     @contextmanager
-    def hooked_locked_2(store_self: ProcedureMaterialReservationStore) -> Any:
+    def hooked_locked(store_self: ProcedureMaterialReservationStore) -> Any:
         tid = threading.get_ident()
-        is_erase = bool(erase_tid2) and tid == erase_tid2[0]
-        is_admit = bool(admit_tid2) and tid == admit_tid2[0]
-        if is_admit and erase_lock_depth2[0] > 0:
+        is_erase = bool(erase_tid) and tid == erase_tid[0]
+        is_admit = bool(admit_tid) and tid == admit_tid[0]
+        if is_admit and erase_lock_depth[0] > 0:
             admit_blocked_or_done.set()
         with orig_locked(store_self):
             if is_erase:
-                erase_lock_depth2[0] += 1
+                erase_lock_depth[0] += 1
+            if is_admit:
+                if admit_lock_depth[0] == 0:
+                    admit_lock_epoch[0] += 1
+                admit_lock_depth[0] += 1
             try:
                 yield
             finally:
                 if is_erase:
-                    erase_lock_depth2[0] -= 1
+                    erase_lock_depth[0] -= 1
+                if is_admit:
+                    admit_lock_depth[0] -= 1
 
-    monkeypatch.setattr(ContentAddressedBodyStore, "erase", hooked_cas_erase2)
-    monkeypatch.setattr(ProcedureMaterialReservationStore, "locked", hooked_locked_2)
+    monkeypatch.setattr(pr_mod, "_activate_writer", hooked_activate)
+    monkeypatch.setattr(ContentAddressedBodyStore, "erase", hooked_cas_erase)
+    monkeypatch.setattr(ContentAddressedBodyStore, "store", hooked_cas_store)
+    monkeypatch.setattr(ProcedureExhaustWriter, "append", hooked_writer_append)
+    monkeypatch.setattr(ProcedureMaterialReservationStore, "locked", hooked_locked)
 
-    erase_res2: dict[str, Any] = {}
-    admit_res2: dict[str, Any] = {}
+    erase_res: dict[str, Any] = {}
+    admit_res: dict[str, Any] = {}
 
-    def erase_worker2() -> None:
-        erase_tid2.append(threading.get_ident())
+    def erase_worker() -> None:
+        erase_tid.append(threading.get_ident())
         try:
-            erase_res2["out"] = _erase(world2, dry_run=False, at=preview2.coordinate.digest)
+            erase_res["out"] = _erase(world, dry_run=False, at=preview.coordinate.digest)
         except BaseException as exc:  # noqa: BLE001
-            erase_res2["exc"] = exc
+            erase_res["exc"] = exc
+        finally:
+            erase_finished.set()
 
-    def admit_worker2() -> None:
-        admit_tid2.append(threading.get_ident())
+    def admit_worker() -> None:
+        admit_tid.append(threading.get_ident())
         at = NOW + timedelta(minutes=30)
         try:
-            admit_res2["out"] = service_admit_source_capture(
-                world2.instance,
+            admit_res["out"] = service_admit_source_capture(
+                world.instance,
                 "remote-perm-2",
                 SourceCaptureAdmissionRequest(
-                    capture_contract=contract2.identity.name,
-                    content_base64=base64.b64encode(body_bytes2).decode("ascii"),
+                    capture_contract=contract.identity.name,
+                    content_base64=base64.b64encode(body_bytes).decode("ascii"),
                     observed_at=at,
                 ),
-                actor_context=_actor(world2.instance).model_copy(update={"timestamp": at}),
+                actor_context=_actor(world.instance).model_copy(update={"timestamp": at}),
                 evaluation_time=at,
             )
         except BaseException as exc:  # noqa: BLE001
-            admit_res2["exc"] = exc
+            admit_res["exc"] = exc
         finally:
             admit_blocked_or_done.set()
 
-    t_erase2 = threading.Thread(target=erase_worker2, daemon=True)
-    t_erase2.start()
-    assert erase_before_unlink.wait(timeout=TIMEOUT)
+    # 1. Start admit and pause AFTER _journal_for_write and _activate_writer.
+    t_admit = threading.Thread(target=admit_worker, daemon=True)
+    t_admit.start()
+    assert admit_after_activate.wait(timeout=TIMEOUT)
 
-    t_admit2 = threading.Thread(target=admit_worker2, daemon=True)
-    t_admit2.start()
+    # 2. Start erase; it passes checks, holds flock, and pauses before unlink.
+    t_erase = threading.Thread(target=erase_worker, daemon=True)
+    t_erase.start()
+    assert erase_before_unlink.wait(timeout=TIMEOUT)
+    _assert_flock_held(lock_path, context="remote admit erase paused before unlink")
+
+    # 3. Release admit into the publication critical section.
+    release_admit.set()
     assert admit_blocked_or_done.wait(timeout=TIMEOUT)
 
     allow_erase_unlink.set()
-    t_erase2.join(timeout=TIMEOUT)
-    t_admit2.join(timeout=TIMEOUT)
-    assert "exc" not in erase_res2, erase_res2.get("exc")
-    assert erase_res2["out"].status == "erased"
-    assert "exc" not in admit_res2, admit_res2.get("exc")
-    assert world2.instance.body_store().verify(world2.body)
-    assert body_present(world2.instance.body_store(), world2.body) is True
-    assert not isinstance(admit_res2.get("exc"), RequestRefusedError)
+    t_erase.join(timeout=TIMEOUT)
+    t_admit.join(timeout=TIMEOUT)
+    assert "exc" not in erase_res, erase_res.get("exc")
+    assert erase_res["out"].status == "erased"
+    assert "exc" not in admit_res, admit_res.get("exc")
+
+    assert len(store_observations) == 1
+    assert len(append_observations) == 1
+    store_depth, store_epoch, erase_done_at_store = store_observations[0]
+    append_depth, append_epoch, erase_done_at_append = append_observations[0]
+    assert erase_done_at_store is True
+    assert erase_done_at_append is True
+    assert store_depth >= 1
+    assert append_depth >= 1
+    assert store_epoch == append_epoch
+
+    assert world.instance.body_store().verify(world.body)
+    assert body_present(world.instance.body_store(), world.body) is True
+    assert not isinstance(admit_res.get("exc"), RequestRefusedError)
 
 
 def test_overlap_snapshot_source_admission_erase_first_refuses_unavailable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Erase finishes first while snapshot source admission runs concurrently.
+    """Erase finishes first while snapshot source admission is past writer setup.
 
-    Snapshot source admission verifies the CAS body under the publication lock,
-    so once erase deletes it, admission refuses ``cruxible.source.snapshot_unavailable``
-    instead of landing a produced_capture pointing at deleted bytes.
+    Admit is paused AFTER ``_journal_for_write`` and ``_activate_writer`` so only the
+    source-admission publication guard prevents ``bodies.read`` from succeeding before
+    erase unlinks the body.
     """
 
     from cruxible_client.contracts.sources import render_source
+    from cruxible_core.service.procedures import procedure_runs as pr_mod
     from tests.test_procedures.test_procedure_source_runs import NOW, _actor
 
     world = erasure_world(tmp_path, erasure=True)
@@ -768,29 +1008,29 @@ def test_overlap_snapshot_source_admission_erase_first_refuses_unavailable(
     )
     accept_proposal(world.instance, world.owner, inspection)
 
+    lock_path = world.instance.body_store().reservation_root / "reachability.lock"
     preview = _erase(world)
     assert preview.status == "would_erase"
 
-    admit_ready = threading.Event()
+    admit_after_activate = threading.Event()
     release_admit = threading.Event()
     erase_before_unlink = threading.Event()
     allow_erase_unlink = threading.Event()
+    erase_finished = threading.Event()
     admit_blocked_or_done = threading.Event()
     erase_lock_depth = [0]
     erase_tid: list[int] = []
     admit_tid: list[int] = []
 
-    from cruxible_core.service.procedures import source_inputs as si_mod
-
-    orig_snapshot_observed_at = si_mod._snapshot_observed_at
+    orig_activate = pr_mod._activate_writer
     orig_erase = ContentAddressedBodyStore.erase
     orig_locked = ProcedureMaterialReservationStore.locked
 
-    def hooked_snapshot_observed_at(*args: Any, **kwargs: Any) -> Any:
-        result = orig_snapshot_observed_at(*args, **kwargs)
-        admit_ready.set()
-        assert release_admit.wait(timeout=TIMEOUT)
-        return result
+    def hooked_activate(journal: Any, stream: Any, partition_id: str) -> None:
+        orig_activate(journal, stream, partition_id)
+        if admit_tid and threading.get_ident() == admit_tid[0]:
+            admit_after_activate.set()
+            assert release_admit.wait(timeout=TIMEOUT)
 
     def hooked_cas_erase(cas_self: ContentAddressedBodyStore, digest: str) -> bool:
         if digest == world.body:
@@ -814,7 +1054,7 @@ def test_overlap_snapshot_source_admission_erase_first_refuses_unavailable(
                 if is_erase:
                     erase_lock_depth[0] -= 1
 
-    monkeypatch.setattr(si_mod, "_snapshot_observed_at", hooked_snapshot_observed_at)
+    monkeypatch.setattr(pr_mod, "_activate_writer", hooked_activate)
     monkeypatch.setattr(ContentAddressedBodyStore, "erase", hooked_cas_erase)
     monkeypatch.setattr(ProcedureMaterialReservationStore, "locked", hooked_locked)
 
@@ -827,6 +1067,8 @@ def test_overlap_snapshot_source_admission_erase_first_refuses_unavailable(
             erase_res["out"] = _erase(world, dry_run=False, at=preview.coordinate.digest)
         except BaseException as exc:  # noqa: BLE001
             erase_res["exc"] = exc
+        finally:
+            erase_finished.set()
 
     def admit_worker() -> None:
         admit_tid.append(threading.get_ident())
@@ -844,17 +1086,18 @@ def test_overlap_snapshot_source_admission_erase_first_refuses_unavailable(
         finally:
             admit_blocked_or_done.set()
 
-    # 1. Start snapshot admission; let it finish reading accepted history before erase starts.
+    # 1. Start snapshot admission and pause AFTER _journal_for_write and _activate_writer.
     t_admit = threading.Thread(target=admit_worker, daemon=True)
     t_admit.start()
-    assert admit_ready.wait(timeout=TIMEOUT)
+    assert admit_after_activate.wait(timeout=TIMEOUT)
 
     # 2. Start erase; it pauses right before unlinking world.body while holding the lock.
     t_erase = threading.Thread(target=erase_worker, daemon=True)
     t_erase.start()
     assert erase_before_unlink.wait(timeout=TIMEOUT)
+    _assert_flock_held(lock_path, context="snapshot admit erase paused before unlink")
 
-    # 3. Release snapshot admission into the publication lock.
+    # 3. Release snapshot admission into the publication critical section.
     release_admit.set()
     assert admit_blocked_or_done.wait(timeout=TIMEOUT)
 
@@ -864,6 +1107,7 @@ def test_overlap_snapshot_source_admission_erase_first_refuses_unavailable(
 
     assert "exc" not in erase_res, erase_res.get("exc")
     assert erase_res["out"].status == "erased"
+    assert erase_finished.is_set()
     exc = admit_res.get("exc")
     assert isinstance(exc, RequestRefusedError), f"expected snapshot_unavailable, got {admit_res}"
     assert exc.error_code == "cruxible.source.snapshot_unavailable"
@@ -975,7 +1219,7 @@ def test_erase_preview_changes_nothing_and_does_not_create_reservation_store(
 def test_exception_in_run_publication_releases_shared_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An exception raised on produced_capture preserves the fetch observation and releases locks."""
+    """An exception on produced_capture preserves the fetch observation and releases locks."""
 
     from cruxible_core.evidence.claim_reobservations import (
         ClaimReobservationStore,
