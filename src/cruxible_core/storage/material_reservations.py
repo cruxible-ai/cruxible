@@ -417,9 +417,9 @@ class ProcedureMaterialReservationStore:
         via ``os.register_at_fork(...)``.
 
         Canonical lock order:
-        ``holding_accepted_head()`` (``_state_lock`` -> ``activation_lock``) /
-        operational store locks (``claim_reobservations._LOCK``,
-        ``line_dispatch._LOCK``, ``line_inbox._LOCK``)
+        ``holding_accepted_head()`` (``_state_lock`` -> ``activation_lock``)
+        -> ``claim_reobservations._LOCK`` (and ``line_dispatch._LOCK`` /
+           ``line_inbox._LOCK``)
         -> ``ProcedureMaterialReservationStore.locked()``
         -> ``capture_erasures._LOCK``
         -> ``journal_index._LOCK`` / ``ContentAddressedBodyStore._durability_lock``
@@ -463,30 +463,37 @@ class ProcedureMaterialReservationStore:
                 with _RESERVATION_LOCKS_GUARD:
                     descriptor = os.open(self._lock_path, flags)
                     _OPEN_RESERVATION_FDS.add(descriptor)
-                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                    with _RESERVATION_LOCKS_GUARD:
-                        _OPEN_RESERVATION_FDS.discard(descriptor)
-                        os.close(descriptor)
-                    raise ProcedureMaterialRecoveryRequired(
-                        "run_recovery_required: reservation reachability lock is corrupt"
-                    )
             except ProcedureMaterialRecoveryRequired:
                 raise
             except OSError as exc:
                 raise ProcedureMaterialRecoveryRequired(
                     "run_recovery_required: reservation reachability lock is missing or corrupt"
                 ) from exc
+            acquired = False
             try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX)
-                held[resolved] = 1
                 try:
-                    yield
-                finally:
-                    if os.getpid() == owner_pid:
-                        held.pop(resolved, None)
-                        fcntl.flock(descriptor, fcntl.LOCK_UN)
+                    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                        raise ProcedureMaterialRecoveryRequired(
+                            "run_recovery_required: reservation reachability lock is corrupt"
+                        )
+                except ProcedureMaterialRecoveryRequired:
+                    raise
+                except OSError as exc:
+                    raise ProcedureMaterialRecoveryRequired(
+                        "run_recovery_required: reservation reachability lock is missing or corrupt"
+                    ) from exc
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                acquired = True
+                held[resolved] = 1
+                yield
             finally:
                 if os.getpid() == owner_pid:
+                    if acquired:
+                        held.pop(resolved, None)
+                        try:
+                            fcntl.flock(descriptor, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
                     with _RESERVATION_LOCKS_GUARD:
                         _OPEN_RESERVATION_FDS.discard(descriptor)
                         os.close(descriptor)

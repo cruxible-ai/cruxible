@@ -1172,3 +1172,60 @@ def test_cross_process_lock_serializes_and_releases_on_process_crash(tmp_path: P
     erased = _erase(world, dry_run=False, at=preview.coordinate.digest)
     assert erased.status == "erased"
     assert not world.instance.body_store().verify(world.body)
+
+
+def test_reservation_lock_closes_descriptor_when_fstat_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An OSError from os.fstat after opening reachability.lock leaks neither fd nor tracking."""
+
+    import errno
+
+    from cruxible_core.storage import material_reservations as mr_mod
+
+    store = ProcedureMaterialReservationStore(tmp_path / "leases" / "procedure-material")
+    opened_fds: list[int] = []
+    flock_calls: list[tuple[int, int]] = []
+
+    orig_open = os.open
+    orig_fstat = os.fstat
+    orig_flock = fcntl.flock
+
+    def tracking_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        fd = orig_open(path, flags, *args, **kwargs)
+        if Path(path) == store._lock_path:
+            opened_fds.append(fd)
+        return fd
+
+    def failing_fstat(fd: int) -> os.stat_result:
+        if opened_fds and fd == opened_fds[-1]:
+            raise OSError(errno.EIO, "simulated fstat failure")
+        return orig_fstat(fd)
+
+    def tracking_flock(fd: int, op: int) -> None:
+        if opened_fds and fd == opened_fds[-1]:
+            flock_calls.append((fd, op))
+        orig_flock(fd, op)
+
+    monkeypatch.setattr(mr_mod.os, "open", tracking_open)
+    monkeypatch.setattr(mr_mod.os, "fstat", failing_fstat)
+    monkeypatch.setattr(mr_mod.fcntl, "flock", tracking_flock)
+
+    before_tracked = set(mr_mod._OPEN_RESERVATION_FDS)
+    with pytest.raises(mr_mod.ProcedureMaterialRecoveryRequired):
+        with store.locked():
+            pass  # pragma: no cover
+
+    assert len(opened_fds) == 1
+    leaked_fd = opened_fds[0]
+    assert leaked_fd not in mr_mod._OPEN_RESERVATION_FDS
+    assert set(mr_mod._OPEN_RESERVATION_FDS) == before_tracked
+    assert flock_calls == [], "must not call flock(LOCK_UN) when lock was never acquired"
+    with pytest.raises(OSError) as closed_err:
+        orig_fstat(leaked_fd)
+    assert closed_err.value.errno == errno.EBADF
+
+    # Restore os.fstat and confirm subsequent lock acquisition works normally.
+    monkeypatch.undo()
+    with store.locked():
+        pass
