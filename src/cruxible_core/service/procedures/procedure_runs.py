@@ -3877,6 +3877,7 @@ def _prepare_direct_external_run(
         PreparedProcedureRun,
         Mapping[str, AcquisitionRule] | None,
         Mapping[str, CaptureContract],
+        dict[str, bytes],
     ]
     | ProcedureRunStateV2
 ):
@@ -3902,6 +3903,7 @@ def _prepare_direct_external_run(
         else None
     )
     landed_list: list[LandedCaptureRunMaterialV1] = []
+    pending_admission_bodies: dict[str, bytes] = {}
     try:
         landed_list.extend(
             bind_governed_source_captures(
@@ -3915,6 +3917,7 @@ def _prepare_direct_external_run(
                 actor_context=actor_context,
                 can_read_restricted=can_read_restricted,
                 workspace_file_reader=workspace_file_reader,
+                pending_bodies=pending_admission_bodies,
             )
         )
         in_contract = accepted_contract_resolver(instance, coordinate)(
@@ -4104,7 +4107,7 @@ def _prepare_direct_external_run(
         acquisition_plan=plan,
         acquisition_plan_digest=plan_digest,
     )
-    return prepared, rules, capture_contracts
+    return prepared, rules, capture_contracts, pending_admission_bodies
 
 
 def service_run_playbill_procedure(
@@ -4238,6 +4241,7 @@ def service_run_playbill_procedure(
     prepared: PreparedProcedureRun
     acquisition_rules: Mapping[str, AcquisitionRule] | None = None
     capture_contracts: Mapping[str, CaptureContract] = {}
+    pending_admission_bodies: dict[str, bytes] = {}
     try:
         from cruxible_core.service.procedures.source_inputs import governed_source_bindings
 
@@ -4269,7 +4273,7 @@ def service_run_playbill_procedure(
             )
             if isinstance(planned, ProcedureRunStateV2):
                 return planned
-            prepared, acquisition_rules, capture_contracts = planned
+            prepared, acquisition_rules, capture_contracts, pending_admission_bodies = planned
         else:
             try:
                 direct_runtime_policy = _accepted_runtime_policy(instance, coordinate)
@@ -4391,14 +4395,20 @@ def service_run_playbill_procedure(
                 instance=instance, evaluation_time=evaluation_time
             ),
             clock=_DeterministicClock(evaluation_time),
+            pending_admission_bodies=pending_admission_bodies or None,
         )
     except ProcedureBoundaryRefused as exc:
+        refusal_code: ProcedureAdmissionRefusalCode = (
+            "trigger_capture_unavailable"
+            if exc.code == "trigger_capture_unavailable"
+            else "pin_binding_mismatch"
+        )
         return _direct_refusal_state(
             accepted,
             coordinate=coordinate,
             head_at_admission=head_at_admission,
             evaluation_time=evaluation_time,
-            code="pin_binding_mismatch",
+            code=refusal_code,
             message=str(exc),
             details={"boundary_code": exc.code, "detail": exc.details},
         )
@@ -5306,6 +5316,7 @@ def _run_playbill_line_body(
             )
     from cruxible_core.service.procedures.source_inputs import bind_governed_source_captures
 
+    pending_admission_bodies: dict[str, bytes] = {}
     try:
         governed_landed = bind_governed_source_captures(
             instance,
@@ -5319,6 +5330,7 @@ def _run_playbill_line_body(
             already_bound={item.input.input_name: item for item in landed_materials},
             can_read_restricted=True,
             workspace_file_reader=workspace_file_reader,
+            pending_bodies=pending_admission_bodies,
         )
     except TriggerCaptureRefused as exc:
         return _line_refusal_state(
@@ -5748,19 +5760,25 @@ def _run_playbill_line_body(
                     instance=instance, evaluation_time=evaluation_time
                 ),
                 clock=_DeterministicClock(evaluation_time),
+                pending_admission_bodies=pending_admission_bodies or None,
             )
         except RemoteRecoveryRequired as exc:
             raise ProcedureRunRecoveryRequired(
                 f"{ProcedureRunRecoveryRequired.code}: {exc}"
             ) from exc
         except ProcedureBoundaryRefused as exc:
+            line_refusal_code: ProcedureAdmissionRefusalCode = (
+                "trigger_capture_unavailable"
+                if exc.code == "trigger_capture_unavailable"
+                else "pin_binding_mismatch"
+            )
             return _line_refusal_state(
                 accepted,
                 accepted_line,
                 coordinate=coordinate,
                 head_at_admission=head_at_admission,
                 evaluation_time=evaluation_time,
-                code="pin_binding_mismatch",
+                code=line_refusal_code,
                 message=str(exc),
                 details={"boundary_code": exc.code, "detail": exc.details},
             )

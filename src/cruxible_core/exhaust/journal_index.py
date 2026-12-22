@@ -2205,7 +2205,7 @@ class JournalIndex:
         Used only by the explicit admin Capture-erasure shared-body check: no
         maintained index maps body digests to uncited run Captures, so this
         walks ``records`` via the existing ``records_kind_position`` index for
-        ``produced_capture`` and ``terminal_egress`` records.
+        ``produced_capture``, ``terminal_egress``, and ``admission_bound`` records.
 
         Fails closed with ``JournalIntegrityError`` whenever completeness
         cannot be established (missing/stale/corrupt index during preview,
@@ -2266,7 +2266,7 @@ class JournalIndex:
                         f"journal partition {partition_id} is not completely indexed"
                     )
             found: list[tuple[str, str]] = []
-            for kind in ("produced_capture", "terminal_egress"):
+            for kind in ("produced_capture", "terminal_egress", "admission_bound"):
                 rows = conn.execute(
                     "SELECT payload_digest FROM records INDEXED BY records_kind_position "
                     "WHERE stream_id=? AND event_kind=? ORDER BY id ASC",

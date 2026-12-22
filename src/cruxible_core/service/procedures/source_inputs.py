@@ -262,6 +262,7 @@ def _build_source_capture_envelope(
     sel_type: str,
     replayability: Literal["exact", "attested_only"],
     extra_coordinate: Mapping[str, Any] | None = None,
+    persist: bool = True,
 ) -> tuple[CaptureEnvelope, str]:
     binding = _binding_digest(actor_id=actor_id, coordinate=coordinate, source_id=source.source_id)
     coord_payload: dict[str, Any] = {
@@ -319,11 +320,12 @@ def _build_source_capture_envelope(
             source_admission_receipt_digest=receipt_digest
         ),
     )
-    rendered = render_capture_envelope(envelope)
-    stored = instance.body_store().store(rendered)
     expected = capture_digest(envelope).tagged
-    if stored.digest != expected:
-        raise CasError("Capture envelope CAS digest did not reproduce")
+    if persist:
+        rendered = render_capture_envelope(envelope)
+        stored = instance.body_store().store(rendered)
+        if stored.digest != expected:
+            raise CasError("Capture envelope CAS digest did not reproduce")
     return envelope, expected
 
 
@@ -1198,6 +1200,7 @@ def bind_governed_source_captures(
     already_bound: Mapping[str, LandedCaptureRunMaterialV1] | None = None,
     can_read_restricted: bool = True,
     workspace_file_reader: WorkspaceFileReader | None = None,
+    pending_bodies: MutableMapping[str, bytes] | None = None,
 ) -> tuple[LandedCaptureRunMaterialV1, ...]:
     """Bind governed ``SourceRegistration`` inputs (native ``ReadNode`` or legacy annotations).
 
@@ -1518,6 +1521,7 @@ def bind_governed_source_captures(
                 sel_type=sel_type,
                 replayability=replayability,
                 extra_coordinate=extra,
+                persist=pending_bodies is None,
             )
             failure = capture_selection_failure(rule, envelope, evaluation_time=evaluation_time)
             if failure is not None:
@@ -1528,6 +1532,10 @@ def bind_governed_source_captures(
                     f"Snapshot Source {source_id!r} observation is stale or forbidden by rule "
                     f"({failure}).",
                 )
+            if pending_bodies is not None:
+                # Defer only the envelope; never buffer snapshot CAS bytes in memory
+                # so an erasure completing before admission_bound cannot be undone.
+                pending_bodies[cap_digest] = render_capture_envelope(envelope)
             bound_materials.append(
                 LandedCaptureRunMaterialV1(
                     input=LandedCaptureRunInputV1(
@@ -1617,9 +1625,12 @@ def bind_governed_source_captures(
                     f"({effective_max_bytes} bytes).",
                 )
             bodies = instance.body_store()
-            stored_body = bodies.store(raw)
+            if pending_bodies is None:
+                body_digest = bodies.store(raw).digest
+            else:
+                body_digest = bodies.digest_bytes(raw).tagged
             if (
-                stored_body.digest != ws_read.receipt.bytes_digest
+                body_digest != ws_read.receipt.bytes_digest
                 or len(raw) != ws_read.receipt.byte_length
             ):
                 raise TriggerCaptureRefused(
@@ -1633,7 +1644,7 @@ def bind_governed_source_captures(
                 contract=contract,
                 contract_digest=contract_pin.artifact_digest,
                 logical_source=logical_source,
-                body_digest=stored_body.digest,
+                body_digest=body_digest,
                 byte_length=len(raw),
                 observed_at=evaluation_time,
                 coordinate=public_coordinate,
@@ -1648,6 +1659,7 @@ def bind_governed_source_captures(
                     "workspace_binding_digest": ws_read.receipt.workspace_binding_digest,
                     "relative_path": ws_read.receipt.relative_path,
                 },
+                persist=pending_bodies is None,
             )
             failure = capture_selection_failure(rule, envelope, evaluation_time=evaluation_time)
             if failure is not None:
@@ -1658,6 +1670,11 @@ def bind_governed_source_captures(
                     f"Workspace Source {source_id!r} observation is stale or forbidden by rule "
                     f"({failure}).",
                 )
+            if pending_bodies is not None:
+                # Commit the freshly read workspace bytes and envelope inside the
+                # admission reachability lock right before admission_bound appends.
+                pending_bodies[body_digest] = raw
+                pending_bodies[cap_digest] = render_capture_envelope(envelope)
             bound_materials.append(
                 LandedCaptureRunMaterialV1(
                     input=LandedCaptureRunInputV1(

@@ -23,9 +23,10 @@ replay manifests, reducers or another Capture whose contract prohibits erasure.
 
 Cost: the Capture's own envelope and bodies, the live Claims citing it
 (one indexed range) with each one's citations, and a pass over indexed
-``produced_capture`` and ``terminal_egress`` records in the procedure-run
-journal to verify no uncited landed Capture shares a body under a differing
-erasure rule (envelope reads are skipped for contracts sharing the same rule).
+``produced_capture``, ``terminal_egress``, and ``admission_bound`` records in
+the procedure-run journal to verify no uncited landed Capture shares a body
+under a differing erasure rule (envelope reads are skipped for contracts
+sharing the same rule).
 """
 
 from __future__ import annotations
@@ -122,6 +123,7 @@ from cruxible_core.procedures.terminal_dependencies import (
     TERMINAL_SHARED_DEPENDENCIES_V2,
 )
 from cruxible_core.procedures.terminal_payloads import (
+    ADMISSION_BOUND_PAYLOAD_V10_TAG,
     ADMISSION_COORD_COMMITMENTS_V1_TAG,
     ADMISSION_LINE_COMMITMENTS_V1_TAG,
     ADMISSION_STATIC_COMMITMENTS_V1_TAG,
@@ -147,6 +149,7 @@ from cruxible_core.procedures.terminal_payloads import (
     TERMINAL_REQUEST_ITEMS_V2,
     TERMINAL_REQUEST_ITEMS_V3,
     TERMINAL_REQUEST_ITEMS_V4,
+    join_admission_bound_read,
 )
 from cruxible_core.providers.cas_code import accepted_provider_paths_for_cas_digests
 from cruxible_core.runtime.instance import PlaybillInstance
@@ -641,10 +644,11 @@ def _check_landed_run_captures(
 
     Triggered only by explicit admin Capture erasure. Because no maintained
     index maps body digests to uncited run Captures, this walks indexed
-    ``produced_capture`` and ``terminal_egress`` records in
-    ``exhaust/procedure-runs`` (O(landed run Captures + terminal egress
-    records)), skipping envelope reads whenever the landed Capture's contract
-    shares ``target_rule``. Fails closed if journal completeness or a
+    ``produced_capture``, ``terminal_egress``, and ``admission_bound`` records
+    in ``exhaust/procedure-runs`` (O(landed run Captures + terminal egress +
+    run admissions)), joining split v11/v12 admission payloads and skipping
+    envelope reads whenever a landed Capture's contract shares ``target_rule``.
+    Fails closed if journal completeness, split admission bodies, or a
     differing-rule Capture's envelope cannot be verified.
     """
 
@@ -752,7 +756,61 @@ def _check_landed_run_captures(
                         digest=digest,
                     )
                 pairs.append((egress_digest, other_contract))
-        else:  # pragma: no cover - query restricts to produced_capture and terminal_egress
+        elif event_kind == "admission_bound":
+            try:
+                joined = join_admission_bound_read(payload, disk, access=_ACCESS)
+            except (CruxibleError, ValueError) as exc:
+                raise _refuse(
+                    "cruxible.capture.erasure_unavailable",
+                    f"malformed admission_bound payload {payload_digest} prevents "
+                    f"shared-body erasure verification: {exc}",
+                    repair_line="Repair the procedure-run journal and retry erasure",
+                    digest=digest,
+                ) from None
+            if isinstance(joined, UnavailablePayload) or not isinstance(joined, dict):
+                raise _refuse(
+                    "cruxible.capture.erasure_unavailable",
+                    f"cannot read split admission_bound payload {payload_digest} for "
+                    "shared-body check",
+                    repair_line="Restore the missing journal payload and retry erasure",
+                    digest=digest,
+                )
+            admission_obj = joined.get("admission")
+            if joined.get("tag") != ADMISSION_BOUND_PAYLOAD_V10_TAG or not isinstance(
+                admission_obj, dict
+            ):
+                raise _refuse(
+                    "cruxible.capture.erasure_unavailable",
+                    f"malformed admission_bound payload {payload_digest} prevents "
+                    "shared-body erasure verification",
+                    repair_line="Repair the procedure-run journal and retry erasure",
+                    digest=digest,
+                )
+            landed_inputs = admission_obj.get("landed_capture_inputs", [])
+            if not isinstance(landed_inputs, list):
+                raise _refuse(
+                    "cruxible.capture.erasure_unavailable",
+                    f"malformed landed_capture_inputs in {payload_digest} prevents "
+                    "shared-body erasure verification",
+                    repair_line="Repair the procedure-run journal and retry erasure",
+                    digest=digest,
+                )
+            pairs = []
+            for item in landed_inputs:
+                other_cap = item.get("capture_digest") if isinstance(item, dict) else None
+                other_contract = (
+                    item.get("capture_contract_digest") if isinstance(item, dict) else None
+                )
+                if not isinstance(other_cap, str) or not isinstance(other_contract, str):
+                    raise _refuse(
+                        "cruxible.capture.erasure_unavailable",
+                        f"malformed landed_capture_inputs entry in {payload_digest} prevents "
+                        "shared-body erasure verification",
+                        repair_line="Repair the procedure-run journal and retry erasure",
+                        digest=digest,
+                    )
+                pairs.append((other_cap, other_contract))
+        else:  # pragma: no cover - query restricts to landed capture event kinds
             continue
 
         for other_cap_digest, other_contract_digest in pairs:

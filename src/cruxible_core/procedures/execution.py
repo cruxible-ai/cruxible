@@ -39,6 +39,7 @@ from cruxible_client.contracts.captures import (
     build_provider_external_capture_v2,
     capture_contract_digest,
     capture_receipt_digest,
+    capture_retained_body_digests,
     capture_retention_policy,
     derive_input_template_digest,
     observed_content,
@@ -3278,10 +3279,12 @@ class ProcedureExecutor:
         claims_context: ClaimsContext | None = None,
         state_reader: StateTapReaderProtocol | None = None,
         capture_observations: CaptureObservationsProtocol | None = None,
+        pending_admission_bodies: Mapping[str, bytes] | None = None,
     ) -> None:
         self.journal = journal
         # Capture reuse and content observations (rulings 1a, 1c), instance-bound.
         self.capture_observations = capture_observations
+        self.pending_admission_bodies: dict[str, bytes] = dict(pending_admission_bodies or {})
         self.bodies = bodies
         self.material_reservations = ProcedureMaterialReservationStore(bodies.reservation_root)
         self.run_index = run_index
@@ -3434,14 +3437,26 @@ class ProcedureExecutor:
             }
             if self.ephemeral_spec_digest is not None:
                 attempt_started_payload["ephemeral_spec_digest"] = self.ephemeral_spec_digest
-            _start_stored, admission_stored = self._append_events(
-                admission,
-                records,
-                (
-                    ("attempt_started", attempt_started_payload),
-                    ("admission_bound", prepared.bound_payload().model_dump(mode="json")),
-                ),
+            # Serialize landed input-body verification/storage + admission_bound append
+            # against admin Capture erasure under reachability.lock. Runs inside ``gate()``
+            # (holding_accepted_head() for Line runs) so the canonical lock order
+            # holding_accepted_head() -> material_reservations.locked() is preserved.
+            admission_lock = (
+                self.material_reservations.locked()
+                if prepared.landed_capture_materials
+                else nullcontext()
             )
+            with admission_lock:
+                if prepared.landed_capture_materials:
+                    self._commit_and_verify_admission_inputs(prepared)
+                _start_stored, admission_stored = self._append_events(
+                    admission,
+                    records,
+                    (
+                        ("attempt_started", attempt_started_payload),
+                        ("admission_bound", prepared.bound_payload().model_dump(mode="json")),
+                    ),
+                )
 
         state = _RunState(
             outputs={},
@@ -3691,6 +3706,67 @@ class ProcedureExecutor:
             refusal=refusal,
             receipt=receipt,
         )
+
+    def _admission_body_present(self, digest: str) -> bool:
+        """O(1) live presence check against the landing log head (fallback verify for mocks)."""
+
+        landings = getattr(self.bodies, "landings", None)
+        if landings is not None:
+            head = landings.head()
+            return bool(landings.present(digest, identity=head.identity, sequence=head.sequence))
+        return bool(self.bodies.verify(digest))
+
+    def _commit_and_verify_admission_inputs(self, prepared: PreparedProcedureRun) -> None:
+        """Verify CAS-backed landed inputs and commit pending workspace inputs under lock.
+
+        Called strictly while holding ``self.material_reservations.locked()`` right before
+        ``admission_bound`` is appended:
+        - Pass 1 verifies all non-pending Capture envelopes and retained CAS bodies are
+          still present (refusing cleanly if an erasure finished first, never resurrecting
+          erased snapshot/remote/direct/trigger bytes).
+        - Pass 2 stores freshly read workspace bytes and newly built Capture envelopes so
+          the CAS bodies and ``admission_bound`` land atomically with respect to erasure.
+        """
+
+        pending = self.pending_admission_bodies
+        for item in prepared.landed_capture_materials:
+            cap_digest = item.input.capture_digest
+            if cap_digest not in pending and not self._admission_body_present(cap_digest):
+                raise ProcedureBoundaryRefused(
+                    "trigger_capture_unavailable",
+                    f"Input Capture {cap_digest} envelope is unavailable at admission.",
+                    details={
+                        "input_name": item.input.input_name,
+                        "capture_digest": cap_digest,
+                    },
+                )
+            for body_digest in capture_retained_body_digests(item.material.envelope):
+                if body_digest not in pending and not self._admission_body_present(body_digest):
+                    raise ProcedureBoundaryRefused(
+                        "trigger_capture_unavailable",
+                        f"Input Capture {cap_digest} body {body_digest} is unavailable at "
+                        "admission.",
+                        details={
+                            "input_name": item.input.input_name,
+                            "capture_digest": cap_digest,
+                            "body_digest": body_digest,
+                        },
+                    )
+        for item in prepared.landed_capture_materials:
+            cap_digest = item.input.capture_digest
+            for body_digest in capture_retained_body_digests(item.material.envelope):
+                if body_digest in pending:
+                    stored_body = self.bodies.store(pending[body_digest])
+                    if stored_body.digest != body_digest:
+                        raise ExecutionError(
+                            f"admitted input body digest {body_digest} did not reproduce"
+                        )
+            if cap_digest in pending:
+                stored_env = self.bodies.store(pending[cap_digest])
+                if stored_env.digest != cap_digest:
+                    raise ExecutionError(
+                        f"admitted input Capture envelope {cap_digest} did not reproduce"
+                    )
 
     def _preflight_source_runtime(
         self,

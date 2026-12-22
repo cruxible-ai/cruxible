@@ -566,6 +566,7 @@ def service_execute_direct_procedure(
     claims_context: ClaimsContext | None = None,
     state_reader: StateTapReaderProtocol | None = None,
     capture_observations: CaptureObservationsProtocol | None = None,
+    pending_admission_bodies: Mapping[str, bytes] | None = None,
 ) -> ProcedureRunResultV1:
     """Execute through the shared runtime; no transport duplicates orchestration.
 
@@ -603,6 +604,7 @@ def service_execute_direct_procedure(
             ephemeral_spec_digest=ephemeral_spec_digest,
             state_reader=state_reader,
             capture_observations=capture_observations,
+            pending_admission_bodies=pending_admission_bodies,
         ).execute(prepared, accepted)
     finally:
         index.close()

@@ -11,9 +11,13 @@ the project's own state instance.
 
 - **Capture erasure is serialized with run Capture publication.** Final erasure
   checks and deletion now share the instance's process-shared reachability lock
-  with run Capture publication (`produced_capture`, `emit_capture`, and source
-  Capture admission), so runs and Lines no longer need to be paused while
-  erasing.
+  with run Capture publication (`produced_capture`, `emit_capture`, source
+  Capture admission, and `admission_bound` landed inputs), so runs and Lines no
+  longer need to be paused while erasing.
+- **Capture erasure protects directly read run inputs.** Shared-body checks now
+  inspect Captures landed at run admission (`admission_bound.landed_capture_inputs`,
+  including split admission payloads) for native `ReadNode` workspace and
+  snapshot Sources, serialized with admission input verification and storage.
 
 ## [0.8.3] - 2026-12-21
 
