@@ -15362,7 +15362,8 @@
                 "default": "current",
                 "enum": [
                   "current",
-                  "held"
+                  "held",
+                  "all"
                 ],
                 "title": "Visible",
                 "type": "string"

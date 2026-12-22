@@ -830,3 +830,210 @@ def test_a_duration_or_sign_is_read_only_after_now(expression):
     with pytest.raises(QuerySpecError) as caught:
         parse_filter(expression)
     assert caught.value.error_code == "cruxible.query.filter_invalid"
+
+
+@pytest.mark.parametrize(
+    ("visible", "verdicts", "currency"),
+    [
+        ("current", ("supported",), ("current",)),
+        ("held", ("stale", "supported"), ("current", "stale")),
+        (
+            "all",
+            ("contradicted", "stale", "supported", "uncovered", "unresolved"),
+            ("current", "not_applicable", "stale"),
+        ),
+    ],
+)
+def test_visible_policy_modes_lower_and_round_trip(resolver, tree, visible, verdicts, currency):
+    spec = simple(visible=visible)
+    query = lower_query_spec(spec, resolver)
+    assert query.artifact_format == "cruxible-query-definition-v3"
+    assert query.evaluation_policy.visible_verdicts == verdicts
+    assert query.evaluation_policy.visible_currency == currency
+    round_tripped = query_spec_from_definition(query)
+    assert round_tripped.visible == visible
+    assert lower_query_spec(round_tripped, resolver) == query
+    payload = lower_authoring_input(
+        QueryDefinitionInput(kind="query_definition", query_definition=spec)
+    )
+    path, wire, _digest = _render_non_procedure_member(payload, tree=tree)
+    stored = parse_query_definition(wire, path=path)
+    assert query_spec_from_definition(stored).visible == visible
+
+
+def test_visible_all_saved_query_surfaces_contradicted_uncovered_and_unresolved(
+    tmp_path: Path,
+) -> None:
+    """Saved queries with visible='all' surface contradicted, uncovered, and unresolved Claims."""
+    from datetime import UTC, datetime, timedelta
+
+    from cruxible_client.contracts.accepted_attestations import (
+        attestation_path,
+        render_accepted_attestation,
+    )
+    from cruxible_client.contracts.claim_attestations import claim_attestation_v2_envelope_digest
+    from cruxible_client.contracts.compact_query import QueryRequest
+    from cruxible_client.contracts.policies import (
+        ClaimEvidenceAdmissionPolicy,
+        ClaimEvidenceAdmissionRule,
+    )
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.discovery.compact_query import service_playbill_query
+    from tests.core_support._support import initialize_local
+    from tests.core_support._write_support import (
+        KIND,
+        REPORTS,
+        SELF_SOURCE,
+        caller,
+        report_evidence,
+        seed_write_vocabulary,
+    )
+    from tests.support.claim_types import claim_type as build_claim_type
+    from tests.test_claims.test_claim_attestation_service import _request as _attestation
+    from tests.test_indexes.test_resolution_contracts import _accept_tree
+
+    def _ct(field: str, *, cardinality: str = "one", captured_only: bool = False) -> ClaimType:
+        contract = REPORTS if captured_only else SELF_SOURCE
+        return build_claim_type(
+            predicate=f"{KIND}.{field}",
+            allowed_subject_kinds=(KIND,),
+            value_type={"type": "string"},
+            cardinality=cardinality,
+            permitted_roles=("observation",),
+            evidence_admission_policy=ClaimEvidenceAdmissionPolicy(
+                rules=(
+                    ClaimEvidenceAdmissionRule(
+                        rule_id="source",
+                        claim_roles=("observation",),
+                        capture_contracts=(contract.identity.name,),
+                        admission="direct",
+                        subject_binding="exact_claim_subject",
+                    ),
+                ),
+            ),
+        )
+
+    instance, owner = initialize_local(tmp_path)
+    seed_write_vocabulary(
+        instance,
+        claim_types=(
+            _ct("supported_field"),
+            _ct("contradicted_field", cardinality="one", captured_only=True),
+            _ct("unresolved_field", cardinality="many", captured_only=True),
+            _ct("uncovered_field", cardinality="one", captured_only=True),
+        ),
+    )
+    now = datetime.now(UTC)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    write = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed verdicts and saved queries.",
+                "full_ids": True,
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/wi-1",
+                        "field": "supported_field",
+                        "value": "ok",
+                    },
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/wi-1",
+                        "field": "contradicted_field",
+                        "value": "bad",
+                        "evidence": report_evidence(ws, "contradicted-anchor"),
+                    },
+                    {
+                        "op": "add",
+                        "subject": f"{KIND}/wi-1",
+                        "field": "unresolved_field",
+                        "value": "mixed",
+                        "evidence": report_evidence(ws, "unresolved-anchor"),
+                    },
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/wi-1",
+                        "field": "uncovered_field",
+                        "value": "unbacked",
+                    },
+                ],
+                "definitions": [
+                    QueryDefinitionInput(
+                        kind="query_definition",
+                        query_definition=QuerySpecInput.model_validate(
+                            {
+                                "query": f"project.items_{mode}",
+                                "from": {"item": KIND},
+                                "fields": [
+                                    "item",
+                                    "item.supported_field",
+                                    "item.contradicted_field",
+                                    "item.unresolved_field",
+                                    "item.uncovered_field",
+                                    {"supported_verdict": "verdict(item.supported_field)"},
+                                    {"contradicted_verdict": "verdict(item.contradicted_field)"},
+                                    {"unresolved_verdict": "verdict(item.unresolved_field)"},
+                                    {"uncovered_verdict": "verdict(item.uncovered_field)"},
+                                ],
+                                "visible": mode,
+                            }
+                        ),
+                    ).model_dump(mode="json")
+                    for mode in ("current", "held", "all")
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert write.status == "accepted", write
+    now = datetime.now(UTC) + timedelta(minutes=1)
+    by_predicate = {change.predicate: change.claim for change in write.changes if change.claim}
+    tree = instance.tree_at(instance.accepted_coordinate().git_oid)
+    for predicate in (f"{KIND}.contradicted_field", f"{KIND}.unresolved_field"):
+        envelope = _attestation(
+            instance,
+            owner,
+            by_predicate[predicate],
+            tmp_path,
+            basis="examined_existing",
+            stance="contradict",
+            attested_at=now - timedelta(seconds=30),
+        ).attestation
+        digest = claim_attestation_v2_envelope_digest(envelope)
+        tree[attestation_path(digest)] = render_accepted_attestation(envelope)
+    _accept_tree(
+        instance,
+        owner,
+        tree,
+        timestamp=(now - timedelta(seconds=20)).strftime("%Y-%m-%dT%H:%M:%S.000000Z"),
+        proposal_name="contradict-attestations",
+    )
+
+    def _wi1_row(mode: str) -> dict[str, object]:
+        result = service_playbill_query(
+            instance,
+            request=QueryRequest(name=f"project.items_{mode}", evaluation_time=now),
+        )
+        return next(row for row in result.rows if row["item"] == "wi-1")
+
+    for mode in ("current", "held"):
+        row = _wi1_row(mode)
+        assert row["supported_field"] == "ok"
+        assert row["contradicted_field"] is None
+        assert row["unresolved_field"] == []
+        assert row["uncovered_field"] is None
+
+    all_row = _wi1_row("all")
+    assert all_row["supported_field"] == "ok"
+    assert all_row["contradicted_field"] == "bad"
+    assert all_row["unresolved_field"] == ["mixed"]
+    assert all_row["uncovered_field"] == "unbacked"
+    assert all_row["supported_verdict"] == "supported"
+    assert all_row["contradicted_verdict"] == "contradicted"
+    assert all_row["unresolved_verdict"] == ["unresolved"]
+    assert all_row["uncovered_verdict"] == "uncovered"
+    assert set(all_row["flags"]) >= {"contradicted", "uncovered"}  # type: ignore[arg-type]

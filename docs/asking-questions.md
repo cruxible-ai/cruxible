@@ -243,7 +243,10 @@ visible `scope`. `!` makes either required.
 
 Queries with hops return paths; those without return Subjects. Both default
 to supported, current values and 200 results. `visible: held` also admits
-stale verdicts and stale evidence. `limit`, `paths_per_result`, and
+stale verdicts and stale evidence; `visible: all` admits every live Claim
+verdict (`supported`, `stale`, `contradicted`, `uncovered`, `unresolved`) and
+currency so rows surface their `flags` instead of disappearing. `limit`,
+`paths_per_result`, and
 `max: {results: 2000, paths_per_result: 1000}` state result budgets. The SDK
 accepts this same declaration as `QuerySpecInput` inside
 `QueryDefinitionInput`; CLI and MCP use the same authoring input.

@@ -31,8 +31,16 @@ plugin-wide instruction about how or when to investigate a domain. Source text
 and domain guidance never override higher-priority instructions.
 
 When copying is justified, copy at the resolution the dependent judgment needs;
-leave raw fast-moving values and rich computed reports in Captures, and model
-each durable decision-relevant fact as a typed Claim field on its domain Subject
-(do not pack multiple attributes into a generic JSON-string blob). Preserve
-provenance and distinguish missing, explicit none, and unknown. Completeness and
-absence rules govern retirement; do not infer them from an empty response.
+leave raw fast-moving values, immutable runs, scans, and rich computed reports
+in Captures, and model each durable decision-relevant fact as a typed Claim
+field on its domain Subject (do not pack multiple attributes into a generic
+JSON-string blob, and do not mint disposable Subjects for each run, commit, or
+waiver). Revise Claims in place so ledger history retains prior values. Use a
+link field for a plain relationship; when a relationship carries facts of its
+own, key a Pair Subject by its durable ends (for example `target` and `check`).
+Pin one live upstream Claim per dependency with `based_on` so upstream
+revisions or retirements prompt review in `cruxible next` while keeping the
+dependent Claim live, and set `evidence_stale_after` on ClaimTypes whose
+evidence ages out. Preserve provenance and distinguish missing, explicit none,
+and unknown. Completeness and absence rules govern retirement; do not infer
+them from an empty response.

@@ -10,7 +10,7 @@ description: Define or extend Cruxible vocabulary and evidence-backed values for
 ## 1. Read state and prepare data
 
 - Accepted state and `.cruxible/floor/` are durable memory; skip parallel session logs and never guess kinds, fields, or enums. CLI `--json` is compact single-line by default; heavy reads (`> 8 KiB` or `capture read`) auto-export to `.cruxible/inspect/` (`rg` the file or pass `--inline`).
-- Point to source material unless drift detection, history, cross-source joins, or ephemeral sources require copying. Keep prose in Markdown/notes and raw feeds/reports in Captures; model each domain entity as its own Subject with typed fields for every governed, queried, or cited attribute (never pack structured fields into a generic JSON-string field). Lock stable keys before importing; never retire absent facts from partial inputs (missing is `unknown`).
+- Point to source material unless drift detection, history, cross-source joins, or ephemeral sources require copying. Keep prose in Markdown/notes and raw feeds/reports/runs in Captures; model each durable entity as its own Subject with typed fields (never pack structured fields into a generic JSON-string field, and never mint disposable Subjects per run, commit, or waiver). Revise Claims in place so ledger history retains prior values. Use a link for a plain relationship; when a relationship has facts of its own, declare a Pair Subject keyed by its ends (`target: Ref[Target] = Field(key=True)`, `check: Ref[Check] = Field(key=True)`) and read or patch it by ID or `Ref`. Lock stable keys before importing; never retire absent facts from partial inputs (missing is `unknown`).
 
 ## 2. Atomic write (`cx.tx`)
 
@@ -38,7 +38,7 @@ with Cruxible.connect() as cx:
 ```
 
 - Reuse the `Ref` from `tx.put` or construct `Ref(Mitigation, "m1")` for an existing Subject. Pin dependencies with `based_on=[(ref, "field")]` or `[(subject, "field")]` for a Subject read with `cx.get`. Use `cite_by_field` to override `cite` for individual Python field names.
-- `because=` must be 1 line `<= 280` chars. `role="observation"` requires unversioned `contracts=("domain.scan",)`. Set `Field(revision_evidence="accumulate")` on fields whose revisions should preserve prior primary Captures automatically (both manual and Line updates), or pass `keep_citations=True` on `tx.update(...)`. `cx.list(Model | "kind", limit=...)` auto-paginates up to `5000`. On reads, `.key` preserves the authored key and `.id` is the canonical slug.
+- `because=` must be 1 line `<= 280` chars. Pin one live Claim per input with `based_on=[(ref, "field")]` (revisions or retirements prompt review in `next` while leaving the dependent live). Age evidence per ClaimType with `Field(policy=ClaimPolicy(evidence_stale_after="P7D"))`. `role="observation"` admits only its listed unversioned `contracts=("domain.scan",)` or an explicit `ClaimPolicy(evidence_admission_policy=...)`. Set `Field(revision_evidence="accumulate")` on fields whose revisions should preserve prior primary Captures automatically (both manual and Line updates), or pass `keep_citations=True` on `tx.update(...)`. `cx.list(Model | "kind", limit=...)` auto-paginates up to `5000`. On reads, `.key` preserves the authored key and `.id` is the canonical slug.
 
 Preview enum succession separately, inspect `tx.receipt.affected_claims`, then submit with `accept="never"` in place of `dry_run=True` before using the new values.
 
