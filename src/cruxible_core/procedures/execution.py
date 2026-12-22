@@ -5475,172 +5475,231 @@ class ProcedureExecutor:
         built: dict[str, Any] = {}
         reused: set[str] = set()
         bodies: dict[str, bytes] = {}
-        for field in fields:
-            if field in dropped:
-                continue
-            wire, contract = wires[field], contracts[field]
-            if wire.byte_length > contract.selection_budget.max_bytes:
-                # F05: a real oversized read is the typed acquisition outcome
-                # (on_oversized) of this capture output alone, classified before
-                # its Capture is committed.
+        refused_field: str | None = None
+        budget_exceeded: int | None = None
+        produced_proofs: dict[str, str] = {}
+        # Serialize Capture publication (CAS body/envelope stores, reuse lookup,
+        # and produced_capture journal append) against admin Capture erasure via
+        # the existing process-shared reachability lock. Provider execution stays
+        # before this section, and claim_reobservations.observe stays after it so
+        # lock order stays strictly acyclic.
+        with self.material_reservations.locked():
+            for field in fields:
+                if field in dropped:
+                    continue
+                wire, contract = wires[field], contracts[field]
+                if wire.byte_length > contract.selection_budget.max_bytes:
+                    # F05: a real oversized read is the typed acquisition outcome
+                    # (on_oversized) of this capture output alone, classified before
+                    # its Capture is committed.
+                    results[field] = ProcedureSourceAcquisitionResultV1(
+                        node_id=node.node_id,
+                        input_name=rules[field].input_name,
+                        outcome="oversized",
+                        reason_code=ACQUISITION_OVERSIZED,
+                        detail=(
+                            f"Read {wire.byte_length} bytes against a "
+                            f"{contract.selection_budget.max_bytes}-byte Capture budget."
+                        ),
+                    )
+                    if field in members:
+                        dropped[field] = ACQUISITION_OVERSIZED
+                    continue
+                try:
+                    built[field] = build_provider_external_capture_v2(
+                        store=building,
+                        contract=contract,
+                        result=wire,
+                        receipt=receipts[field][0],
+                        occurrence=occurrence,
+                        producer=producer,
+                        bound_generation=bound_generation,
+                        field=members.get(field, field),
+                        source_read_receipt=source_reads[field],
+                        source_read_manifest=source_manifests.get(field),
+                        source_read_manifest_entry=manifest_entries.get(field),
+                        provider_output=outputs[field],
+                        derivation=derivation if field in derived_fields else None,
+                    )
+                    if self.capture_observations is not None:
+                        built[field] = self._held_or_new(
+                            built[field],
+                            deferred,
+                            reserved_store,
+                            request=request_identity,
+                            pending=state.pending_reuse_keys,
+                        )
+                        if built[field].capture_digest in deferred.reused:
+                            reused.add(field)
+                    # D-R37 f1: fetched the moment its builder returns, before
+                    # the out-Contract check or any acquisition rule below can
+                    # refuse; independent of selection and consumption. A derived
+                    # field is a function of fetched evidence, never fetched itself.
+                    if field not in derived_fields:
+                        state.fetched_captures.add(built[field].capture_digest)
+                    bodies[field] = base64.b64decode(wire.content_base64, validate=True)
+                except (CaptureFormatError, CasError, ValidationError, ValueError) as exc:
+                    raise _capture_conversion_failure(node.node_id, field, exc) from exc
+            digests = {field: item.capture_digest for field, item in built.items()}
+            material: CanonicalValue
+            if glob_request is not None:
+                # A glob's value names only its Captures, in match order.
+                material = normalize_canonical(
+                    {
+                        field: [digests[key] for key in keys if key in digests]
+                        for field, keys in member_keys.items()
+                    }
+                )
+            else:
+                assert isinstance(output, dict)
+                # The call's value: its out record, each committed capture field
+                # naming its Capture. An oversized field is checked as absent. The
+                # core-served read returns no field of its own: its value is the
+                # Capture core committed from the bytes it read.
+                record = {
+                    **output,
+                    **{field: digest for field, digest in digests.items() if field not in members},
+                    **{
+                        field: [digests[key] for key in keys if key in digests]
+                        for field, keys in member_keys.items()
+                    },
+                }
+                for field in fields:
+                    if field not in digests:
+                        record.pop(field, None)
+                material = self._validate_operation_value(
+                    occurrence,
+                    normalize_canonical(record),
+                    direction="out",
+                    admission=admission,
+                    state=state,
+                    node_id=node.node_id,
+                    absent_captures=frozenset(field for field in fields if field not in digests),
+                )
+            for field, item in built.items():
+                envelope = item.envelope
+                # A pure operation's output under a CAS-only contract has a CAS
+                # source: the acquisition receipt then states the provider wire's
+                # own source labels, which its invocation receipt digests.
+                stated = envelope.source
+                if not isinstance(stated, ExternalSourceReference):
+                    assert isinstance(stated, CasSourceReference)
+                    stated = wires[field]
                 results[field] = ProcedureSourceAcquisitionResultV1(
                     node_id=node.node_id,
                     input_name=rules[field].input_name,
-                    outcome="oversized",
-                    reason_code=ACQUISITION_OVERSIZED,
-                    detail=(
-                        f"Read {wire.byte_length} bytes against a "
-                        f"{contract.selection_budget.max_bytes}-byte Capture budget."
+                    outcome="acquired",
+                    acquisition=ExternalCaptureAcquisitionV1(
+                        receipt=CaptureAcquisitionReceiptV1(
+                            capture_contract_digest=envelope.capture_contract_digest,
+                            producer=envelope.producer,
+                            producer_binding_digest=envelope.producer_binding_digest,
+                            source_identity=stated.source_identity,
+                            coordinate_type=stated.coordinate_type,
+                            coordinate=stated.coordinate,
+                            selector_type=stated.selector_type,
+                            selector=stated.selector,
+                            commitment=envelope.commitment,
+                            observed_at=envelope.observed_at,
+                            replayability=stated.replayability,
+                            source_effective_time=envelope.source_effective_time,
+                        ),
+                        envelope=envelope,
+                        capture_digest=item.capture_digest,
+                        epistemic_grade=contracts[field].epistemic_grade,
+                        provenance_grade="daemon-fetched",
+                        canonical_material=material,
                     ),
                 )
-                if field in members:
-                    dropped[field] = ACQUISITION_OVERSIZED
-                continue
-            try:
-                built[field] = build_provider_external_capture_v2(
-                    store=building,
-                    contract=contract,
-                    result=wire,
-                    receipt=receipts[field][0],
-                    occurrence=occurrence,
-                    producer=producer,
-                    bound_generation=bound_generation,
-                    field=members.get(field, field),
-                    source_read_receipt=source_reads[field],
-                    source_read_manifest=source_manifests.get(field),
-                    source_read_manifest_entry=manifest_entries.get(field),
-                    provider_output=outputs[field],
-                    derivation=derivation if field in derived_fields else None,
-                )
-                if self.capture_observations is not None:
-                    built[field] = self._held_or_new(
-                        built[field],
-                        deferred,
-                        reserved_store,
-                        request=request_identity,
-                        pending=state.pending_reuse_keys,
-                    )
-                    if built[field].capture_digest in deferred.reused:
-                        reused.add(field)
-                # D-R37 f1: fetched the moment its builder returns, before
-                # the out-Contract check or any acquisition rule below can
-                # refuse; independent of selection and consumption. A derived
-                # field is a function of fetched evidence, never fetched itself.
-                if field not in derived_fields:
-                    state.fetched_captures.add(built[field].capture_digest)
-                bodies[field] = base64.b64decode(wire.content_base64, validate=True)
-            except (CaptureFormatError, CasError, ValidationError, ValueError) as exc:
-                raise _capture_conversion_failure(node.node_id, field, exc) from exc
-        digests = {field: item.capture_digest for field, item in built.items()}
-        material: CanonicalValue
-        if glob_request is not None:
-            # A glob's value names only its Captures, in match order.
-            material = normalize_canonical(
-                {
-                    field: [digests[key] for key in keys if key in digests]
-                    for field, keys in member_keys.items()
-                }
-            )
-        else:
-            assert isinstance(output, dict)
-            # The call's value: its out record, each committed capture field
-            # naming its Capture. An oversized field is checked as absent. The
-            # core-served read returns no field of its own: its value is the
-            # Capture core committed from the bytes it read.
-            record = {
-                **output,
-                **{field: digest for field, digest in digests.items() if field not in members},
-                **{
-                    field: [digests[key] for key in keys if key in digests]
-                    for field, keys in member_keys.items()
-                },
-            }
-            for field in fields:
-                if field not in digests:
-                    record.pop(field, None)
-            material = self._validate_operation_value(
-                occurrence,
-                normalize_canonical(record),
-                direction="out",
-                admission=admission,
-                state=state,
-                node_id=node.node_id,
-                absent_captures=frozenset(field for field in fields if field not in digests),
-            )
-        for field, item in built.items():
-            envelope = item.envelope
-            # A pure operation's output under a CAS-only contract has a CAS
-            # source: the acquisition receipt then states the provider wire's
-            # own source labels, which its invocation receipt digests.
-            stated = envelope.source
-            if not isinstance(stated, ExternalSourceReference):
-                assert isinstance(stated, CasSourceReference)
-                stated = wires[field]
-            results[field] = ProcedureSourceAcquisitionResultV1(
-                node_id=node.node_id,
-                input_name=rules[field].input_name,
-                outcome="acquired",
-                acquisition=ExternalCaptureAcquisitionV1(
-                    receipt=CaptureAcquisitionReceiptV1(
-                        capture_contract_digest=envelope.capture_contract_digest,
-                        producer=envelope.producer,
-                        producer_binding_digest=envelope.producer_binding_digest,
-                        source_identity=stated.source_identity,
-                        coordinate_type=stated.coordinate_type,
-                        coordinate=stated.coordinate,
-                        selector_type=stated.selector_type,
-                        selector=stated.selector,
-                        commitment=envelope.commitment,
-                        observed_at=envelope.observed_at,
-                        replayability=stated.replayability,
-                        source_effective_time=envelope.source_effective_time,
-                    ),
-                    envelope=envelope,
-                    capture_digest=item.capture_digest,
-                    epistemic_grade=contracts[field].epistemic_grade,
-                    provenance_grade="daemon-fetched",
-                    canonical_material=material,
-                ),
-            )
-        # Each capture output is decided by its own rule, on its own Capture:
-        # one field can be stale or ineligible while another is selected.
-        decisions = {
-            field: apply_acquisition_result(
-                rules[field],
-                results[field],
-                default_authorized=rules[field].input_name in self.default_authorizations,
-                evaluation_time=admission.occurrence_evaluation_time,
-                # A reused Capture's envelope says when its contents were first
-                # observed; its age is this fetch's.
-                observed_at=wires[field].observed_at if field in built else None,
-            )
-            for field in fields
-            if field not in dropped
-        }
-        for field, reason in dropped.items():
-            # A failed list member is dropped, whatever its rule says (D-R37 a4).
-            decisions[field] = AcquisitionInputDecision(
-                input_name=rules[field].input_name,
-                disposition="omitted",
-                reason_codes=(reason,),
-            )
-        acquisition_record = self._journal_acquisition(
-            admission,
-            records,
-            node=node,
-            members=[
-                _acquired_member(
-                    field=field,
-                    result=results[field],
-                    decision=decisions[field],
-                    member_request_digest=member_requests.get(field),
+            # Each capture output is decided by its own rule, on its own Capture:
+            # one field can be stale or ineligible while another is selected.
+            decisions = {
+                field: apply_acquisition_result(
+                    rules[field],
+                    results[field],
+                    default_authorized=rules[field].input_name in self.default_authorizations,
+                    evaluation_time=admission.occurrence_evaluation_time,
+                    # A reused Capture's envelope says when its contents were first
+                    # observed; its age is this fetch's.
+                    observed_at=wires[field].observed_at if field in built else None,
                 )
                 for field in fields
-            ],
-            empty_glob=glob_request if not fields else None,
-            # When the call's members were observed: their own fetch instants.
-            observed=tuple(wires[field].observed_at for field in built),
-        )
+                if field not in dropped
+            }
+            for field, reason in dropped.items():
+                # A failed list member is dropped, whatever its rule says (D-R37 a4).
+                decisions[field] = AcquisitionInputDecision(
+                    input_name=rules[field].input_name,
+                    disposition="omitted",
+                    reason_codes=(reason,),
+                )
+            acquisition_record = self._journal_acquisition(
+                admission,
+                records,
+                node=node,
+                members=[
+                    _acquired_member(
+                        field=field,
+                        result=results[field],
+                        decision=decisions[field],
+                        member_request_digest=member_requests.get(field),
+                    )
+                    for field in fields
+                ],
+                empty_glob=glob_request if not fields else None,
+                # When the call's members were observed: their own fetch instants.
+                observed=tuple(wires[field].observed_at for field in built),
+            )
+            refused_field = next(
+                (field for field in fields if decisions[field].disposition == "refused"),
+                None,
+            )
+            selected = tuple(
+                field for field in fields if decisions[field].disposition == "selected"
+            )
+            if refused_field is not None:
+                # The attempted reads remain journaled, but an ineligible
+                # Capture is never published as an output of this run.
+                reserved_store.release()
+            elif member_keys and (
+                state.capture_bytes + sum(len(bodies[field]) for field in selected)
+                > admission.budget.max_capture_bytes
+            ):
+                # Caps: max_items above, and every member counts toward the run's
+                # Capture bytes; past either, the call refuses before any member is
+                # bound, so nothing of the list is committed (D-R37 a3).
+                budget_exceeded = state.capture_bytes + sum(
+                    len(bodies[field]) for field in selected
+                )
+                reserved_store.release()
+            else:
+                new_selected = [field for field in selected if field not in reused]
+                if new_selected:
+                    produced_events: list[tuple[JournalEventKindV1, object]] = []
+                    for field in new_selected:
+                        acquisition = results[field].acquisition
+                        assert acquisition is not None
+                        produced_events.append(
+                            (
+                                "produced_capture",
+                                self._produced_capture_payload(
+                                    admission,
+                                    node=node,
+                                    rule=rules[field],
+                                    field=field,
+                                    acquisition=acquisition,
+                                    occurrence_path=occurrence.occurrence_path,
+                                    invocation_receipt_digest=receipts[field][1],
+                                    member_request_digest=member_requests.get(field),
+                                ),
+                            )
+                        )
+                    stored_produced = self._append_events(admission, records, produced_events)
+                    produced_proofs = {
+                        field: item.record.payload_digest
+                        for field, item in zip(new_selected, stored_produced, strict=True)
+                    }
+                reserved_store.release()
         for item in built.values():
             state.capture_sources[item.capture_digest] = str(
                 getattr(item.envelope.source, "source_identity", "")
@@ -5685,19 +5744,21 @@ class ProcedureExecutor:
                         "procedure_artifact_digest": admission.procedure_artifact_digest,
                     },
                 )
-        for field in fields:
-            if decisions[field].disposition == "refused":
-                # The attempted reads remain journaled, but an ineligible
-                # Capture is never published as an output of this run.
-                reserved_store.release()
-                self._refuse_acquisition(
-                    node,
-                    admission=admission,
-                    rule=rules[field],
-                    result=results[field],
-                    decision=decisions[field],
-                )
-        selected = tuple(field for field in fields if decisions[field].disposition == "selected")
+        if refused_field is not None:
+            self._refuse_acquisition(
+                node,
+                admission=admission,
+                rule=rules[refused_field],
+                result=results[refused_field],
+                decision=decisions[refused_field],
+            )
+        if budget_exceeded is not None:
+            raise _BudgetExceeded(
+                "max_capture_bytes",
+                limit=admission.budget.max_capture_bytes,
+                observed=budget_exceeded,
+                node_id=node.node_id,
+            )
         # An omitted list member is dropped from its list, which is then
         # incomplete; its call's other outputs are unaffected (D-R37 a4).
         # A list the provider itself says is missing members (its result's
@@ -5706,19 +5767,6 @@ class ProcedureExecutor:
         list_incomplete = any(
             receipt.incomplete_captures for receipt, _digest in receipts.values()
         ) or any(decisions[field].disposition == "omitted" for field in fields if field in members)
-        if member_keys:
-            # Caps: max_items above, and every member counts toward the run's
-            # Capture bytes; past either, the call refuses before any member is
-            # bound, so nothing of the list is committed (D-R37 a3).
-            listed_bytes = sum(len(bodies[field]) for field in selected)
-            if state.capture_bytes + listed_bytes > admission.budget.max_capture_bytes:
-                reserved_store.release()
-                raise _BudgetExceeded(
-                    "max_capture_bytes",
-                    limit=admission.budget.max_capture_bytes,
-                    observed=state.capture_bytes + listed_bytes,
-                    node_id=node.node_id,
-                )
         for field in fields:
             if decisions[field].disposition == "omitted" and field not in members:
                 self._bind_omission(
@@ -5735,33 +5783,6 @@ class ProcedureExecutor:
 
         #: Each list's bound members, accumulated here and recorded once per list.
         bound_members: dict[str, list[str]] = {}
-        new_selected = [field for field in selected if field not in reused]
-        produced_proofs: dict[str, str] = {}
-        if new_selected:
-            produced_events: list[tuple[JournalEventKindV1, object]] = []
-            for field in new_selected:
-                acquisition = results[field].acquisition
-                assert acquisition is not None
-                produced_events.append(
-                    (
-                        "produced_capture",
-                        self._produced_capture_payload(
-                            admission,
-                            node=node,
-                            rule=rules[field],
-                            field=field,
-                            acquisition=acquisition,
-                            occurrence_path=occurrence.occurrence_path,
-                            invocation_receipt_digest=receipts[field][1],
-                            member_request_digest=member_requests.get(field),
-                        ),
-                    )
-                )
-            stored_produced = self._append_events(admission, records, produced_events)
-            produced_proofs = {
-                field: item.record.payload_digest
-                for field, item in zip(new_selected, stored_produced, strict=True)
-            }
         for field in selected:
             acquisition = results[field].acquisition
             assert acquisition is not None  # a selected result carries its Capture
@@ -5826,7 +5847,6 @@ class ProcedureExecutor:
             # never judges absence, so a file it no longer matches retires
             # nothing (D-R41).
             state.glob_lists.add(node.as_)
-        reserved_store.release()
 
     def _held_or_new(
         self,
@@ -7107,56 +7127,70 @@ class ProcedureExecutor:
                     node_id=node.node_id,
                 )
             state.capture_bytes += emitted_bytes
-        try:
-            receipt = self._deliver_terminal_egress(
-                request, admission=admission, manifests=manifests
-            )
-        except TerminalEgressError as exc:
-            refusal = self._terminal_refusal(exc, node_id=node.node_id)
-            if effectful:
-                self._append_event(
-                    admission,
-                    records,
-                    "terminal_egress",
-                    {**payload, "verdict": "refused", "refusal_code": refusal.refusal.code},
-                )
-            raise refusal from exc
-        except BaseException:
-            if effectful:
-                self._append_event(
-                    admission,
-                    records,
-                    "terminal_egress",
-                    {**payload, "verdict": "failed", "refusal_code": "unexpected_exception"},
-                )
-            raise
-        try:
-            verify_terminal_egress_receipt(request, receipt)
-        except TerminalEgressError as exc:
-            if effectful:
-                self._append_event(
-                    admission,
-                    records,
-                    "terminal_egress",
-                    {**payload, "verdict": "refused", "refusal_code": "terminal_egress_unverified"},
-                )
-            raise _RunRefusal(
-                "terminal_egress_unverified",
-                str(exc),
-                node_id=node.node_id,
-            ) from exc
-        self._route_findings(node.node_id, admission, state)
-        self._append_event(
-            admission,
-            records,
-            "terminal_egress",
-            {
-                **payload,
-                "verdict": "delivered",
-                "granted_operation": request.granted_operation,
-                "receipt": receipt.model_dump(mode="json"),
-            },
+        # Serialize emit_capture delivery (CAS body/envelope stores) plus its
+        # terminal_egress journal append against admin Capture erasure. Claims
+        # and post_inbox terminals are unaffected and keep their own lock order.
+        emit_lock = (
+            self.material_reservations.locked() if request.kind == "emit_capture" else nullcontext()
         )
+        with emit_lock:
+            try:
+                receipt = self._deliver_terminal_egress(
+                    request, admission=admission, manifests=manifests
+                )
+            except TerminalEgressError as exc:
+                refusal = self._terminal_refusal(exc, node_id=node.node_id)
+                if effectful:
+                    self._append_event(
+                        admission,
+                        records,
+                        "terminal_egress",
+                        {**payload, "verdict": "refused", "refusal_code": refusal.refusal.code},
+                    )
+                raise refusal from exc
+            except BaseException:
+                if effectful:
+                    self._append_event(
+                        admission,
+                        records,
+                        "terminal_egress",
+                        {**payload, "verdict": "failed", "refusal_code": "unexpected_exception"},
+                    )
+                raise
+            try:
+                verify_terminal_egress_receipt(request, receipt)
+            except TerminalEgressError as exc:
+                if effectful:
+                    self._append_event(
+                        admission,
+                        records,
+                        "terminal_egress",
+                        {
+                            **payload,
+                            "verdict": "refused",
+                            "refusal_code": "terminal_egress_unverified",
+                        },
+                    )
+                raise _RunRefusal(
+                    "terminal_egress_unverified",
+                    str(exc),
+                    node_id=node.node_id,
+                ) from exc
+            if request.kind != "emit_capture":
+                self._route_findings(node.node_id, admission, state)
+            self._append_event(
+                admission,
+                records,
+                "terminal_egress",
+                {
+                    **payload,
+                    "verdict": "delivered",
+                    "granted_operation": request.granted_operation,
+                    "receipt": receipt.model_dump(mode="json"),
+                },
+            )
+        if request.kind == "emit_capture":
+            self._route_findings(node.node_id, admission, state)
         if request.kind == "post_inbox":
             state.inbox_items += len(request.items)
         self._note_delivery(

@@ -34,6 +34,7 @@ import json
 import sqlite3
 import zlib
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
@@ -156,6 +157,7 @@ from cruxible_core.storage.cas import BodyAccessContext
 from cruxible_core.storage.material_reservations import (
     PENDING_RESERVATION_DOMAIN,
     RUN_RESERVATION_DOMAIN,
+    ProcedureMaterialReservationStore,
 )
 from cruxible_core.storage.read_positions import body_present
 
@@ -275,53 +277,68 @@ def service_erase_capture(
                     arguments={"capture_digest": request.capture_digest},
                 ),
             )
-        digest = _full_capture_digest(instance, head, request.capture_digest)
-        envelope, contract, bodies, citing, left = _checked(instance, head, digest, git_oid=main)
-        bodies_state = {body: bool(body_present(instance.body_store(), body)) for body in bodies}
-        existing = store.for_capture(digest)
-        coordinate = StateCoordinate.of(
-            f"capture_erasure:{digest}",
-            {"bodies": bodies_state, "recorded": existing is not None},
+        # Serialize final erasure checks + record + body deletion with run Capture
+        # publication via the existing process-shared reachability lock. Previews
+        # write nothing and never initialize or touch reservation files on disk.
+        # Lock order: holding_accepted_head() -> material_reservations.locked()
+        # -> capture_erasures._LOCK -> journal_index._LOCK / CAS / landings.
+        publication_lock = (
+            nullcontext()
+            if previewing
+            else ProcedureMaterialReservationStore(instance.body_store().reservation_root).locked()
         )
-        observe(coordinate)
-        already = existing is not None and not any(bodies_state.values())
-        if not any(bodies_state.values()) and existing is None:
-            raise _refuse(
-                "cruxible.capture.erasure_nothing_retained",
-                f"Capture {digest} holds no body to erase: the store no longer has it",
-                repair_line=(
-                    "Nothing is retained, so nothing can be erased; get the Capture to see "
-                    "its status"
-                ),
-                digest=digest,
+        with publication_lock:
+            digest = _full_capture_digest(instance, head, request.capture_digest)
+            envelope, contract, bodies, citing, left = _checked(
+                instance, head, digest, git_oid=main
             )
-        rule = _erasure_rule(contract)
-        assert rule is not None  # _checked refused otherwise
-        # Bytes present are erased under a new record, whether they were stored
-        # again after an erasure or an interrupted erase left them.
-        draft = CaptureErasureRecord(
-            capture_digest=digest,
-            capture_contract=contract.identity.qualified,
-            capture_contract_digest=envelope.capture_contract_digest,
-            erasure_rule_digest=rule,
-            body_digests=bodies,
-            erased_by=actor_id,
-            erased_at=instance.recording_clock(),
-            because=request.because,
-        )
-        status: Literal["erased", "would_erase", "already_erased"] = (
-            "already_erased" if already else "would_erase" if previewing else "erased"
-        )
-        record = existing if already and existing is not None else draft
-        if not previewing and not already:
-            # The record lands first: an interrupted erase leaves it and the
-            # bytes, and erasing again appends another record.
-            record = store.record(
-                draft, actor_id=actor_id, coordinate=AcceptedCoordinate.from_internal(head)
+            bodies_state = {
+                body: bool(body_present(instance.body_store(), body)) for body in bodies
+            }
+            existing = store.for_capture(digest)
+            coordinate = StateCoordinate.of(
+                f"capture_erasure:{digest}",
+                {"bodies": bodies_state, "recorded": existing is not None},
             )
-            disk = instance.body_store()
-            for body in record.body_digests:
-                disk.erase(body)
+            observe(coordinate)
+            already = existing is not None and not any(bodies_state.values())
+            if not any(bodies_state.values()) and existing is None:
+                raise _refuse(
+                    "cruxible.capture.erasure_nothing_retained",
+                    f"Capture {digest} holds no body to erase: the store no longer has it",
+                    repair_line=(
+                        "Nothing is retained, so nothing can be erased; get the Capture to see "
+                        "its status"
+                    ),
+                    digest=digest,
+                )
+            rule = _erasure_rule(contract)
+            assert rule is not None  # _checked refused otherwise
+            # Bytes present are erased under a new record, whether they were stored
+            # again after an erasure or an interrupted erase left them.
+            draft = CaptureErasureRecord(
+                capture_digest=digest,
+                capture_contract=contract.identity.qualified,
+                capture_contract_digest=envelope.capture_contract_digest,
+                erasure_rule_digest=rule,
+                body_digests=bodies,
+                erased_by=actor_id,
+                erased_at=instance.recording_clock(),
+                because=request.because,
+            )
+            status: Literal["erased", "would_erase", "already_erased"] = (
+                "already_erased" if already else "would_erase" if previewing else "erased"
+            )
+            record = existing if already and existing is not None else draft
+            if not previewing and not already:
+                # The record lands first: an interrupted erase leaves it and the
+                # bytes, and erasing again appends another record.
+                record = store.record(
+                    draft, actor_id=actor_id, coordinate=AcceptedCoordinate.from_internal(head)
+                )
+                disk = instance.body_store()
+                for body in record.body_digests:
+                    disk.erase(body)
     listed = tuple(
         item.removeprefix("Claim:") for item in citing[:CAPTURE_ERASURE_MAX_LISTED_CLAIMS]
     )

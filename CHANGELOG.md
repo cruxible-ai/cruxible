@@ -7,6 +7,14 @@ that lands it; entries move under a version heading when the release is
 tagged. Work items for these changes live on the active release line in
 the project's own state instance.
 
+### Fixed
+
+- **Capture erasure is serialized with run Capture publication.** Final erasure
+  checks and deletion now share the instance's process-shared reachability lock
+  with run Capture publication (`produced_capture`, `emit_capture`, and source
+  Capture admission), so runs and Lines no longer need to be paused while
+  erasing.
+
 ## [0.8.3] - 2026-12-21
 
 A security release. Upgrade from any 0.8.x version, and upgrade
