@@ -657,6 +657,49 @@ class CaptureErasureStore:
                     )
         return found
 
+    def captures_erased_for_bodies(
+        self, body_digests: tuple[str, ...]
+    ) -> dict[str, frozenset[str]]:
+        """For each body digest, every Capture digest that recorded an erasure covering it.
+
+        Uses the existing ``erased_bodies(body_digest, sequence)`` primary key in
+        one open of the erasure projection (preview-safe via ``_preview_view()``),
+        avoiding per-Capture projection opens during shared-body erasure checks.
+        """
+
+        if not body_digests or not self.root.is_dir():
+            return {}
+        wanted = tuple(dict.fromkeys(body_digests))
+        wanted_set = frozenset(wanted)
+        found: dict[str, set[str]] = {}
+        if is_previewing():
+            with self._preview_view() as (disk, delta):
+                for entry in delta:
+                    cap = entry.record.capture_digest
+                    for body in entry.record.body_digests:
+                        if body in wanted_set:
+                            found.setdefault(body, set()).add(cap)
+                if disk is not None:
+                    for body in wanted:
+                        rows = disk.execute(
+                            "SELECT capture_digest FROM erased_bodies WHERE body_digest=?",
+                            (body,),
+                        ).fetchall()
+                        if rows:
+                            found.setdefault(body, set()).update(str(row[0]) for row in rows)
+            return {body: frozenset(caps) for body, caps in found.items()}
+        with self._locked() as conn:
+            if conn is None:
+                return {}
+            for body in wanted:
+                rows = conn.execute(
+                    "SELECT capture_digest FROM erased_bodies WHERE body_digest=?",
+                    (body,),
+                ).fetchall()
+                if rows:
+                    found.setdefault(body, set()).update(str(row[0]) for row in rows)
+        return {body: frozenset(caps) for body, caps in found.items()}
+
     def newest(
         self, *, limit: int, before: tuple[str, str, int] | None = None
     ) -> tuple[EventLocator, ...]:

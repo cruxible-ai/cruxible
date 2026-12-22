@@ -611,21 +611,13 @@ def _protected_record(instance: PlaybillInstance, body: str) -> str | None:
 
 
 def _capture_body_already_erased(
-    erasure_store: CaptureErasureStore,
+    erased_captures_by_body: Mapping[str, frozenset[str]],
     capture_digest: str,
     body_digest: str,
-    *,
-    has_erasures: bool,
-    cache: dict[str, CaptureErasureRecord | None],
 ) -> bool:
     """Whether ``capture_digest`` already recorded an erasure covering ``body_digest``."""
 
-    if not has_erasures:
-        return False
-    if capture_digest not in cache:
-        cache[capture_digest] = erasure_store.for_capture(capture_digest)
-    record = cache[capture_digest]
-    return record is not None and body_digest in record.body_digests
+    return capture_digest in erased_captures_by_body.get(body_digest, ())
 
 
 def _check_landed_run_captures(
@@ -636,9 +628,7 @@ def _check_landed_run_captures(
     target_rule: str,
     bodies: tuple[str, ...],
     contract_erasure_rule: Callable[[str], str | None],
-    erasure_store: CaptureErasureStore,
-    has_erasures: bool,
-    erasure_cache: dict[str, CaptureErasureRecord | None],
+    erased_captures_by_body: Mapping[str, frozenset[str]],
 ) -> None:
     """Refuse when any landed run Capture (cited or uncited) retains a body under a different rule.
 
@@ -820,13 +810,7 @@ def _check_landed_run_captures(
             if contract_erasure_rule(other_contract_digest) == target_rule:
                 continue
             if all(
-                _capture_body_already_erased(
-                    erasure_store,
-                    other_cap_digest,
-                    body_digest,
-                    has_erasures=has_erasures,
-                    cache=erasure_cache,
-                )
+                _capture_body_already_erased(erased_captures_by_body, other_cap_digest, body_digest)
                 for body_digest in bodies
             ):
                 continue
@@ -845,11 +829,7 @@ def _check_landed_run_captures(
                 if body_digest not in body_set or body_digest not in other_bodies:
                     continue
                 if _capture_body_already_erased(
-                    erasure_store,
-                    other_cap_digest,
-                    body_digest,
-                    has_erasures=has_erasures,
-                    cache=erasure_cache,
+                    erased_captures_by_body, other_cap_digest, body_digest
                 ):
                     continue
                 raise _refuse(
@@ -1031,9 +1011,11 @@ def _checked(
             contract_rules[other_contract_digest] = rule
             return rule
 
-        erasure_store = CaptureErasureStore(instance)
-        has_erasures = erasure_journal_present(instance)
-        erasure_cache: dict[str, CaptureErasureRecord | None] = {}
+        erased_captures_by_body = (
+            CaptureErasureStore(instance).captures_erased_for_bodies(bodies)
+            if erasure_journal_present(instance)
+            else {}
+        )
         provider_paths = accepted_provider_paths_for_cas_digests(instance, head, bodies)
         for body_digest in bodies:
             protected = (
@@ -1089,11 +1071,7 @@ def _checked(
             ).fetchall()
             for other_cap_digest, other_contract_digest in other_caps:
                 if _capture_body_already_erased(
-                    erasure_store,
-                    str(other_cap_digest),
-                    body_digest,
-                    has_erasures=has_erasures,
-                    cache=erasure_cache,
+                    erased_captures_by_body, str(other_cap_digest), body_digest
                 ):
                     continue
                 if _contract_erasure_rule(str(other_contract_digest)) != target_rule:
@@ -1111,9 +1089,7 @@ def _checked(
             target_rule=target_rule,
             bodies=bodies,
             contract_erasure_rule=_contract_erasure_rule,
-            erasure_store=erasure_store,
-            has_erasures=has_erasures,
-            erasure_cache=erasure_cache,
+            erased_captures_by_body=erased_captures_by_body,
         )
         citing = citing_live_claims(connection, digest)
         left = claims_left_without_evidence(instance, connection, citing, erasing=frozenset(bodies))

@@ -1473,3 +1473,77 @@ def test_reservation_lock_closes_descriptor_when_fstat_raises(
     monkeypatch.undo()
     with store.locked():
         pass
+
+
+def test_erasure_shared_body_check_opens_erasure_projection_once_across_many_captures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once erasures exist, shared-body check does O(1) erasure-projection opens, not O(N)."""
+
+    from cruxible_core.evidence.capture_erasures import CaptureErasureStore
+    from tests.test_procedures.test_procedure_source_runs import NOW, _actor
+
+    world = erasure_world(tmp_path, erasure=True)
+    target_bytes = world.instance.body_store().read(world.body, access=READ)
+    contract = _install_remote_source_and_contract(
+        world,
+        source_id="remote-batch-check",
+        contract_name="test.remote-batch-check",
+        erasure=False,
+    )
+    actor = _actor(world.instance)
+    for i in range(25):
+        at = NOW + timedelta(minutes=20, seconds=i)
+        service_admit_source_capture(
+            world.instance,
+            "remote-batch-check",
+            SourceCaptureAdmissionRequest(
+                capture_contract=contract.identity.name,
+                content_base64=base64.b64encode(f"unrelated-body-{i}\n".encode()).decode("ascii"),
+                observed_at=at,
+            ),
+            actor_context=actor.model_copy(update={"timestamp": at}),
+            evaluation_time=at,
+        )
+
+    # First erase establishes the erasure journal (has_erasures=True), then re-store target bytes.
+    first_preview = _erase(world)
+    assert first_preview.status == "would_erase"
+    assert _erase(world, dry_run=False, at=first_preview.coordinate.digest).status == "erased"
+    world.instance.body_store().store(target_bytes)
+
+    orig_locked = CaptureErasureStore._locked
+    orig_preview_view = CaptureErasureStore._preview_view
+    locked_opens = [0]
+    preview_opens = [0]
+
+    @contextmanager
+    def count_locked(store_self: CaptureErasureStore, *, create: bool = False) -> Any:
+        locked_opens[0] += 1
+        with orig_locked(store_self, create=create) as conn:
+            yield conn
+
+    @contextmanager
+    def count_preview_view(store_self: CaptureErasureStore) -> Any:
+        preview_opens[0] += 1
+        with orig_preview_view(store_self) as view:
+            yield view
+
+    monkeypatch.setattr(CaptureErasureStore, "_locked", count_locked)
+    monkeypatch.setattr(CaptureErasureStore, "_preview_view", count_preview_view)
+
+    # Preview: 1 open for captures_erased_for_bodies + 1 open for store.for_capture(target) = 2.
+    # Before batching, this opened the erasure projection 27+ times for 25 differing-rule Captures.
+    second_preview = _erase(world)
+    assert second_preview.status == "would_erase"
+    assert locked_opens[0] == 0
+    assert preview_opens[0] <= 2
+
+    # Commit: 1 open for captures_erased_for_bodies + 1 for for_capture(target) + 1 for record = 3.
+    preview_opens[0] = 0
+    locked_opens[0] = 0
+    second_erased = _erase(world, dry_run=False, at=second_preview.coordinate.digest)
+    assert second_erased.status == "erased"
+    assert preview_opens[0] == 0
+    assert locked_opens[0] <= 3
+    assert not world.instance.body_store().verify(world.body)
