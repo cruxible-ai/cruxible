@@ -564,6 +564,21 @@ class ClaimReobservationStore:
             self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         return LocalJournalBackend(self.root) if self.root.is_dir() else None
 
+    @classmethod
+    @contextmanager
+    def publication_lock(cls) -> Iterator[None]:
+        """Hold the re-observation lock outside ``ProcedureMaterialReservationStore.locked()``.
+
+        Acquiring callers that record content observations inside a Capture
+        publication critical section take this as the outer guard so the
+        canonical lock order ``holding_accepted_head() ->
+        claim_reobservations._LOCK -> ProcedureMaterialReservationStore.locked()``
+        is never inverted.
+        """
+
+        with _LOCK:
+            yield
+
     @contextmanager
     def _locked(self, *, create: bool = False) -> Iterator[sqlite3.Connection]:
         with _LOCK:

@@ -975,17 +975,38 @@ def test_erase_preview_changes_nothing_and_does_not_create_reservation_store(
 def test_exception_in_run_publication_releases_shared_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An exception raised inside run Capture publication releases the lock cleanly."""
+    """An exception raised on produced_capture preserves the fetch observation and releases locks."""
+
+    from cruxible_core.evidence.claim_reobservations import (
+        ClaimReobservationStore,
+        ReobservationReader,
+    )
 
     world = erasure_world(tmp_path, erasure=True)
-    _install_second_procedure(
+    boom_contract = _install_second_procedure(
         world,
         contract_name="test.boom-run",
         procedure_name="osv-boom-run",
         erasure=False,
     )
+    boom_contract_digest = capture_contract_digest(boom_contract).tagged
     preview = _erase(world)
     assert preview.status == "would_erase"
+
+    orig_observe = ClaimReobservationStore.observe
+    observed_calls: list[tuple[tuple[str, str, str], ...]] = []
+
+    def tracking_observe(
+        store_self: ClaimReobservationStore,
+        contents: Any,
+        **kwargs: Any,
+    ) -> Any:
+        observed_calls.append(
+            tuple(
+                (c.contract_digest, c.observed_content_digest, c.capture_digest) for c in contents
+            )
+        )
+        return orig_observe(store_self, contents, **kwargs)
 
     orig_append_events = ProcedureExecutor._append_events
     injected = [False]
@@ -999,18 +1020,33 @@ def test_exception_in_run_publication_releases_shared_lock(
             raise RuntimeError("injected crash inside publication critical section")
         return orig_append_events(self, admission, records, event_list)
 
+    monkeypatch.setattr(ClaimReobservationStore, "observe", tracking_observe)
     monkeypatch.setattr(ProcedureExecutor, "_append_events", exploding_append_events)
 
     state = _run_installed_procedure(world, "osv-boom-run", offset_minutes=40)
     assert injected[0]
     assert state.status == "internal_failed", state.terminal
 
-    # Lock must be released: a subsequent erase commit completes without hanging.
+    # Content observation MUST have been recorded before produced_capture failed.
+    assert len(observed_calls) == 1
+    obs_contract_digest, obs_content_digest, _obs_cap_digest = observed_calls[0][0]
+    assert obs_contract_digest == boom_contract_digest
+    recorded_at = ReobservationReader.of(world.instance).latest_observation(
+        boom_contract_digest, obs_content_digest
+    )
+    assert recorded_at is not None, (
+        "fetch content observation must survive produced_capture failure"
+    )
+
+    # Both observation and reachability locks must be released: another thread can
+    # acquire ClaimReobservationStore.publication_lock() and complete an erase commit.
     done = threading.Event()
     result: dict[str, Any] = {}
 
     def erase_after() -> None:
         try:
+            with ClaimReobservationStore.publication_lock():
+                pass
             result["out"] = _erase(world, dry_run=False, at=preview.coordinate.digest)
         except BaseException as exc:  # noqa: BLE001
             result["exc"] = exc

@@ -9,7 +9,7 @@ import time
 import zlib
 from collections import Counter
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import datetime, timedelta
@@ -1589,6 +1589,9 @@ class ReadCeilingExceeded(ExecutionError):
 
 class CaptureObservationsProtocol(Protocol):
     """The instance's Capture reuse and content observations, for an acquiring call."""
+
+    def observation_lock(self) -> AbstractContextManager[None]:
+        """Outer serialization lock taken before ``ProcedureMaterialReservationStore.locked()``."""
 
     def held_capture(self, content_key: str, *, commitment_digest: str) -> tuple[str, Any] | None:
         """The held Capture (digest, envelope) of these contents, when it may be reused."""
@@ -5475,15 +5478,20 @@ class ProcedureExecutor:
         built: dict[str, Any] = {}
         reused: set[str] = set()
         bodies: dict[str, bytes] = {}
-        refused_field: str | None = None
-        budget_exceeded: int | None = None
         produced_proofs: dict[str, str] = {}
         # Serialize Capture publication (CAS body/envelope stores, reuse lookup,
-        # and produced_capture journal append) against admin Capture erasure via
-        # the existing process-shared reachability lock. Provider execution stays
-        # before this section, and claim_reobservations.observe stays after it so
-        # lock order stays strictly acyclic.
-        with self.material_reservations.locked():
+        # content observation, and produced_capture journal append) against admin
+        # Capture erasure via the existing process-shared reachability lock.
+        # Provider execution stays before this section. Taking the re-observation
+        # store's lock as the outer guard preserves the canonical lock order
+        # (claim_reobservations._LOCK -> material_reservations.locked()) while
+        # keeping content observation recorded before produced_capture.
+        obs_lock = (
+            self.capture_observations.observation_lock()
+            if self.capture_observations is not None
+            else nullcontext()
+        )
+        with obs_lock, self.material_reservations.locked():
             for field in fields:
                 if field in dropped:
                     continue
@@ -5650,115 +5658,105 @@ class ProcedureExecutor:
                 # When the call's members were observed: their own fetch instants.
                 observed=tuple(wires[field].observed_at for field in built),
             )
-            refused_field = next(
-                (field for field in fields if decisions[field].disposition == "refused"),
-                None,
-            )
+            for item in built.values():
+                state.capture_sources[item.capture_digest] = str(
+                    getattr(item.envelope.source, "source_identity", "")
+                )
+            # Only what the call fetched was observed now: a derived output is a
+            # function of its inputs, observed when they all were (``_capture_span``
+            # derives its span from them), never stamped with the derive's own time
+            # (review 2c #8).
+            fetched = {field: item for field, item in built.items() if field not in derived_fields}
+            if fetched:
+                span = (
+                    min(wires[field].observed_at for field in fetched),
+                    max(wires[field].observed_at for field in fetched),
+                )
+                for item in fetched.values():
+                    state.capture_spans[item.capture_digest] = span
+                if self.capture_observations is not None:
+                    for item in fetched.values():
+                        state.observed_contents[item.capture_digest] = (
+                            item.envelope.capture_contract_digest,
+                            observed_content(item.envelope).digest,
+                        )
+                    # The fetch is the observation (ruling 1a): one record for the
+                    # call, keyed by the contents it observed, new or reused.
+                    self.capture_observations.observe(
+                        tuple(
+                            (
+                                item.envelope.capture_contract_digest,
+                                observed_content(item.envelope).digest,
+                                item.capture_digest,
+                            )
+                            for item in fetched.values()
+                        ),
+                        earliest=span[0],
+                        latest=span[1],
+                        run_id=admission.run_id,
+                        node_id=node.node_id,
+                        actor_id=admission.actor_context.actor_id,
+                        # D-R14: the Procedure whose call observed it, run-free.
+                        lineage={
+                            "procedure": admission.procedure_identity.qualified,
+                            "procedure_artifact_digest": admission.procedure_artifact_digest,
+                        },
+                    )
+            for field in fields:
+                if decisions[field].disposition == "refused":
+                    # The attempted reads remain journaled, but an ineligible
+                    # Capture is never published as an output of this run.
+                    reserved_store.release()
+                    self._refuse_acquisition(
+                        node,
+                        admission=admission,
+                        rule=rules[field],
+                        result=results[field],
+                        decision=decisions[field],
+                    )
             selected = tuple(
                 field for field in fields if decisions[field].disposition == "selected"
             )
-            if refused_field is not None:
-                # The attempted reads remain journaled, but an ineligible
-                # Capture is never published as an output of this run.
-                reserved_store.release()
-            elif member_keys and (
-                state.capture_bytes + sum(len(bodies[field]) for field in selected)
-                > admission.budget.max_capture_bytes
-            ):
+            if member_keys:
                 # Caps: max_items above, and every member counts toward the run's
                 # Capture bytes; past either, the call refuses before any member is
                 # bound, so nothing of the list is committed (D-R37 a3).
-                budget_exceeded = state.capture_bytes + sum(
-                    len(bodies[field]) for field in selected
-                )
-                reserved_store.release()
-            else:
-                new_selected = [field for field in selected if field not in reused]
-                if new_selected:
-                    produced_events: list[tuple[JournalEventKindV1, object]] = []
-                    for field in new_selected:
-                        acquisition = results[field].acquisition
-                        assert acquisition is not None
-                        produced_events.append(
-                            (
-                                "produced_capture",
-                                self._produced_capture_payload(
-                                    admission,
-                                    node=node,
-                                    rule=rules[field],
-                                    field=field,
-                                    acquisition=acquisition,
-                                    occurrence_path=occurrence.occurrence_path,
-                                    invocation_receipt_digest=receipts[field][1],
-                                    member_request_digest=member_requests.get(field),
-                                ),
-                            )
-                        )
-                    stored_produced = self._append_events(admission, records, produced_events)
-                    produced_proofs = {
-                        field: item.record.payload_digest
-                        for field, item in zip(new_selected, stored_produced, strict=True)
-                    }
-                reserved_store.release()
-        for item in built.values():
-            state.capture_sources[item.capture_digest] = str(
-                getattr(item.envelope.source, "source_identity", "")
-            )
-        # Only what the call fetched was observed now: a derived output is a
-        # function of its inputs, observed when they all were (``_capture_span``
-        # derives its span from them), never stamped with the derive's own time
-        # (review 2c #8).
-        fetched = {field: item for field, item in built.items() if field not in derived_fields}
-        if fetched:
-            span = (
-                min(wires[field].observed_at for field in fetched),
-                max(wires[field].observed_at for field in fetched),
-            )
-            for item in fetched.values():
-                state.capture_spans[item.capture_digest] = span
-            if self.capture_observations is not None:
-                for item in fetched.values():
-                    state.observed_contents[item.capture_digest] = (
-                        item.envelope.capture_contract_digest,
-                        observed_content(item.envelope).digest,
+                listed_bytes = sum(len(bodies[field]) for field in selected)
+                if state.capture_bytes + listed_bytes > admission.budget.max_capture_bytes:
+                    reserved_store.release()
+                    raise _BudgetExceeded(
+                        "max_capture_bytes",
+                        limit=admission.budget.max_capture_bytes,
+                        observed=state.capture_bytes + listed_bytes,
+                        node_id=node.node_id,
                     )
-                # The fetch is the observation (ruling 1a): one record for the
-                # call, keyed by the contents it observed, new or reused.
-                self.capture_observations.observe(
-                    tuple(
+            new_selected = [field for field in selected if field not in reused]
+            if new_selected:
+                produced_events: list[tuple[JournalEventKindV1, object]] = []
+                for field in new_selected:
+                    acquisition = results[field].acquisition
+                    assert acquisition is not None
+                    produced_events.append(
                         (
-                            item.envelope.capture_contract_digest,
-                            observed_content(item.envelope).digest,
-                            item.capture_digest,
+                            "produced_capture",
+                            self._produced_capture_payload(
+                                admission,
+                                node=node,
+                                rule=rules[field],
+                                field=field,
+                                acquisition=acquisition,
+                                occurrence_path=occurrence.occurrence_path,
+                                invocation_receipt_digest=receipts[field][1],
+                                member_request_digest=member_requests.get(field),
+                            ),
                         )
-                        for item in fetched.values()
-                    ),
-                    earliest=span[0],
-                    latest=span[1],
-                    run_id=admission.run_id,
-                    node_id=node.node_id,
-                    actor_id=admission.actor_context.actor_id,
-                    # D-R14: the Procedure whose call observed it, run-free.
-                    lineage={
-                        "procedure": admission.procedure_identity.qualified,
-                        "procedure_artifact_digest": admission.procedure_artifact_digest,
-                    },
-                )
-        if refused_field is not None:
-            self._refuse_acquisition(
-                node,
-                admission=admission,
-                rule=rules[refused_field],
-                result=results[refused_field],
-                decision=decisions[refused_field],
-            )
-        if budget_exceeded is not None:
-            raise _BudgetExceeded(
-                "max_capture_bytes",
-                limit=admission.budget.max_capture_bytes,
-                observed=budget_exceeded,
-                node_id=node.node_id,
-            )
+                    )
+                stored_produced = self._append_events(admission, records, produced_events)
+                produced_proofs = {
+                    field: item.record.payload_digest
+                    for field, item in zip(new_selected, stored_produced, strict=True)
+                }
+            reserved_store.release()
         # An omitted list member is dropped from its list, which is then
         # incomplete; its call's other outputs are unaffected (D-R37 a4).
         # A list the provider itself says is missing members (its result's
