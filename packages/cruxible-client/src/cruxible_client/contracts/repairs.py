@@ -453,6 +453,7 @@ RUNNABLE_REFUSAL_REPAIRS: Mapping[str, RepairOperation] = {
     "cruxible.next.lease_conflict": RepairOperation(operation="cruxible.next"),
     "cruxible.next.lease_ttl_invalid": RepairOperation(operation="cruxible.next"),
     "cruxible.next.cursor_mismatch": RepairOperation(operation="cruxible.next"),
+    "cruxible.next.ref_unsupported": RepairOperation(operation="cruxible.next"),
     "workspace_binding_invalid": RepairOperation(
         operation="cruxible.host.create",
         arguments={"workspace": ".", "replace": True},

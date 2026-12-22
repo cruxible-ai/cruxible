@@ -35,6 +35,7 @@ _MODEL = {
     "Cruxible.query": "kind where select follow order_by",
     "Cruxible.list": "model where filters",
     "Cruxible.get": "ref subject_id",
+    "Cruxible.next": "ref",
     "Cruxible.orient": "kind",
     "Cruxible.attest": "claim field",
     "Cruxible.duplicates": "kind",

@@ -6306,6 +6306,7 @@ def _evidence_erased_items(
     *,
     coordinate: AcceptedProjectionCoordinate,
     access_profile: CoverageAccessProfile,
+    claim_identities: tuple[str, ...] | None = None,
 ) -> tuple[PlaybillNextItemV1, ...]:
     """Live Claims left with no retained evidence: every cited Capture's body erased.
 
@@ -6313,15 +6314,21 @@ def _evidence_erased_items(
     generations; each row is confirmed here against this coordinate (still live,
     still citing, still erased), one indexed lookup per row. The verdict is not
     reinterpreted: the row resurfaces the Claim, and whoever reads it judges
-    what fresh observation, if any, it should rest on.
+    what fresh observation, if any, it should rest on. When ``claim_identities``
+    is provided, queries only those Claims in O(target Claims).
     """
 
     if not access_profile.permits("instance"):
         return ()
-    from cruxible_core.consumers.next.evidence import erased_claims
+    from cruxible_core.consumers.next.evidence import erased_claims, erased_claims_for
     from cruxible_core.evidence.capture_erasures import capture_erased
 
-    found = erased_claims(instance)
+    if claim_identities is not None:
+        if not claim_identities:
+            return ()
+        found = erased_claims_for(instance, claim_identities)
+    else:
+        found = erased_claims(instance)
     if not found:
         return ()
     items: list[PlaybillNextItemV1] = []
@@ -8078,69 +8085,12 @@ def _scoped_evidence_erased_items(
 ) -> tuple[PlaybillNextItemV1, ...]:
     """Erased-evidence rows for ``claim_identities`` only: O(target Claims)."""
 
-    if not access_profile.permits("instance") or not claim_identities:
-        return ()
-    from cruxible_core.consumers.next.evidence import erased_claims_for
-    from cruxible_core.evidence.capture_erasures import capture_erased
-
-    found = erased_claims_for(instance, claim_identities)
-    if not found:
-        return ()
-    items: list[PlaybillNextItemV1] = []
-    with instance.bind_accepted_projection(coordinate) as projection:
-        connection = projection.typed.connection
-        for row in found:
-            cited_rows = [
-                (str(item[0]), str(item[1]))
-                for item in connection.execute(
-                    "SELECT u.use_key, u.capture_digest FROM citation_uses u "
-                    "JOIN claims c ON c.identity=u.owner_key "
-                    "WHERE u.owner_kind='Claim' AND u.owner_key=? AND c.lifecycle='live' "
-                    "ORDER BY u.use_key",
-                    (row.claim_identity,),
-                )
-            ]
-            cited = {cap for _use_key, cap in cited_rows}
-            captures = tuple(digest for digest in row.capture_digests if digest in cited)
-            if not captures or not all(capture_erased(instance, digest) for digest in captures):
-                continue
-            claim_id = row.claim_identity.removeprefix("Claim:")
-            content = instance.blob_at(coordinate.git_oid, claim_path(claim_id))
-            if content is None:
-                continue
-            claim = parse_claim(content, path=claim_path(claim_id))
-            citation = next(
-                (use_key for use_key, cap in cited_rows if cap in captures),
-                None,
-            )
-            items.append(
-                _item(
-                    severity="warning",
-                    reason="claim_evidence_erased",
-                    subject_identity=row.claim_identity,
-                    related_identities=tuple(sorted(f"Capture:{digest}" for digest in captures)),
-                    detail={
-                        "erased_capture_digests": list(captures),
-                        "predicate": claim.statement.predicate,
-                        "checked_at": format_datetime(row.checked_at),
-                    },
-                    repair=PlaybillNextRepairV1(
-                        operation="cruxible.rebind",
-                        target=row.claim_identity,
-                        required_change="rebind_onto_a_fresh_capture_under_the_same_contract",
-                        operands_to_add=("capture", "because"),
-                        arguments={
-                            "claim_id": claim_id,
-                            **(
-                                {}
-                                if citation is None
-                                else {"citation": citation.partition(":")[2][:12]}
-                            ),
-                        },
-                    ),
-                )
-            )
-    return tuple(items)
+    return _evidence_erased_items(
+        instance,
+        coordinate=coordinate,
+        access_profile=access_profile,
+        claim_identities=claim_identities,
+    )
 
 
 def _scoped_prediction_items(
