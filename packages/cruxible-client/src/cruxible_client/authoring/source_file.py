@@ -429,6 +429,8 @@ def read_governed_sources(
     need_coordinate: bool = True,
     unregistered_out: set[str] | None = None,
     unregistered_supported_out: list[bool] | None = None,
+    citation_digests_out: dict[str, str] | None = None,
+    citation_digests_supported_out: list[bool] | None = None,
     initial_page: Any = None,
 ) -> tuple[AcceptedCoordinate, dict[str, SourceRegistration]]:
     """Page all governed SourceRegistrations from the daemon at one consistent coordinate."""
@@ -445,8 +447,12 @@ def read_governed_sources(
     wants_unregistered = cited_only and (
         unregistered_out is not None or unregistered_supported_out is not None
     )
+    wants_digests = cited_only and (
+        citation_digests_out is not None or citation_digests_supported_out is not None
+    )
     supports_unregistered_kw = False
-    if wants_unregistered:
+    supports_digests_kw = False
+    if wants_unregistered or wants_digests:
         import inspect
 
         sig_params: Mapping[str, inspect.Parameter] = {}
@@ -454,9 +460,9 @@ def read_governed_sources(
             sig_params = inspect.signature(client.list_sources).parameters
         except (TypeError, ValueError):
             sig_params = {}
-        supports_unregistered_kw = "include_unregistered_cited" in sig_params or any(
-            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
-        )
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        supports_unregistered_kw = "include_unregistered_cited" in sig_params or has_var_kw
+        supports_digests_kw = "include_citation_digests" in sig_params or has_var_kw
     pending_first = initial_page
     while True:
         if pending_first is not None:
@@ -474,6 +480,8 @@ def read_governed_sources(
                 list_kwargs["cited_only"] = True
             if wants_unregistered and supports_unregistered_kw:
                 list_kwargs["include_unregistered_cited"] = True
+            if first_page and wants_digests and supports_digests_kw:
+                list_kwargs["include_citation_digests"] = True
             page = client.list_sources(instance_id, **list_kwargs)
         page_oid = getattr(page, "git_oid", None)
         if pinned_at is None:
@@ -492,8 +500,16 @@ def read_governed_sources(
                 compiler_digest="sha256:" + "0" * 64,
             )
         extra_unregistered = getattr(page, "unregistered_cited_ids", None)
-        if first_page and unregistered_supported_out is not None:
-            unregistered_supported_out.append(extra_unregistered is not None)
+        extra_digests = getattr(page, "citation_source_digests", None)
+        if first_page:
+            if unregistered_supported_out is not None:
+                unregistered_supported_out.append(extra_unregistered is not None)
+            if citation_digests_supported_out is not None:
+                citation_digests_supported_out.append(isinstance(extra_digests, Mapping))
+            if citation_digests_out is not None and isinstance(extra_digests, Mapping):
+                for sid, dig in extra_digests.items():
+                    if isinstance(sid, str) and isinstance(dig, str):
+                        citation_digests_out[sid] = dig
         first_page = False
         if unregistered_out is not None and extra_unregistered:
             unregistered_out.update(

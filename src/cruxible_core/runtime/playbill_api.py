@@ -1127,6 +1127,7 @@ def playbill_list_sources(
     include_retired: bool = False,
     cited_only: bool = False,
     include_unregistered_cited: bool = False,
+    include_citation_digests: bool = False,
     ref: str | None = None,
     source_id: str | None = None,
     source_ids: Sequence[str] | None = None,
@@ -1196,11 +1197,26 @@ def playbill_list_sources(
                 unregistered_for_ref = tuple(sid for sid in cited_ids if sid not in registered_live)
             else:
                 unregistered_for_ref = ()
+        citation_digests_for_ref: dict[str, str] | None = None
+        if (
+            include_citation_digests
+            and after is None
+            and root is None
+            and (source_class is None or source_class == "workspace")
+        ):
+            from cruxible_core.consumers.next.facts import served_cited_source_digests
+
+            citation_digests_for_ref = (
+                served_cited_source_digests(instance, coordinate=coordinate, source_ids=cited_ids)
+                if cited_ids
+                else {}
+            )
         return SourceListResponse(
             git_oid=coordinate.git_oid,
             items=tuple(SourceListItem(source=src, artifact_digest=digest) for src, digest in rows),
             next_cursor=next_cursor,
             unregistered_cited_ids=unregistered_for_ref,
+            citation_source_digests=citation_digests_for_ref,
         )
     if source_id is not None:
         found = source_by_id(
@@ -1261,11 +1277,23 @@ def playbill_list_sources(
         and (source_class is None or source_class == "workspace")
     ):
         unregistered_cited_ids = list_unregistered_cited_source_ids(instance, coordinate)
+    citation_source_digests: dict[str, str] | None = None
+    if (
+        include_citation_digests
+        and cited_only
+        and after is None
+        and root is None
+        and (source_class is None or source_class == "workspace")
+    ):
+        from cruxible_core.consumers.next.facts import served_cited_source_digests
+
+        citation_source_digests = served_cited_source_digests(instance, coordinate=coordinate)
     return SourceListResponse(
         git_oid=coordinate.git_oid,
         items=tuple(SourceListItem(source=src, artifact_digest=digest) for src, digest in rows),
         next_cursor=next_cursor,
         unregistered_cited_ids=unregistered_cited_ids,
+        citation_source_digests=citation_source_digests,
     )
 
 

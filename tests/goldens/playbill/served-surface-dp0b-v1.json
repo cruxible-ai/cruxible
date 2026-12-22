@@ -2,8 +2,8 @@
   "format": "playbill-served-surface-v1",
   "succession": {
     "ratified_by": "maintainer",
-    "register_entry": "core-084-next-ref",
-    "surface_digest": "sha256:3f788dc33551c6cd995b87f71a4f37b791e7c03b437e6bd08af718fa37e8bab0"
+    "register_entry": "core-084-next-unchanged-shortcut",
+    "surface_digest": "sha256:369087d255de82b877b0175eb52a3d41c84cec2bcc22fa7fdae30d6a41fd7937"
   },
   "surface": {
     "cli_leaves": [
@@ -2141,7 +2141,7 @@
         "request_model": null,
         "request_schema_digest": null,
         "response_model": "cruxible_client.contracts.sources.SourceListResponse",
-        "response_schema_digest": "sha256:78fced2b46059435b825cda0cc0dd3d6742ec6dceed794adcdb846dedde1d671"
+        "response_schema_digest": "sha256:cfc767f67a95e3dde2d9264de9954b627b2cf06b78dcafe6d86b797cab6a5727"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.admit_source_capture",

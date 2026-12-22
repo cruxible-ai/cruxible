@@ -765,6 +765,7 @@ class CruxibleClient:
         include_retired: bool = False,
         cited_only: bool = False,
         include_unregistered_cited: bool = False,
+        include_citation_digests: bool = False,
         ref: str | None = None,
         source_id: str | None = None,
         source_ids: tuple[str, ...] | list[str] | None = None,
@@ -783,6 +784,8 @@ class CruxibleClient:
             params["cited_only"] = "true"
         if include_unregistered_cited:
             params["include_unregistered_cited"] = "true"
+        if include_citation_digests:
+            params["include_citation_digests"] = "true"
         if ref is not None:
             params["ref"] = ref
         if source_id is not None:
@@ -809,6 +812,7 @@ class CruxibleClient:
         include_retired: bool = False,
         cited_only: bool = False,
         include_unregistered_cited: bool = False,
+        include_citation_digests: bool = False,
         ref: str | None = None,
         source_id: str | None = None,
         source_ids: tuple[str, ...] | list[str] | None = None,
@@ -828,6 +832,7 @@ class CruxibleClient:
             include_retired=include_retired,
             cited_only=cited_only,
             include_unregistered_cited=include_unregistered_cited,
+            include_citation_digests=include_citation_digests,
             ref=ref,
             source_id=source_id,
             source_ids=source_ids,

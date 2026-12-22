@@ -319,6 +319,7 @@ class NextSourceObservation(_StrictNextModel):
     )
     scan_notes: tuple[str, ...]
     marker_notes: tuple[str, ...]
+    unchanged: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("observed_source_digest")
     @classmethod
@@ -335,6 +336,12 @@ class NextSourceObservation(_StrictNextModel):
 
     @model_validator(mode="after")
     def _source_shape(self) -> "NextSourceObservation":
+        if self.unchanged and (
+            self.occurrences or self.commitment_scan_proofs or self.citation_window_observations
+        ):
+            raise ValueError(
+                "an unchanged source observation cannot carry occurrences, proofs, or windows"
+            )
         expected_source = LogicalSourceIdentity(plane="external", identity=self.source_id)
         marker_ids = tuple(marker.stamp.block_id for marker in self.marker_summaries)
         if marker_ids != tuple(sorted(set(marker_ids), key=lambda item: item.encode("utf-8"))):
@@ -4546,6 +4553,25 @@ def _source_citation_item(
         if defect_notes is not None:
             return _citation_unobserved_item(commitment)
         return None
+    if observed.unchanged:
+        # Never trust `unchanged=True` blindly: verify the client's claimed
+        # observed_source_digest against this citation's recorded source_digest.
+        # On a mismatch (or a malformed commitment missing digest/length), fall
+        # through to the scan-proof check (which has no proof and reports
+        # citation_source_unobserved rather than silently passing).
+        if (
+            observed.observed_source_digest == commitment.source_digest
+            and commitment.commitment_digest is not None
+            and commitment.byte_length is not None
+        ):
+            defect_notes = (
+                observed_index.scan_defect_notes
+                if observed_index is not None
+                else _source_scan_defect_notes(observed)
+            )
+            if defect_notes is not None:
+                return _citation_unobserved_item(commitment)
+            return None
     if observed_index is not None:
         if commitment.commitment_digest is None or commitment.byte_length is None:
             return _citation_unobserved_item(commitment)
