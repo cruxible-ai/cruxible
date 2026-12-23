@@ -8,7 +8,7 @@ import json
 import time
 import zlib
 from collections import Counter
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -3279,12 +3279,16 @@ class ProcedureExecutor:
         claims_context: ClaimsContext | None = None,
         state_reader: StateTapReaderProtocol | None = None,
         capture_observations: CaptureObservationsProtocol | None = None,
-        pending_admission_bodies: Mapping[str, bytes] | None = None,
+        pending_admission_bodies: MutableMapping[tuple[str, str], bytes] | None = None,
     ) -> None:
         self.journal = journal
         # Capture reuse and content observations (rulings 1a, 1c), instance-bound.
         self.capture_observations = capture_observations
-        self.pending_admission_bodies: dict[str, bytes] = dict(pending_admission_bodies or {})
+        # Held only until admission_bound publishes (or admission refuses), then
+        # cleared in-place so raw workspace bytes are not retained across execution.
+        self.pending_admission_bodies: MutableMapping[tuple[str, str], bytes] = (
+            pending_admission_bodies if pending_admission_bodies is not None else {}
+        )
         self.bodies = bodies
         self.material_reservations = ProcedureMaterialReservationStore(bodies.reservation_root)
         self.run_index = run_index
@@ -3446,17 +3450,22 @@ class ProcedureExecutor:
                 if prepared.landed_capture_materials
                 else nullcontext()
             )
-            with admission_lock:
-                if prepared.landed_capture_materials:
-                    self._commit_and_verify_admission_inputs(prepared)
-                _start_stored, admission_stored = self._append_events(
-                    admission,
-                    records,
-                    (
-                        ("attempt_started", attempt_started_payload),
-                        ("admission_bound", prepared.bound_payload().model_dump(mode="json")),
-                    ),
-                )
+            try:
+                with admission_lock:
+                    if prepared.landed_capture_materials:
+                        self._commit_and_verify_admission_inputs(prepared)
+                    _start_stored, admission_stored = self._append_events(
+                        admission,
+                        records,
+                        (
+                            ("attempt_started", attempt_started_payload),
+                            ("admission_bound", prepared.bound_payload().model_dump(mode="json")),
+                        ),
+                    )
+            finally:
+                # Release freshly read workspace bytes as soon as admission_bound
+                # publishes (or admission refuses); nothing later in execution reads them.
+                self.pending_admission_bodies.clear()
 
         state = _RunState(
             outputs={},
@@ -3721,52 +3730,66 @@ class ProcedureExecutor:
 
         Called strictly while holding ``self.material_reservations.locked()`` right before
         ``admission_bound`` is appended:
-        - Pass 1 verifies all non-pending Capture envelopes and retained CAS bodies are
-          still present (refusing cleanly if an erasure finished first, never resurrecting
-          erased snapshot/remote/direct/trigger bytes).
-        - Pass 2 stores freshly read workspace bytes and newly built Capture envelopes so
-          the CAS bodies and ``admission_bound`` land atomically with respect to erasure.
+        - Pass 1 verifies every input's Capture envelope and retained CAS bodies that are
+          not owned by that specific input in ``pending_admission_bodies`` (keyed by
+          ``(input_name, digest)``). A freshly read workspace input with the same digest
+          never exempts another input (such as a snapshot ReadNode) from live CAS presence.
+        - Pass 2 stores freshly read workspace bytes and newly built Capture envelopes
+          only after every input has passed Pass 1, so CAS bodies and ``admission_bound``
+          land atomically with respect to erasure and refused admissions never restore
+          erased bytes.
         """
 
         pending = self.pending_admission_bodies
         for item in prepared.landed_capture_materials:
+            input_name = item.input.input_name
             cap_digest = item.input.capture_digest
-            if cap_digest not in pending and not self._admission_body_present(cap_digest):
+            if (input_name, cap_digest) not in pending and not self._admission_body_present(
+                cap_digest
+            ):
                 raise ProcedureBoundaryRefused(
                     "trigger_capture_unavailable",
                     f"Input Capture {cap_digest} envelope is unavailable at admission.",
                     details={
-                        "input_name": item.input.input_name,
+                        "input_name": input_name,
                         "capture_digest": cap_digest,
                     },
                 )
             for body_digest in capture_retained_body_digests(item.material.envelope):
-                if body_digest not in pending and not self._admission_body_present(body_digest):
+                if (input_name, body_digest) not in pending and not self._admission_body_present(
+                    body_digest
+                ):
                     raise ProcedureBoundaryRefused(
                         "trigger_capture_unavailable",
                         f"Input Capture {cap_digest} body {body_digest} is unavailable at "
                         "admission.",
                         details={
-                            "input_name": item.input.input_name,
+                            "input_name": input_name,
                             "capture_digest": cap_digest,
                             "body_digest": body_digest,
                         },
                     )
+        stored_digests: set[str] = set()
         for item in prepared.landed_capture_materials:
+            input_name = item.input.input_name
             cap_digest = item.input.capture_digest
             for body_digest in capture_retained_body_digests(item.material.envelope):
-                if body_digest in pending:
-                    stored_body = self.bodies.store(pending[body_digest])
+                body_key = (input_name, body_digest)
+                if body_key in pending and body_digest not in stored_digests:
+                    stored_body = self.bodies.store(pending[body_key])
                     if stored_body.digest != body_digest:
                         raise ExecutionError(
                             f"admitted input body digest {body_digest} did not reproduce"
                         )
-            if cap_digest in pending:
-                stored_env = self.bodies.store(pending[cap_digest])
+                    stored_digests.add(body_digest)
+            cap_key = (input_name, cap_digest)
+            if cap_key in pending and cap_digest not in stored_digests:
+                stored_env = self.bodies.store(pending[cap_key])
                 if stored_env.digest != cap_digest:
                     raise ExecutionError(
                         f"admitted input Capture envelope {cap_digest} did not reproduce"
                     )
+                stored_digests.add(cap_digest)
 
     def _preflight_source_runtime(
         self,

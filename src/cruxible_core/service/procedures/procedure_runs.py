@@ -3877,7 +3877,7 @@ def _prepare_direct_external_run(
         PreparedProcedureRun,
         Mapping[str, AcquisitionRule] | None,
         Mapping[str, CaptureContract],
-        dict[str, bytes],
+        dict[tuple[str, str], bytes],
     ]
     | ProcedureRunStateV2
 ):
@@ -3903,7 +3903,7 @@ def _prepare_direct_external_run(
         else None
     )
     landed_list: list[LandedCaptureRunMaterialV1] = []
-    pending_admission_bodies: dict[str, bytes] = {}
+    pending_admission_bodies: dict[tuple[str, str], bytes] = {}
     try:
         landed_list.extend(
             bind_governed_source_captures(
@@ -4241,7 +4241,7 @@ def service_run_playbill_procedure(
     prepared: PreparedProcedureRun
     acquisition_rules: Mapping[str, AcquisitionRule] | None = None
     capture_contracts: Mapping[str, CaptureContract] = {}
-    pending_admission_bodies: dict[str, bytes] = {}
+    pending_admission_bodies: dict[tuple[str, str], bytes] = {}
     try:
         from cruxible_core.service.procedures.source_inputs import governed_source_bindings
 
@@ -4421,6 +4421,7 @@ def service_run_playbill_procedure(
             raise ProcedureRunNotCurrent(f"{ProcedureRunNotCurrent.code}: {exc}") from exc
         raise
     finally:
+        pending_admission_bodies.clear()
         if direct_reservations:
             res_store = ProcedureMaterialReservationStore(instance.body_store().reservation_root)
             for reservation in direct_reservations:
@@ -5316,7 +5317,7 @@ def _run_playbill_line_body(
             )
     from cruxible_core.service.procedures.source_inputs import bind_governed_source_captures
 
-    pending_admission_bodies: dict[str, bytes] = {}
+    pending_admission_bodies: dict[tuple[str, str], bytes] = {}
     try:
         governed_landed = bind_governed_source_captures(
             instance,
@@ -5790,6 +5791,7 @@ def _run_playbill_line_body(
             receipt=result.receipt,
         )
     finally:
+        pending_admission_bodies.clear()
         # admission_bound takes over retention before execution; before admission,
         # no durable run owns these leases. Release on refusals and exceptions too.
         store = ProcedureMaterialReservationStore(instance.body_store().reservation_root)

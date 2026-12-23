@@ -1200,7 +1200,7 @@ def bind_governed_source_captures(
     already_bound: Mapping[str, LandedCaptureRunMaterialV1] | None = None,
     can_read_restricted: bool = True,
     workspace_file_reader: WorkspaceFileReader | None = None,
-    pending_bodies: MutableMapping[str, bytes] | None = None,
+    pending_bodies: MutableMapping[tuple[str, str], bytes] | None = None,
 ) -> tuple[LandedCaptureRunMaterialV1, ...]:
     """Bind governed ``SourceRegistration`` inputs (native ``ReadNode`` or legacy annotations).
 
@@ -1533,9 +1533,11 @@ def bind_governed_source_captures(
                     f"({failure}).",
                 )
             if pending_bodies is not None:
-                # Defer only the envelope; never buffer snapshot CAS bytes in memory
-                # so an erasure completing before admission_bound cannot be undone.
-                pending_bodies[cap_digest] = render_capture_envelope(envelope)
+                # Defer only the envelope keyed by (input_name, digest); never buffer
+                # snapshot CAS bytes in memory so an erasure completing before
+                # admission_bound cannot be undone, even if another input reads identical
+                # workspace bytes.
+                pending_bodies[(output_key, cap_digest)] = render_capture_envelope(envelope)
             bound_materials.append(
                 LandedCaptureRunMaterialV1(
                     input=LandedCaptureRunInputV1(
@@ -1673,8 +1675,10 @@ def bind_governed_source_captures(
             if pending_bodies is not None:
                 # Commit the freshly read workspace bytes and envelope inside the
                 # admission reachability lock right before admission_bound appends.
-                pending_bodies[body_digest] = raw
-                pending_bodies[cap_digest] = render_capture_envelope(envelope)
+                # Key by (input_name, digest) so freshly read workspace bytes only
+                # satisfy this input and never exempt another input sharing the digest.
+                pending_bodies[(output_key, body_digest)] = raw
+                pending_bodies[(output_key, cap_digest)] = render_capture_envelope(envelope)
             bound_materials.append(
                 LandedCaptureRunMaterialV1(
                     input=LandedCaptureRunInputV1(

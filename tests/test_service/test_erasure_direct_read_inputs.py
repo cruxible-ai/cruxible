@@ -950,3 +950,348 @@ def test_overlap_snapshot_read_node_erase_first_refuses_admission_unavailable(
     assert state.run_id is None
     assert present_saw_erase_done == [True]
     assert not world.instance.body_store().verify(world.body)
+
+
+def _install_mixed_native_read_procedure(
+    world: ErasureWorld,
+    *,
+    procedure_name: str,
+    snapshot_first: bool,
+    erasure: bool = False,
+) -> tuple[str, str]:
+    """Install a Procedure with one snapshot ReadNode and one workspace ReadNode on shared bytes.
+
+    Returns ``(snapshot_alias, workspace_alias)``. Step aliases are chosen so
+    ``snapshot_first=True`` puts the snapshot input first both in node order and in
+    ``input_name`` lexicographical order (``a_snap`` before ``z_ws``), while
+    ``snapshot_first=False`` puts the workspace input first (``a_ws`` before ``z_snap``).
+    """
+
+    from cruxible_client.contracts.authoring.inputs import ProcedureInput
+    from cruxible_client.contracts.proposal_models import AuthenticatedActor
+    from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
+    from cruxible_core.service.authoring.documents import service_inspect_playbill_proposal
+
+    raw = world.instance.body_store().read(world.body, access=READ)
+    snap_alias = "a_snap" if snapshot_first else "z_snap"
+    ws_alias = "z_ws" if snapshot_first else "a_ws"
+    snap_source_id = f"{procedure_name}-snap-src"
+    ws_source_id = f"{procedure_name}-ws-src"
+    snap_contract_name = f"test.{procedure_name}-snap"
+    ws_contract_name = f"test.{procedure_name}-ws"
+
+    snap_contract = file_contract(name=snap_contract_name, erasure=erasure)
+    ws_contract = file_contract(name=ws_contract_name, erasure=erasure)
+    snap_source = SourceRegistration(
+        identity=ArtifactIdentity(kind="Source", name=snap_source_id),
+        observation="static",
+        spec=SnapshotSourceSpec(
+            body_digest=world.body,
+            byte_length=len(raw),
+            label="orders.json",
+        ),
+    )
+    ws_source = SourceRegistration(
+        identity=ArtifactIdentity(kind="Source", name=ws_source_id),
+        observation="live",
+        spec=WorkspaceSourceSpec(path="data/osv-advisory.json"),
+    )
+    inspection = submit_member_candidate(
+        world.instance,
+        members={
+            capture_contract_path(snap_contract.identity.name): render_capture_contract(
+                snap_contract
+            ),
+            capture_contract_path(ws_contract.identity.name): render_capture_contract(ws_contract),
+            source_path(snap_source_id): render_source(snap_source),
+            source_path(ws_source_id): render_source(ws_source),
+        },
+        actor_id="owner",
+        proposal_name=f"add-mixed-src-{procedure_name}",
+        proposal_family="claim-type",
+        timestamp="2026-09-12T12:18:00.000000Z",
+    )
+    accept_proposal(world.instance, world.owner, inspection)
+
+    seq = Sequence(
+        procedure_name,
+        output={
+            snap_alias: f"capture<{snap_contract_name}>",
+            ws_alias: f"capture<{ws_contract_name}>",
+        },
+    )
+    if snapshot_first:
+        snap_step = seq.read_source(
+            snap_alias,
+            source_id=snap_source_id,
+            source_class="snapshot",
+            capture_contract=snap_contract_name,
+        )
+        ws_step = seq.read_source(
+            ws_alias,
+            source_id=ws_source_id,
+            capture_contract=ws_contract_name,
+        )
+    else:
+        ws_step = seq.read_source(
+            ws_alias,
+            source_id=ws_source_id,
+            capture_contract=ws_contract_name,
+        )
+        snap_step = seq.read_source(
+            snap_alias,
+            source_id=snap_source_id,
+            source_class="snapshot",
+            capture_contract=snap_contract_name,
+        )
+    seq.returns(
+        ReturnFields(
+            fields={
+                snap_alias: snap_step["capture"],
+                ws_alias: ws_step["capture"],
+            }
+        )
+    )
+    coordinator = AuthoringIntentCoordinator.for_instance(world.instance)
+    submitted = coordinator.submit_input(
+        actor=AuthenticatedActor(actor_id="owner"),
+        input=ProcedureInput(kind="procedure", spec=seq.spec()),
+        canonical_timestamp="2026-09-12T12:18:05.000000Z",
+    )
+    assert submitted.status.proposal_id is not None, submitted.intent.last_preflight
+    accept_proposal(
+        world.instance,
+        world.owner,
+        service_inspect_playbill_proposal(world.instance, proposal_id=submitted.status.proposal_id),
+    )
+    return snap_alias, ws_alias
+
+
+@pytest.mark.parametrize("snapshot_first", [True, False], ids=["snapshot_first", "workspace_first"])
+def test_mixed_snapshot_and_workspace_read_nodes_refuse_after_erase_before_admission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    snapshot_first: bool,
+) -> None:
+    """Mixed snapshot + workspace ReadNodes on identical bytes must refuse if erase finishes first.
+
+    A freshly read workspace input with the same digest MUST NOT exempt a snapshot input from
+    the live CAS presence check, and MUST NOT resurrect the erased body when admission refuses.
+    """
+
+    world = erasure_world(tmp_path, erasure=True)
+    proc_name = f"mixed-erase-{'snap-first' if snapshot_first else 'ws-first'}"
+    _install_mixed_native_read_procedure(
+        world,
+        procedure_name=proc_name,
+        snapshot_first=snapshot_first,
+        erasure=False,
+    )
+    preview = _erase(world)
+    assert preview.status == "would_erase"
+
+    run_after_active = threading.Event()
+    release_run = threading.Event()
+    run_tid: list[int] = []
+    orig_active = ProcedureMaterialReservationStore.active
+
+    def hooked_active(store_self: ProcedureMaterialReservationStore) -> Any:
+        res = orig_active(store_self)
+        if run_tid and threading.get_ident() == run_tid[0]:
+            run_after_active.set()
+            assert release_run.wait(timeout=TIMEOUT)
+        return res
+
+    monkeypatch.setattr(ProcedureMaterialReservationStore, "active", hooked_active)
+
+    run_res: dict[str, Any] = {}
+
+    def run_worker() -> None:
+        run_tid.append(threading.get_ident())
+        try:
+            run_res["state"] = _run_native(
+                world,
+                proc_name,
+                offset_minutes=45,
+                workspace_file_reader=_workspace_reader(world),
+            )
+        except BaseException as exc:  # noqa: BLE001
+            run_res["exc"] = exc
+        finally:
+            run_after_active.set()
+
+    t_run = threading.Thread(target=run_worker, daemon=True)
+    t_run.start()
+    assert run_after_active.wait(timeout=TIMEOUT)
+    assert "exc" not in run_res, run_res.get("exc")
+
+    # Complete erasure while the run is paused right before admission_lock.
+    erased = _erase(world, dry_run=False, at=preview.coordinate.digest)
+    assert erased.status == "erased"
+    assert not world.instance.body_store().verify(world.body)
+
+    release_run.set()
+    t_run.join(timeout=TIMEOUT)
+
+    assert "exc" not in run_res, run_res.get("exc")
+    state = run_res["state"]
+    assert state.status == "admission_refused", state.terminal
+    assert state.terminal is not None
+    assert state.terminal.code == "trigger_capture_unavailable"
+    assert state.run_id is None
+    # Workspace bytes must NOT have been written to CAS when admission refused.
+    assert not world.instance.body_store().verify(world.body)
+    assert body_present(world.instance.body_store(), world.body) is False
+
+
+@pytest.mark.parametrize("snapshot_first", [True, False], ids=["snapshot_first", "workspace_first"])
+def test_mixed_snapshot_and_workspace_read_nodes_succeed_without_erase(
+    tmp_path: Path,
+    snapshot_first: bool,
+) -> None:
+    """Mixed snapshot + workspace ReadNodes on identical bytes succeed cleanly with no erase."""
+
+    world = erasure_world(tmp_path, erasure=True)
+    expected_bytes = world.instance.body_store().read(world.body, access=READ)
+    proc_name = f"mixed-ok-{'snap-first' if snapshot_first else 'ws-first'}"
+    snap_alias, ws_alias = _install_mixed_native_read_procedure(
+        world,
+        procedure_name=proc_name,
+        snapshot_first=snapshot_first,
+        erasure=False,
+    )
+
+    state = _run_native(
+        world,
+        proc_name,
+        offset_minutes=50,
+        workspace_file_reader=_workspace_reader(world),
+    )
+    assert state.status == "succeeded", state.terminal
+    assert state.run_id is not None
+    assert state.result[snap_alias] != state.result[ws_alias]
+    assert world.instance.body_store().verify(world.body)
+
+    replay_inputs = service_playbill_procedure_run_replay_inputs(
+        world.instance, run_id=state.run_id, access=READ
+    )
+    for alias in (snap_alias, ws_alias):
+        entry = replay_inputs.inputs[alias]
+        assert entry.kind == "file" and entry.file is not None
+        assert entry.file.capture_digest == state.result[alias]
+        assert entry.file.bytes_digest == world.body
+        assert base64.b64decode(entry.file.content_base64) == expected_bytes
+
+
+def test_pending_admission_bodies_released_immediately_after_admission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pending workspace bytes are cleared as soon as admission_bound publishes (and on refusal)."""
+
+    import cruxible_core.service.procedures.source_inputs as source_inputs_mod
+
+    world = erasure_world(tmp_path, erasure=True)
+    _install_native_read_procedure(
+        world,
+        source_id="ws-release-test",
+        source_spec=WorkspaceSourceSpec(path="data/osv-advisory.json"),
+        contract_name="test.ws-release-test",
+        procedure_name="native-ws-release-test",
+        erasure=False,
+    )
+
+    caller_dicts: list[dict[Any, bytes]] = []
+    seen_during_commit: list[int] = []
+    seen_during_walk: list[tuple[int, int]] = []
+
+    orig_bind = source_inputs_mod.bind_governed_source_captures
+    orig_commit = ProcedureExecutor._commit_and_verify_admission_inputs
+    orig_walk = ProcedureExecutor._walk
+
+    def hooked_bind(*args: Any, **kwargs: Any) -> Any:
+        pending = kwargs.get("pending_bodies")
+        if isinstance(pending, dict):
+            caller_dicts.append(pending)
+        return orig_bind(*args, **kwargs)
+
+    def hooked_commit(exec_self: ProcedureExecutor, prepared: Any) -> Any:
+        seen_during_commit.append(len(exec_self.pending_admission_bodies))
+        return orig_commit(exec_self, prepared)
+
+    def hooked_walk(exec_self: ProcedureExecutor, *args: Any, **kwargs: Any) -> Any:
+        seen_during_walk.append((len(exec_self.pending_admission_bodies), len(caller_dicts[-1])))
+        return orig_walk(exec_self, *args, **kwargs)
+
+    monkeypatch.setattr(source_inputs_mod, "bind_governed_source_captures", hooked_bind)
+    monkeypatch.setattr(ProcedureExecutor, "_commit_and_verify_admission_inputs", hooked_commit)
+    monkeypatch.setattr(ProcedureExecutor, "_walk", hooked_walk)
+
+    state = _run_native(
+        world,
+        "native-ws-release-test",
+        offset_minutes=55,
+        workspace_file_reader=_workspace_reader(world),
+    )
+    assert state.status == "succeeded", state.terminal
+    assert len(caller_dicts) == 1
+    assert seen_during_commit == [2]
+    assert seen_during_walk == [(0, 0)]
+    assert len(caller_dicts[0]) == 0
+
+    # Also verify pending bytes are cleared on refused admission (mixed snapshot + workspace).
+    refused_dir = tmp_path / "refused"
+    refused_dir.mkdir()
+    world2 = erasure_world(refused_dir, erasure=True)
+    _install_mixed_native_read_procedure(
+        world2,
+        procedure_name="mixed-release-refused",
+        snapshot_first=True,
+        erasure=False,
+    )
+    caller_dicts.clear()
+    seen_during_commit.clear()
+    preview = _erase(world2)
+    run_after_active = threading.Event()
+    release_run = threading.Event()
+    run_tid: list[int] = []
+    orig_active = ProcedureMaterialReservationStore.active
+
+    def hooked_active(store_self: ProcedureMaterialReservationStore) -> Any:
+        res = orig_active(store_self)
+        if run_tid and threading.get_ident() == run_tid[0]:
+            run_after_active.set()
+            assert release_run.wait(timeout=TIMEOUT)
+        return res
+
+    monkeypatch.setattr(ProcedureMaterialReservationStore, "active", hooked_active)
+
+    run_res: dict[str, Any] = {}
+
+    def run_worker() -> None:
+        run_tid.append(threading.get_ident())
+        try:
+            run_res["state"] = _run_native(
+                world2,
+                "mixed-release-refused",
+                offset_minutes=60,
+                workspace_file_reader=_workspace_reader(world2),
+            )
+        except BaseException as exc:  # noqa: BLE001
+            run_res["exc"] = exc
+        finally:
+            run_after_active.set()
+
+    t_run = threading.Thread(target=run_worker, daemon=True)
+    t_run.start()
+    assert run_after_active.wait(timeout=TIMEOUT)
+    erased = _erase(world2, dry_run=False, at=preview.coordinate.digest)
+    assert erased.status == "erased"
+    release_run.set()
+    t_run.join(timeout=TIMEOUT)
+
+    assert "exc" not in run_res, run_res.get("exc")
+    assert run_res["state"].status == "admission_refused"
+    assert len(caller_dicts) == 1
+    assert seen_during_commit == [3]
+    assert len(caller_dicts[0]) == 0

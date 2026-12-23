@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, MutableMapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -566,7 +566,7 @@ def service_execute_direct_procedure(
     claims_context: ClaimsContext | None = None,
     state_reader: StateTapReaderProtocol | None = None,
     capture_observations: CaptureObservationsProtocol | None = None,
-    pending_admission_bodies: Mapping[str, bytes] | None = None,
+    pending_admission_bodies: MutableMapping[tuple[str, str], bytes] | None = None,
 ) -> ProcedureRunResultV1:
     """Execute through the shared runtime; no transport duplicates orchestration.
 
