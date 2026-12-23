@@ -356,6 +356,9 @@ def test_overlap_erase_first_run_republishes_bytes_without_losing_body(
     erase_before_unlink = threading.Event()
     allow_erase_unlink = threading.Event()
     erase_finished = threading.Event()
+    # Set at the unlink, still under the lock: the next holder may run before the erase
+    # thread gets to set ``erase_finished``.
+    erase_unlinked = threading.Event()
     run_blocked_or_done = threading.Event()
     erase_lock_depth = [0]
     run_lock_depth = [0]
@@ -375,7 +378,10 @@ def test_overlap_erase_first_run_republishes_bytes_without_losing_body(
         if digest == world.body:
             erase_before_unlink.set()
             assert allow_erase_unlink.wait(timeout=TIMEOUT), "timed out waiting to unlink"
-        return orig_erase(cas_self, digest)
+        erased = orig_erase(cas_self, digest)
+        if digest == world.body:
+            erase_unlinked.set()
+        return erased
 
     def hooked_cas_store(cas_self: ContentAddressedBodyStore, content: bytes, **kwargs: Any) -> Any:
         if (
@@ -385,7 +391,7 @@ def test_overlap_erase_first_run_republishes_bytes_without_losing_body(
         ):
             _assert_flock_held(lock_path, context="CallNode body store")
             store_observations.append(
-                (run_lock_depth[0], run_lock_epoch[0], erase_finished.is_set())
+                (run_lock_depth[0], run_lock_epoch[0], erase_unlinked.is_set())
             )
         return orig_store(cas_self, content, **kwargs)
 
@@ -402,7 +408,7 @@ def test_overlap_erase_first_run_republishes_bytes_without_losing_body(
             # CallNode guard kept reachability.lock held continuously since body store.
             _assert_flock_held(lock_path, context="CallNode produced_capture boundary")
             append_observations.append(
-                (run_lock_depth[0], run_lock_epoch[0], erase_finished.is_set())
+                (run_lock_depth[0], run_lock_epoch[0], erase_unlinked.is_set())
             )
         return orig_append_events(self, admission, records, event_list)
 
@@ -534,6 +540,9 @@ def test_overlap_erase_first_same_contract_does_not_reuse_erased_capture(
     erase_before_unlink = threading.Event()
     allow_erase_unlink = threading.Event()
     erase_finished = threading.Event()
+    # Set at the unlink, still under the lock: the next holder may run before the erase
+    # thread gets to set ``erase_finished``.
+    erase_unlinked = threading.Event()
     run_blocked_or_done = threading.Event()
     erase_lock_depth = [0]
     run_lock_depth = [0]
@@ -555,7 +564,10 @@ def test_overlap_erase_first_same_contract_does_not_reuse_erased_capture(
         if digest == world.body:
             erase_before_unlink.set()
             assert allow_erase_unlink.wait(timeout=TIMEOUT), "timed out waiting to unlink"
-        return orig_erase(cas_self, digest)
+        erased = orig_erase(cas_self, digest)
+        if digest == world.body:
+            erase_unlinked.set()
+        return erased
 
     def hooked_cas_store(cas_self: ContentAddressedBodyStore, content: bytes, **kwargs: Any) -> Any:
         if (
@@ -565,7 +577,7 @@ def test_overlap_erase_first_same_contract_does_not_reuse_erased_capture(
         ):
             _assert_flock_held(lock_path, context="same-contract body store")
             store_observations.append(
-                (run_lock_depth[0], run_lock_epoch[0], erase_finished.is_set())
+                (run_lock_depth[0], run_lock_epoch[0], erase_unlinked.is_set())
             )
         return orig_store(cas_self, content, **kwargs)
 
@@ -575,7 +587,7 @@ def test_overlap_erase_first_same_contract_does_not_reuse_erased_capture(
         if run_thread_id and threading.get_ident() == run_thread_id[0]:
             _assert_flock_held(lock_path, context="same-contract held_capture lookup")
             held_observations.append(
-                (run_lock_depth[0], run_lock_epoch[0], erase_finished.is_set())
+                (run_lock_depth[0], run_lock_epoch[0], erase_unlinked.is_set())
             )
         return orig_held(obs_self, content_key, commitment_digest=commitment_digest)
 
@@ -590,7 +602,7 @@ def test_overlap_erase_first_same_contract_does_not_reuse_erased_capture(
         ):
             _assert_flock_held(lock_path, context="same-contract produced_capture boundary")
             append_observations.append(
-                (run_lock_depth[0], run_lock_epoch[0], erase_finished.is_set())
+                (run_lock_depth[0], run_lock_epoch[0], erase_unlinked.is_set())
             )
         return orig_append_events(self, admission, records, event_list)
 
@@ -820,6 +832,9 @@ def test_overlap_source_capture_admission_erase_first(
     erase_before_unlink = threading.Event()
     allow_erase_unlink = threading.Event()
     erase_finished = threading.Event()
+    # Set at the unlink, still under the lock: the next holder may run before the erase
+    # thread gets to set ``erase_finished``.
+    erase_unlinked = threading.Event()
     admit_blocked_or_done = threading.Event()
     erase_lock_depth = [0]
     admit_lock_depth = [0]
@@ -846,7 +861,10 @@ def test_overlap_source_capture_admission_erase_first(
         if digest == world.body:
             erase_before_unlink.set()
             assert allow_erase_unlink.wait(timeout=TIMEOUT)
-        return orig_erase(cas_self, digest)
+        erased = orig_erase(cas_self, digest)
+        if digest == world.body:
+            erase_unlinked.set()
+        return erased
 
     def hooked_cas_store(cas_self: ContentAddressedBodyStore, content: bytes, **kwargs: Any) -> Any:
         if (
@@ -856,7 +874,7 @@ def test_overlap_source_capture_admission_erase_first(
         ):
             _assert_flock_held(lock_path, context="remote source admission body store")
             store_observations.append(
-                (admit_lock_depth[0], admit_lock_epoch[0], erase_finished.is_set())
+                (admit_lock_depth[0], admit_lock_epoch[0], erase_unlinked.is_set())
             )
         return orig_store(cas_self, content, **kwargs)
 
@@ -868,7 +886,7 @@ def test_overlap_source_capture_admission_erase_first(
         ):
             _assert_flock_held(lock_path, context="remote source admission append boundary")
             append_observations.append(
-                (admit_lock_depth[0], admit_lock_epoch[0], erase_finished.is_set())
+                (admit_lock_depth[0], admit_lock_epoch[0], erase_unlinked.is_set())
             )
         return orig_writer_append(writer_self, **kwargs)
 

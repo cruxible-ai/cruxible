@@ -543,6 +543,9 @@ def test_overlap_workspace_read_node_erase_first_republishes_without_losing_body
     erase_before_unlink = threading.Event()
     allow_erase_unlink = threading.Event()
     erase_finished = threading.Event()
+    # Set at the unlink, still under the lock: the next holder may run before the erase
+    # thread gets to set ``erase_finished``.
+    erase_unlinked = threading.Event()
     run_blocked_or_done = threading.Event()
 
     erase_lock_depth = [0]
@@ -579,7 +582,10 @@ def test_overlap_workspace_read_node_erase_first_republishes_without_losing_body
         if digest == world.body:
             erase_before_unlink.set()
             assert allow_erase_unlink.wait(timeout=TIMEOUT)
-        return orig_erase(cas_self, digest)
+        erased = orig_erase(cas_self, digest)
+        if digest == world.body:
+            erase_unlinked.set()
+        return erased
 
     def hooked_cas_store(cas_self: ContentAddressedBodyStore, content: bytes, **kwargs: Any) -> Any:
         if (
@@ -589,7 +595,7 @@ def test_overlap_workspace_read_node_erase_first_republishes_without_losing_body
         ):
             _assert_flock_held(lock_path, context="workspace ReadNode body store at admission")
             store_observations.append(
-                (run_lock_depth[0], run_lock_epoch[0], erase_finished.is_set())
+                (run_lock_depth[0], run_lock_epoch[0], erase_unlinked.is_set())
             )
         return orig_store(cas_self, content, **kwargs)
 
@@ -604,7 +610,7 @@ def test_overlap_workspace_read_node_erase_first_republishes_without_losing_body
         ):
             _assert_flock_held(lock_path, context="workspace ReadNode admission_bound boundary")
             append_observations.append(
-                (run_lock_depth[0], run_lock_epoch[0], erase_finished.is_set())
+                (run_lock_depth[0], run_lock_epoch[0], erase_unlinked.is_set())
             )
         return orig_append_events(self, admission, records, event_list)
 
@@ -847,6 +853,9 @@ def test_overlap_snapshot_read_node_erase_first_refuses_admission_unavailable(
     erase_before_unlink = threading.Event()
     allow_erase_unlink = threading.Event()
     erase_finished = threading.Event()
+    # Set at the unlink, still under the lock: the next holder may run before the erase
+    # thread gets to set ``erase_finished``.
+    erase_unlinked = threading.Event()
     run_blocked_or_done = threading.Event()
 
     erase_lock_depth = [0]
@@ -871,14 +880,17 @@ def test_overlap_snapshot_read_node_erase_first_refuses_admission_unavailable(
 
     def hooked_present(exec_self: ProcedureExecutor, digest: str) -> bool:
         if run_tid and threading.get_ident() == run_tid[0] and digest == world.body:
-            present_saw_erase_done.append(erase_finished.is_set())
+            present_saw_erase_done.append(erase_unlinked.is_set())
         return orig_present(exec_self, digest)
 
     def hooked_cas_erase(cas_self: ContentAddressedBodyStore, digest: str) -> bool:
         if digest == world.body:
             erase_before_unlink.set()
             assert allow_erase_unlink.wait(timeout=TIMEOUT)
-        return orig_erase(cas_self, digest)
+        erased = orig_erase(cas_self, digest)
+        if digest == world.body:
+            erase_unlinked.set()
+        return erased
 
     @contextmanager
     def hooked_locked(store_self: ProcedureMaterialReservationStore) -> Any:
