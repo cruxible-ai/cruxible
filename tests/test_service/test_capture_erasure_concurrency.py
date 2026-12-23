@@ -1200,6 +1200,8 @@ def test_erase_preview_changes_nothing_and_does_not_create_reservation_store(
     res_root = instance.body_store().reservation_root
     assert not res_root.exists()
 
+    # The setup's writes refresh workspace refs on a background thread, which adds packs.
+    instance.settled_workspace_advertisement()
     before = _tree_digest(instance.root)
     req = CaptureEraseRequest(capture_digest=cap, because="Preview only.", dry_run=True)
     with change_entry(req.dry_run, "irreversible"):
@@ -1226,6 +1228,7 @@ def test_erase_preview_changes_nothing_and_does_not_create_reservation_store(
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     world = erasure_world(run_dir, erasure=True)
+    world.instance.settled_workspace_advertisement()
     before_run = _tree_digest(world.instance.root)
     preview2 = _erase(world)
     assert preview2.status == "would_erase"
