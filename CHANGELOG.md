@@ -7,6 +7,11 @@ that lands it; entries move under a version heading when the release is
 tagged. Work items for these changes live on the active release line in
 the project's own state instance.
 
+## [0.8.4] - 2026-12-22
+
+Ask `next` about one item, get a faster full `next`, and erase evidence safely
+while runs are active. Existing instances need no compiler upgrade.
+
 ### Added
 
 - **Ask `next` about one Subject or Claim:** `cruxible next REF`,
