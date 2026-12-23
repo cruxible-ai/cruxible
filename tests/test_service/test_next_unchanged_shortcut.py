@@ -865,6 +865,185 @@ def test_accepted_difference_budget_exhausted_note_for_unchanged_file(tmp_path: 
         _projection_processing_policy.reset(token)
 
 
+def test_accepted_difference_skipping_unchanged_frees_scan_budget_for_changed_file(
+    tmp_path: Path,
+) -> None:
+    """Pins maintainer ruling (Item 3, mixed-scan budget): skipping unchanged files may
+    free scan budget, so a changed file may be checked more fully than a full scan would.
+    Accepted: the result may be more complete, never less.
+
+    With an unchanged file that sorts first (``ws.aaa_unchanged``) under a tight 390-byte
+    scan budget, a full scan exhausts budget on the unchanged file and leaves the changed
+    file unchecked (``citation_source_unobserved``), whereas the shortcut skips the
+    unchanged file and resolves the changed file to a definite result (``citation_drifted``
+    / clean). Under a budget where the full scan checks the changed files, the shortcut
+    checks them identically (never less).
+    """
+
+    instance, workspace = _seed_custom_world(
+        tmp_path,
+        files=(
+            (
+                "ws.aaa_unchanged",
+                "aaa_unchanged.md",
+                "# Unchanged First\n" + ("padding line for tight budget!!\n" * 10) + "AAA_STABLE\n",
+            ),
+            (
+                "ws.bbb_changed",
+                "bbb_changed.md",
+                "# Changed Second\ncontext padding line\nBBB_ORIGINAL_CLAUSE\n",
+            ),
+            (
+                "ws.ccc_moved",
+                "ccc_moved.md",
+                "# Moved Third\ncontext padding line\nCCC_MOVED_CLAUSE\n",
+            ),
+        ),
+    )
+
+    def _obs(ev: FileEvidence) -> dict[str, Any]:
+        o = observe_evidence(ev, workspace=workspace)
+        assert o is not None
+        return o.model_dump(mode="json")
+
+    res_write = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed tight-budget mixed workspace with unchanged file sorting first.",
+                "full_ids": True,
+                "sources": [
+                    WriteSourceRegistration(
+                        source_id=sid,
+                        spec=WorkspaceSourceSpec(root="default", path=rel),
+                    ).model_dump(mode="json")
+                    for sid, rel in (
+                        ("ws.aaa_unchanged", "aaa_unchanged.md"),
+                        ("ws.bbb_changed", "bbb_changed.md"),
+                        ("ws.ccc_moved", "ccc_moved.md"),
+                    )
+                ],
+                "changes": [
+                    {
+                        "op": "add",
+                        "subject": f"{KIND}/wi-budget",
+                        "field": "note",
+                        "value": "unchanged-first",
+                        "evidence": _obs(FileEvidence(file="aaa_unchanged.md#AAA_STABLE")),
+                    },
+                    {
+                        "op": "add",
+                        "subject": f"{KIND}/wi-budget",
+                        "field": "note",
+                        "value": "changed-second",
+                        "evidence": _obs(FileEvidence(file="bbb_changed.md#BBB_ORIGINAL_CLAUSE")),
+                    },
+                    {
+                        "op": "add",
+                        "subject": f"{KIND}/wi-budget",
+                        "field": "note",
+                        "value": "moved-third",
+                        "evidence": _obs(FileEvidence(file="ccc_moved.md#CCC_MOVED_CLAUSE")),
+                    },
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert res_write.status == "accepted", res_write
+
+    # Mutate ws.bbb_changed (drifted) and ws.ccc_moved (moved verbatim -> clean);
+    # keep ws.aaa_unchanged untouched. Every file remains under 390 bytes so local
+    # reading succeeds on all three while the shared 390-byte scan budget is tight:
+    # full scan spends ~371 bytes on ws.aaa_unchanged, leaving < 20 bytes for the
+    # changed files, whereas the shortcut skips ws.aaa_unchanged and checks both.
+    (workspace / "bbb_changed.md").write_text(
+        "# Changed Second\ncontext padding line\nBBB_REWRITTEN_CLAUSE\n", encoding="utf-8"
+    )
+    (workspace / "ccc_moved.md").write_text(
+        "# Moved Third\nextra intro line\ncontext padding line\nCCC_MOVED_CLAUSE\n",
+        encoding="utf-8",
+    )
+    for rel in ("aaa_unchanged.md", "bbb_changed.md", "ccc_moved.md"):
+        assert len((workspace / rel).read_bytes()) < 390
+
+    now = datetime.now(UTC) + timedelta(minutes=1)
+    next_facts.catch_up(instance, now=now)
+    now_iso = now.isoformat().replace("+00:00", "Z")
+    profile = _ACCESS.model_dump(mode="json")
+
+    def _source_outcomes(res: Any) -> dict[str, tuple[str, Any]]:
+        out: dict[str, tuple[str, Any]] = {}
+        for item in res.items:
+            if not isinstance(item.detail, dict):
+                continue
+            sid = item.detail.get("source_id")
+            if sid is None and isinstance(item.detail.get("logical_source"), dict):
+                sid = item.detail["logical_source"].get("identity")
+            if sid is not None:
+                out[str(sid)] = (
+                    item.reason,
+                    item.detail.get("drift_state") or item.detail.get("unobserved_cause"),
+                )
+        return out
+
+    # 1. Tight 390-byte budget: full scan spends budget on ws.aaa_unchanged and leaves
+    #    changed files unchecked; shortcut skips ws.aaa_unchanged and checks both changed
+    #    files to definite outcomes (ws.bbb_changed -> drifted, ws.ccc_moved -> clean).
+    token = _projection_processing_policy.set(ProjectionProcessingPolicy(max_bytes=390))
+    try:
+        with _http_client(instance) as (client, _http):
+            fast_obs, fast_res, _full_obs, full_res = _run_fast_and_full_next(
+                client,
+                instance.descriptor.instance_id,
+                workspace,
+                now_iso=now_iso,
+                profile=profile,
+            )
+            assert any(
+                entry.get("source_id") == "ws.aaa_unchanged" and entry.get("unchanged") is True
+                for entry in fast_obs["source_observations"]  # type: ignore[index]
+            )
+            full_outcomes = _source_outcomes(full_res)
+            fast_outcomes = _source_outcomes(fast_res)
+            assert full_outcomes["ws.bbb_changed"] == (
+                "citation_source_unobserved",
+                "source_scan_incomplete",
+            )
+            assert full_outcomes["ws.ccc_moved"] == (
+                "citation_source_unobserved",
+                "source_scan_incomplete",
+            )
+            assert fast_outcomes == {
+                "ws.bbb_changed": ("citation_drifted", "changed"),
+            }
+    finally:
+        _projection_processing_policy.reset(token)
+
+    # 2. Reverse invariant: when the full scan has budget to check the changed files,
+    #    the shortcut is never less checked (identical definite outcomes and digest).
+    token = _projection_processing_policy.set(ProjectionProcessingPolicy(max_bytes=4096))
+    try:
+        with _http_client(instance) as (client, _http):
+            _fast_obs, fast_res, _full_obs, full_res = _run_fast_and_full_next(
+                client,
+                instance.descriptor.instance_id,
+                workspace,
+                now_iso=now_iso,
+                profile=profile,
+            )
+            assert _source_outcomes(full_res) == {
+                "ws.bbb_changed": ("citation_drifted", "changed"),
+            }
+            assert _source_outcomes(fast_res) == {
+                "ws.bbb_changed": ("citation_drifted", "changed"),
+            }
+            assert fast_res.items == full_res.items
+            assert fast_res.result_digest == full_res.result_digest
+    finally:
+        _projection_processing_policy.reset(token)
+
+
 def test_mixed_scan_skipping_unchanged_never_reduces_changed_file_checking(
     tmp_path: Path,
 ) -> None:

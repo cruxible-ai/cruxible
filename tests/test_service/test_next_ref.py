@@ -1038,17 +1038,41 @@ def test_differential_narrowed_next_pair_subject_and_evidence_rows(tmp_path: Pat
 def test_narrowed_next_includes_subject_level_undeclared_kind_row(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    """A Subject whose kind is undeclared includes the subject_kind_undeclared row."""
+    """A Subject or Claim ref of an undeclared kind matches subject_kind_undeclared via the
+    shared membership rule while keeping the full-list row identical to base a3b3bb776."""
     from cruxible_client.contracts.artifacts import ArtifactIdentity
+    from cruxible_client.contracts.claim_types import claim_type_path, render_claim_type
     from cruxible_client.contracts.subjects import SubjectShell, render_subject, subject_path
     from cruxible_core.proposals import proposals as proposals_module
     from cruxible_core.proposals.proposals import AuthenticatedActor, ProposalAdmissionRequest
     from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
+    from cruxible_core.service.discovery.next import (
+        PlaybillNextItemV1,
+        PlaybillNextRepairV1,
+        playbill_next_item_id,
+    )
 
     instance, _owner = initialize_local(tmp_path)
+    orphan_note_ct = build_claim_type(
+        predicate="orphan.thing.note",
+        allowed_subject_kinds=("orphan.thing",),
+        value_type={"type": "string"},
+        cardinality="one",
+        permitted_roles=("observation",),
+    )
+    declared_note_ct = build_claim_type(
+        predicate=f"{KIND}.note",
+        allowed_subject_kinds=(KIND,),
+        value_type={"type": "string"},
+        cardinality="one",
+        permitted_roles=("observation",),
+    )
+    seed_write_vocabulary(instance, claim_types=(declared_note_ct,))
+
     monkeypatch.setattr(proposals_module, "candidate_identity_issues", lambda *_a, **_k: ())
     base = instance.accepted_coordinate()
     tree = instance.tree_at(base.git_oid)
+    tree[claim_type_path(orphan_note_ct.predicate)] = render_claim_type(orphan_note_ct)
     for sid in ("u-1", "u-2"):
         shell = SubjectShell(
             identity=ArtifactIdentity(kind="Subject", name=f"orphan.thing/{sid}"),
@@ -1070,6 +1094,37 @@ def test_narrowed_next_includes_subject_level_undeclared_kind_row(
         instance, proposal_id=raw.admission.proposal_id, activated_by="owner"
     )
     monkeypatch.undo()
+
+    # Write a live Claim on the second undeclared-kind Subject and a Subject of a declared kind.
+    write_res = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Add a Claim on orphan.thing/u-2 and a declared-kind Subject.",
+                "full_ids": True,
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": "orphan.thing/u-2",
+                        "field": "note",
+                        "value": "on-second-orphan",
+                    },
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/wi-1",
+                        "field": "note",
+                        "value": "on-declared-kind",
+                    },
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert write_res.status == "accepted", write_res
+    u2_claim_id = next(
+        ch.claim for ch in write_res.changes if ch.subject == "orphan.thing/u-2" and ch.claim
+    )
+
     now = datetime.now(UTC)
     next_facts.catch_up(instance, now=now)
 
@@ -1089,15 +1144,72 @@ def test_narrowed_next_includes_subject_level_undeclared_kind_row(
             ref="orphan.thing/u-2", evaluation_time=now, access_profile=_ACCESS, full_ids=True
         ),
     )
+    claim_narrow = service_playbill_next(
+        instance,
+        request=NextRequest(
+            ref=u2_claim_id, evaluation_time=now, access_profile=_ACCESS, full_ids=True
+        ),
+    )
+    other_kind_narrow = service_playbill_next(
+        instance,
+        request=NextRequest(
+            ref=f"{KIND}/wi-1",
+            evaluation_time=now,
+            access_profile=_ACCESS,
+            full_ids=True,
+        ),
+    )
+
     assert [i.reason for i in full.items if i.reason == "subject_kind_undeclared"] == [
         "subject_kind_undeclared"
     ]
     (undeclared_row,) = [i for i in full.items if i.reason == "subject_kind_undeclared"]
-    assert undeclared_row.detail["live_subjects"] == 2  # type: ignore[index]
-    assert "Subject:orphan.thing/u-1" in undeclared_row.related_identities
-    assert "Subject:orphan.thing/u-2" in undeclared_row.related_identities
-    assert first_narrow.items == (undeclared_row,)
-    assert second_narrow.items == (undeclared_row,)
+
+    # Full-list row is unchanged from base a3b3bb776: first live Subject, empty
+    # related_identities, exact detail dict, and identical item_id.
+    assert undeclared_row.subject_identity == "Subject:orphan.thing/u-1"
+    assert undeclared_row.related_identities == ()
+    assert undeclared_row.detail == {
+        "kind": "orphan.thing",
+        "live_subjects": 2,
+        "author": {
+            "kind": "subject_kind",
+            "name": "orphan.thing",
+            "keys": ["orphan.thing.slug"],
+            "uniqueness": "unique",
+        },
+    }
+    base_provisional = PlaybillNextItemV1.model_construct(
+        _fields_set=None,
+        item_id="sha256:" + "0" * 64,
+        severity="warning",
+        reason="subject_kind_undeclared",
+        subject_identity="Subject:orphan.thing/u-1",
+        related_identities=(),
+        detail={
+            "kind": "orphan.thing",
+            "live_subjects": 2,
+            "author": {
+                "kind": "subject_kind",
+                "name": "orphan.thing",
+                "keys": ["orphan.thing.slug"],
+                "uniqueness": "unique",
+            },
+        },
+        repair=PlaybillNextRepairV1(
+            operation="cruxible.write",
+            target="SubjectKind:orphan.thing",
+            required_change="author_a_subject_kind_declaring_how_new_subjects_are_named",
+        ),
+    )
+    assert undeclared_row.item_id == playbill_next_item_id(base_provisional)
+
+    # Both Subjects of orphan.thing and a Claim on u-2 match the undeclared-kind row;
+    # a Subject of a declared kind does not.
+    assert undeclared_row in first_narrow.items
+    assert undeclared_row in second_narrow.items
+    assert undeclared_row in claim_narrow.items
+    assert all(i.reason != "subject_kind_undeclared" for i in other_kind_narrow.items)
 
 
 def test_narrowed_next_paging_delta_leases_holds_and_digest_coherence(tmp_path: Path) -> None:

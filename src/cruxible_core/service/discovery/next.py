@@ -1941,6 +1941,7 @@ def _apply_holds(
     holds: _Holds,
     *,
     target_members: frozenset[str] | None = None,
+    target_subject_kind: str | None = None,
 ) -> tuple[tuple[PlaybillNextItemV1, ...], int]:
     """Park the rows an ``unsure`` hold covers; a finding it doesn't cover stays."""
 
@@ -1955,10 +1956,16 @@ def _apply_holds(
             held += len(parked_findings)
         else:
             held += sum(
-                1 for finding in parked_findings if _row_matches_members(finding, target_members)
+                1
+                for finding in parked_findings
+                if _row_matches_members(
+                    finding, target_members, target_subject_kind=target_subject_kind
+                )
             )
         if holds.covers(item):
-            if target_members is None or _row_matches_members(item, target_members):
+            if target_members is None or _row_matches_members(
+                item, target_members, target_subject_kind=target_subject_kind
+            ):
                 held += 1
             kept.extend(_row_of(finding) for finding in remaining)
         elif len(remaining) != len(item.findings):
@@ -2196,6 +2203,7 @@ class ResolvedNextTarget:
     identity: str
     path: str
     subject_path: str
+    subject_kind: str
     claim_id: str | None = None
 
 
@@ -2249,11 +2257,28 @@ def resolve_next_ref(
             if resolved.path is not None
             else f"subjects/{resolved.identity.removeprefix('Subject:')}.json"
         )
+        with instance.bind_accepted_projection(coordinate) as projection:
+            srow = projection.typed.connection.execute(
+                "SELECT subject_kind FROM subjects WHERE path=? LIMIT 1",
+                (subject_rel_path,),
+            ).fetchone()
+        if srow is not None:
+            subject_kind = str(srow[0])
+        else:
+            from cruxible_client.contracts.subjects import parse_subject
+
+            raw_subject = instance.blob_at(coordinate.git_oid, subject_rel_path)
+            if raw_subject is None:
+                raise NextAcceptedStateInvalid(
+                    f"{NextAcceptedStateInvalid.code}: missing accepted subject {resolved.identity}"
+                )
+            subject_kind = parse_subject(raw_subject, path=subject_rel_path).subject_kind
         return ResolvedNextTarget(
             kind="subject",
             identity=resolved.identity,
             path=subject_rel_path,
             subject_path=subject_rel_path,
+            subject_kind=subject_kind,
             claim_id=None,
         )
     if resolved.kind == "claim":
@@ -2261,11 +2286,14 @@ def resolve_next_ref(
         claim_rel_path = resolved.path if resolved.path is not None else claim_path(claim_id)
         with instance.bind_accepted_projection(coordinate) as projection:
             row = projection.typed.connection.execute(
-                "SELECT subject_path FROM claims WHERE identity=? LIMIT 1",
+                "SELECT c.subject_path, s.subject_kind "
+                "FROM claims c LEFT JOIN subjects s ON s.path = c.subject_path "
+                "WHERE c.identity=? LIMIT 1",
                 (resolved.identity,),
             ).fetchone()
         if row is not None:
             subject_path = str(row[0])
+            subject_kind_val: str | None = None if row[1] is None else str(row[1])
         else:
             raw = instance.blob_at(coordinate.git_oid, claim_rel_path)
             if raw is None:
@@ -2273,11 +2301,22 @@ def resolve_next_ref(
                     f"{NextAcceptedStateInvalid.code}: missing accepted claim {resolved.identity}"
                 )
             subject_path = parse_claim(raw, path=claim_rel_path).statement.subject.artifact_path
+            subject_kind_val = None
+        if subject_kind_val is None:
+            from cruxible_client.contracts.subjects import parse_subject
+
+            raw_subject = instance.blob_at(coordinate.git_oid, subject_path)
+            if raw_subject is None:
+                raise NextAcceptedStateInvalid(
+                    f"{NextAcceptedStateInvalid.code}: missing accepted subject at {subject_path}"
+                )
+            subject_kind_val = parse_subject(raw_subject, path=subject_path).subject_kind
         return ResolvedNextTarget(
             kind="claim",
             identity=resolved.identity,
             path=claim_rel_path,
             subject_path=subject_path,
+            subject_kind=subject_kind_val,
             claim_id=claim_id,
         )
     raise ReadRefusalError(
@@ -2324,27 +2363,47 @@ def target_member_identities(
 def _row_matches_members(
     row: PlaybillNextItemV1 | PlaybillNextFindingV1,
     members: frozenset[str],
+    *,
+    target_subject_kind: str | None = None,
 ) -> bool:
     if row.subject_identity in members:
         return True
-    return any(identity in members for identity in row.related_identities)
+    if any(identity in members for identity in row.related_identities):
+        return True
+    if (
+        target_subject_kind is not None
+        and row.reason == "subject_kind_undeclared"
+        and isinstance(row.detail, Mapping)
+        and row.detail.get("kind") == target_subject_kind
+    ):
+        return True
+    return False
 
 
 def next_item_matches_target(
     item: PlaybillNextItemV1,
     members: frozenset[str],
+    *,
+    target_subject_kind: str | None = None,
 ) -> bool:
     """ONE shared membership rule for narrowed ``next`` (stored rows and fallback alike).
 
-    A row belongs if its ``subject_identity`` or ``related_identities`` (or any
-    grouped finding's ``subject_identity`` or ``related_identities``) names the
-    Claim, the Subject, or a live or retired Claim of that Subject. Grouped rows
-    are kept intact without misattributing sibling members.
+    A row belongs if:
+    - its ``subject_identity`` or ``related_identities`` (or any grouped finding's
+      ``subject_identity`` or ``related_identities``) names the Claim, the Subject,
+      or a live or retired Claim of that Subject; or
+    - it is a ``subject_kind_undeclared`` row (or carries such a finding) whose
+      structured ``detail["kind"]`` field equals the target Subject's kind.
+
+    Grouped rows are kept intact without misattributing sibling members.
     """
 
-    if _row_matches_members(item, members):
+    if _row_matches_members(item, members, target_subject_kind=target_subject_kind):
         return True
-    return any(_row_matches_members(finding, members) for finding in item.findings)
+    return any(
+        _row_matches_members(finding, members, target_subject_kind=target_subject_kind)
+        for finding in item.findings
+    )
 
 
 def cited_source_ids_for_target(
@@ -7485,40 +7544,20 @@ def _undeclared_kind_items(
             str(row[0]).removeprefix("SubjectKind:")
             for row in connection.execute("SELECT identity FROM subject_kinds")
         }
-        undeclared_members: dict[str, tuple[str, ...]] = {}
-        for kind, count, _first in live:
-            kind_str = str(kind)
-            if kind_str in declared or int(count) <= 1:
-                continue
-            undeclared_members[kind_str] = tuple(
-                sorted(
-                    {
-                        subject_identity_of(str(row[0]))
-                        for row in connection.execute(
-                            "SELECT path FROM subjects WHERE lifecycle='live' AND subject_kind=?",
-                            (kind_str,),
-                        ).fetchall()
-                    },
-                    key=lambda item: item.encode("utf-8"),
-                )
-            )
     items: list[PlaybillNextItemV1] = []
     for kind, count, first in live:
-        kind_str = str(kind)
-        if kind_str in declared:
+        if str(kind) in declared:
             continue
         # The row is about the kind, which has no artifact yet: it names the
-        # kind's first live Subject, which `get` reads, and carries every live
-        # Subject of that kind in related_identities when collapsed across >1.
-        identity = subject_identity_of(str(first))
+        # kind's first live Subject, which `get` reads.
+        identity = "Subject:" + str(first).removeprefix("subjects/").removesuffix(".json")
         items.append(
             _item(
                 severity="warning",
                 reason="subject_kind_undeclared",
                 subject_identity=identity,
-                related_identities=undeclared_members.get(kind_str, ()),
                 detail={
-                    "kind": kind_str,
+                    "kind": str(kind),
                     "live_subjects": int(count),
                     # The single-key unique shape keeps `kind/<slug>` working:
                     # author the slug ClaimType too if the kind has none.
@@ -8116,6 +8155,7 @@ def _caller_queue(
     holds: _Holds | None,
     *,
     target_members: frozenset[str] | None = None,
+    target_subject_kind: str | None = None,
 ) -> tuple[tuple[PlaybillNextItemV1, ...], int]:
     """The caller's queue from every row found: held, grouped, rendered, and optionally narrowed.
 
@@ -8130,11 +8170,20 @@ def _caller_queue(
     kept = tuple(found)
     held = 0
     if holds is not None:
-        kept, held = _apply_holds(kept, holds, target_members=target_members)
+        kept, held = _apply_holds(
+            kept,
+            holds,
+            target_members=target_members,
+            target_subject_kind=target_subject_kind,
+        )
     rendered = caller.render(_group_items(kept))
     if target_members is not None:
         rendered = tuple(
-            item for item in rendered if next_item_matches_target(item, target_members)
+            item
+            for item in rendered
+            if next_item_matches_target(
+                item, target_members, target_subject_kind=target_subject_kind
+            )
         )
     return tuple(sorted(rendered, key=_item_sort_key)), held
 
@@ -8492,7 +8541,13 @@ def _queue_at(
         and request.access_profile.permits("instance")
         else None
     )
-    items, held = _caller_queue(found, caller, holds, target_members=target_members)
+    items, held = _caller_queue(
+        found,
+        caller,
+        holds,
+        target_members=target_members,
+        target_subject_kind=None if scoped_target is None else scoped_target.subject_kind,
+    )
     return _NextQueue(
         coordinate,
         attestation_head,
