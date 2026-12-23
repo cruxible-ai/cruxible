@@ -232,6 +232,15 @@ fits, and refuses a part that "fits" another part. Relationships make the
 model a graph, so "which parts fit this car?" and "what replaces this part?"
 are questions with exact answers.
 
+When a relationship carries facts of its own—such as a `(target, check)`
+evaluation holding a verdict and waiver, or an `(inventory, component)`
+occurrence holding a scope—model it as a **Pair Subject**: a SubjectKind
+keyed by its durable Subject ends (`target`, `check`) rather than minting
+disposable per-run Subjects. Revise the pair's Claims in place so ledger
+history retains earlier values, keep raw run or scan output in Captures, and
+follow pairs natively through `get --detail pairs` and pair hops in saved
+queries.
+
 A **Claim** is one value of one field about one Subject: the statement, its
 role, the evidence it cites, and the rationale its author gave. A value
 without its reason is a rumor; a Claim says who believed it, why, and on what

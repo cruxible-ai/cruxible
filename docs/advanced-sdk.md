@@ -1262,6 +1262,7 @@ Signs that the caller examined the exact Claim and appends it once. Accepts a `C
 
 ```text
 next(
+    ref: Any = None,
     *,
     expiring_within: Duration | None = None,
     since_result_digest: str | None = None,
@@ -1275,10 +1276,11 @@ next(
 
 Scans the attached workspace and reads actionable work with explicit access profile, evaluation time, and expiry horizon (`expiring_within` defaults to seven days, as `cruxible next`).
 
-**Conditions and effects:** Inspect observed_domains/unobserved_domains; an empty page does not imply every possible domain was observed. By default, rows held by active work leases are omitted and counted in `page.leased_count`; pass `include_claimed=True` to include leased items with their `item.lease` metadata. Pass `skip_workspace_scan=True` on fast follow-up polls to skip local floor/source scans (a skipped scan does not establish that the workspace is clean). `print(page)` shows what `cruxible next` prints (status, rows, repairs in SDK syntax, and `page.unobserved`, the reasons read from the workspace when `next()` observed it); `repr()` is its first line, and `str()` makes no request. Each row's `repair.command` is the SDK call that performs it (for example `cx.line('hourly').enable()`), leaving out an operand only the caller holds, such as the signer or the observation; it is `None` when the SDK has no method for that repair.
+**Conditions and effects:** Pass `ref` — a Subject (`Ref(Model, id)`, `Model` instance, or `"kind/id"`) or Claim (`"CLM-..."`, `ClaimRef`, `SlotRef`, or `"kind/id#field"`, live or retired) — to filter the full grouped queue by one shared membership rule: a row belongs if its `subject_identity` or `related_identities` (or any grouped finding's) names the Claim, the Subject, or a live or retired Claim of that Subject, or if it is a `subject_kind_undeclared` row whose `kind` matches the target Subject's kind. A narrowed read scans only the files cited by the target's live Claims plus every file holding registered projection blocks. In 0.8.4, narrowed `cx.next(ref)` does not list open proposals that would change the target, and an unregistered projection block in an unrelated file appears only in full `cx.next()`. Inspect observed_domains/unobserved_domains; an empty page does not imply every possible domain was observed. By default, rows held by active work leases are omitted and counted in `page.leased_count`; pass `include_claimed=True` to include leased items with their `item.lease` metadata. Pass `skip_workspace_scan=True` on fast follow-up polls to skip local floor/source scans (a skipped scan does not establish that the workspace is clean). `print(page)` shows what `cruxible next` prints (status, rows, repairs in SDK syntax, and `page.unobserved`, the reasons read from the workspace when `next()` observed it); `repr()` is its first line, and `str()` makes no request. Each row's `repair.command` is the SDK call that performs it (for example `cx.line('hourly').enable()`), leaving out an operand only the caller holds, such as the signer or the observation; it is `None` when the SDK has no method for that repair.
 
 | Parameter | Default | Meaning |
 |---|---|---|
+| `ref` | `None` | Optional Subject or live/retired Claim reference to narrow the queue and workspace scan (use full `cx.next()` for open proposals or unregistered blocks in unrelated files). |
 | `expiring_within` | `None` (seven days) | A `cruxible_client.advanced.Duration`: how far ahead expiring evidence counts. Only fields that set `stale_after` expire; see [freshness and prediction settlement](evidence-and-admission.md#freshness-and-prediction-settlement). |
 | `include_claimed` | `False` | When `True`, include items currently held by active work leases alongside their `lease` metadata. |
 | `skip_workspace_scan` | `False` | When `True`, skip local floor and source observations for fast follow-up polls. |

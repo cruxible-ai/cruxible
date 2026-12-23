@@ -23,9 +23,10 @@ replay manifests, reducers or another Capture whose contract prohibits erasure.
 
 Cost: the Capture's own envelope and bodies, the live Claims citing it
 (one indexed range) with each one's citations, and a pass over indexed
-``produced_capture`` and ``terminal_egress`` records in the procedure-run
-journal to verify no uncited landed Capture shares a body under a differing
-erasure rule (envelope reads are skipped for contracts sharing the same rule).
+``produced_capture``, ``terminal_egress``, and ``admission_bound`` records in
+the procedure-run journal to verify no uncited landed Capture shares a body
+under a differing erasure rule (envelope reads are skipped for contracts
+sharing the same rule).
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ import json
 import sqlite3
 import zlib
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
@@ -121,6 +123,7 @@ from cruxible_core.procedures.terminal_dependencies import (
     TERMINAL_SHARED_DEPENDENCIES_V2,
 )
 from cruxible_core.procedures.terminal_payloads import (
+    ADMISSION_BOUND_PAYLOAD_V10_TAG,
     ADMISSION_COORD_COMMITMENTS_V1_TAG,
     ADMISSION_LINE_COMMITMENTS_V1_TAG,
     ADMISSION_STATIC_COMMITMENTS_V1_TAG,
@@ -146,6 +149,7 @@ from cruxible_core.procedures.terminal_payloads import (
     TERMINAL_REQUEST_ITEMS_V2,
     TERMINAL_REQUEST_ITEMS_V3,
     TERMINAL_REQUEST_ITEMS_V4,
+    join_admission_bound_read,
 )
 from cruxible_core.providers.cas_code import accepted_provider_paths_for_cas_digests
 from cruxible_core.runtime.instance import PlaybillInstance
@@ -156,6 +160,7 @@ from cruxible_core.storage.cas import BodyAccessContext
 from cruxible_core.storage.material_reservations import (
     PENDING_RESERVATION_DOMAIN,
     RUN_RESERVATION_DOMAIN,
+    ProcedureMaterialReservationStore,
 )
 from cruxible_core.storage.read_positions import body_present
 
@@ -275,53 +280,68 @@ def service_erase_capture(
                     arguments={"capture_digest": request.capture_digest},
                 ),
             )
-        digest = _full_capture_digest(instance, head, request.capture_digest)
-        envelope, contract, bodies, citing, left = _checked(instance, head, digest, git_oid=main)
-        bodies_state = {body: bool(body_present(instance.body_store(), body)) for body in bodies}
-        existing = store.for_capture(digest)
-        coordinate = StateCoordinate.of(
-            f"capture_erasure:{digest}",
-            {"bodies": bodies_state, "recorded": existing is not None},
+        # Serialize final erasure checks + record + body deletion with run Capture
+        # publication via the existing process-shared reachability lock. Previews
+        # write nothing and never initialize or touch reservation files on disk.
+        # Lock order: holding_accepted_head() -> material_reservations.locked()
+        # -> capture_erasures._LOCK -> journal_index._LOCK / CAS / landings.
+        publication_lock = (
+            nullcontext()
+            if previewing
+            else ProcedureMaterialReservationStore(instance.body_store().reservation_root).locked()
         )
-        observe(coordinate)
-        already = existing is not None and not any(bodies_state.values())
-        if not any(bodies_state.values()) and existing is None:
-            raise _refuse(
-                "cruxible.capture.erasure_nothing_retained",
-                f"Capture {digest} holds no body to erase: the store no longer has it",
-                repair_line=(
-                    "Nothing is retained, so nothing can be erased; get the Capture to see "
-                    "its status"
-                ),
-                digest=digest,
+        with publication_lock:
+            digest = _full_capture_digest(instance, head, request.capture_digest)
+            envelope, contract, bodies, citing, left = _checked(
+                instance, head, digest, git_oid=main
             )
-        rule = _erasure_rule(contract)
-        assert rule is not None  # _checked refused otherwise
-        # Bytes present are erased under a new record, whether they were stored
-        # again after an erasure or an interrupted erase left them.
-        draft = CaptureErasureRecord(
-            capture_digest=digest,
-            capture_contract=contract.identity.qualified,
-            capture_contract_digest=envelope.capture_contract_digest,
-            erasure_rule_digest=rule,
-            body_digests=bodies,
-            erased_by=actor_id,
-            erased_at=instance.recording_clock(),
-            because=request.because,
-        )
-        status: Literal["erased", "would_erase", "already_erased"] = (
-            "already_erased" if already else "would_erase" if previewing else "erased"
-        )
-        record = existing if already and existing is not None else draft
-        if not previewing and not already:
-            # The record lands first: an interrupted erase leaves it and the
-            # bytes, and erasing again appends another record.
-            record = store.record(
-                draft, actor_id=actor_id, coordinate=AcceptedCoordinate.from_internal(head)
+            bodies_state = {
+                body: bool(body_present(instance.body_store(), body)) for body in bodies
+            }
+            existing = store.for_capture(digest)
+            coordinate = StateCoordinate.of(
+                f"capture_erasure:{digest}",
+                {"bodies": bodies_state, "recorded": existing is not None},
             )
-            disk = instance.body_store()
-            for body in record.body_digests:
-                disk.erase(body)
+            observe(coordinate)
+            already = existing is not None and not any(bodies_state.values())
+            if not any(bodies_state.values()) and existing is None:
+                raise _refuse(
+                    "cruxible.capture.erasure_nothing_retained",
+                    f"Capture {digest} holds no body to erase: the store no longer has it",
+                    repair_line=(
+                        "Nothing is retained, so nothing can be erased; get the Capture to see "
+                        "its status"
+                    ),
+                    digest=digest,
+                )
+            rule = _erasure_rule(contract)
+            assert rule is not None  # _checked refused otherwise
+            # Bytes present are erased under a new record, whether they were stored
+            # again after an erasure or an interrupted erase left them.
+            draft = CaptureErasureRecord(
+                capture_digest=digest,
+                capture_contract=contract.identity.qualified,
+                capture_contract_digest=envelope.capture_contract_digest,
+                erasure_rule_digest=rule,
+                body_digests=bodies,
+                erased_by=actor_id,
+                erased_at=instance.recording_clock(),
+                because=request.because,
+            )
+            status: Literal["erased", "would_erase", "already_erased"] = (
+                "already_erased" if already else "would_erase" if previewing else "erased"
+            )
+            record = existing if already and existing is not None else draft
+            if not previewing and not already:
+                # The record lands first: an interrupted erase leaves it and the
+                # bytes, and erasing again appends another record.
+                record = store.record(
+                    draft, actor_id=actor_id, coordinate=AcceptedCoordinate.from_internal(head)
+                )
+                disk = instance.body_store()
+                for body in record.body_digests:
+                    disk.erase(body)
     listed = tuple(
         item.removeprefix("Claim:") for item in citing[:CAPTURE_ERASURE_MAX_LISTED_CLAIMS]
     )
@@ -591,21 +611,13 @@ def _protected_record(instance: PlaybillInstance, body: str) -> str | None:
 
 
 def _capture_body_already_erased(
-    erasure_store: CaptureErasureStore,
+    erased_captures_by_body: Mapping[str, frozenset[str]],
     capture_digest: str,
     body_digest: str,
-    *,
-    has_erasures: bool,
-    cache: dict[str, CaptureErasureRecord | None],
 ) -> bool:
     """Whether ``capture_digest`` already recorded an erasure covering ``body_digest``."""
 
-    if not has_erasures:
-        return False
-    if capture_digest not in cache:
-        cache[capture_digest] = erasure_store.for_capture(capture_digest)
-    record = cache[capture_digest]
-    return record is not None and body_digest in record.body_digests
+    return capture_digest in erased_captures_by_body.get(body_digest, ())
 
 
 def _check_landed_run_captures(
@@ -616,18 +628,17 @@ def _check_landed_run_captures(
     target_rule: str,
     bodies: tuple[str, ...],
     contract_erasure_rule: Callable[[str], str | None],
-    erasure_store: CaptureErasureStore,
-    has_erasures: bool,
-    erasure_cache: dict[str, CaptureErasureRecord | None],
+    erased_captures_by_body: Mapping[str, frozenset[str]],
 ) -> None:
     """Refuse when any landed run Capture (cited or uncited) retains a body under a different rule.
 
     Triggered only by explicit admin Capture erasure. Because no maintained
     index maps body digests to uncited run Captures, this walks indexed
-    ``produced_capture`` and ``terminal_egress`` records in
-    ``exhaust/procedure-runs`` (O(landed run Captures + terminal egress
-    records)), skipping envelope reads whenever the landed Capture's contract
-    shares ``target_rule``. Fails closed if journal completeness or a
+    ``produced_capture``, ``terminal_egress``, and ``admission_bound`` records
+    in ``exhaust/procedure-runs`` (O(landed run Captures + terminal egress +
+    run admissions)), joining split v11/v12 admission payloads and skipping
+    envelope reads whenever a landed Capture's contract shares ``target_rule``.
+    Fails closed if journal completeness, split admission bodies, or a
     differing-rule Capture's envelope cannot be verified.
     """
 
@@ -735,7 +746,61 @@ def _check_landed_run_captures(
                         digest=digest,
                     )
                 pairs.append((egress_digest, other_contract))
-        else:  # pragma: no cover - query restricts to produced_capture and terminal_egress
+        elif event_kind == "admission_bound":
+            try:
+                joined = join_admission_bound_read(payload, disk, access=_ACCESS)
+            except (CruxibleError, ValueError) as exc:
+                raise _refuse(
+                    "cruxible.capture.erasure_unavailable",
+                    f"malformed admission_bound payload {payload_digest} prevents "
+                    f"shared-body erasure verification: {exc}",
+                    repair_line="Repair the procedure-run journal and retry erasure",
+                    digest=digest,
+                ) from None
+            if isinstance(joined, UnavailablePayload) or not isinstance(joined, dict):
+                raise _refuse(
+                    "cruxible.capture.erasure_unavailable",
+                    f"cannot read split admission_bound payload {payload_digest} for "
+                    "shared-body check",
+                    repair_line="Restore the missing journal payload and retry erasure",
+                    digest=digest,
+                )
+            admission_obj = joined.get("admission")
+            if joined.get("tag") != ADMISSION_BOUND_PAYLOAD_V10_TAG or not isinstance(
+                admission_obj, dict
+            ):
+                raise _refuse(
+                    "cruxible.capture.erasure_unavailable",
+                    f"malformed admission_bound payload {payload_digest} prevents "
+                    "shared-body erasure verification",
+                    repair_line="Repair the procedure-run journal and retry erasure",
+                    digest=digest,
+                )
+            landed_inputs = admission_obj.get("landed_capture_inputs", [])
+            if not isinstance(landed_inputs, list):
+                raise _refuse(
+                    "cruxible.capture.erasure_unavailable",
+                    f"malformed landed_capture_inputs in {payload_digest} prevents "
+                    "shared-body erasure verification",
+                    repair_line="Repair the procedure-run journal and retry erasure",
+                    digest=digest,
+                )
+            pairs = []
+            for item in landed_inputs:
+                other_cap = item.get("capture_digest") if isinstance(item, dict) else None
+                other_contract = (
+                    item.get("capture_contract_digest") if isinstance(item, dict) else None
+                )
+                if not isinstance(other_cap, str) or not isinstance(other_contract, str):
+                    raise _refuse(
+                        "cruxible.capture.erasure_unavailable",
+                        f"malformed landed_capture_inputs entry in {payload_digest} prevents "
+                        "shared-body erasure verification",
+                        repair_line="Repair the procedure-run journal and retry erasure",
+                        digest=digest,
+                    )
+                pairs.append((other_cap, other_contract))
+        else:  # pragma: no cover - query restricts to landed capture event kinds
             continue
 
         for other_cap_digest, other_contract_digest in pairs:
@@ -745,13 +810,7 @@ def _check_landed_run_captures(
             if contract_erasure_rule(other_contract_digest) == target_rule:
                 continue
             if all(
-                _capture_body_already_erased(
-                    erasure_store,
-                    other_cap_digest,
-                    body_digest,
-                    has_erasures=has_erasures,
-                    cache=erasure_cache,
-                )
+                _capture_body_already_erased(erased_captures_by_body, other_cap_digest, body_digest)
                 for body_digest in bodies
             ):
                 continue
@@ -770,11 +829,7 @@ def _check_landed_run_captures(
                 if body_digest not in body_set or body_digest not in other_bodies:
                     continue
                 if _capture_body_already_erased(
-                    erasure_store,
-                    other_cap_digest,
-                    body_digest,
-                    has_erasures=has_erasures,
-                    cache=erasure_cache,
+                    erased_captures_by_body, other_cap_digest, body_digest
                 ):
                     continue
                 raise _refuse(
@@ -956,9 +1011,11 @@ def _checked(
             contract_rules[other_contract_digest] = rule
             return rule
 
-        erasure_store = CaptureErasureStore(instance)
-        has_erasures = erasure_journal_present(instance)
-        erasure_cache: dict[str, CaptureErasureRecord | None] = {}
+        erased_captures_by_body = (
+            CaptureErasureStore(instance).captures_erased_for_bodies(bodies)
+            if erasure_journal_present(instance)
+            else {}
+        )
         provider_paths = accepted_provider_paths_for_cas_digests(instance, head, bodies)
         for body_digest in bodies:
             protected = (
@@ -1014,11 +1071,7 @@ def _checked(
             ).fetchall()
             for other_cap_digest, other_contract_digest in other_caps:
                 if _capture_body_already_erased(
-                    erasure_store,
-                    str(other_cap_digest),
-                    body_digest,
-                    has_erasures=has_erasures,
-                    cache=erasure_cache,
+                    erased_captures_by_body, str(other_cap_digest), body_digest
                 ):
                     continue
                 if _contract_erasure_rule(str(other_contract_digest)) != target_rule:
@@ -1036,9 +1089,7 @@ def _checked(
             target_rule=target_rule,
             bodies=bodies,
             contract_erasure_rule=_contract_erasure_rule,
-            erasure_store=erasure_store,
-            has_erasures=has_erasures,
-            erasure_cache=erasure_cache,
+            erased_captures_by_body=erased_captures_by_body,
         )
         citing = citing_live_claims(connection, digest)
         left = claims_left_without_evidence(instance, connection, citing, erasing=frozenset(bodies))

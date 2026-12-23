@@ -765,6 +765,8 @@ class CruxibleClient:
         include_retired: bool = False,
         cited_only: bool = False,
         include_unregistered_cited: bool = False,
+        include_citation_digests: bool = False,
+        ref: str | None = None,
         source_id: str | None = None,
         source_ids: tuple[str, ...] | list[str] | None = None,
         root: str | None = None,
@@ -782,6 +784,10 @@ class CruxibleClient:
             params["cited_only"] = "true"
         if include_unregistered_cited:
             params["include_unregistered_cited"] = "true"
+        if include_citation_digests:
+            params["include_citation_digests"] = "true"
+        if ref is not None:
+            params["ref"] = ref
         if source_id is not None:
             params["source_id"] = source_id
         if source_ids is not None:
@@ -806,6 +812,8 @@ class CruxibleClient:
         include_retired: bool = False,
         cited_only: bool = False,
         include_unregistered_cited: bool = False,
+        include_citation_digests: bool = False,
+        ref: str | None = None,
         source_id: str | None = None,
         source_ids: tuple[str, ...] | list[str] | None = None,
         root: str | None = None,
@@ -814,7 +822,7 @@ class CruxibleClient:
         limit: int = 200,
         at: str | None = None,
     ) -> Any:
-        """List governed SourceRegistrations (keyset-paged or O(1) id/locator seek)."""
+        """List governed SourceRegistrations (keyset-paged or O(1) id/locator/ref seek)."""
 
         from cruxible_client.contracts.sources import SourceListResponse
 
@@ -824,6 +832,8 @@ class CruxibleClient:
             include_retired=include_retired,
             cited_only=cited_only,
             include_unregistered_cited=include_unregistered_cited,
+            include_citation_digests=include_citation_digests,
+            ref=ref,
             source_id=source_id,
             source_ids=source_ids,
             root=root,
@@ -2227,6 +2237,7 @@ class CruxibleClient:
         self,
         instance_id: str,
         *,
+        ref: str | None = None,
         evaluation_time: str,
         access_profile: Mapping[str, Any],
         at: contracts.AcceptedCoordinate | Mapping[str, Any] | None = None,
@@ -2250,6 +2261,8 @@ class CruxibleClient:
                 None if workspace_observation is None else dict(workspace_observation)
             ),
         }
+        if ref is not None:
+            payload["ref"] = ref
         if expiring_within is not None:
             payload["expiring_within"] = dict(expiring_within)
         if include_claimed:

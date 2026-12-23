@@ -1508,6 +1508,7 @@ def _parse_next_delta(ctx: click.Context, param: click.Parameter, value: str | N
 
 
 @click.command("next")
+@click.argument("ref", required=False, default=None)
 @click.option(
     "--evaluation-time",
     default=None,
@@ -1576,6 +1577,7 @@ def _parse_next_delta(ctx: click.Context, param: click.Parameter, value: str | N
 @json_option
 @handle_errors
 def next_work(
+    ref: str | None,
     evaluation_time: str | None,
     access_profile_path: str | None,
     expiring_within: int,
@@ -1612,7 +1614,7 @@ def next_work(
             observed, coordinate = None, None
         else:
             workspace_observation = None
-            if "observe_next_workspace" in globals():
+            if ref is None and "observe_next_workspace" in globals():
                 from cruxible_client.authoring.workspace import (
                     observe_next_workspace as _default_observe_next_workspace,
                 )
@@ -1620,26 +1622,34 @@ def next_work(
                 observe_fn = globals()["observe_next_workspace"]
                 if observe_fn is not _default_observe_next_workspace:
                     workspace_observation = observe_fn(Path(workspace_root))
+            observe_kwargs: dict[str, Any] = {
+                "observation": workspace_observation,
+                "access_profile": profile,
+                "allow_unchanged_shortcut": True,
+            }
+            if ref is not None:
+                observe_kwargs["ref"] = ref
             observed, coordinate = _observe_next_workspace_with_coverage_fn()(
                 client,
                 instance_id,
                 Path(workspace_root),
-                observation=workspace_observation,
-                access_profile=profile,
+                **observe_kwargs,
             )
-        return client.next(
-            instance_id,
-            evaluation_time=stamped_evaluation_time,
-            access_profile=profile,
-            at=coordinate,
-            expiring_within={"microseconds": expiring_within},
-            workspace_observation=observed,
-            since_result_digest=since_result_digest,
-            include_claimed=include_claimed,
-            limit=limit,
-            cursor=cursor,
-            full_ids=full_ids_requested(),
-        )
+        next_kwargs: dict[str, Any] = {
+            "evaluation_time": stamped_evaluation_time,
+            "access_profile": profile,
+            "at": coordinate,
+            "expiring_within": {"microseconds": expiring_within},
+            "workspace_observation": observed,
+            "since_result_digest": since_result_digest,
+            "include_claimed": include_claimed,
+            "limit": limit,
+            "cursor": cursor,
+            "full_ids": full_ids_requested(),
+        }
+        if ref is not None:
+            next_kwargs["ref"] = ref
+        return client.next(instance_id, **next_kwargs)
 
     result = _server_call(
         _next_at_scanned_coordinate,

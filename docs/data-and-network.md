@@ -1,7 +1,7 @@
 # Data and network
 
 This inventory covers Cruxible 0.8.x. It was checked against the
-[0.8.3 source](https://github.com/cruxible-ai/cruxible/tree/v0.8.3) and
+[0.8.4 source](https://github.com/cruxible-ai/cruxible/tree/v0.8.4) and
 the provider runtime pinned in `uv.lock` (`cruxible-provider-runtime==0.7.1`).
 The security kit example below has its own version. Check the installed kit,
 provider builds and enabled Lines when assessing a deployment.

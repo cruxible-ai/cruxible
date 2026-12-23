@@ -7,6 +7,49 @@ that lands it; entries move under a version heading when the release is
 tagged. Work items for these changes live on the active release line in
 the project's own state instance.
 
+## [0.8.4] - 2026-12-22
+
+Ask `next` about one item, get a faster full `next`, and erase evidence safely
+while runs are active. Existing instances need no compiler upgrade.
+
+### Added
+
+- **Ask `next` about one Subject or Claim:** `cruxible next REF`,
+  `cx.next(ref=...)`, `cruxible_next(ref=...)` in MCP, or `ref` on the HTTP
+  `next` route. It returns the rows of the full list that name that Subject or
+  Claim, including other Claims that went stale because of it, and scans only
+  the files it cites and the files holding registered projection blocks. Open
+  proposals that would change it, and unregistered blocks in unrelated files,
+  appear only in the full `next`.
+- **`visible: "all"` for saved queries:** also returns contradicted, uncovered
+  and unresolved Claims. The default stays `"current"`, and the stored query
+  format is unchanged.
+
+### Changed
+
+- **Faster full `next`:** the client no longer sends the contents of cited files
+  that have not changed. It sends their hash, which the daemon checks against
+  its own record. A file that is unchanged for all its live citations is not
+  scanned, so `next` no longer warns that its cited text appears twice or that
+  the scan budget ran out before reaching it. Changed files may be checked more
+  fully than before, never less. Older clients and daemons keep working with the
+  full scan.
+
+### Fixed
+
+- **Erasing a Capture and saving one now take turns.** A run could save the same
+  bytes while an admin was erasing them. Runs and Lines no longer need to be
+  paused while erasing.
+- **Erasing keeps bytes that a run read directly.** The erase check now counts
+  registered workspace and snapshot files that a run read as inputs, so an erase
+  can no longer remove what that run needs for replay.
+- **A failed file scan names every affected Claim.** The combined `next` row
+  named only the first one.
+
+### Documentation
+
+- Added guidance on modeling Pair Subjects to the docs and agent skills.
+
 ## [0.8.3] - 2026-12-21
 
 A security release. Upgrade from any 0.8.x version, and upgrade

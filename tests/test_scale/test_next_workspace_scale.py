@@ -167,6 +167,7 @@ class MultiFileWorld:
     rel_paths: tuple[str, ...]
     sample_subject: str
     sample_claim: str
+    sample_cited_claim: str
     sample_source_id: str
     all_observations: tuple[Any, ...]
     single_observation: tuple[Any, ...]
@@ -348,6 +349,7 @@ def _build_world(base_dir: Path, *, name: str, file_count: int) -> MultiFileWorl
     assert outcome.status == "accepted", outcome.refusal
 
     sample_claim = ""
+    sample_cited_claim = ""
     retired_claims: list[str] = []
     for req_change, change in zip(changes, outcome.changes, strict=True):
         if change.claim is None:
@@ -355,9 +357,13 @@ def _build_world(base_dir: Path, *, name: str, file_count: int) -> MultiFileWorl
         if change.subject == f"{KIND}/item-000" and change.field == "title":
             sample_claim = change.claim
         val = req_change.get("value")
+        if change.subject == f"{KIND}/item-000" and change.field == "evidence_note":
+            if isinstance(val, str) and not val.startswith("retired-"):
+                sample_cited_claim = change.claim
         if change.field == "evidence_note" and isinstance(val, str) and val.startswith("retired-"):
             retired_claims.append(change.claim)
     assert sample_claim
+    assert sample_cited_claim
     assert len(retired_claims) == retired_count
 
     if retired_claims:
@@ -428,6 +434,7 @@ def _build_world(base_dir: Path, *, name: str, file_count: int) -> MultiFileWorl
         rel_paths=rel_paths,
         sample_subject=f"{KIND}/item-000",
         sample_claim=sample_claim,
+        sample_cited_claim=sample_cited_claim,
         sample_source_id=source_ids[0],
         all_observations=all_obs,
         single_observation=single_obs,
@@ -758,6 +765,8 @@ def _observe_via_http(
     world: MultiFileWorld,
     *,
     only_source_ids: tuple[str, ...] | None = None,
+    ref: str | None = None,
+    allow_unchanged_shortcut: bool | None = None,
 ) -> tuple[dict[str, object], Any, dict[str, Any]]:
     payload_counter = HttpPayloadCounter(create_app())
     http = TestClient(payload_counter)
@@ -766,9 +775,13 @@ def _observe_via_http(
     try:
         profile_json = _ACCESS.model_dump(mode="json")
         base_obs = (
-            observe_next_workspace(world.workspace, only_source_ids=only_source_ids)
-            if only_source_ids is not None
-            else observe_next_workspace(world.workspace, skip_uncited_v1_sources=True)
+            None
+            if ref is not None
+            else (
+                observe_next_workspace(world.workspace, only_source_ids=only_source_ids)
+                if only_source_ids is not None
+                else observe_next_workspace(world.workspace, skip_uncited_v1_sources=True)
+            )
         )
         observed, coordinate = observe_next_workspace_with_coverage(
             client,
@@ -777,9 +790,16 @@ def _observe_via_http(
             observation=base_obs,
             access_profile=profile_json,
             only_source_ids=only_source_ids,
+            ref=ref,
+            allow_unchanged_shortcut=(
+                only_source_ids is None
+                if allow_unchanged_shortcut is None
+                else allow_unchanged_shortcut
+            ),
         )
         result = client.next(
             world.instance_id,
+            ref=ref,
             evaluation_time=_now_iso(),
             access_profile=profile_json,
             at=coordinate,
@@ -795,7 +815,7 @@ def test_end_to_end_next_workspace_observation_subquadratic_python_calls(
 ) -> None:
     stats: dict[str, tuple[int, int]] = {}
     for world in (mf_session.small, mf_session.large):
-        observed, http_result, wire = _observe_via_http(world)
+        observed, http_result, wire = _observe_via_http(world, allow_unchanged_shortcut=False)
         source_obs = observed.get("source_observations")
         assert isinstance(source_obs, list) and len(source_obs) == world.file_count
         assert http_result.coordinate is not None
@@ -822,18 +842,68 @@ def test_end_to_end_next_workspace_observation_subquadratic_python_calls(
     assert (large_calls / large_proofs) <= (small_calls / small_proofs) * PER_PROOF_RATIO, stats
 
 
-@pytest.mark.xfail(strict=True, reason=_OWNER_SCOPED_PROOFS)
 def test_end_to_end_next_wire_payload_bytes_scales_linearly(
     mf_session: MultiFileSession,
 ) -> None:
+    """Default unchanged-shortcut full next avoids /coverage/resolve and scales linearly."""
     wire_bytes: dict[str, int] = {}
+    py_calls: dict[str, int] = {}
     for world in (mf_session.small, mf_session.large):
         observed, _res, wire = _observe_via_http(world)
         source_obs = observed.get("source_observations")
         assert isinstance(source_obs, list) and len(source_obs) == world.file_count
+        assert all(item.get("unchanged") is True for item in source_obs)
+        cov_path = f"/api/v1/{world.instance_id}/coverage/resolve"
+        assert int(wire["requests_by_path"].get(cov_path, 0)) == 0, (world.name, wire)
         wire_bytes[world.name] = int(wire["total_bytes"])
-    allowed = wire_bytes["small"] * LINEAR_PAYLOAD_MULTIPLIER + 8192
-    assert wire_bytes["large"] <= allowed, (wire_bytes, allowed)
+
+        req_payload = NextRequest(
+            evaluation_time=_now_iso(),
+            access_profile=_ACCESS,
+            workspace_observation=NextWorkspaceObservation.model_validate(observed),
+        )
+        playbill_api.playbill_next(world.instance_id, request=req_payload)
+        settle_advertisement(world.instance)
+        with counting(world.root, count_python_calls=True) as window:
+            res = playbill_api.playbill_next(world.instance_id, request=req_payload)
+        assert not window.unexplained, window.unexplained[:5]
+        assert res.coordinate is not None
+        py_calls[world.name] = window.counts["python_calls"]
+
+    allowed_wire = wire_bytes["small"] * LINEAR_PAYLOAD_MULTIPLIER + 8192
+    assert wire_bytes["large"] <= allowed_wire, (wire_bytes, allowed_wire)
+    allowed_calls = py_calls["small"] * LINEAR_PAYLOAD_MULTIPLIER + PYTHON_CALLS_SLACK
+    assert py_calls["large"] <= allowed_calls, (py_calls, allowed_calls)
+
+
+def test_end_to_end_next_unchanged_shortcut_single_changed_file_coverage_is_flat(
+    mf_session: MultiFileSession,
+) -> None:
+    """With 1 file changed out of F, /coverage/resolve gets only that 1 file across 10x scale."""
+    cov_req_bytes: dict[str, int] = {}
+    total_wire_bytes: dict[str, int] = {}
+    for world in (mf_session.small, mf_session.large):
+        target_path = world.workspace / world.rel_paths[0]
+        original = target_path.read_text(encoding="utf-8")
+        try:
+            target_path.write_text(original + "\n# minor edit\n", encoding="utf-8")
+            observed, _res, wire = _observe_via_http(world)
+        finally:
+            target_path.write_text(original, encoding="utf-8")
+        source_obs = observed.get("source_observations")
+        assert isinstance(source_obs, list) and len(source_obs) == world.file_count
+        unchanged_count = sum(1 for item in source_obs if item.get("unchanged") is True)
+        assert unchanged_count == world.file_count - 1, (world.name, unchanged_count)
+        cov_path = f"/api/v1/{world.instance_id}/coverage/resolve"
+        cov_req_bytes[world.name] = int(wire["requests_by_path"].get(cov_path, 0))
+        assert cov_req_bytes[world.name] > 0
+        total_wire_bytes[world.name] = int(wire["total_bytes"])
+
+    # Only 1 file's contents sent to /coverage/resolve regardless of F=6 vs F=60!
+    allowed_cov = cov_req_bytes["small"] * RATIO + PAYLOAD_BYTES_SLACK
+    assert cov_req_bytes["large"] <= allowed_cov, (cov_req_bytes, allowed_cov)
+    allowed_wire = total_wire_bytes["small"] * LINEAR_PAYLOAD_MULTIPLIER + 8192
+    assert total_wire_bytes["large"] <= allowed_wire, (total_wire_bytes, allowed_wire)
 
 
 # -- 4. Tier 1 hot-loop routes: O(1) python_calls & payload_bytes ----------------------
@@ -979,6 +1049,58 @@ def test_tier1_scoped_single_file_next_python_calls_is_flat(
     assert measured["large"] <= allowed, (
         f"tier1 next.scoped_single_file python_calls: "
         f"small={measured['small']}, large={measured['large']}, allowed={allowed:g}"
+    )
+
+
+@pytest.mark.parametrize("target_kind", ["subject", "cited_claim", "uncited_claim"])
+def test_narrowed_next_ref_file_scan_is_flat_across_other_cited_files(
+    mf_session: MultiFileSession, target_kind: str
+) -> None:
+    """Narrowed ``next(ref=...)`` file scan & HTTP wire do not grow with other cited files."""
+
+    wire_totals: dict[str, int] = {}
+    cov_totals: dict[str, int] = {}
+    for world in (mf_session.small, mf_session.large):
+        if target_kind == "subject":
+            ref = world.sample_subject
+            expected_sources = [world.sample_source_id]
+            expected_ref = f"Subject:{world.sample_subject}"
+        elif target_kind == "cited_claim":
+            ref = world.sample_cited_claim
+            expected_sources = [world.sample_source_id]
+            expected_ref = f"Claim:{world.sample_cited_claim}"
+        else:
+            ref = world.sample_claim
+            expected_sources = []
+            expected_ref = f"Claim:{world.sample_claim}"
+
+        # Disable the unchanged shortcut too so even a changed target file proves
+        # /coverage/resolve and /next wire bytes stay O(1) across 10x unrelated files.
+        observed, http_res, wire = _observe_via_http(world, ref=ref, allow_unchanged_shortcut=False)
+        source_obs = observed.get("source_observations")
+        assert isinstance(source_obs, list) and len(source_obs) == len(expected_sources), (
+            world.name,
+            target_kind,
+            source_obs,
+        )
+        assert observed.get("observed_source_ids") == expected_sources
+        assert http_res.ref is not None and http_res.ref.startswith(expected_ref)
+        assert http_res.status.unobserved_sources_omitted is False
+        cov_path = f"/api/v1/{world.instance_id}/coverage/resolve"
+        cov_totals[world.name] = int(wire["requests_by_path"].get(cov_path, 0)) + int(
+            wire["responses_by_path"].get(cov_path, 0)
+        )
+        wire_totals[world.name] = int(wire["total_bytes"])
+
+    allowed_cov = cov_totals["small"] * RATIO + PAYLOAD_BYTES_SLACK
+    assert cov_totals["large"] <= allowed_cov, (
+        f"next(ref={target_kind}) /coverage/resolve bytes grew with unrelated cited files: "
+        f"small={cov_totals['small']}, large={cov_totals['large']}, allowed={allowed_cov:g}"
+    )
+    allowed_wire = wire_totals["small"] * RATIO + PAYLOAD_BYTES_SLACK
+    assert wire_totals["large"] <= allowed_wire, (
+        f"next(ref={target_kind}) total HTTP wire bytes grew with unrelated cited files: "
+        f"small={wire_totals['small']}, large={wire_totals['large']}, allowed={allowed_wire:g}"
     )
 
 

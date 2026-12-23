@@ -604,6 +604,9 @@ class SourceListResponse(_StrictSourceRegistrationModel):
     unregistered_cited_ids: tuple[str, ...] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    citation_source_digests: dict[str, str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class SourceCaptureAdmissionRequest(_StrictSourceRegistrationModel):

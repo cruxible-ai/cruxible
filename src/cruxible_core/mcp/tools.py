@@ -922,6 +922,15 @@ def register_tools(
     def cruxible_next(
         instance_id: InstanceId = None,
         *,
+        ref: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional Subject ref (kind/id) or Claim ref (CLM-... or kind/id#field) "
+                    "to narrow the queue and scan only files its live Claims cite."
+                )
+            ),
+        ] = None,
         evaluation_time: str | None = None,
         access_profile: CoverageAccessProfile | None = None,
         expiring_within: Annotated[
@@ -943,6 +952,7 @@ def register_tools(
         """Rank outstanding repair work with the exact next operation for each row."""
         return handlers.handle_playbill_next(
             require_instance_id(instance_id),
+            ref=ref,
             evaluation_time=evaluation_time,
             access_profile=_dump(access_profile),
             expiring_within=_dump(expiring_within),

@@ -453,69 +453,73 @@ class CaptureErasureStore:
 
         if is_previewing():
             raise RuntimeError("a preview records no erasure")
-        with self._locked(create=True) as conn:
-            assert conn is not None
-            journal = self._journal(create=True)
-            assert journal is not None
-            from cruxible_core.storage.material_reservations import (
-                ProcedureMaterialReservationStore,
-            )
+        from cruxible_core.storage.material_reservations import (
+            ProcedureMaterialReservationStore,
+        )
 
-            bodies = self.instance.body_store()
-            ProcedureMaterialReservationStore(bodies.reservation_root).recover_run_material(
-                lambda reservation: journal.select_records(
-                    self.stream, event_kind=_EVENT_KIND, payload_digest=reservation.body_digest
-                ),
-                bodies=bodies,
-                intended_event_kinds=frozenset({_EVENT_KIND}),
-            )
-            head = journal.read_head(self.stream, _PARTITION)
-            journal.activate_writer(
-                self.stream, _PARTITION, fencing_token=_FENCE, expected_head=head
-            )
-            now = self.instance.recording_clock()
-            last = conn.execute(
-                "SELECT record FROM erasures ORDER BY sequence DESC LIMIT 1"
-            ).fetchone()  # the newest record (the primary key is the journal position)
-            if last is not None:
-                now = max(now, CaptureErasureRecord.model_validate_json(last[0]).erased_at)
-            payload: dict[str, Any] = record.model_dump(mode="json", exclude={"erased_at"})
-            stored = ProcedureExhaustWriter(
-                journal=journal, bodies=bodies, fencing_token=_FENCE
-            ).append(
-                stream=self.stream,
-                partition_id=_PARTITION,
-                event_kind=_EVENT_KIND,
-                accepted_coordinate=coordinate,
-                definition_digest=self.stream.identity_digest,
-                actor_context=GovernedActorContext(
-                    actor_type="human_user",
-                    actor_id=actor_id,
-                    org_id=self.instance.descriptor.instance_id,
-                    operation_id=new_id("op", length=16, separator="_"),
-                    timestamp=now,
-                ),
-                recorded_at=now,
-                payload=payload,
-                expected_head=head,
-            )
-            written = _record(payload, stored.record.recorded_at)
-            self._apply(
-                conn,
-                RecordedCaptureErasure(
-                    record=written,
-                    coordinate=stored.record.accepted_coordinate,
-                    sequence=stored.record.sequence,
-                ),
-            )
-            conn.commit()
-            log_path = (
-                journal._partition_directory(self.stream, _PARTITION, create=False) / "records.log"
-            )
-            sig_after = _log_signature(log_path)
-            if sig_after is not None:
-                _LAST_SYNCED_LOG[self.path.resolve()] = (sig_after, stored.record.sequence)
-            return written
+        bodies = self.instance.body_store()
+        # Lock order: material_reservations.locked() -> capture_erasures._LOCK
+        # (readers holding material_reservations.locked() may call for_bodies()).
+        with ProcedureMaterialReservationStore(bodies.reservation_root).locked():
+            with self._locked(create=True) as conn:
+                assert conn is not None
+                journal = self._journal(create=True)
+                assert journal is not None
+                ProcedureMaterialReservationStore(bodies.reservation_root).recover_run_material(
+                    lambda reservation: journal.select_records(
+                        self.stream, event_kind=_EVENT_KIND, payload_digest=reservation.body_digest
+                    ),
+                    bodies=bodies,
+                    intended_event_kinds=frozenset({_EVENT_KIND}),
+                )
+                head = journal.read_head(self.stream, _PARTITION)
+                journal.activate_writer(
+                    self.stream, _PARTITION, fencing_token=_FENCE, expected_head=head
+                )
+                now = self.instance.recording_clock()
+                last = conn.execute(
+                    "SELECT record FROM erasures ORDER BY sequence DESC LIMIT 1"
+                ).fetchone()  # the newest record (the primary key is the journal position)
+                if last is not None:
+                    now = max(now, CaptureErasureRecord.model_validate_json(last[0]).erased_at)
+                payload: dict[str, Any] = record.model_dump(mode="json", exclude={"erased_at"})
+                stored = ProcedureExhaustWriter(
+                    journal=journal, bodies=bodies, fencing_token=_FENCE
+                ).append(
+                    stream=self.stream,
+                    partition_id=_PARTITION,
+                    event_kind=_EVENT_KIND,
+                    accepted_coordinate=coordinate,
+                    definition_digest=self.stream.identity_digest,
+                    actor_context=GovernedActorContext(
+                        actor_type="human_user",
+                        actor_id=actor_id,
+                        org_id=self.instance.descriptor.instance_id,
+                        operation_id=new_id("op", length=16, separator="_"),
+                        timestamp=now,
+                    ),
+                    recorded_at=now,
+                    payload=payload,
+                    expected_head=head,
+                )
+                written = _record(payload, stored.record.recorded_at)
+                self._apply(
+                    conn,
+                    RecordedCaptureErasure(
+                        record=written,
+                        coordinate=stored.record.accepted_coordinate,
+                        sequence=stored.record.sequence,
+                    ),
+                )
+                conn.commit()
+                log_path = (
+                    journal._partition_directory(self.stream, _PARTITION, create=False)
+                    / "records.log"
+                )
+                sig_after = _log_signature(log_path)
+                if sig_after is not None:
+                    _LAST_SYNCED_LOG[self.path.resolve()] = (sig_after, stored.record.sequence)
+                return written
 
     # -- reads --------------------------------------------------------------
 
@@ -652,6 +656,49 @@ class CaptureErasureStore:
                         sequence=int(row[0]),
                     )
         return found
+
+    def captures_erased_for_bodies(
+        self, body_digests: tuple[str, ...]
+    ) -> dict[str, frozenset[str]]:
+        """For each body digest, every Capture digest that recorded an erasure covering it.
+
+        Uses the existing ``erased_bodies(body_digest, sequence)`` primary key in
+        one open of the erasure projection (preview-safe via ``_preview_view()``),
+        avoiding per-Capture projection opens during shared-body erasure checks.
+        """
+
+        if not body_digests or not self.root.is_dir():
+            return {}
+        wanted = tuple(dict.fromkeys(body_digests))
+        wanted_set = frozenset(wanted)
+        found: dict[str, set[str]] = {}
+        if is_previewing():
+            with self._preview_view() as (disk, delta):
+                for entry in delta:
+                    cap = entry.record.capture_digest
+                    for body in entry.record.body_digests:
+                        if body in wanted_set:
+                            found.setdefault(body, set()).add(cap)
+                if disk is not None:
+                    for body in wanted:
+                        rows = disk.execute(
+                            "SELECT capture_digest FROM erased_bodies WHERE body_digest=?",
+                            (body,),
+                        ).fetchall()
+                        if rows:
+                            found.setdefault(body, set()).update(str(row[0]) for row in rows)
+            return {body: frozenset(caps) for body, caps in found.items()}
+        with self._locked() as conn:
+            if conn is None:
+                return {}
+            for body in wanted:
+                rows = conn.execute(
+                    "SELECT capture_digest FROM erased_bodies WHERE body_digest=?",
+                    (body,),
+                ).fetchall()
+                if rows:
+                    found.setdefault(body, set()).update(str(row[0]) for row in rows)
+        return {body: frozenset(caps) for body, caps in found.items()}
 
     def newest(
         self, *, limit: int, before: tuple[str, str, int] | None = None

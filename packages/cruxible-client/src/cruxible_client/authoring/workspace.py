@@ -2579,6 +2579,8 @@ def observe_next_workspace_with_coverage(
     access_profile: Mapping[str, Any] | None = None,
     resolve_coordinate: Callable[[], contracts.AcceptedCoordinate] | None = None,
     only_source_ids: Collection[str] | None = None,
+    ref: str | None = None,
+    allow_unchanged_shortcut: bool = False,
 ) -> tuple[dict[str, object], contracts.AcceptedCoordinate | None]:
     """Enrich next with one existing, coordinate-bound coverage-scanner read.
 
@@ -2586,17 +2588,27 @@ def observe_next_workspace_with_coverage(
     from the existing server coverage card; the local slice check only verifies
     that card against the exact bytes it previously sent to the sole scanner.
     When ``only_source_ids`` is given, only those exact source IDs are queried,
-    read from disk, and sent for coverage resolution.
+    read from disk, and sent for coverage resolution. When ``ref`` is given (one
+    Subject or Claim ref), the daemon supplies only that target's live-cited
+    workspace source IDs, and only those files are read and resolved. When
+    ``allow_unchanged_shortcut`` is enabled, local files whose SHA-256 matches the unique recorded
+    ``source_digest`` of every live citation to that source are reported as
+    explicitly ``unchanged: True`` without uploading their contents to
+    ``/coverage/resolve``; older daemons that do not return citation digests
+    fall back automatically to the full scan. Only ``next`` reads enable it: a
+    shortcut observation carries no coverage receipt, so a repin or approval
+    would refuse it as stale.
     """
 
     only_set = None if only_source_ids is None else frozenset(only_source_ids)
+    scoped_by_ref = ref is not None and only_set is None
     if observation is not None:
         base: dict[str, object] = dict(observation)
-    elif only_set is not None:
-        # Scoped workspace observation (repin planning and settlement): build the
-        # minimal valid observation envelope directly so governed workspace checks
-        # never parse files.yaml, instantiate WorkspaceFiles, or scan presentation
-        # policy over unrelated catalog entries.
+    elif only_set is not None or scoped_by_ref:
+        # Scoped workspace observation (repin planning, settlement, or single-ref
+        # next): build the minimal valid observation envelope directly so governed
+        # workspace checks never parse files.yaml, instantiate WorkspaceFiles, or
+        # scan presentation policy over unrelated catalog entries.
         base = {
             "tag": "playbill-next-workspace-observation-v1",
             "floor_status": "not_configured",
@@ -2637,6 +2649,8 @@ def observe_next_workspace_with_coverage(
     non_workspace_live_ids: set[str] = set()
     unregistered_cited_ids: set[str] = set()
     unregistered_cited_supported = False
+    expected_citation_digests: dict[str, str] = {}
+    citation_digests_supported = False
     unreadable_existing_workspace_file = False
     has_governed_workspace = False
     client_supports_sources = False
@@ -2657,19 +2671,30 @@ def observe_next_workspace_with_coverage(
                     pinned_at = pinned_coordinate.git_oid
             raw_empty_unscoped = False
             raw_first_page: dict[str, Any] | None = None
-            if only_set is None and hasattr(client, "_list_sources_raw_json"):
+            if only_set is None and not scoped_by_ref and hasattr(client, "_list_sources_raw_json"):
+                raw_kwargs: dict[str, Any] = {
+                    "source_class": "workspace",
+                    "include_retired": False,
+                    "cited_only": True,
+                    "include_unregistered_cited": True,
+                    "at": pinned_at,
+                    "limit": 200,
+                }
+                if allow_unchanged_shortcut:
+                    raw_kwargs["include_citation_digests"] = True
                 raw_page = cast(Any, client)._list_sources_raw_json(
                     instance_id,
-                    source_class="workspace",
-                    include_retired=False,
-                    cited_only=True,
-                    include_unregistered_cited=True,
-                    at=pinned_at,
-                    limit=200,
+                    **raw_kwargs,
                 )
                 raw_items = raw_page.get("items") or []
                 if not raw_items and raw_page.get("next_cursor") is None:
                     raw_empty_unscoped = True
+                    raw_digests = raw_page.get("citation_source_digests")
+                    if isinstance(raw_digests, Mapping):
+                        citation_digests_supported = True
+                        for sid, dig in raw_digests.items():
+                            if isinstance(sid, str) and isinstance(dig, str):
+                                expected_citation_digests[sid] = dig
                     raw_oid = raw_page.get("git_oid")
                     if isinstance(raw_oid, str) and raw_oid and raw_oid != "0" * 40:
                         listed_git_oid = raw_oid
@@ -2684,6 +2709,95 @@ def observe_next_workspace_with_coverage(
                     raw_first_page = raw_page
             if raw_empty_unscoped:
                 pass
+            elif scoped_by_ref:
+                import inspect
+
+                from cruxible_client.contracts.sources import (
+                    SourceRegistration,
+                    WorkspaceSourceSpec,
+                )
+
+                list_fn = cast(Any, client).list_sources
+                ref_sig_params: Mapping[str, inspect.Parameter] = {}
+                try:
+                    ref_sig_params = inspect.signature(list_fn).parameters
+                except (TypeError, ValueError):
+                    ref_sig_params = {}
+                has_var_kw = any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in ref_sig_params.values()
+                )
+                if "ref" in ref_sig_params or has_var_kw:
+                    supports_at = "at" in ref_sig_params or has_var_kw
+                    supports_digests = "include_citation_digests" in ref_sig_params or has_var_kw
+                    cursor_after: str | None = None
+                    ref_digests_all_pages = allow_unchanged_shortcut and supports_digests
+                    while True:
+                        ref_call_kwargs: dict[str, Any] = {
+                            "source_class": "workspace",
+                            "include_retired": False,
+                            "include_unregistered_cited": True,
+                            "ref": ref,
+                            "limit": 500,
+                        }
+                        if allow_unchanged_shortcut and supports_digests:
+                            ref_call_kwargs["include_citation_digests"] = True
+                        if supports_at and pinned_at is not None:
+                            ref_call_kwargs["at"] = pinned_at
+                        if cursor_after is not None:
+                            ref_call_kwargs["after"] = cursor_after
+                        page = list_fn(instance_id, **ref_call_kwargs)
+                        page_oid = getattr(page, "git_oid", None)
+                        if isinstance(page_oid, str) and page_oid and page_oid != "0" * 40:
+                            if pinned_at is None:
+                                pinned_at = page_oid
+                            elif page_oid != pinned_at:
+                                coordinate_skew = True
+                                break
+                            if listed_git_oid is None:
+                                listed_git_oid = page_oid
+                            elif listed_git_oid != page_oid:
+                                coordinate_skew = True
+                                break
+                        elif pinned_at is not None and page_oid is not None:
+                            coordinate_skew = True
+                            break
+                        if cursor_after is None:
+                            raw_unreg = getattr(page, "unregistered_cited_ids", None)
+                            if raw_unreg is not None:
+                                unregistered_cited_supported = True
+                                unregistered_cited_ids.update(
+                                    str(item) for item in raw_unreg if isinstance(item, str)
+                                )
+                        if allow_unchanged_shortcut and supports_digests:
+                            page_digests = getattr(page, "citation_source_digests", None)
+                            if isinstance(page_digests, Mapping):
+                                for sid, dig in page_digests.items():
+                                    if isinstance(sid, str) and isinstance(dig, str):
+                                        expected_citation_digests[sid] = dig
+                            else:
+                                ref_digests_all_pages = False
+                        for entry in page.items:
+                            reg = SourceRegistration.model_validate(
+                                entry.source.model_dump(mode="json")
+                            )
+                            if reg.lifecycle.state == "live":
+                                governed_resolved_ids.add(reg.source_id)
+                                if isinstance(reg.spec, WorkspaceSourceSpec):
+                                    governed[reg.source_id] = reg
+                                else:
+                                    non_workspace_live_ids.add(reg.source_id)
+                        next_cursor = getattr(page, "next_cursor", None)
+                        if not next_cursor:
+                            break
+                        cursor_after = str(next_cursor)
+                    if ref_digests_all_pages:
+                        citation_digests_supported = True
+                    else:
+                        expected_citation_digests.clear()
+                    if not coordinate_skew:
+                        only_set = frozenset(governed.keys()) | frozenset(unregistered_cited_ids)
+                else:
+                    only_set = frozenset()
             elif only_set is not None:
                 from cruxible_client.contracts.sources import (
                     SourceRegistration,
@@ -2785,6 +2899,7 @@ def observe_next_workspace_with_coverage(
 
                     parsed_first_page = SourceListResponse.model_validate(raw_first_page)
                 unregistered_supported_flag: list[bool] = []
+                citation_digests_flag: list[bool] = []
                 _coord, governed = read_governed_sources(
                     cast(Any, client),
                     instance_id,
@@ -2795,16 +2910,29 @@ def observe_next_workspace_with_coverage(
                     need_coordinate=False,
                     unregistered_out=unregistered_cited_ids,
                     unregistered_supported_out=unregistered_supported_flag,
+                    citation_digests_out=(
+                        expected_citation_digests if allow_unchanged_shortcut else None
+                    ),
+                    citation_digests_supported_out=(
+                        citation_digests_flag if allow_unchanged_shortcut else None
+                    ),
                     initial_page=parsed_first_page,
                 )
                 unregistered_cited_supported = bool(
                     unregistered_supported_flag and unregistered_supported_flag[0]
+                )
+                citation_digests_supported = bool(
+                    citation_digests_flag and citation_digests_flag[0]
                 )
                 if _coord.git_oid and _coord.git_oid != "0" * 40:
                     listed_git_oid = _coord.git_oid
             if pinned_at is not None and listed_git_oid is not None and listed_git_oid != pinned_at:
                 coordinate_skew = True
         except Exception as exc:  # noqa: BLE001 - fake/offline coverage clients fall back gracefully
+            from cruxible_client.contracts.errors import ReadRefusalError
+
+            if scoped_by_ref and isinstance(exc, ReadRefusalError):
+                raise
             if getattr(exc, "error_code", None) == "cruxible.source_file.coordinate_skew":
                 governed = {}
                 governed_resolved_ids.clear()
@@ -3097,7 +3225,7 @@ def observe_next_workspace_with_coverage(
     if (
         has_governed_workspace
         or added_local_entries
-        or (only_set is not None and has_entries_raw)
+        or (only_set is not None and (has_entries_raw or scoped_by_ref))
         or (bool(non_workspace_live_ids) and has_entries_raw)
         or isinstance(entries_raw, tuple)
     ):
@@ -3170,8 +3298,15 @@ def observe_next_workspace_with_coverage(
         "MAX_PROJECTION_CARDS_PER_SOURCE", "projection_processing_policy", "read_projection_source"
     )
     material: dict[str, bytes] = {}
+    unchanged_material: dict[str, tuple[bytes, str]] = {}
     document_ids: dict[str, str | None] = {}
     payloads: list[dict[str, object]] = []
+    can_shortcut_unchanged = (
+        allow_unchanged_shortcut
+        and citation_digests_supported
+        and not coordinate_skew
+        and pinned_coordinate is not None
+    )
     for entry in entries:
         if not isinstance(entry, Mapping) or not isinstance(entry.get("source_id"), str):
             continue
@@ -3189,9 +3324,13 @@ def observe_next_workspace_with_coverage(
         except (OSError, ValueError, CruxibleError):
             base.pop("observed_roots", None)
             continue
-        material[source_id] = content
         document_id = entry.get("document_id")
         document_ids[source_id] = document_id if isinstance(document_id, str) else None
+        content_digest = "sha256:" + hashlib.sha256(content).hexdigest()
+        if can_shortcut_unchanged and expected_citation_digests.get(source_id) == content_digest:
+            unchanged_material[source_id] = (content, content_digest)
+            continue
+        material[source_id] = content
         payloads.append(
             {
                 "tag": "playbill-coverage-working-source-observation-v1",
@@ -3202,119 +3341,160 @@ def observe_next_workspace_with_coverage(
                 },
                 "content_base64": base64.b64encode(content).decode("ascii"),
                 **_manifest_observation(root, content),
-                "content_digest": "sha256:" + hashlib.sha256(content).hexdigest(),
+                "content_digest": content_digest,
                 "byte_length": len(content),
                 "selections": [],
             }
         )
 
-    if not payloads:
+    if not payloads and not unchanged_material:
         base["source_observations"] = []
         return base, (None if coordinate_skew else pinned_coordinate)
 
-    resolve_at = pinned_coordinate if pinned_coordinate is not None else coordinate
-    resolve_kwargs: dict[str, Any] = {
-        "observations": payloads,
-        "at": resolve_at,
-        "budget": {
-            "tag": "playbill-coverage-card-budget-v1",
-            "max_cards_per_span": MAX_PROJECTION_CARDS_PER_SOURCE,
-            "max_candidate_cards_per_span": MAX_PROJECTION_CARDS_PER_SOURCE,
-        },
-        "scan_budget": {
-            "tag": "playbill-coverage-scan-budget-v1",
-            "max_scanned_bytes": projection_processing_policy().max_bytes,
-        },
-    }
-    import inspect
-
-    params: Mapping[str, inspect.Parameter]
-    try:
-        params = inspect.signature(client.resolve_coverage).parameters
-    except (TypeError, ValueError):
-        params = {}
-    if "only_observed_sources" in params or any(
-        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-    ):
-        resolve_kwargs["only_observed_sources"] = True
-    coverage = client.resolve_coverage(
-        instance_id,
-        **resolve_kwargs,
-    )
-    returned_at = coverage.coordinate.model_dump(mode="json")
-    expected_at = (
-        pinned_coordinate.model_dump(mode="json") if pinned_coordinate is not None else None
-    )
+    enriched: dict[str, dict[str, object]] = {}
+    resolved_coordinate = None
     coordinate_matches = (
         not coordinate_skew
-        and coverage.result.get("at") == returned_at
-        and (expected_at is None or expected_at == returned_at)
-        and (listed_git_oid is None or returned_at.get("git_oid") == listed_git_oid)
+        and pinned_coordinate is not None
+        and (listed_git_oid is None or pinned_coordinate.git_oid == listed_git_oid)
     )
-    if not coordinate_matches:
-        base.pop("observed_roots", None)
-    returned_profile = coverage.result.get("access_profile")
-    profile_matches = isinstance(returned_profile, Mapping) and (
-        access_profile is None
-        or (
-            returned_profile.get("permitted_access_classes")
-            == access_profile.get("permitted_access_classes")
-            and returned_profile.get("disclose_restricted_existence")
-            == access_profile.get("disclose_restricted_existence")
-        )
-    )
-    spans = coverage.result.get("spans", [])
-    by_source: dict[str, list[Mapping[str, Any]]] = {}
-    if isinstance(spans, list):
-        for span in spans:
-            if not isinstance(span, Mapping):
-                continue
-            request = span.get("request")
-            source = request.get("source") if isinstance(request, Mapping) else None
-            if isinstance(source, Mapping) and isinstance(source.get("identity"), str):
-                by_source.setdefault(source["identity"], []).append(span)
+    if payloads:
+        resolve_at = pinned_coordinate if pinned_coordinate is not None else coordinate
+        resolve_kwargs: dict[str, Any] = {
+            "observations": payloads,
+            "at": resolve_at,
+            "budget": {
+                "tag": "playbill-coverage-card-budget-v1",
+                "max_cards_per_span": MAX_PROJECTION_CARDS_PER_SOURCE,
+                "max_candidate_cards_per_span": MAX_PROJECTION_CARDS_PER_SOURCE,
+            },
+            "scan_budget": {
+                "tag": "playbill-coverage-scan-budget-v1",
+                "max_scanned_bytes": projection_processing_policy().max_bytes,
+            },
+        }
+        import inspect
 
-    enriched: dict[str, dict[str, object]] = {}
-    for source_id, content in material.items():
-        markers, marker_notes = _projection_marker_observation(source_id, content, workspace=root)
-        notes: list[str] = []
+        params: Mapping[str, inspect.Parameter]
+        try:
+            params = inspect.signature(client.resolve_coverage).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "only_observed_sources" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            resolve_kwargs["only_observed_sources"] = True
+        coverage = client.resolve_coverage(
+            instance_id,
+            **resolve_kwargs,
+        )
+        returned_at = coverage.coordinate.model_dump(mode="json")
+        expected_at = (
+            pinned_coordinate.model_dump(mode="json") if pinned_coordinate is not None else None
+        )
+        coordinate_matches = (
+            not coordinate_skew
+            and coverage.result.get("at") == returned_at
+            and (expected_at is None or expected_at == returned_at)
+            and (listed_git_oid is None or returned_at.get("git_oid") == listed_git_oid)
+        )
         if not coordinate_matches:
-            notes.append("coverage_coordinate_mismatch")
-        if not profile_matches:
-            notes.append("coverage_access_mismatch")
-        candidates = by_source.get(source_id, [])
-        if len(candidates) != 1:
-            notes.append("coverage_span_missing" if not candidates else "coverage_span_ambiguous")
-        occurrences: list[dict[str, object]] = []
-        proofs: list[dict[str, object]] = []
-        windows: list[dict[str, object]] = []
-        if not notes:
-            occurrences, proofs, windows, scan_notes = _coverage_v3_fields(
-                candidates[0],
-                source_id=source_id,
-                content=content,
-                scoped_to_observed_sources=bool(resolve_kwargs.get("only_observed_sources")),
+            base.pop("observed_roots", None)
+        returned_profile = coverage.result.get("access_profile")
+        if not isinstance(returned_profile, Mapping):
+            profile_matches = False
+        elif access_profile is None:
+            profile_matches = True
+        else:
+            req_classes = access_profile.get("permitted_access_classes")
+            ret_classes = returned_profile.get("permitted_access_classes")
+            classes_match = ret_classes == req_classes or (
+                isinstance(req_classes, (list, tuple))
+                and isinstance(ret_classes, (list, tuple))
+                and set(req_classes) - set(ret_classes) == {"restricted"}
+                and returned_profile.get("disclose_restricted_existence") is True
             )
-            notes.extend(scan_notes)
+            profile_matches = classes_match and (
+                returned_profile.get("disclose_restricted_existence")
+                == access_profile.get("disclose_restricted_existence")
+            )
+        spans = coverage.result.get("spans", [])
+        by_source: dict[str, list[Mapping[str, Any]]] = {}
+        if isinstance(spans, list):
+            for span in spans:
+                if not isinstance(span, Mapping):
+                    continue
+                request = span.get("request")
+                source = request.get("source") if isinstance(request, Mapping) else None
+                if isinstance(source, Mapping) and isinstance(source.get("identity"), str):
+                    by_source.setdefault(source["identity"], []).append(span)
+
+        for source_id, content in material.items():
+            markers, marker_notes = _projection_marker_observation(
+                source_id, content, workspace=root
+            )
+            notes: list[str] = []
+            if not coordinate_matches:
+                notes.append("coverage_coordinate_mismatch")
+            if not profile_matches:
+                notes.append("coverage_access_mismatch")
+            candidates = by_source.get(source_id, [])
+            if len(candidates) != 1:
+                notes.append(
+                    "coverage_span_missing" if not candidates else "coverage_span_ambiguous"
+                )
+            occurrences: list[dict[str, object]] = []
+            proofs: list[dict[str, object]] = []
+            windows: list[dict[str, object]] = []
+            if not notes:
+                occurrences, proofs, windows, scan_notes = _coverage_v3_fields(
+                    candidates[0],
+                    source_id=source_id,
+                    content=content,
+                    scoped_to_observed_sources=bool(resolve_kwargs.get("only_observed_sources")),
+                )
+                notes.extend(scan_notes)
+            enriched[source_id] = {
+                "tag": "playbill-next-source-observation-v4",
+                "source_id": source_id,
+                "document_id": document_ids[source_id],
+                "observed_source_digest": "sha256:" + hashlib.sha256(content).hexdigest(),
+                "byte_length": len(content),
+                "marker_summaries": markers,
+                "occurrences": occurrences,
+                "commitment_scan_proofs": proofs,
+                "citation_window_observations": windows,
+                "scan_notes": sorted(set(notes), key=lambda item: item.encode("utf-8")),
+                "marker_notes": list(marker_notes),
+            }
+        if getattr(coverage, "observation_receipt", None) is not None:
+            base["observation_receipt"] = coverage.observation_receipt
+        resolved_coordinate = coverage.coordinate if coordinate_matches else None
+    else:
+        if not coordinate_matches:
+            base.pop("observed_roots", None)
+        resolved_coordinate = pinned_coordinate if coordinate_matches else None
+
+    for source_id, (content, content_digest) in unchanged_material.items():
+        markers, marker_notes = _projection_marker_observation(source_id, content, workspace=root)
+        unchanged_notes = [] if coordinate_matches else ["coverage_coordinate_mismatch"]
         enriched[source_id] = {
             "tag": "playbill-next-source-observation-v4",
             "source_id": source_id,
             "document_id": document_ids[source_id],
-            "observed_source_digest": "sha256:" + hashlib.sha256(content).hexdigest(),
+            "observed_source_digest": content_digest,
             "byte_length": len(content),
             "marker_summaries": markers,
-            "occurrences": occurrences,
-            "commitment_scan_proofs": proofs,
-            "citation_window_observations": windows,
-            "scan_notes": sorted(set(notes), key=lambda item: item.encode("utf-8")),
+            "occurrences": [],
+            "commitment_scan_proofs": [],
+            "citation_window_observations": [],
+            "scan_notes": unchanged_notes,
             "marker_notes": list(marker_notes),
+            "unchanged": True,
         }
     base["source_observations"] = [
         enriched[source_id] for source_id in sorted(enriched, key=lambda item: item.encode("utf-8"))
     ]
-    if getattr(coverage, "observation_receipt", None) is not None:
-        base["observation_receipt"] = coverage.observation_receipt
-    resolved_coordinate = coverage.coordinate if coordinate_matches else None
     if resolved_coordinate is not None and only_set is None:
         projection = observe_projection_coverage(
             workspace,

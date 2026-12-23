@@ -281,6 +281,7 @@ class WorkLeaseReleaseRequest(_StrictPlaybillRequest):
 
 class NextRequest(_StrictPlaybillRequest):
     tag: Literal["playbill-next-request-v2"] = "playbill-next-request-v2"
+    ref: str | None = Field(default=None, exclude_if=lambda value: value is None)
     at: AcceptedCoordinate | None = None
     evaluation_time: datetime
     access_profile: dict[str, Any]

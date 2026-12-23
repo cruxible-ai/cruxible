@@ -4049,19 +4049,46 @@ or by hand and it clears.
 ## next
 
 ~~~text
-cruxible next [--evaluation-time TS] [--access-profile FILE|-]
+cruxible next [REF] [--evaluation-time TS] [--access-profile FILE|-]
   [--expiring-within P7D] [--workspace-root DIR] [--delta DIGEST]
   [--limit N] [--cursor CURSOR] [--include-claimed] [--skip-workspace-scan]
   [--brief | --json]
 ~~~
 
-Returns the deterministic repair queue at one accepted coordinate. The client
+Returns the deterministic repair queue at one accepted coordinate. Pass an
+optional positional `REF` — one Subject (`kind/id`, `Subject:kind/id`, alias,
+or keyed ref) or one Claim (`CLM-...`, `Claim:CLM-...`, or `kind/id#field`,
+live or retired) — to narrow the queue to that target and scan only the
+workspace files it needs: the files cited by its live Claims plus every file
+holding registered projection blocks. Membership is decided on the full
+grouped queue by one rule: a row belongs if its `subject_identity` or
+`related_identities` (or any grouped finding's `subject_identity` or
+`related_identities`) names the Claim, the Subject, or a live or retired Claim
+of that Subject, or if it is a `subject_kind_undeclared` row whose `kind`
+equals the target Subject's kind; grouped rows stay intact when any member
+matches. In 0.8.4, a narrowed `cruxible next REF` does not list open proposals
+that would change the target, and an unregistered projection block in an
+unrelated file appears only in the full queue — run `cruxible next` without
+`REF` to see them. Any relevant source that was not scanned is reported as
+unobserved (`citation_source_unobserved` or `unobserved_sources_omitted`),
+never silently clean. A wrong, ambiguous, or non-Subject/non-Claim ref refuses
+with a named repair. The client
 stamps the current UTC evaluation time when `--evaluation-time` is omitted,
 parses `--expiring-within` ISO-8601 durations client-side without changing the
-integer-microsecond daemon wire, and observes its configured floor locally. If
-`.cruxible/files.yaml` or root-level `files.yaml` exists, the client also
+integer-microsecond daemon wire, and observes its configured floor locally. If `.cruxible/files.yaml` or root-level `files.yaml` exists, the client also
 observes readable source-file digests, including paths explicitly authorized by
-a local overlay. Unreadable or unresolved sources are omitted individually; the
+a local overlay. For cited files whose local SHA-256 matches the unique recorded hash of every
+live citation to that source, the rule is that the file has not drifted: the
+client sends an explicit unchanged observation (which the daemon verifies
+against its recorded hash) instead of uploading file bytes to coverage
+resolution; changed or multi-version files still upload their bytes for
+resolution, and skipping unchanged files never reduces checking of changed
+files. Skipping unchanged files may also free scan budget so changed files are
+checked more fully than in a full scan (never less). Because unchanged files
+are not sent through the occurrence scanner, two
+differences from a full-byte scan are accepted by design: an ambiguous citation
+(cited text appearing more than once) inside an unchanged file and scan-budget
+exhaustion notes for unchanged files are not emitted. Unreadable or unresolved sources are omitted individually; the
 daemon looks for each citation's quoted bytes in the observed sources and names
 drifted or unobserved citations: a citation stays current while its quoted bytes
 occur unchanged, however much of the file it spans. The daemon reads no clock or

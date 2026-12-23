@@ -307,6 +307,13 @@ def _next_refusal_repair(code: str) -> object:
         assert status == 400
         assert response.error_code == code
         return response.repair
+    if code == "cruxible.next.ref_unsupported":
+        from cruxible_core.service.read_refusals import ReadRefusalError
+
+        status, response = error_to_response(ReadRefusalError(code, "refused"))
+        assert status == 400
+        assert response.error_code == code
+        return response.repair
     assert code == NextCursorMismatch.code
     status, response = error_to_response(NextCursorMismatch("refused"))
     assert status == 400

@@ -319,6 +319,7 @@ class NextSourceObservation(_StrictNextModel):
     )
     scan_notes: tuple[str, ...]
     marker_notes: tuple[str, ...]
+    unchanged: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("observed_source_digest")
     @classmethod
@@ -335,6 +336,12 @@ class NextSourceObservation(_StrictNextModel):
 
     @model_validator(mode="after")
     def _source_shape(self) -> "NextSourceObservation":
+        if self.unchanged and (
+            self.occurrences or self.commitment_scan_proofs or self.citation_window_observations
+        ):
+            raise ValueError(
+                "an unchanged source observation cannot carry occurrences, proofs, or windows"
+            )
         expected_source = LogicalSourceIdentity(plane="external", identity=self.source_id)
         marker_ids = tuple(marker.stamp.block_id for marker in self.marker_summaries)
         if marker_ids != tuple(sorted(set(marker_ids), key=lambda item: item.encode("utf-8"))):
@@ -523,6 +530,7 @@ class NextWorkspaceObservation(_StrictNextModel):
 
 class NextRequest(_StrictNextModel):
     tag: Literal["playbill-next-request-v2"] = "playbill-next-request-v2"
+    ref: str | None = Field(default=None, exclude_if=lambda value: value is None)
     at: AcceptedCoordinate | None = None
     evaluation_time: datetime
     access_profile: CoverageAccessProfile
@@ -874,6 +882,7 @@ class PlaybillNextStatusV1(_StrictNextModel):
 
 class PlaybillNextResultV2(_StrictNextModel):
     tag: Literal["playbill-next-result-v2"] = "playbill-next-result-v2"
+    ref: str | None = Field(default=None, exclude_if=lambda value: value is None)
     coordinate: AcceptedCoordinate
     evaluation_time: datetime
     observed_domains: tuple[NextDomain, ...]
@@ -1928,7 +1937,11 @@ def _contenders(row: PlaybillNextItemV1 | PlaybillNextFindingV1) -> tuple[str, .
 
 
 def _apply_holds(
-    items: tuple[PlaybillNextItemV1, ...], holds: _Holds
+    items: tuple[PlaybillNextItemV1, ...],
+    holds: _Holds,
+    *,
+    target_members: frozenset[str] | None = None,
+    target_subject_kind: str | None = None,
 ) -> tuple[tuple[PlaybillNextItemV1, ...], int]:
     """Park the rows an ``unsure`` hold covers; a finding it doesn't cover stays."""
 
@@ -1937,10 +1950,23 @@ def _apply_holds(
     kept: list[PlaybillNextItemV1] = []
     held = 0
     for item in items:
+        parked_findings = [finding for finding in item.findings if holds.covers(finding)]
         remaining = tuple(finding for finding in item.findings if not holds.covers(finding))
-        held += len(item.findings) - len(remaining)
+        if target_members is None:
+            held += len(parked_findings)
+        else:
+            held += sum(
+                1
+                for finding in parked_findings
+                if _row_matches_members(
+                    finding, target_members, target_subject_kind=target_subject_kind
+                )
+            )
         if holds.covers(item):
-            held += 1
+            if target_members is None or _row_matches_members(
+                item, target_members, target_subject_kind=target_subject_kind
+            ):
+                held += 1
             kept.extend(_row_of(finding) for finding in remaining)
         elif len(remaining) != len(item.findings):
             # Rebuilt, never copied: the item id digests the findings it carries.
@@ -2167,6 +2193,279 @@ def playbill_next_result_digest(result: PlaybillNextResultV2) -> str:
     payload.pop("delta_since")
     payload.pop("removed_item_ids", None)
     return typed_digest(Sha256Value, NEXT_RESULT_V2_DIGEST_DOMAIN, payload).tagged
+
+
+@dataclass(frozen=True)
+class ResolvedNextTarget:
+    """One resolved Subject or Claim ref for narrowed ``next`` and source discovery."""
+
+    kind: Literal["subject", "claim"]
+    identity: str
+    path: str
+    subject_path: str
+    subject_kind: str
+    claim_id: str | None = None
+
+
+def resolve_next_ref(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    ref: str,
+    *,
+    surface: Literal["cli", "mcp", "sdk"] | None = None,
+) -> ResolvedNextTarget:
+    """Resolve one Subject or Claim reference at ``coordinate`` in O(1) seeks.
+
+    Accepts every Subject and Claim ref spelling ``get`` accepts (``kind/id``,
+    ``Subject:kind/id``, aliases, keyed refs, ``kind/id#field``, ``CLM-<prefix>``,
+    ``Claim:CLM-...``, artifact paths). Refuses unknown, ambiguous, malformed, or
+    non-Subject/non-Claim refs with a named repair.
+    """
+
+    from cruxible_client.contracts.repairs import RepairOperation
+    from cruxible_core.service.discovery.get import _resolve_slot_single_claim, resolve_get_ref
+    from cruxible_core.service.read_refusals import ReadRefusalError
+
+    read_surface: Literal["cli", "mcp", "sdk"] = (
+        surface if surface in {"cli", "mcp", "sdk"} else "cli"
+    )
+    value = ref.strip()
+    if not value:
+        raise ReadRefusalError(
+            "cruxible.get.ref_malformed",
+            "ref cannot be empty; expected a Subject (kind/id) or Claim (CLM-... or kind/id#field)",
+            candidates=(),
+            repair=RepairOperation(operation="cruxible.orient"),
+            repair_line=(
+                "Pass a Subject ref (kind/id) or Claim ref (CLM-<12+ hex> or kind/id#field), "
+                "or omit ref for the full queue"
+            ),
+            context={"ref": ref},
+        )
+    resolved = resolve_get_ref(instance, coordinate, value, surface=read_surface)
+    if resolved.kind == "subject" and resolved.slot_predicate is not None:
+        resolved = _resolve_slot_single_claim(
+            instance,
+            coordinate,
+            resolved,
+            detail="summary",
+            surface=read_surface,
+        )
+    if resolved.kind == "subject":
+        subject_rel_path = (
+            resolved.path
+            if resolved.path is not None
+            else f"subjects/{resolved.identity.removeprefix('Subject:')}.json"
+        )
+        with instance.bind_accepted_projection(coordinate) as projection:
+            srow = projection.typed.connection.execute(
+                "SELECT subject_kind FROM subjects WHERE path=? LIMIT 1",
+                (subject_rel_path,),
+            ).fetchone()
+        if srow is not None:
+            subject_kind = str(srow[0])
+        else:
+            from cruxible_client.contracts.subjects import parse_subject
+
+            raw_subject = instance.blob_at(coordinate.git_oid, subject_rel_path)
+            if raw_subject is None:
+                raise NextAcceptedStateInvalid(
+                    f"{NextAcceptedStateInvalid.code}: missing accepted subject {resolved.identity}"
+                )
+            subject_kind = parse_subject(raw_subject, path=subject_rel_path).subject_kind
+        return ResolvedNextTarget(
+            kind="subject",
+            identity=resolved.identity,
+            path=subject_rel_path,
+            subject_path=subject_rel_path,
+            subject_kind=subject_kind,
+            claim_id=None,
+        )
+    if resolved.kind == "claim":
+        claim_id = resolved.identity.removeprefix("Claim:")
+        claim_rel_path = resolved.path if resolved.path is not None else claim_path(claim_id)
+        with instance.bind_accepted_projection(coordinate) as projection:
+            row = projection.typed.connection.execute(
+                "SELECT c.subject_path, s.subject_kind "
+                "FROM claims c LEFT JOIN subjects s ON s.path = c.subject_path "
+                "WHERE c.identity=? LIMIT 1",
+                (resolved.identity,),
+            ).fetchone()
+        if row is not None:
+            subject_path = str(row[0])
+            subject_kind_val: str | None = None if row[1] is None else str(row[1])
+        else:
+            raw = instance.blob_at(coordinate.git_oid, claim_rel_path)
+            if raw is None:
+                raise NextAcceptedStateInvalid(
+                    f"{NextAcceptedStateInvalid.code}: missing accepted claim {resolved.identity}"
+                )
+            subject_path = parse_claim(raw, path=claim_rel_path).statement.subject.artifact_path
+            subject_kind_val = None
+        if subject_kind_val is None:
+            from cruxible_client.contracts.subjects import parse_subject
+
+            raw_subject = instance.blob_at(coordinate.git_oid, subject_path)
+            if raw_subject is None:
+                raise NextAcceptedStateInvalid(
+                    f"{NextAcceptedStateInvalid.code}: missing accepted subject at {subject_path}"
+                )
+            subject_kind_val = parse_subject(raw_subject, path=subject_path).subject_kind
+        return ResolvedNextTarget(
+            kind="claim",
+            identity=resolved.identity,
+            path=claim_rel_path,
+            subject_path=subject_path,
+            subject_kind=subject_kind_val,
+            claim_id=claim_id,
+        )
+    raise ReadRefusalError(
+        "cruxible.next.ref_unsupported",
+        (
+            f"{ref!r} resolves to {resolved.identity} ({resolved.kind}); "
+            "next can only narrow to a Subject or Claim"
+        ),
+        candidates=(),
+        repair=RepairOperation(operation="cruxible.orient"),
+        repair_line=(
+            "Pass a Subject ref (kind/id) or Claim ref (CLM-<12+ hex> or kind/id#field), "
+            "or omit ref for the full queue"
+        ),
+        context={
+            "ref": ref,
+            "resolved_identity": resolved.identity,
+            "resolved_kind": resolved.kind,
+        },
+    )
+
+
+def target_member_identities(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    target: ResolvedNextTarget,
+) -> frozenset[str]:
+    """All identities matched by narrowed ``next`` for ``target``.
+
+    For a Claim (live or retired): ``{target.identity}``.
+    For a Subject: ``{target.identity}`` union all live AND retired Claims of that Subject.
+    """
+
+    if target.kind == "claim":
+        return frozenset({target.identity})
+    with instance.bind_accepted_projection(coordinate) as projection:
+        rows = projection.typed.connection.execute(
+            "SELECT identity FROM claims WHERE subject_path=? ORDER BY identity",
+            (target.subject_path,),
+        ).fetchall()
+    return frozenset({target.identity, *(str(row[0]) for row in rows)})
+
+
+def _row_matches_members(
+    row: PlaybillNextItemV1 | PlaybillNextFindingV1,
+    members: frozenset[str],
+    *,
+    target_subject_kind: str | None = None,
+) -> bool:
+    if row.subject_identity in members:
+        return True
+    if any(identity in members for identity in row.related_identities):
+        return True
+    if (
+        target_subject_kind is not None
+        and row.reason == "subject_kind_undeclared"
+        and isinstance(row.detail, Mapping)
+        and row.detail.get("kind") == target_subject_kind
+    ):
+        return True
+    return False
+
+
+def next_item_matches_target(
+    item: PlaybillNextItemV1,
+    members: frozenset[str],
+    *,
+    target_subject_kind: str | None = None,
+) -> bool:
+    """ONE shared membership rule for narrowed ``next`` (stored rows and fallback alike).
+
+    A row belongs if:
+    - its ``subject_identity`` or ``related_identities`` (or any grouped finding's
+      ``subject_identity`` or ``related_identities``) names the Claim, the Subject,
+      or a live or retired Claim of that Subject; or
+    - it is a ``subject_kind_undeclared`` row (or carries such a finding) whose
+      structured ``detail["kind"]`` field equals the target Subject's kind.
+
+    Grouped rows are kept intact without misattributing sibling members.
+    """
+
+    if _row_matches_members(item, members, target_subject_kind=target_subject_kind):
+        return True
+    return any(
+        _row_matches_members(finding, members, target_subject_kind=target_subject_kind)
+        for finding in item.findings
+    )
+
+
+def cited_source_ids_for_target(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    target: ResolvedNextTarget,
+) -> tuple[str, ...]:
+    """Sorted distinct live-cited external source IDs for ``target``: O(target citations)."""
+
+    with instance.bind_accepted_projection(coordinate) as projection:
+        conn = projection.typed.connection
+        if target.kind == "claim":
+            rows = conn.execute(
+                "SELECT DISTINCT logical_source_id FROM live_file_citations "
+                "INDEXED BY live_file_citations_by_claim "
+                "WHERE claim_identity=? ORDER BY logical_source_id",
+                (target.identity,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT DISTINCT l.logical_source_id "
+                "FROM claims c "
+                "JOIN live_file_citations l INDEXED BY live_file_citations_by_claim "
+                "  ON l.claim_identity = c.identity "
+                "WHERE c.subject_path=? AND c.lifecycle='live' "
+                "ORDER BY l.logical_source_id",
+                (target.subject_path,),
+            ).fetchall()
+    return tuple(sorted({str(row[0]) for row in rows}, key=lambda item: item.encode("utf-8")))
+
+
+def projection_block_source_ids(instance: PlaybillInstance) -> tuple[str, ...] | None:
+    """Sorted distinct source IDs with registered projection blocks, or None if unreadable."""
+
+    registrations = _registered_blocks(instance)
+    if registrations is None:
+        return None
+    return tuple(
+        sorted(
+            {source_id for source_id, _block_id in registrations},
+            key=lambda item: item.encode("utf-8"),
+        )
+    )
+
+
+def target_workspace_source_ids(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    target: ResolvedNextTarget,
+) -> tuple[str, ...]:
+    """Workspace source IDs a narrowed ``next(ref=...)`` scan needs.
+
+    Includes live-cited workspace sources for ``target``'s Claims plus any file
+    holding a registered projection block (whose local marker stamps name the
+    backing Claims).
+    """
+
+    cited = set(cited_source_ids_for_target(instance, coordinate, target))
+    proj = projection_block_source_ids(instance)
+    if proj:
+        cited.update(proj)
+    return tuple(sorted(cited, key=lambda item: item.encode("utf-8")))
 
 
 def _resolve_coordinate(
@@ -4379,6 +4678,25 @@ def _source_citation_item(
         if defect_notes is not None:
             return _citation_unobserved_item(commitment)
         return None
+    if observed.unchanged:
+        # Never trust `unchanged=True` blindly: verify the client's claimed
+        # observed_source_digest against this citation's recorded source_digest.
+        # On a mismatch (or a malformed commitment missing digest/length), fall
+        # through to the scan-proof check (which has no proof and reports
+        # citation_source_unobserved rather than silently passing).
+        if (
+            observed.observed_source_digest == commitment.source_digest
+            and commitment.commitment_digest is not None
+            and commitment.byte_length is not None
+        ):
+            defect_notes = (
+                observed_index.scan_defect_notes
+                if observed_index is not None
+                else _source_scan_defect_notes(observed)
+            )
+            if defect_notes is not None:
+                return _citation_unobserved_item(commitment)
+            return None
     if observed_index is not None:
         if commitment.commitment_digest is None or commitment.byte_length is None:
             return _citation_unobserved_item(commitment)
@@ -4454,33 +4772,43 @@ def _citation_unobserved_item(
     *,
     source_scan_notes: tuple[str, ...] = (),
     collapsed_citation_count: int = 0,
+    collapsed_commitments: Sequence[_CitationCommitment] = (),
 ) -> PlaybillNextItemV1:
     source_id = commitment.source_id
     assert source_id is not None
     lineage_detail = (
         {} if commitment.lineage_note is None else {"lineage_note": commitment.lineage_note}
     )
+    count = len(collapsed_commitments) if collapsed_commitments else collapsed_citation_count
     # A source whose own coverage scan came back defective observes none of its
     # citations, so every one of them reads unobserved for that one reason.
     # Report the cause once, naming what the scan reported and how many
     # citations stand behind it, instead of hundreds of look-alike rows an
     # agent cannot tell apart - and name the *cause*, not a co-symptom: a row
     # that says "the window cap was exceeded" sends a reader to raise a cap
-    # that would clear nothing.
+    # that would clear nothing. Carry every affected Claim and Subject in
+    # related_identities in deterministic byte order so narrowed reads match
+    # any member of the collapsed group.
     collapsed_detail: dict[str, object] = (
         {}
-        if not collapsed_citation_count
+        if not count
         else {
             "unobserved_cause": "source_scan_incomplete",
             "source_scan_notes": list(source_scan_notes),
-            "collapsed_citation_count": collapsed_citation_count,
+            "collapsed_citation_count": count,
         }
     )
+    related_set: set[str] = {commitment.citation_id}
+    for member in collapsed_commitments:
+        related_set.add(member.claim_identity)
+        if member.subject_path is not None:
+            related_set.add(subject_identity_of(member.subject_path))
+    related_identities = tuple(sorted(related_set, key=lambda item: item.encode("utf-8")))
     return _item(
         severity="warning",
         reason="citation_source_unobserved",
         subject_identity=commitment.claim_identity,
-        related_identities=(commitment.citation_id,),
+        related_identities=related_identities,
         detail={
             "citation_id": commitment.citation_id,
             "source_id": source_id,
@@ -4951,6 +5279,9 @@ def _workspace_items(
     claims: tuple[ClaimArtifact, ...] | None = None,
     facts_reader: _AcceptedQueryFactsRead | None = None,
     served: ServedRows | None = None,
+    required_cited_source_ids: frozenset[str] | None = None,
+    required_projection_source_ids: frozenset[str] | None = None,
+    projection_registry_unreadable: bool = False,
 ) -> tuple[
     tuple[NextDomain, ...],
     tuple[PlaybillNextItemV1, ...],
@@ -5069,7 +5400,7 @@ def _workspace_items(
         scope_set = None if scope is None else frozenset(scope)
         observed_source_ids = scope
         used_served = served is not None and served.citations is not None
-        if used_served and scope is not None:
+        if used_served and scope is not None and required_cited_source_ids is None:
             assert served is not None
             unobserved_sources_omitted = served.unobserved_sources_omitted
         inventory = commitments()
@@ -5088,7 +5419,15 @@ def _workspace_items(
                     if commitment.source_id is not None
                     and commitment.source_digest is not None
                     and commitment.source_kind != "snapshot"
-                    and (not used_served or scope_set is None or commitment.source_id in scope_set)
+                    and (
+                        not used_served
+                        or scope_set is None
+                        or commitment.source_id in scope_set
+                        or (
+                            required_cited_source_ids is not None
+                            and commitment.source_id in required_cited_source_ids
+                        )
+                    )
                 }
             )
         )
@@ -5117,7 +5456,16 @@ def _workspace_items(
                 or commitment.source_kind == "snapshot"
             ):
                 continue
-            if used_served and scope_set is not None and commitment.source_id not in scope_set:
+            is_required_target_source = (
+                required_cited_source_ids is not None
+                and commitment.source_id in required_cited_source_ids
+            )
+            if (
+                used_served
+                and scope_set is not None
+                and commitment.source_id not in scope_set
+                and not is_required_target_source
+            ):
                 continue
             reg = registered_sources.get(commitment.source_id)
             if reg is not None and reg.lifecycle.state != "live":
@@ -5125,7 +5473,13 @@ def _workspace_items(
             if reg is not None and isinstance(reg.spec, (SnapshotSourceSpec, RemoteSourceSpec)):
                 continue
             if scope_set is not None and commitment.source_id not in scope_set:
-                unobserved_sources_omitted = True
+                if is_required_target_source:
+                    # A source cited by the target ref was not scanned: report it
+                    # explicitly as unobserved rather than silently clean.
+                    unobserved_sources_omitted = True
+                    items.append(_citation_unobserved_item(commitment))
+                elif required_cited_source_ids is None:
+                    unobserved_sources_omitted = True
                 continue
             if reg is not None and isinstance(reg.spec, WorkspaceSourceSpec):
                 if observation.observed_roots is not None:
@@ -5169,14 +5523,26 @@ def _workspace_items(
                 continue
             items.append(item)
         for source_id in sorted(defective_commitments, key=lambda item: item.encode("utf-8")):
-            group = defective_commitments[source_id]
+            group = sorted(
+                defective_commitments[source_id],
+                key=lambda item: (
+                    item.citation_id.encode("ascii"),
+                    item.claim_identity.encode("utf-8"),
+                ),
+            )
             items.append(
                 _citation_unobserved_item(
                     group[0],
                     source_scan_notes=defective_scan_notes[source_id],
-                    collapsed_citation_count=len(group),
+                    collapsed_commitments=group,
                 )
             )
+        if scope_set is not None and required_cited_source_ids is not None:
+            if projection_registry_unreadable or (
+                required_projection_source_ids is not None
+                and any(sid not in observed for sid in required_projection_source_ids)
+            ):
+                unobserved_sources_omitted = True
     projection = observation.projection_coverage
     if (
         projection is not None
@@ -5197,9 +5563,14 @@ def _workspace_items(
     )
 
 
-def _citation_request(observation: NextWorkspaceObservation | None) -> CitationRequest:
+def _citation_request(
+    observation: NextWorkspaceObservation | None,
+    *,
+    required_source_ids: tuple[str, ...] = (),
+) -> CitationRequest:
     """The citation commitments a workspace observation asks about: its drifted ids,
-    its explicit ``observed_source_ids`` scope, or every commitment naming a source."""
+    its explicit ``observed_source_ids`` scope (plus any required target sources),
+    or every commitment naming a source."""
 
     if observation is None:
         return None
@@ -5208,7 +5579,17 @@ def _citation_request(observation: NextWorkspaceObservation | None) -> CitationR
     if observation.observed_source_ids is not None:
         from cruxible_core.consumers.next.facts import SourceCitationRequest
 
-        return SourceCitationRequest(observation.observed_source_ids)
+        wanted = (
+            observation.observed_source_ids
+            if not required_source_ids
+            else tuple(
+                sorted(
+                    set(observation.observed_source_ids) | set(required_source_ids),
+                    key=lambda item: item.encode("utf-8"),
+                )
+            )
+        )
+        return SourceCitationRequest(wanted)
     if observation.source_observations is not None or observation.observed_roots is not None:
         return "sources"
     return None
@@ -7769,19 +8150,42 @@ class _CallerView:
 
 
 def _caller_queue(
-    found: Iterable[PlaybillNextItemV1], caller: _CallerView, holds: _Holds | None
+    found: Iterable[PlaybillNextItemV1],
+    caller: _CallerView,
+    holds: _Holds | None,
+    *,
+    target_members: frozenset[str] | None = None,
+    target_subject_kind: str | None = None,
 ) -> tuple[tuple[PlaybillNextItemV1, ...], int]:
-    """The caller's queue from every row found: held, grouped and rendered.
+    """The caller's queue from every row found: held, grouped, rendered, and optionally narrowed.
 
     Returns the sorted rows with the held count. Nothing is left out for the
     caller: a repair it cannot run is withheld at render, and the row stays.
+    When ``target_members`` is given (a narrowed ``next(ref=...)`` read), the
+    full grouped queue is filtered by the single shared membership rule
+    ``next_item_matches_target`` so grouped rows stay intact and stored-row and
+    fallback paths agree identically.
     """
 
     kept = tuple(found)
     held = 0
     if holds is not None:
-        kept, held = _apply_holds(kept, holds)
-    return tuple(sorted(caller.render(_group_items(kept)), key=_item_sort_key)), held
+        kept, held = _apply_holds(
+            kept,
+            holds,
+            target_members=target_members,
+            target_subject_kind=target_subject_kind,
+        )
+    rendered = caller.render(_group_items(kept))
+    if target_members is not None:
+        rendered = tuple(
+            item
+            for item in rendered
+            if next_item_matches_target(
+                item, target_members, target_subject_kind=target_subject_kind
+            )
+        )
+    return tuple(sorted(rendered, key=_item_sort_key)), held
 
 
 @dataclass(frozen=True)
@@ -7797,6 +8201,7 @@ class _NextQueue:
     unobserved_roots: tuple[str, ...] = ()
     observed_source_ids: tuple[str, ...] | None = None
     unobserved_sources_omitted: bool = False
+    target_identity: str | None = None
 
 
 def _next_queue(
@@ -7810,8 +8215,9 @@ def _next_queue(
     heads: ReadHeads | None = None,
     workspace_file_reader: WorkspaceFileReader | None = None,
     body_access: BodyAccessContext | None = None,
+    resolved_target: ResolvedNextTarget | None = None,
 ) -> _NextQueue:
-    """The single fold for full next and its bounded attention summary: a point-in-time read.
+    """The single fold for full next, narrowed next(ref=...), and attention summary.
 
     The read records once where every log stands -- at the coordinate and door
     head the request names (its pins, R8), else where they stand now -- and
@@ -7820,6 +8226,8 @@ def _next_queue(
     pin). Every family read after the Claim rows (workspace, projection, holds)
     reads at the same heads; body presence and re-observations count through
     the recorded positions. Writes that land meanwhile are not in this answer.
+    When ``request.ref`` is set, the queue is built by this same single path
+    and filtered by ``next_item_matches_target`` after grouping.
     ``heads`` an encompassing read (orient) already recorded are read at instead
     of recording them here.
     """
@@ -7828,15 +8236,30 @@ def _next_queue(
     from cruxible_core.storage.read_positions import reading_at
 
     named = None if request.at is None else _resolve_coordinate(instance, request.at)
+    target = resolved_target
+    required_cited_ids: tuple[str, ...] = ()
+    if request.ref is not None:
+        if heads is None:
+            heads = read_heads(
+                instance, coordinate=named, door_head=request.at_attestation_head_digest
+            )
+        if target is None:
+            target = resolve_next_ref(
+                instance, heads.coordinate, request.ref, surface=request.caller_surface
+            )
+        required_cited_ids = cited_source_ids_for_target(instance, heads.coordinate, target)
     # The stored rows serve the read; the fold serves the rest at the same heads.
     stored = (
         served_claim_rows(
             instance,
-            coordinate=named,
+            coordinate=heads.coordinate if heads is not None else named,
             door_head=request.at_attestation_head_digest,
             evaluation_time=request.evaluation_time,
             expiring_within=request.expiring_within,
-            citations=_citation_request(request.workspace_observation),
+            citations=_citation_request(
+                request.workspace_observation,
+                required_source_ids=required_cited_ids,
+            ),
             backed=_backed_claims(request.workspace_observation),
             heads=heads,
         )
@@ -7860,6 +8283,8 @@ def _next_queue(
             caller_authoring_refusal=caller_authoring_refusal,
             workspace_file_reader=workspace_file_reader,
             body_access=body_access,
+            scoped_target=target,
+            required_cited_ids=required_cited_ids,
         )
 
 
@@ -7876,11 +8301,26 @@ def _queue_at(
     caller_authoring_refusal: AuthoringRefusal | None,
     workspace_file_reader: WorkspaceFileReader | None = None,
     body_access: BodyAccessContext | None = None,
+    scoped_target: ResolvedNextTarget | None = None,
+    required_cited_ids: tuple[str, ...] = (),
 ) -> _NextQueue:
     """The queue at one read's recorded heads (``_next_queue``)."""
 
     store = instance.claim_attestation_evidence_store()
     public_coordinate = AcceptedCoordinate.from_internal(coordinate)
+    target_members: frozenset[str] | None = None
+    required_cited_set: frozenset[str] | None = None
+    required_proj_set: frozenset[str] | None = None
+    proj_registry_unreadable = False
+    if scoped_target is not None:
+        target_members = target_member_identities(instance, coordinate, scoped_target)
+        required_cited_set = frozenset(required_cited_ids)
+        proj_ids = projection_block_source_ids(instance)
+        if proj_ids is None:
+            proj_registry_unreadable = True
+        else:
+            required_proj_set = frozenset(proj_ids)
+
     door_events = () if stored is not None else store.fold_events(at_head=attestation_head)
     # One request evaluates a Claim's verdict at exactly one coordinate and one
     # evaluation time, so the folds that need it share the result instead of
@@ -7939,6 +8379,9 @@ def _queue_at(
         claims=parsed_claims,
         facts_reader=facts_reader,
         served=stored,
+        required_cited_source_ids=required_cited_set,
+        required_projection_source_ids=required_proj_set,
+        projection_registry_unreadable=proj_registry_unreadable,
     )
     observed = tuple(
         domain
@@ -8098,7 +8541,13 @@ def _queue_at(
         and request.access_profile.permits("instance")
         else None
     )
-    items, held = _caller_queue(found, caller, holds)
+    items, held = _caller_queue(
+        found,
+        caller,
+        holds,
+        target_members=target_members,
+        target_subject_kind=None if scoped_target is None else scoped_target.subject_kind,
+    )
     return _NextQueue(
         coordinate,
         attestation_head,
@@ -8111,6 +8560,7 @@ def _queue_at(
         unobserved_roots,
         observed_source_ids,
         unobserved_sources_omitted,
+        target_identity=None if scoped_target is None else scoped_target.identity,
     )
 
 
@@ -8552,8 +9002,18 @@ def service_playbill_next(
             # A queue read at the head is gone once the head moves: refuse
             # rather than fold the whole past queue only to find it moved (R8).
             raise _cursor_mismatch("the queue moved since the cursor's first page")
+        if (request.ref is None) != (continuation.target is None):
+            raise _cursor_mismatch("the cursor belongs to a different ref scope")
         request = _continued(request, continuation)
-    with instance.historical_read(_resolve_coordinate(instance, request.at)):
+    resolved_coord = _resolve_coordinate(instance, request.at)
+    with instance.historical_read(resolved_coord):
+        resolved_target: ResolvedNextTarget | None = None
+        if request.ref is not None:
+            resolved_target = resolve_next_ref(
+                instance, resolved_coord, request.ref, surface=request.caller_surface
+            )
+            if continuation is not None and resolved_target.identity != continuation.target:
+                raise _cursor_mismatch("the cursor belongs to a different ref")
         queue = _next_queue(
             instance,
             request=request,
@@ -8562,6 +9022,7 @@ def service_playbill_next(
             caller_authoring_refusal=caller_authoring_refusal,
             workspace_file_reader=workspace_file_reader,
             body_access=body_access,
+            resolved_target=resolved_target,
         )
         coordinate = queue.coordinate
         public_coordinate = AcceptedCoordinate.from_internal(coordinate)
@@ -8669,6 +9130,7 @@ def service_playbill_next(
         ),
     )
     values = {
+        "ref": queue.target_identity,
         "coordinate": public_coordinate,
         "evaluation_time": request.evaluation_time,
         "observed_domains": observed,
@@ -8689,6 +9151,7 @@ def service_playbill_next(
     scope = _queue_scope(
         instance,
         request,
+        target_identity=queue.target_identity,
         observed_domains=observed,
         observed_source_ids=queue.observed_source_ids,
         workspace_files_observed=workspace_file_reader is not None,
@@ -8727,6 +9190,7 @@ def _queue_scope(
     instance: PlaybillInstance,
     request: NextRequest,
     *,
+    target_identity: str | None = None,
     observed_domains: tuple[NextDomain, ...],
     observed_source_ids: tuple[str, ...] | None = None,
     workspace_files_observed: bool = False,
@@ -8735,40 +9199,41 @@ def _queue_scope(
     caller_authoring_refusal: AuthoringRefusal | None = None,
 ) -> str:
     obs = request.workspace_observation
+    payload: dict[str, object] = {
+        "instance_id": instance.descriptor.instance_id,
+        "access_profile": request.access_profile.model_dump(mode="json"),
+        "caller_principal_id": caller_principal_id,
+        # A delta names removed rows, so a queue filtered or rendered for one
+        # caller -- or one observation scope -- never diffs against a wider one.
+        "caller_surface": request.caller_surface,
+        "caller_tools": None if request.caller_tools is None else sorted(request.caller_tools),
+        "caller_rung": caller_rung,
+        "caller_authoring_refusal": (
+            None if caller_authoring_refusal is None else caller_authoring_refusal.code
+        ),
+        "full_ids": request.full_ids,
+        "include_claimed": request.include_claimed,
+        "expiring_within_us": request.expiring_within.microseconds,
+        "observed_domains": list(observed_domains),
+        "observed_roots": (
+            None if obs is None or obs.observed_roots is None else list(obs.observed_roots)
+        ),
+        "observed_source_ids": (None if observed_source_ids is None else list(observed_source_ids)),
+        "source_observations_present": obs is not None and obs.source_observations is not None,
+        "drift_citation_ids": (
+            None
+            if obs is None or obs.drift_observations is None
+            else [item.citation_id for item in obs.drift_observations]
+        ),
+        "vocabulary_file_observed": obs is not None and obs.vocabulary_file is not None,
+        "workspace_files_observed": workspace_files_observed,
+    }
+    if target_identity is not None:
+        payload["target"] = target_identity
     return typed_digest(
         Sha256Value,
         "playbill-next-queue-scope-v1",
-        {
-            "instance_id": instance.descriptor.instance_id,
-            "access_profile": request.access_profile.model_dump(mode="json"),
-            "caller_principal_id": caller_principal_id,
-            # A delta names removed rows, so a queue filtered or rendered for one
-            # caller -- or one observation scope -- never diffs against a wider one.
-            "caller_surface": request.caller_surface,
-            "caller_tools": None if request.caller_tools is None else sorted(request.caller_tools),
-            "caller_rung": caller_rung,
-            "caller_authoring_refusal": (
-                None if caller_authoring_refusal is None else caller_authoring_refusal.code
-            ),
-            "full_ids": request.full_ids,
-            "include_claimed": request.include_claimed,
-            "expiring_within_us": request.expiring_within.microseconds,
-            "observed_domains": list(observed_domains),
-            "observed_roots": (
-                None if obs is None or obs.observed_roots is None else list(obs.observed_roots)
-            ),
-            "observed_source_ids": (
-                None if observed_source_ids is None else list(observed_source_ids)
-            ),
-            "source_observations_present": obs is not None and obs.source_observations is not None,
-            "drift_citation_ids": (
-                None
-                if obs is None or obs.drift_observations is None
-                else [item.citation_id for item in obs.drift_observations]
-            ),
-            "vocabulary_file_observed": obs is not None and obs.vocabulary_file is not None,
-            "workspace_files_observed": workspace_files_observed,
-        },
+        payload,
     ).tagged
 
 
@@ -8845,6 +9310,8 @@ class _Continuation:
     offset: int
     #: Whether the first page was read at the then-current accepted and door heads.
     at_head: bool
+    #: Canonical target identity when the queue was narrowed to one Subject or Claim.
+    target: str | None = None
 
 
 def _heads_moved(instance: PlaybillInstance, continuation: _Continuation) -> bool:
@@ -8863,19 +9330,18 @@ def _cursor_mismatch(detail: str) -> NextCursorMismatch:
 
 
 def _cursor(answer: PlaybillNextResultV2, *, offset: int, at_head: bool) -> str:
-    return base64.urlsafe_b64encode(
-        canonical_json(
-            {
-                "result_digest": answer.result_digest,
-                "evaluation_time": format_datetime(answer.evaluation_time),
-                "at": answer.coordinate.model_dump(mode="json"),
-                "attestation_head_digest": answer.attestation_head_digest,
-                "delta_since": answer.delta_since,
-                "offset": offset,
-                "at_head": at_head,
-            }
-        ).encode()
-    ).decode()
+    payload: dict[str, object] = {
+        "result_digest": answer.result_digest,
+        "evaluation_time": format_datetime(answer.evaluation_time),
+        "at": answer.coordinate.model_dump(mode="json"),
+        "attestation_head_digest": answer.attestation_head_digest,
+        "delta_since": answer.delta_since,
+        "offset": offset,
+        "at_head": at_head,
+    }
+    if answer.ref is not None:
+        payload["target"] = answer.ref
+    return base64.urlsafe_b64encode(canonical_json(payload).encode()).decode()
 
 
 def _continuation_of(cursor: str) -> _Continuation:
@@ -8889,12 +9355,14 @@ def _continuation_of(cursor: str) -> _Continuation:
         offset = payload["offset"]
         at_head = payload["at_head"]
         raw_time = payload["evaluation_time"]
+        target = payload.get("target")
         # A decoded cursor is caller input: every field is typed before use.
         if (
             not isinstance(result_digest, str)
             or not isinstance(head, str)
             or not isinstance(raw_time, str)
             or not isinstance(at_head, bool)
+            or (target is not None and not isinstance(target, str))
         ):
             raise ValueError("cursor fields are malformed")
         for digest in (result_digest, head, since):
@@ -8921,6 +9389,7 @@ def _continuation_of(cursor: str) -> _Continuation:
         delta_since=since,
         offset=offset,
         at_head=at_head,
+        target=target,
     )
 
 
@@ -8995,8 +9464,15 @@ __all__ = [
     "NextSourceObservation",
     "NextWorkspaceObservationInvalid",
     "NextWorkspaceObservation",
+    "ResolvedNextTarget",
+    "cited_source_ids_for_target",
     "playbill_next_item_id",
     "playbill_next_result_digest",
+    "next_item_matches_target",
+    "projection_block_source_ids",
+    "resolve_next_ref",
     "service_playbill_next",
+    "target_member_identities",
+    "target_workspace_source_ids",
     "validate_playbill_next_request",
 ]

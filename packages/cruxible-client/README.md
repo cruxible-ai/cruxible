@@ -18,7 +18,7 @@ Typed, governed state for `cruxible python SCRIPT` (`cruxible python --check SCR
 | `tx.stage` | `tx.stage(pipe, *, provider=None, mandate=None, replace_mandate=None, mandate_name=None, scope=None, expires=None, expires_at=None, enable=False, carry_lines=True)` | Stage/succeed pipeline+Line+Mandate (`replace_mandate` + `scope="from_pipeline"` for governed succession) |
 | `tx.renew_mandate` | `tx.renew_mandate(mandate_name, *, line_name=None, preserve_scope=True, expires=None, expires_at=None, grants=None, scope=None, allow_create=None)` | Renew/restore settle Mandate (`expires_at` accepts ISO str or datetime) |
 | `cx.get` / `list` | `cx.get(Model \| ref, id=None, *, detail="summary", at=None)` / `cx.list(Model \| "kind", *, limit=100, **filters)` | Typed/raw reads; `list` auto-paginates up to `5000` |
-| `cx.next` | `cx.next(*, expiring_within=None, since_result_digest=None, include_claimed=False, limit=None, cursor=None, on_unavailable_delta="full", skip_workspace_scan=False)` | Inspect `.status.blocking` and `.status.held` separately |
+| `cx.next` | `cx.next(ref=None, *, expiring_within=None, since_result_digest=None, include_claimed=False, limit=None, cursor=None, on_unavailable_delta="full", skip_workspace_scan=False)` | Pass `ref` (Subject or live/retired Claim) to filter the grouped queue by subject/related identity membership (plus matching `subject_kind_undeclared` kind) and scan its cited files plus every file holding registered projection blocks; in 0.8.4 open proposals and unregistered blocks in unrelated files appear only in full `cx.next()`; inspect `.status.blocking` and `.status.held` separately |
 | `cx.line` | `cx.line(name).run()` | Run one manual occurrence. Check `run.gate_outcome` for settlement, review or failure |
 | `cx.capture` | `cx.capture(capture_ref, *, max_bytes=4194304) -> CaptureView` | Fetch raw Capture (`view.text`, `view.raw_bytes`, `view.json()`) |
 | `cx.run_source_captures` | `cx.run_source_captures(run_id, *, include_derived=False) -> list[RunSourceCapture]` | Bounded primary consumed Captures for one `ProcedureRun` |
@@ -104,7 +104,7 @@ with Cruxible.connect() as cx:
 
 ```text
 cruxible orient [--section lines|principals|sources]   # map workspace, floor paths, Docs: dir, head
-cruxible next [--json] [--verbose]                     # compact JSON default (--pretty for indented)
+cruxible next [REF] [--json] [--verbose]               # optional Subject/Claim ref; compact JSON default
 cruxible get REF [--detail summary|evidence|why|history|incoming|proof|full] [--inline]
 cruxible capture read DIGEST [--metadata-only|--inline] # exports decoded body to .cruxible/inspect/
 cruxible query KIND [--limit N] [--all] [--json] [--inline]

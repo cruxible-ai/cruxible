@@ -127,7 +127,7 @@ class QuerySpecInput(_AuthoredModel):
     fields: tuple[str | dict[str, str], ...]
     order: tuple[str | QueryOrderInput, ...] = ()
     include: dict[str, str] = Field(default_factory=dict)
-    visible: Literal["current", "held"] = "current"
+    visible: Literal["current", "held", "all"] = "current"
     limit: int = Field(default=200, ge=1)
     paths_per_result: int = Field(default=100, ge=1)
     max_: QueryMaximumInput = Field(
@@ -948,16 +948,27 @@ class _LowerQuery:
                 max_traversal_depth=10 if path_shape else 1,
                 max_paths=20000 if path_shape else None,
             ),
-            evaluation_policy=QueryEvaluationPolicy(
-                visible_verdicts=("stale", "supported")
-                if self.spec.visible == "held"
-                else ("supported",),
-                visible_currency=("current", "stale")
-                if self.spec.visible == "held"
-                else ("current",),
-                conflict_behavior="surface_conflicts",
-            ),
+            evaluation_policy=_VISIBLE_POLICIES[self.spec.visible],
         )
+
+
+_VISIBLE_POLICIES: dict[Literal["current", "held", "all"], QueryEvaluationPolicy] = {
+    "current": QueryEvaluationPolicy(
+        visible_verdicts=("supported",),
+        visible_currency=("current",),
+        conflict_behavior="surface_conflicts",
+    ),
+    "held": QueryEvaluationPolicy(
+        visible_verdicts=("stale", "supported"),
+        visible_currency=("current", "stale"),
+        conflict_behavior="surface_conflicts",
+    ),
+    "all": QueryEvaluationPolicy(
+        visible_verdicts=("contradicted", "stale", "supported", "uncovered", "unresolved"),
+        visible_currency=("current", "not_applicable", "stale"),
+        conflict_behavior="surface_conflicts",
+    ),
+}
 
 
 def lower_query_spec(spec: QuerySpecInput, resolver: QuerySpecResolver) -> QueryDefinition:
@@ -1027,20 +1038,12 @@ def query_spec_from_definition(query: QueryDefinition) -> QuerySpecInput:
         or query.result_shape != ("path" if query.traversal else "subject")
     ):
         raise ValueError("query result shape requires the explicit typed definition")
-    expected_policy = QueryEvaluationPolicy(
-        visible_verdicts=("stale", "supported")
-        if "stale" in query.evaluation_policy.visible_verdicts
-        else ("supported",),
-        visible_currency=("current", "stale")
-        if "stale" in query.evaluation_policy.visible_verdicts
-        else ("current",),
-        conflict_behavior="surface_conflicts",
+    visible = next(
+        (name for name, policy in _VISIBLE_POLICIES.items() if policy == query.evaluation_policy),
+        None,
     )
     path_shape = bool(query.traversal)
-    if (
-        query.dedupe != ("path" if path_shape else "subject")
-        or query.evaluation_policy != expected_policy
-    ):
+    if query.dedupe != ("path" if path_shape else "subject") or visible is None:
         raise ValueError("query policy requires the explicit typed definition")
     if any(not item.required or item.default is not None for item in query.parameters):
         raise ValueError("parameter defaults require the explicit typed definition")
@@ -1128,7 +1131,7 @@ def query_spec_from_definition(query: QueryDefinition) -> QuerySpecInput:
             for item in query.orderings
         ),
         include={item.name: f"{item.from_binding}.{item.predicate}" for item in query.includes},
-        visible="held" if "stale" in query.evaluation_policy.visible_verdicts else "current",
+        visible=visible,
         limit=query.default_budgets.max_results,
         paths_per_result=query.default_budgets.max_paths_per_result or 100,
         max_=QueryMaximumInput(

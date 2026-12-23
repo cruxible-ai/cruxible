@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import tempfile
+import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -37,6 +38,53 @@ RUN_RESERVATION_DOMAIN = "playbill-run-material-reservation-v1"
 RUN_MATERIAL_INVOCATION_DOMAIN = "playbill-run-material-invocation-v1"
 _STORE_MARKER_NAME = ".procedure-material-store-v1"
 _STORE_MARKER_BYTES = b"playbill-procedure-material-store-v1\n"
+
+_RESERVATION_LOCKS_GUARD = threading.Lock()
+_RESERVATION_LOCKS: dict[Path, threading.RLock] = {}
+_HELD_RESERVATION_FDS = threading.local()
+_OPEN_RESERVATION_FDS: set[int] = set()
+
+
+def _before_fork_reservation_locks() -> None:
+    _RESERVATION_LOCKS_GUARD.acquire()
+
+
+def _after_fork_in_parent_reservation_locks() -> None:
+    _RESERVATION_LOCKS_GUARD.release()
+
+
+def _reset_reservation_locks_after_fork() -> None:
+    """Clear inherited lock ownership and open flock descriptors in a forked child."""
+
+    global _RESERVATION_LOCKS_GUARD, _RESERVATION_LOCKS
+    global _HELD_RESERVATION_FDS, _OPEN_RESERVATION_FDS
+    fds = tuple(_OPEN_RESERVATION_FDS)
+    _RESERVATION_LOCKS_GUARD = threading.Lock()
+    _RESERVATION_LOCKS = {}
+    _HELD_RESERVATION_FDS = threading.local()
+    _OPEN_RESERVATION_FDS = set()
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_before_fork_reservation_locks,
+        after_in_parent=_after_fork_in_parent_reservation_locks,
+        after_in_child=_reset_reservation_locks_after_fork,
+    )
+
+
+def _reservation_root_rlock(root: Path) -> threading.RLock:
+    with _RESERVATION_LOCKS_GUARD:
+        lock = _RESERVATION_LOCKS.get(root)
+        if lock is None:
+            lock = threading.RLock()
+            _RESERVATION_LOCKS[root] = lock
+        return lock
 
 
 class ProcedureMaterialReservationError(ExecutionError):
@@ -362,41 +410,93 @@ class ProcedureMaterialReservationStore:
 
     @contextmanager
     def locked(self) -> Iterator[None]:
-        if (
-            not self.root.is_dir()
-            or self.root.is_symlink()
-            or not self._marker_path.is_file()
-            or self._marker_path.is_symlink()
-        ):
-            raise ProcedureMaterialRecoveryRequired(
-                "run_recovery_required: reservation root is missing or corrupt"
-            )
-        try:
-            if self._marker_path.read_bytes() != _STORE_MARKER_BYTES:
+        """Serialize reservation, Capture publication, and Capture erasure on this instance.
+
+        Thread-reentrant and cross-process via per-root ``RLock`` plus exclusive
+        ``flock`` on ``leases/procedure-material/reachability.lock``. Fork-safe
+        via ``os.register_at_fork(...)``.
+
+        Canonical lock order:
+        ``holding_accepted_head()`` (``_state_lock`` -> ``activation_lock``)
+        -> ``claim_reobservations._LOCK`` (and ``line_dispatch._LOCK`` /
+           ``line_inbox._LOCK``)
+        -> ``ProcedureMaterialReservationStore.locked()``
+        -> ``capture_erasures._LOCK``
+        -> ``journal_index._LOCK`` / ``ContentAddressedBodyStore._durability_lock``
+           / ``LandingLog.operation``.
+        """
+
+        resolved = self.root
+        owner_pid = os.getpid()
+        rlock = _reservation_root_rlock(resolved)
+        with rlock:
+            held: dict[Path, int] | None = getattr(_HELD_RESERVATION_FDS, "counts", None)
+            if held is None:
+                held = {}
+                _HELD_RESERVATION_FDS.counts = held
+            depth = held.get(resolved, 0)
+            if depth > 0:
+                held[resolved] = depth + 1
+                try:
+                    yield
+                finally:
+                    if os.getpid() == owner_pid:
+                        held[resolved] -= 1
+                        if held[resolved] == 0:
+                            del held[resolved]
+                return
+            if (
+                not self.root.is_dir()
+                or self.root.is_symlink()
+                or not self._marker_path.is_file()
+                or self._marker_path.is_symlink()
+            ):
                 raise ProcedureMaterialRecoveryRequired(
-                    "run_recovery_required: reservation store marker is corrupt"
+                    "run_recovery_required: reservation root is missing or corrupt"
                 )
-            descriptor = os.open(
-                self._lock_path,
-                os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
-            )
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                os.close(descriptor)
+            flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            try:
+                if self._marker_path.read_bytes() != _STORE_MARKER_BYTES:
+                    raise ProcedureMaterialRecoveryRequired(
+                        "run_recovery_required: reservation store marker is corrupt"
+                    )
+                with _RESERVATION_LOCKS_GUARD:
+                    descriptor = os.open(self._lock_path, flags)
+                    _OPEN_RESERVATION_FDS.add(descriptor)
+            except ProcedureMaterialRecoveryRequired:
+                raise
+            except OSError as exc:
                 raise ProcedureMaterialRecoveryRequired(
-                    "run_recovery_required: reservation reachability lock is corrupt"
-                )
-        except ProcedureMaterialRecoveryRequired:
-            raise
-        except OSError as exc:
-            raise ProcedureMaterialRecoveryRequired(
-                "run_recovery_required: reservation reachability lock is missing or corrupt"
-            ) from exc
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            yield
-        finally:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-            os.close(descriptor)
+                    "run_recovery_required: reservation reachability lock is missing or corrupt"
+                ) from exc
+            acquired = False
+            try:
+                try:
+                    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                        raise ProcedureMaterialRecoveryRequired(
+                            "run_recovery_required: reservation reachability lock is corrupt"
+                        )
+                except ProcedureMaterialRecoveryRequired:
+                    raise
+                except OSError as exc:
+                    raise ProcedureMaterialRecoveryRequired(
+                        "run_recovery_required: reservation reachability lock is missing or corrupt"
+                    ) from exc
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                acquired = True
+                held[resolved] = 1
+                yield
+            finally:
+                if os.getpid() == owner_pid:
+                    if acquired:
+                        held.pop(resolved, None)
+                        try:
+                            fcntl.flock(descriptor, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                    with _RESERVATION_LOCKS_GUARD:
+                        _OPEN_RESERVATION_FDS.discard(descriptor)
+                        os.close(descriptor)
 
     def _path(self, reservation_id: str) -> Path:
         digest = Sha256Value.from_tagged(reservation_id)

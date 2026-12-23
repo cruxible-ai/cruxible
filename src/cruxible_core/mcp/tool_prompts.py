@@ -43,7 +43,9 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "cruxible_next_release": "Release a lease. Only ADMIN can force release.",
     "cruxible_source_capture_landings": "Page one source’s landed Captures, newest first.",
     "cruxible_next": (
-        "Rank repairs, conflicts and stale evidence. include_claimed shows active leases."
+        "Rank repairs, conflicts and stale evidence. Pass ref (a Subject kind/id or Claim "
+        "CLM-.../kind/id#field) to check one target and scan only its cited files. "
+        "include_claimed shows active leases."
     ),
     "cruxible_write": (
         "Write definitions, Claims, and Markdown sections. docs: append/replace heading lists "

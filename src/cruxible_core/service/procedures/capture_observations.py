@@ -14,6 +14,7 @@ from __future__ import annotations
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from datetime import datetime
 from typing import Any
 
@@ -42,6 +43,11 @@ class InstanceCaptureObservations:
 
     def __init__(self, instance: PlaybillInstance) -> None:
         self.instance = instance
+
+    def observation_lock(self) -> AbstractContextManager[None]:
+        """Hold the re-observation lock outside the Capture publication critical section."""
+
+        return ClaimReobservationStore.publication_lock()
 
     def held_capture(
         self, content_key: str, *, commitment_digest: str

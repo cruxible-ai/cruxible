@@ -262,6 +262,7 @@ def _build_source_capture_envelope(
     sel_type: str,
     replayability: Literal["exact", "attested_only"],
     extra_coordinate: Mapping[str, Any] | None = None,
+    persist: bool = True,
 ) -> tuple[CaptureEnvelope, str]:
     binding = _binding_digest(actor_id=actor_id, coordinate=coordinate, source_id=source.source_id)
     coord_payload: dict[str, Any] = {
@@ -319,11 +320,12 @@ def _build_source_capture_envelope(
             source_admission_receipt_digest=receipt_digest
         ),
     )
-    rendered = render_capture_envelope(envelope)
-    stored = instance.body_store().store(rendered)
     expected = capture_digest(envelope).tagged
-    if stored.digest != expected:
-        raise CasError("Capture envelope CAS digest did not reproduce")
+    if persist:
+        rendered = render_capture_envelope(envelope)
+        stored = instance.body_store().store(rendered)
+        if stored.digest != expected:
+            raise CasError("Capture envelope CAS digest did not reproduce")
     return envelope, expected
 
 
@@ -577,11 +579,12 @@ def service_admit_source_capture(
                 f"Workspace Source {source_id!r} exceeds CaptureContract max_bytes={max_bytes}.",
                 repair="Raise CaptureContract selection_budget.max_bytes or narrow the file.",
             )
-        stored_body = bodies.store(raw)
-        if stored_body.digest != read.receipt.bytes_digest or len(raw) != read.receipt.byte_length:
-            raise CasError("Workspace source CAS digest did not match read receipt")
-        body_digest = stored_body.digest
         raw_len = len(raw)
+        if bodies.digest_bytes(raw).tagged != read.receipt.bytes_digest or raw_len != (
+            read.receipt.byte_length
+        ):
+            raise CasError("Workspace source CAS digest did not match read receipt")
+        body_digest = read.receipt.bytes_digest
         observed_at = (
             ensure_utc(request.observed_at) if request.observed_at is not None else evaluation_time
         )
@@ -641,8 +644,7 @@ def service_admit_source_capture(
                         "SourceRegistration."
                     ),
                 )
-        stored_body = bodies.store(raw)
-        body_digest = stored_body.digest
+        body_digest = bodies.digest_bytes(raw).tagged
         raw_len = len(raw)
         observed_at = request.observed_at if request.observed_at is not None else evaluation_time
         extra_coord["uri_digest"] = _uri_digest(effective_uri)
@@ -667,53 +669,86 @@ def service_admit_source_capture(
                 repair=f"Acquire a fresh observation for Source:{source_id}.",
             )
 
-    envelope, cap_digest = _build_source_capture_envelope(
-        instance,
-        source=source,
-        src_digest=src_digest,
-        contract=contract,
-        contract_digest=contract_digest,
-        logical_source=logical_source,
-        body_digest=body_digest,
-        byte_length=raw_len,
-        observed_at=observed_at,
-        coordinate=public_coordinate,
-        actor_id=actor_context.actor_id,
-        coord_type=coord_type,
-        sel_type=sel_type,
-        replayability=replayability,
-        extra_coordinate=extra_coord,
-    )
     partition = f"source:{source.source_id}"
     run_id = f"source:{source.source_id}"
     journal, _ = _journal_for_write(instance)
     stream = _stream(instance)
     _activate_writer(journal, stream, partition)
-    stored_event = ProcedureExhaustWriter(
-        journal=journal,
-        bodies=bodies,
-        fencing_token=PROCEDURE_RUN_FENCING_TOKEN,
-    ).append(
-        stream=stream,
-        partition_id=partition,
-        event_kind="produced_capture",
-        accepted_coordinate=public_coordinate,
-        definition_digest=src_digest,
-        procedure_artifact_digest=src_digest,
-        actor_context=actor_context.model_copy(update={"timestamp": evaluation_time}),
-        recorded_at=evaluation_time,
-        run_id=run_id,
-        payload={
-            "tag": "playbill-procedure-produced-capture-v1",
-            "capture_contract_digest": contract_digest,
-            "capture_digest": cap_digest,
-            "logical_source": logical_source,
-            "observed_at": format_datetime(observed_at),
-            "source_id": source.source_id,
-            "source_class": source.source_class,
-            "source_digest": src_digest,
-        },
-    )
+    from cruxible_core.storage.material_reservations import ProcedureMaterialReservationStore
+
+    # Serialize Capture body verification/storage, envelope store, and
+    # produced_capture journal append against admin Capture erasure.
+    with ProcedureMaterialReservationStore(bodies.reservation_root).locked():
+        if isinstance(source.spec, SnapshotSourceSpec):
+            try:
+                verified_raw = bodies.read(
+                    source.spec.body_digest,
+                    access=BodyAccessContext(
+                        principal_id=actor_context.actor_id,
+                        can_read_body=True,
+                        can_read_restricted=can_read_restricted,
+                    ),
+                )
+            except (CasError, OSError, ValueError) as exc:
+                raise RequestRefusedError(
+                    "cruxible.source.snapshot_unavailable",
+                    f"Snapshot Source {source_id!r} body {source.spec.body_digest} is unavailable "
+                    f"or failed integrity verification: {exc}",
+                    repair="Restore the snapshot CAS body or register a new snapshot Source.",
+                ) from exc
+            if len(verified_raw) != source.spec.byte_length:
+                raise RequestRefusedError(
+                    "cruxible.source.snapshot_corrupt",
+                    f"Snapshot Source {source_id!r} body length {len(verified_raw)} differs from "
+                    f"governed byte_length {source.spec.byte_length}.",
+                    repair="Restore the snapshot CAS body or register a new snapshot Source.",
+                )
+        else:
+            stored_body = bodies.store(raw)
+            if stored_body.digest != body_digest:
+                raise CasError("Source CAS digest did not reproduce")
+        envelope, cap_digest = _build_source_capture_envelope(
+            instance,
+            source=source,
+            src_digest=src_digest,
+            contract=contract,
+            contract_digest=contract_digest,
+            logical_source=logical_source,
+            body_digest=body_digest,
+            byte_length=raw_len,
+            observed_at=observed_at,
+            coordinate=public_coordinate,
+            actor_id=actor_context.actor_id,
+            coord_type=coord_type,
+            sel_type=sel_type,
+            replayability=replayability,
+            extra_coordinate=extra_coord,
+        )
+        stored_event = ProcedureExhaustWriter(
+            journal=journal,
+            bodies=bodies,
+            fencing_token=PROCEDURE_RUN_FENCING_TOKEN,
+        ).append(
+            stream=stream,
+            partition_id=partition,
+            event_kind="produced_capture",
+            accepted_coordinate=public_coordinate,
+            definition_digest=src_digest,
+            procedure_artifact_digest=src_digest,
+            actor_context=actor_context.model_copy(update={"timestamp": evaluation_time}),
+            recorded_at=evaluation_time,
+            run_id=run_id,
+            payload={
+                "tag": "playbill-procedure-produced-capture-v1",
+                "capture_contract_digest": contract_digest,
+                "capture_digest": cap_digest,
+                "logical_source": logical_source,
+                "observed_at": format_datetime(observed_at),
+                "source_id": source.source_id,
+                "source_class": source.source_class,
+                "source_digest": src_digest,
+            },
+        )
     event_ref = TriggerEventReference(
         run_id=stored_event.record.run_id or run_id,
         partition_id=stored_event.record.partition_id,
@@ -1165,6 +1200,7 @@ def bind_governed_source_captures(
     already_bound: Mapping[str, LandedCaptureRunMaterialV1] | None = None,
     can_read_restricted: bool = True,
     workspace_file_reader: WorkspaceFileReader | None = None,
+    pending_bodies: MutableMapping[tuple[str, str], bytes] | None = None,
 ) -> tuple[LandedCaptureRunMaterialV1, ...]:
     """Bind governed ``SourceRegistration`` inputs (native ``ReadNode`` or legacy annotations).
 
@@ -1485,6 +1521,7 @@ def bind_governed_source_captures(
                 sel_type=sel_type,
                 replayability=replayability,
                 extra_coordinate=extra,
+                persist=pending_bodies is None,
             )
             failure = capture_selection_failure(rule, envelope, evaluation_time=evaluation_time)
             if failure is not None:
@@ -1495,6 +1532,12 @@ def bind_governed_source_captures(
                     f"Snapshot Source {source_id!r} observation is stale or forbidden by rule "
                     f"({failure}).",
                 )
+            if pending_bodies is not None:
+                # Defer only the envelope keyed by (input_name, digest); never buffer
+                # snapshot CAS bytes in memory so an erasure completing before
+                # admission_bound cannot be undone, even if another input reads identical
+                # workspace bytes.
+                pending_bodies[(output_key, cap_digest)] = render_capture_envelope(envelope)
             bound_materials.append(
                 LandedCaptureRunMaterialV1(
                     input=LandedCaptureRunInputV1(
@@ -1584,9 +1627,12 @@ def bind_governed_source_captures(
                     f"({effective_max_bytes} bytes).",
                 )
             bodies = instance.body_store()
-            stored_body = bodies.store(raw)
+            if pending_bodies is None:
+                body_digest = bodies.store(raw).digest
+            else:
+                body_digest = bodies.digest_bytes(raw).tagged
             if (
-                stored_body.digest != ws_read.receipt.bytes_digest
+                body_digest != ws_read.receipt.bytes_digest
                 or len(raw) != ws_read.receipt.byte_length
             ):
                 raise TriggerCaptureRefused(
@@ -1600,7 +1646,7 @@ def bind_governed_source_captures(
                 contract=contract,
                 contract_digest=contract_pin.artifact_digest,
                 logical_source=logical_source,
-                body_digest=stored_body.digest,
+                body_digest=body_digest,
                 byte_length=len(raw),
                 observed_at=evaluation_time,
                 coordinate=public_coordinate,
@@ -1615,6 +1661,7 @@ def bind_governed_source_captures(
                     "workspace_binding_digest": ws_read.receipt.workspace_binding_digest,
                     "relative_path": ws_read.receipt.relative_path,
                 },
+                persist=pending_bodies is None,
             )
             failure = capture_selection_failure(rule, envelope, evaluation_time=evaluation_time)
             if failure is not None:
@@ -1625,6 +1672,13 @@ def bind_governed_source_captures(
                     f"Workspace Source {source_id!r} observation is stale or forbidden by rule "
                     f"({failure}).",
                 )
+            if pending_bodies is not None:
+                # Commit the freshly read workspace bytes and envelope inside the
+                # admission reachability lock right before admission_bound appends.
+                # Key by (input_name, digest) so freshly read workspace bytes only
+                # satisfy this input and never exempt another input sharing the digest.
+                pending_bodies[(output_key, body_digest)] = raw
+                pending_bodies[(output_key, cap_digest)] = render_capture_envelope(envelope)
             bound_materials.append(
                 LandedCaptureRunMaterialV1(
                     input=LandedCaptureRunInputV1(
