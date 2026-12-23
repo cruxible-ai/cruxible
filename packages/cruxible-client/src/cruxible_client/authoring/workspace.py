@@ -2688,15 +2688,15 @@ def observe_next_workspace_with_coverage(
                     instance_id,
                     **raw_kwargs,
                 )
-                raw_digests = raw_page.get("citation_source_digests")
-                if isinstance(raw_digests, Mapping):
-                    citation_digests_supported = True
-                    for sid, dig in raw_digests.items():
-                        if isinstance(sid, str) and isinstance(dig, str):
-                            expected_citation_digests[sid] = dig
                 raw_items = raw_page.get("items") or []
                 if not raw_items and raw_page.get("next_cursor") is None:
                     raw_empty_unscoped = True
+                    raw_digests = raw_page.get("citation_source_digests")
+                    if isinstance(raw_digests, Mapping):
+                        citation_digests_supported = True
+                        for sid, dig in raw_digests.items():
+                            if isinstance(sid, str) and isinstance(dig, str):
+                                expected_citation_digests[sid] = dig
                     raw_oid = raw_page.get("git_oid")
                     if isinstance(raw_oid, str) and raw_oid and raw_oid != "0" * 40:
                         listed_git_oid = raw_oid
@@ -2732,6 +2732,7 @@ def observe_next_workspace_with_coverage(
                     supports_at = "at" in ref_sig_params or has_var_kw
                     supports_digests = "include_citation_digests" in ref_sig_params or has_var_kw
                     cursor_after: str | None = None
+                    ref_digests_all_pages = use_unchanged_shortcut and supports_digests
                     while True:
                         ref_call_kwargs: dict[str, Any] = {
                             "source_class": "workspace",
@@ -2740,7 +2741,7 @@ def observe_next_workspace_with_coverage(
                             "ref": ref,
                             "limit": 500,
                         }
-                        if cursor_after is None and use_unchanged_shortcut and supports_digests:
+                        if use_unchanged_shortcut and supports_digests:
                             ref_call_kwargs["include_citation_digests"] = True
                         if supports_at and pinned_at is not None:
                             ref_call_kwargs["at"] = pinned_at
@@ -2769,12 +2770,14 @@ def observe_next_workspace_with_coverage(
                                 unregistered_cited_ids.update(
                                     str(item) for item in raw_unreg if isinstance(item, str)
                                 )
+                        if use_unchanged_shortcut and supports_digests:
                             page_digests = getattr(page, "citation_source_digests", None)
                             if isinstance(page_digests, Mapping):
-                                citation_digests_supported = True
                                 for sid, dig in page_digests.items():
                                     if isinstance(sid, str) and isinstance(dig, str):
                                         expected_citation_digests[sid] = dig
+                            else:
+                                ref_digests_all_pages = False
                         for entry in page.items:
                             reg = SourceRegistration.model_validate(
                                 entry.source.model_dump(mode="json")
@@ -2789,6 +2792,10 @@ def observe_next_workspace_with_coverage(
                         if not next_cursor:
                             break
                         cursor_after = str(next_cursor)
+                    if ref_digests_all_pages:
+                        citation_digests_supported = True
+                    else:
+                        expected_citation_digests.clear()
                     if not coordinate_skew:
                         only_set = frozenset(governed.keys()) | frozenset(unregistered_cited_ids)
                 else:
@@ -2916,8 +2923,9 @@ def observe_next_workspace_with_coverage(
                 unregistered_cited_supported = bool(
                     unregistered_supported_flag and unregistered_supported_flag[0]
                 )
-                if citation_digests_flag and citation_digests_flag[0]:
-                    citation_digests_supported = True
+                citation_digests_supported = bool(
+                    citation_digests_flag and citation_digests_flag[0]
+                )
                 if _coord.git_oid and _coord.git_oid != "0" * 40:
                     listed_git_oid = _coord.git_oid
             if pinned_at is not None and listed_git_oid is not None and listed_git_oid != pinned_at:
@@ -3395,15 +3403,23 @@ def observe_next_workspace_with_coverage(
         if not coordinate_matches:
             base.pop("observed_roots", None)
         returned_profile = coverage.result.get("access_profile")
-        profile_matches = isinstance(returned_profile, Mapping) and (
-            access_profile is None
-            or (
-                returned_profile.get("permitted_access_classes")
-                == access_profile.get("permitted_access_classes")
-                and returned_profile.get("disclose_restricted_existence")
+        if not isinstance(returned_profile, Mapping):
+            profile_matches = False
+        elif access_profile is None:
+            profile_matches = True
+        else:
+            req_classes = access_profile.get("permitted_access_classes")
+            ret_classes = returned_profile.get("permitted_access_classes")
+            classes_match = ret_classes == req_classes or (
+                isinstance(req_classes, (list, tuple))
+                and isinstance(ret_classes, (list, tuple))
+                and set(req_classes) - set(ret_classes) == {"restricted"}
+                and returned_profile.get("disclose_restricted_existence") is True
+            )
+            profile_matches = classes_match and (
+                returned_profile.get("disclose_restricted_existence")
                 == access_profile.get("disclose_restricted_existence")
             )
-        )
         spans = coverage.result.get("spans", [])
         by_source: dict[str, list[Mapping[str, Any]]] = {}
         if isinstance(spans, list):

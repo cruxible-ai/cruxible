@@ -4072,11 +4072,16 @@ stamps the current UTC evaluation time when `--evaluation-time` is omitted,
 parses `--expiring-within` ISO-8601 durations client-side without changing the
 integer-microsecond daemon wire, and observes its configured floor locally. If `.cruxible/files.yaml` or root-level `files.yaml` exists, the client also
 observes readable source-file digests, including paths explicitly authorized by
-a local overlay. For cited files whose local SHA-256 matches the unique
-recorded hash of every live citation to that source, the client sends an
-explicit unchanged observation (which the daemon verifies against its recorded
-hash) instead of uploading file bytes to coverage resolution; changed or
-multi-version files still upload their bytes for resolution. Unreadable or unresolved sources are omitted individually; the
+a local overlay. For cited files whose local SHA-256 matches the unique recorded hash of every
+live citation to that source, the rule is that the file has not drifted: the
+client sends an explicit unchanged observation (which the daemon verifies
+against its recorded hash) instead of uploading file bytes to coverage
+resolution; changed or multi-version files still upload their bytes for
+resolution, and skipping unchanged files never reduces checking of changed
+files. Because unchanged files are not sent through the occurrence scanner, two
+differences from a full-byte scan are accepted by design: an ambiguous citation
+(cited text appearing more than once) inside an unchanged file and scan-budget
+exhaustion notes for unchanged files are not emitted. Unreadable or unresolved sources are omitted individually; the
 daemon looks for each citation's quoted bytes in the observed sources and names
 drifted or unobserved citations: a citation stays current while its quoted bytes
 occur unchanged, however much of the file it spans. The daemon reads no clock or

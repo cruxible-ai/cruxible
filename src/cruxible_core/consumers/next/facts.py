@@ -6150,55 +6150,47 @@ def served_cited_source_digests(
     instance: Any,
     *,
     coordinate: AcceptedProjectionCoordinate | None,
-    source_ids: Sequence[str] | None = None,
+    source_ids: Sequence[str],
 ) -> dict[str, str] | None:
-    """Unique recorded ``source_digest`` per cited non-snapshot source, from Layer 1.
+    """Unique recorded ``source_digest`` for the requested cited workspace sources.
 
     Reads the maintained ``citation_commitments`` table via
-    ``citation_commitments_by_source`` (no new store or persisted format).
-    A ``source_id`` is returned ONLY when every live citation to it records a
-    non-null ``source_digest_id`` and all of them share one exact digest; a
-    multi-version source cited at two or more digests is omitted so the client
-    must send its contents for coverage resolution. Returns ``None`` when the
-    worker state is cold, disabled, or cannot serve ``coordinate``.
+    ``citation_commitments_by_source`` for ONLY ``source_ids`` (never an unscoped
+    full-table dump, and no new store or persisted format), excluding snapshot
+    citations and any ``non_workspace_sources``. A ``source_id`` is returned ONLY
+    when every live citation to it records a non-null ``source_digest_id`` and
+    all of them share one exact digest; a multi-version source cited at two or
+    more digests is omitted so the client must send its contents for coverage
+    resolution. Returns ``None`` when the worker state is cold, disabled, or
+    cannot serve ``coordinate``.
     """
 
     from datetime import UTC, datetime
 
+    wanted = tuple(sorted(set(source_ids), key=lambda item: item.encode("utf-8")))
+
     def _read_digests(
         connection: sqlite3.Connection, _at_coordinate: AcceptedProjectionCoordinate
     ) -> dict[str, str]:
-        if source_ids is not None:
-            wanted = tuple(sorted(set(source_ids), key=lambda item: item.encode("utf-8")))
-            if not wanted:
-                return {}
-            rows_found = _rows(
-                connection,
-                "SELECT c.source_id,"
-                " count(DISTINCT c.source_digest_id),"
-                " sum(CASE WHEN c.source_digest_id IS NULL THEN 1 ELSE 0 END),"
-                " min(sd.digest) "
-                "FROM citation_commitments c "
-                "INDEXED BY citation_commitments_by_source "
-                "LEFT JOIN intern_digests sd ON sd.id = c.source_digest_id "
-                "WHERE c.source_id IN ({marks}) "
-                "AND (c.source_kind IS NULL OR c.source_kind != 'snapshot') "
-                "GROUP BY c.source_id",
-                wanted,
-            )
-        else:
-            rows_found = connection.execute(
-                "SELECT c.source_id,"
-                " count(DISTINCT c.source_digest_id),"
-                " sum(CASE WHEN c.source_digest_id IS NULL THEN 1 ELSE 0 END),"
-                " min(sd.digest) "
-                "FROM citation_commitments c "
-                "INDEXED BY citation_commitments_by_source "
-                "LEFT JOIN intern_digests sd ON sd.id = c.source_digest_id "
-                "WHERE c.source_id IS NOT NULL "
-                "AND (c.source_kind IS NULL OR c.source_kind != 'snapshot') "
-                "GROUP BY c.source_id"
-            ).fetchall()
+        if not wanted:
+            return {}
+        rows_found = _rows(
+            connection,
+            "SELECT c.source_id,"
+            " count(DISTINCT c.source_digest_id),"
+            " sum(CASE WHEN c.source_digest_id IS NULL THEN 1 ELSE 0 END),"
+            " min(sd.digest) "
+            "FROM citation_commitments c "
+            "INDEXED BY citation_commitments_by_source "
+            "LEFT JOIN intern_digests sd ON sd.id = c.source_digest_id "
+            "WHERE c.source_id IN ({marks}) "
+            "AND (c.source_kind IS NULL OR c.source_kind != 'snapshot') "
+            "AND NOT EXISTS ("
+            "SELECT 1 FROM non_workspace_sources nw WHERE nw.source_id = c.source_id"
+            ") "
+            "GROUP BY c.source_id",
+            wanted,
+        )
         digests: dict[str, str] = {}
         for source_id, distinct_count, null_count, min_digest in sorted(
             rows_found, key=lambda item: str(item[0]).encode("utf-8")

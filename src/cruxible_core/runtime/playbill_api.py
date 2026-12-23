@@ -140,7 +140,7 @@ from cruxible_core.exhaust.consumption import (
 )
 from cruxible_core.exhaust.events import InstanceEventRing, emit_event
 from cruxible_core.governance.actor_context import GovernedActorContext
-from cruxible_core.indexes.projection import AcceptedCoordinate
+from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProjectionCoordinate
 from cruxible_core.ledger.ledger_mirror import LedgerMirrorStateV1, mirror_destination
 from cruxible_core.proposals.proposals import AuthenticatedActor
 from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
@@ -1120,6 +1120,62 @@ def playbill_source_capture_landings(
     )
 
 
+def _authorized_page_citation_digests(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    *,
+    instance_id: str,
+    source_class: SourceClass | None,
+    items: Sequence[Any],
+    unregistered_cited_ids: Sequence[str] | None = None,
+) -> dict[str, str] | None:
+    """Build ``citation_source_digests`` for ONLY the authorized workspace sources on one page."""
+
+    from cruxible_client.contracts.sources import WorkspaceSourceSpec
+    from cruxible_core.consumers.next.facts import served_cited_source_digests
+    from cruxible_core.service.evidence.body_access import CaptureAccessResolver
+
+    if source_class is not None and source_class != "workspace":
+        return {}
+    page_workspace_ids: list[str] = [
+        item.source.source_id
+        for item in items
+        if item.source.lifecycle.state == "live"
+        and isinstance(item.source.spec, WorkspaceSourceSpec)
+    ]
+    if unregistered_cited_ids:
+        page_workspace_ids.extend(unregistered_cited_ids)
+    digests = served_cited_source_digests(
+        instance, coordinate=coordinate, source_ids=page_workspace_ids
+    )
+    if digests is None or not digests:
+        return digests
+    if _permits("cruxible_body_read_restricted", instance_id=instance_id):
+        return digests
+    with instance.bind_accepted_projection(coordinate) as projection:
+        conn = projection.typed.connection
+        candidate_ids = tuple(digests.keys())
+        captures_by_source: dict[str, set[str]] = {sid: set() for sid in candidate_ids}
+        for start in range(0, len(candidate_ids), 500):
+            chunk = candidate_ids[start : start + 500]
+            marks = ",".join("?" for _ in chunk)
+            for sid, capture_digest in conn.execute(
+                "SELECT logical_source_id, capture_digest "
+                f"FROM live_file_citations WHERE logical_source_id IN ({marks})",
+                chunk,
+            ).fetchall():
+                captures_by_source[str(sid)].add(str(capture_digest))
+        all_captures = sorted({cap for caps in captures_by_source.values() for cap in caps})
+        resolver = CaptureAccessResolver(instance, coordinate, projection=projection)
+        access_by_capture = resolver.captures(all_captures) if all_captures else {}
+    return {
+        sid: digest
+        for sid, digest in digests.items()
+        if captures_by_source.get(sid)
+        and all(not access_by_capture[cap].restricted for cap in captures_by_source[sid])
+    }
+
+
 def playbill_list_sources(
     instance_id: str,
     *,
@@ -1139,6 +1195,7 @@ def playbill_list_sources(
 ) -> SourceListResponse:
     """List governed SourceRegistrations (O(page) keyset or O(1) id/locator/ref seek)."""
 
+    from cruxible_client.contracts.errors import ReadRefusalError
     from cruxible_client.contracts.sources import SourceListItem, SourceListResponse
     from cruxible_core.service.discovery.source_reads import (
         list_registered_sources,
@@ -1150,6 +1207,43 @@ def playbill_list_sources(
     from cruxible_core.service.read_refusals import resolve_read_coordinate
 
     check_permission("cruxible_get", instance_id=instance_id)
+    primary_selectors = [
+        name
+        for name, present in (
+            ("ref", ref is not None),
+            ("source_id", source_id is not None),
+            ("source_ids", source_ids is not None),
+            ("path", path is not None),
+        )
+        if present
+    ]
+    if len(primary_selectors) > 1:
+        joined = ", ".join(primary_selectors)
+        raise ReadRefusalError(
+            "cruxible.sources.selector_conflict",
+            f"Incompatible source selectors: {joined} cannot be combined.",
+            http_status=400,
+            repair_line=f"Pass only one of {joined}.",
+        )
+    if (ref is not None or source_id is not None or source_ids is not None) and (
+        cited_only or root is not None
+    ):
+        primary = primary_selectors[0]
+        conflict = "cited_only" if cited_only else "root"
+        raise ReadRefusalError(
+            "cruxible.sources.selector_conflict",
+            f"Incompatible source selectors: {primary} cannot be combined with {conflict}.",
+            http_status=400,
+            repair_line=f"Omit {conflict} when querying by {primary}.",
+        )
+    if path is not None and cited_only:
+        raise ReadRefusalError(
+            "cruxible.sources.selector_conflict",
+            "Incompatible source selectors: path cannot be combined with cited_only.",
+            http_status=400,
+            repair_line="Omit cited_only when querying by path.",
+        )
+
     instance = get_playbill_manager().get(instance_id)
     coordinate = resolve_read_coordinate(instance, at=at)
     if ref is not None:
@@ -1173,11 +1267,13 @@ def playbill_list_sources(
             if cited_ids
             else ((), None)
         )
+        page_items = tuple(
+            SourceListItem(source=src, artifact_digest=digest) for src, digest in rows
+        )
         unregistered_for_ref: tuple[str, ...] | None = None
         if (
             include_unregistered_cited
             and after is None
-            and root is None
             and (source_class is None or source_class == "workspace")
         ):
             if cited_ids:
@@ -1197,23 +1293,21 @@ def playbill_list_sources(
                 unregistered_for_ref = tuple(sid for sid in cited_ids if sid not in registered_live)
             else:
                 unregistered_for_ref = ()
-        citation_digests_for_ref: dict[str, str] | None = None
-        if (
-            include_citation_digests
-            and after is None
-            and root is None
-            and (source_class is None or source_class == "workspace")
-        ):
-            from cruxible_core.consumers.next.facts import served_cited_source_digests
-
-            citation_digests_for_ref = (
-                served_cited_source_digests(instance, coordinate=coordinate, source_ids=cited_ids)
-                if cited_ids
-                else {}
+        citation_digests_for_ref = (
+            _authorized_page_citation_digests(
+                instance,
+                coordinate,
+                instance_id=instance_id,
+                source_class=source_class,
+                items=page_items,
+                unregistered_cited_ids=unregistered_for_ref,
             )
+            if include_citation_digests
+            else None
+        )
         return SourceListResponse(
             git_oid=coordinate.git_oid,
-            items=tuple(SourceListItem(source=src, artifact_digest=digest) for src, digest in rows),
+            items=page_items,
             next_cursor=next_cursor,
             unregistered_cited_ids=unregistered_for_ref,
             citation_source_digests=citation_digests_for_ref,
@@ -1231,7 +1325,23 @@ def playbill_list_sources(
             if found is not None
             else ()
         )
-        return SourceListResponse(git_oid=coordinate.git_oid, items=items, next_cursor=None)
+        digests = (
+            _authorized_page_citation_digests(
+                instance,
+                coordinate,
+                instance_id=instance_id,
+                source_class=source_class,
+                items=items,
+            )
+            if include_citation_digests
+            else None
+        )
+        return SourceListResponse(
+            git_oid=coordinate.git_oid,
+            items=items,
+            next_cursor=None,
+            citation_source_digests=digests,
+        )
     if source_ids is not None:
         batch = tuple(dict.fromkeys(sid for sid in source_ids if sid))[:500]
         rows, next_cursor = sources_by_ids_with_digests(
@@ -1243,21 +1353,57 @@ def playbill_list_sources(
             after=after,
             limit=max(1, min(limit, 500)),
         )
+        page_items = tuple(
+            SourceListItem(source=src, artifact_digest=digest) for src, digest in rows
+        )
+        digests = (
+            _authorized_page_citation_digests(
+                instance,
+                coordinate,
+                instance_id=instance_id,
+                source_class=source_class,
+                items=page_items,
+            )
+            if include_citation_digests
+            else None
+        )
         return SourceListResponse(
             git_oid=coordinate.git_oid,
-            items=tuple(SourceListItem(source=src, artifact_digest=digest) for src, digest in rows),
+            items=page_items,
             next_cursor=next_cursor,
+            citation_source_digests=digests,
         )
     if path is not None:
         if source_class is not None and source_class != "workspace":
-            return SourceListResponse(git_oid=coordinate.git_oid, items=(), next_cursor=None)
+            return SourceListResponse(
+                git_oid=coordinate.git_oid,
+                items=(),
+                next_cursor=None,
+                citation_source_digests={} if include_citation_digests else None,
+            )
         found = workspace_source_by_locator(instance, coordinate, root=root or "default", path=path)
         items = (
             (SourceListItem(source=found[0], artifact_digest=found[1]),)
             if found is not None
             else ()
         )
-        return SourceListResponse(git_oid=coordinate.git_oid, items=items, next_cursor=None)
+        digests = (
+            _authorized_page_citation_digests(
+                instance,
+                coordinate,
+                instance_id=instance_id,
+                source_class=source_class,
+                items=items,
+            )
+            if include_citation_digests
+            else None
+        )
+        return SourceListResponse(
+            git_oid=coordinate.git_oid,
+            items=items,
+            next_cursor=None,
+            citation_source_digests=digests,
+        )
     rows, next_cursor = list_registered_sources(
         instance,
         coordinate,
@@ -1268,6 +1414,7 @@ def playbill_list_sources(
         limit=max(1, min(limit, 500)),
         after=after,
     )
+    page_items = tuple(SourceListItem(source=src, artifact_digest=digest) for src, digest in rows)
     unregistered_cited_ids: tuple[str, ...] | None = None
     if (
         include_unregistered_cited
@@ -1277,20 +1424,21 @@ def playbill_list_sources(
         and (source_class is None or source_class == "workspace")
     ):
         unregistered_cited_ids = list_unregistered_cited_source_ids(instance, coordinate)
-    citation_source_digests: dict[str, str] | None = None
-    if (
-        include_citation_digests
-        and cited_only
-        and after is None
-        and root is None
-        and (source_class is None or source_class == "workspace")
-    ):
-        from cruxible_core.consumers.next.facts import served_cited_source_digests
-
-        citation_source_digests = served_cited_source_digests(instance, coordinate=coordinate)
+    citation_source_digests = (
+        _authorized_page_citation_digests(
+            instance,
+            coordinate,
+            instance_id=instance_id,
+            source_class=source_class,
+            items=page_items,
+            unregistered_cited_ids=unregistered_cited_ids,
+        )
+        if include_citation_digests
+        else None
+    )
     return SourceListResponse(
         git_oid=coordinate.git_oid,
-        items=tuple(SourceListItem(source=src, artifact_digest=digest) for src, digest in rows),
+        items=page_items,
         next_cursor=next_cursor,
         unregistered_cited_ids=unregistered_cited_ids,
         citation_source_digests=citation_source_digests,
