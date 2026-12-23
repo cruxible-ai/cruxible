@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -102,6 +104,95 @@ def _fake_manager(instance: Any) -> Any:
             return None
 
     return _FakeManager()
+
+
+@contextmanager
+def _http_client(
+    instance: Any,
+    *,
+    cov_requests: list[dict[str, Any]] | None = None,
+    next_requests: list[dict[str, Any]] | None = None,
+) -> Iterator[tuple[CruxibleClient, TestClient]]:
+    """Mount the FastAPI app against ``instance`` and yield ``(CruxibleClient, TestClient)``."""
+
+    with (
+        patch.object(playbill_api, "get_playbill_manager", return_value=_fake_manager(instance)),
+        patch.object(playbill_routes, "resolve_server_instance_id", side_effect=lambda x: x),
+    ):
+        app = create_app()
+        with TestClient(app) as http:
+            if cov_requests is not None or next_requests is not None:
+                orig_post = http.post
+
+                def recording_post(url: str, *args: Any, **kwargs: Any) -> Any:
+                    if url.endswith("/coverage/resolve") and cov_requests is not None:
+                        cov_requests.append(kwargs.get("json", {}))
+                    elif url.endswith("/next") and next_requests is not None:
+                        next_requests.append(kwargs.get("json", {}))
+                    return orig_post(url, *args, **kwargs)
+
+                http.post = recording_post  # type: ignore[method-assign]
+            client = CruxibleClient(base_url="http://testserver")
+            client._client = http  # type: ignore[assignment]
+            yield client, http
+
+
+def _run_next_scan(
+    client: CruxibleClient,
+    instance_id: str,
+    workspace: Path,
+    *,
+    now_iso: str,
+    profile: dict[str, Any],
+    allow_unchanged_shortcut: bool | None = None,
+) -> tuple[dict[str, object], Any]:
+    """Run one workspace observation + ``client.next`` call with optional shortcut toggle."""
+
+    obs, coord = observe_next_workspace_with_coverage(
+        client,
+        instance_id,
+        workspace,
+        access_profile=profile,
+        allow_unchanged_shortcut=allow_unchanged_shortcut,
+    )
+    res = client.next(
+        instance_id,
+        evaluation_time=now_iso,
+        access_profile=profile,
+        at=coord,
+        workspace_observation=obs,
+        full_ids=True,
+    )
+    return obs, res
+
+
+def _run_fast_and_full_next(
+    client: CruxibleClient,
+    instance_id: str,
+    workspace: Path,
+    *,
+    now_iso: str,
+    profile: dict[str, Any],
+) -> tuple[dict[str, object], Any, dict[str, object], Any]:
+    """Run paired fast-shortcut and full-scan ``next`` calls against the same instance."""
+
+    fast_obs, fast_res = _run_next_scan(
+        client,
+        instance_id,
+        workspace,
+        now_iso=now_iso,
+        profile=profile,
+        allow_unchanged_shortcut=True,
+    )
+    full_obs, full_res = _run_next_scan(
+        client,
+        instance_id,
+        workspace,
+        now_iso=now_iso,
+        profile=profile,
+        allow_unchanged_shortcut=False,
+    )
+    return fast_obs, fast_res, full_obs, full_res
 
 
 def _seed_workspace_world(tmp_path: Path, *, mutate: bool = True) -> dict[str, Any]:
@@ -327,108 +418,77 @@ def test_fast_full_next_matches_full_scan_across_all_file_and_citation_kinds(
 
     cov_requests: list[dict[str, Any]] = []
     next_requests: list[dict[str, Any]] = []
+    profile = _ACCESS.model_dump(mode="json")
 
-    with (
-        patch.object(playbill_api, "get_playbill_manager", return_value=_fake_manager(instance)),
-        patch.object(playbill_routes, "resolve_server_instance_id", side_effect=lambda x: x),
+    with _http_client(instance, cov_requests=cov_requests, next_requests=next_requests) as (
+        client,
+        _http,
     ):
-        app = create_app()
-        with TestClient(app) as http:
-            orig_post = http.post
+        # 1. Fast path (default allow_unchanged_shortcut=True).
+        _fast_obs, fast_res = _run_next_scan(
+            client,
+            instance.descriptor.instance_id,
+            workspace,
+            now_iso=now_iso,
+            profile=profile,
+        )
 
-            def recording_post(url: str, *args: Any, **kwargs: Any) -> Any:
-                if url.endswith("/coverage/resolve") and "json" in kwargs:
-                    cov_requests.append(kwargs["json"])
-                elif url.endswith("/next") and "json" in kwargs:
-                    next_requests.append(kwargs["json"])
-                return orig_post(url, *args, **kwargs)
+        # Assert ONLY changed, moved-text, and multi-version files went to /coverage/resolve.
+        assert len(cov_requests) == 1
+        sent_to_cov = sorted(obs["source"]["identity"] for obs in cov_requests[0]["observations"])
+        assert sent_to_cov == [
+            "ws.changed_section",
+            "ws.moved_text",
+            "ws.multi_version",
+        ]
 
-            http.post = recording_post  # type: ignore[method-assign]
-            client = CruxibleClient(base_url="http://testserver")
-            client._client = http  # type: ignore[assignment]
-            profile = _ACCESS.model_dump(mode="json")
+        # Assert unchanged files are stated as `unchanged: True` on /next with no proofs.
+        assert len(next_requests) == 1
+        sent_sources = {
+            item["source_id"]: item
+            for item in next_requests[0]["workspace_observation"]["source_observations"]
+        }
+        for unchanged_id in (
+            "ws.unchanged_whole",
+            "ws.unchanged_section",
+            "ws.unchanged_lines",
+        ):
+            entry = sent_sources[unchanged_id]
+            assert entry.get("unchanged") is True
+            assert entry["occurrences"] == []
+            assert entry["commitment_scan_proofs"] == []
+            assert entry["citation_window_observations"] == []
+        for changed_id in ("ws.changed_section", "ws.moved_text", "ws.multi_version"):
+            assert not sent_sources[changed_id].get("unchanged")
+        assert "ws.missing_file" not in sent_sources
 
-            # 1. Fast path (default allow_unchanged_shortcut=True).
-            fast_obs, fast_coord = observe_next_workspace_with_coverage(
-                client,
-                instance.descriptor.instance_id,
-                workspace,
-                access_profile=profile,
-            )
-            fast_res = client.next(
-                instance.descriptor.instance_id,
-                evaluation_time=now_iso,
-                access_profile=profile,
-                at=fast_coord,
-                workspace_observation=fast_obs,
-                full_ids=True,
-            )
+        # 2. Full scan path (allow_unchanged_shortcut=False).
+        cov_requests.clear()
+        _full_obs, full_res = _run_next_scan(
+            client,
+            instance.descriptor.instance_id,
+            workspace,
+            now_iso=now_iso,
+            profile=profile,
+            allow_unchanged_shortcut=False,
+        )
 
-            # Assert ONLY changed, moved-text, and multi-version files went to /coverage/resolve.
-            assert len(cov_requests) == 1
-            sent_to_cov = sorted(
-                obs["source"]["identity"] for obs in cov_requests[0]["observations"]
-            )
-            assert sent_to_cov == [
-                "ws.changed_section",
-                "ws.moved_text",
-                "ws.multi_version",
-            ]
+        # Exact parity: identical rows and identical result_digest!
+        assert fast_res.items == full_res.items
+        assert fast_res.result_digest == full_res.result_digest
 
-            # Assert unchanged files are stated as `unchanged: True` on /next with no proofs.
-            assert len(next_requests) == 1
-            sent_sources = {
-                item["source_id"]: item
-                for item in next_requests[0]["workspace_observation"]["source_observations"]
-            }
-            for unchanged_id in (
-                "ws.unchanged_whole",
-                "ws.unchanged_section",
-                "ws.unchanged_lines",
-            ):
-                entry = sent_sources[unchanged_id]
-                assert entry.get("unchanged") is True
-                assert entry["occurrences"] == []
-                assert entry["commitment_scan_proofs"] == []
-                assert entry["citation_window_observations"] == []
-            for changed_id in ("ws.changed_section", "ws.moved_text", "ws.multi_version"):
-                assert not sent_sources[changed_id].get("unchanged")
-            assert "ws.missing_file" not in sent_sources
-
-            # 2. Full scan path (allow_unchanged_shortcut=False).
-            cov_requests.clear()
-            full_obs, full_coord = observe_next_workspace_with_coverage(
-                client,
-                instance.descriptor.instance_id,
-                workspace,
-                access_profile=profile,
-                allow_unchanged_shortcut=False,
-            )
-            full_res = client.next(
-                instance.descriptor.instance_id,
-                evaluation_time=now_iso,
-                access_profile=profile,
-                at=full_coord,
-                workspace_observation=full_obs,
-                full_ids=True,
-            )
-
-            # Exact parity: identical rows and identical result_digest!
-            assert fast_res.items == full_res.items
-            assert fast_res.result_digest == full_res.result_digest
-
-            # Verify expected drift outcomes: changed_section=changed, missing_file=gone,
-            # multi_version v1=changed (v2 stays clean), moved_text & unchanged files stay clean!
-            drifted = {
-                item.detail["logical_source"]["identity"]: item.detail["drift_state"]
-                for item in fast_res.items
-                if item.reason == "citation_drifted"
-            }
-            assert drifted == {
-                "ws.changed_section": "changed",
-                "ws.missing_file": "gone",
-                "ws.multi_version": "changed",
-            }
+        # Verify expected drift outcomes: changed_section=changed, missing_file=gone,
+        # multi_version v1=changed (v2 stays clean), moved_text & unchanged files stay clean!
+        drifted = {
+            item.detail["logical_source"]["identity"]: item.detail["drift_state"]
+            for item in fast_res.items
+            if item.reason == "citation_drifted"
+        }
+        assert drifted == {
+            "ws.changed_section": "changed",
+            "ws.missing_file": "gone",
+            "ws.multi_version": "changed",
+        }
 
 
 def test_all_unchanged_workspace_makes_zero_coverage_resolve_requests(tmp_path: Path) -> None:
@@ -438,62 +498,31 @@ def test_all_unchanged_workspace_makes_zero_coverage_resolve_requests(tmp_path: 
     instance = world["instance"]
     workspace = world["workspace"]
     now_iso = world["now"].isoformat().replace("+00:00", "Z")
-    cov_calls = 0
+    cov_requests: list[dict[str, Any]] = []
+    profile = _ACCESS.model_dump(mode="json")
 
-    with (
-        patch.object(playbill_api, "get_playbill_manager", return_value=_fake_manager(instance)),
-        patch.object(playbill_routes, "resolve_server_instance_id", side_effect=lambda x: x),
-    ):
-        app = create_app()
-        with TestClient(app) as http:
-            orig_post = http.post
-
-            def counting_post(url: str, *args: Any, **kwargs: Any) -> Any:
-                nonlocal cov_calls
-                if url.endswith("/coverage/resolve"):
-                    cov_calls += 1
-                return orig_post(url, *args, **kwargs)
-
-            http.post = counting_post  # type: ignore[method-assign]
-            client = CruxibleClient(base_url="http://testserver")
-            client._client = http  # type: ignore[assignment]
-            profile = _ACCESS.model_dump(mode="json")
-
-            fast_obs, fast_coord = observe_next_workspace_with_coverage(
-                client,
-                instance.descriptor.instance_id,
-                workspace,
-                access_profile=profile,
-            )
-            assert cov_calls == 0
-            assert len(fast_obs["source_observations"]) == len(_FILES)  # type: ignore[arg-type]
-            assert all(item.get("unchanged") is True for item in fast_obs["source_observations"])  # type: ignore[union-attr]
-            fast_res = client.next(
-                instance.descriptor.instance_id,
-                evaluation_time=now_iso,
-                access_profile=profile,
-                at=fast_coord,
-                workspace_observation=fast_obs,
-                full_ids=True,
-            )
-            full_obs, full_coord = observe_next_workspace_with_coverage(
-                client,
-                instance.descriptor.instance_id,
-                workspace,
-                access_profile=profile,
-                allow_unchanged_shortcut=False,
-            )
-            assert cov_calls == 1
-            full_res = client.next(
-                instance.descriptor.instance_id,
-                evaluation_time=now_iso,
-                access_profile=profile,
-                at=full_coord,
-                workspace_observation=full_obs,
-                full_ids=True,
-            )
-            assert fast_res.items == full_res.items == []
-            assert fast_res.result_digest == full_res.result_digest
+    with _http_client(instance, cov_requests=cov_requests) as (client, _http):
+        fast_obs, fast_res = _run_next_scan(
+            client,
+            instance.descriptor.instance_id,
+            workspace,
+            now_iso=now_iso,
+            profile=profile,
+        )
+        assert len(cov_requests) == 0
+        assert len(fast_obs["source_observations"]) == len(_FILES)  # type: ignore[arg-type]
+        assert all(item.get("unchanged") is True for item in fast_obs["source_observations"])  # type: ignore[union-attr]
+        _full_obs, full_res = _run_next_scan(
+            client,
+            instance.descriptor.instance_id,
+            workspace,
+            now_iso=now_iso,
+            profile=profile,
+            allow_unchanged_shortcut=False,
+        )
+        assert len(cov_requests) == 1
+        assert fast_res.items == full_res.items == []
+        assert fast_res.result_digest == full_res.result_digest
 
 
 def test_daemon_verifies_claimed_hash_and_rejects_spoofed_unchanged(tmp_path: Path) -> None:
@@ -567,58 +596,41 @@ def test_backward_and_forward_compatibility_with_older_daemon_and_older_client(
     workspace = world["workspace"]
     now_iso = world["now"].isoformat().replace("+00:00", "Z")
 
-    with (
-        patch.object(playbill_api, "get_playbill_manager", return_value=_fake_manager(instance)),
-        patch.object(playbill_routes, "resolve_server_instance_id", side_effect=lambda x: x),
-    ):
-        app = create_app()
-        with TestClient(app) as http:
-            client = CruxibleClient(base_url="http://testserver")
-            client._client = http  # type: ignore[assignment]
-            profile = _ACCESS.model_dump(mode="json")
+    profile = _ACCESS.model_dump(mode="json")
+    with _http_client(instance) as (client, _http):
+        # 1. Older client -> new daemon: GET /sources without include_citation_digests omits
+        # citation_source_digests so strict extra="forbid" older clients parse cleanly.
+        raw_old_client = client._list_sources_raw_json(
+            instance.descriptor.instance_id,
+            source_class="workspace",
+            cited_only=True,
+            include_unregistered_cited=True,
+        )
+        assert "citation_source_digests" not in raw_old_client
 
-            # 1. Older client -> new daemon: GET /sources without include_citation_digests omits
-            # citation_source_digests so strict extra="forbid" older clients parse cleanly.
-            raw_old_client = client._list_sources_raw_json(
+        # 2. New client -> older daemon: simulate an older daemon that ignores
+        # include_citation_digests and returns no citation_source_digests key.
+        orig_raw = client._list_sources_raw_json
+
+        def older_daemon_list_sources(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            kwargs.pop("include_citation_digests", None)
+            payload = orig_raw(*args, **kwargs)
+            payload.pop("citation_source_digests", None)
+            return payload
+
+        with patch.object(client, "_list_sources_raw_json", side_effect=older_daemon_list_sources):
+            obs, res = _run_next_scan(
+                client,
                 instance.descriptor.instance_id,
-                source_class="workspace",
-                cited_only=True,
-                include_unregistered_cited=True,
+                workspace,
+                now_iso=now_iso,
+                profile=profile,
             )
-            assert "citation_source_digests" not in raw_old_client
-
-            # 2. New client -> older daemon: simulate an older daemon that ignores
-            # include_citation_digests and returns no citation_source_digests key.
-            orig_raw = client._list_sources_raw_json
-
-            def older_daemon_list_sources(*args: Any, **kwargs: Any) -> dict[str, Any]:
-                kwargs.pop("include_citation_digests", None)
-                payload = orig_raw(*args, **kwargs)
-                payload.pop("citation_source_digests", None)
-                return payload
-
-            with patch.object(
-                client, "_list_sources_raw_json", side_effect=older_daemon_list_sources
-            ):
-                obs, coord = observe_next_workspace_with_coverage(
-                    client,
-                    instance.descriptor.instance_id,
-                    workspace,
-                    access_profile=profile,
-                )
-            # Client fell back to full scan and omitted `unchanged` on the wire!
-            assert len(obs["source_observations"]) == len(_FILES)  # type: ignore[arg-type]
-            assert all("unchanged" not in item for item in obs["source_observations"])  # type: ignore[union-attr]
-            res = client.next(
-                instance.descriptor.instance_id,
-                evaluation_time=now_iso,
-                access_profile=profile,
-                at=coord,
-                workspace_observation=obs,
-                full_ids=True,
-            )
-            assert res.items == []
-            assert json.dumps(obs)  # serializable without unknown fields
+        # Client fell back to full scan and omitted `unchanged` on the wire!
+        assert len(obs["source_observations"]) == len(_FILES)  # type: ignore[arg-type]
+        assert all("unchanged" not in item for item in obs["source_observations"])  # type: ignore[union-attr]
+        assert res.items == []
+        assert json.dumps(obs)  # serializable without unknown fields
 
 
 def _seed_custom_world(
@@ -763,54 +775,22 @@ def test_accepted_difference_ambiguous_citation_in_unchanged_file(tmp_path: Path
     next_facts.catch_up(instance, now=now)
     now_iso = now.isoformat().replace("+00:00", "Z")
 
-    with (
-        patch.object(playbill_api, "get_playbill_manager", return_value=_fake_manager(instance)),
-        patch.object(playbill_routes, "resolve_server_instance_id", side_effect=lambda x: x),
-    ):
-        app = create_app()
-        with TestClient(app) as http:
-            client = CruxibleClient(base_url="http://testserver")
-            client._client = http  # type: ignore[assignment]
-            profile = _ACCESS.model_dump(mode="json")
-
-            full_obs, full_coord = observe_next_workspace_with_coverage(
-                client,
-                instance.descriptor.instance_id,
-                workspace,
-                access_profile=profile,
-                allow_unchanged_shortcut=False,
-            )
-            full_res = client.next(
-                instance.descriptor.instance_id,
-                evaluation_time=now_iso,
-                access_profile=profile,
-                at=full_coord,
-                workspace_observation=full_obs,
-                full_ids=True,
-            )
-            assert [
-                (i.reason, i.detail.get("drift_state"))
-                for i in full_res.items
-                if isinstance(i.detail, dict)
-            ] == [("citation_drifted", "ambiguous")]
-
-            fast_obs, fast_coord = observe_next_workspace_with_coverage(
-                client,
-                instance.descriptor.instance_id,
-                workspace,
-                access_profile=profile,
-                allow_unchanged_shortcut=True,
-            )
-            fast_res = client.next(
-                instance.descriptor.instance_id,
-                evaluation_time=now_iso,
-                access_profile=profile,
-                at=fast_coord,
-                workspace_observation=fast_obs,
-                full_ids=True,
-            )
-            # Maintainer ruling: hash matches all live citations -> unchanged, not drifted.
-            assert fast_res.items == []
+    profile = _ACCESS.model_dump(mode="json")
+    with _http_client(instance) as (client, _http):
+        _fast_obs, fast_res, _full_obs, full_res = _run_fast_and_full_next(
+            client,
+            instance.descriptor.instance_id,
+            workspace,
+            now_iso=now_iso,
+            profile=profile,
+        )
+        assert [
+            (i.reason, i.detail.get("drift_state"))
+            for i in full_res.items
+            if isinstance(i.detail, dict)
+        ] == [("citation_drifted", "ambiguous")]
+        # Maintainer ruling: hash matches all live citations -> unchanged, not drifted.
+        assert fast_res.items == []
 
 
 def test_accepted_difference_budget_exhausted_note_for_unchanged_file(tmp_path: Path) -> None:
@@ -867,54 +847,20 @@ def test_accepted_difference_budget_exhausted_note_for_unchanged_file(tmp_path: 
     # /coverage/resolve exceeds scan_budget (debit = len(content) + 2 * len(needle)).
     file_len = len((workspace / "big.md").read_bytes())
     tiny_policy = ProjectionProcessingPolicy(max_bytes=file_len + 2)
+    profile = _ACCESS.model_dump(mode="json")
     token = _projection_processing_policy.set(tiny_policy)
     try:
-        with (
-            patch.object(
-                playbill_api, "get_playbill_manager", return_value=_fake_manager(instance)
-            ),
-            patch.object(playbill_routes, "resolve_server_instance_id", side_effect=lambda x: x),
-        ):
-            app = create_app()
-            with TestClient(app) as http:
-                client = CruxibleClient(base_url="http://testserver")
-                client._client = http  # type: ignore[assignment]
-                profile = _ACCESS.model_dump(mode="json")
-
-                full_obs, full_coord = observe_next_workspace_with_coverage(
-                    client,
-                    instance.descriptor.instance_id,
-                    workspace,
-                    access_profile=profile,
-                    allow_unchanged_shortcut=False,
-                )
-                full_res = client.next(
-                    instance.descriptor.instance_id,
-                    evaluation_time=now_iso,
-                    access_profile=profile,
-                    at=full_coord,
-                    workspace_observation=full_obs,
-                    full_ids=True,
-                )
-                assert [i.reason for i in full_res.items] == ["citation_source_unobserved"]
-
-                fast_obs, fast_coord = observe_next_workspace_with_coverage(
-                    client,
-                    instance.descriptor.instance_id,
-                    workspace,
-                    access_profile=profile,
-                    allow_unchanged_shortcut=True,
-                )
-                fast_res = client.next(
-                    instance.descriptor.instance_id,
-                    evaluation_time=now_iso,
-                    access_profile=profile,
-                    at=fast_coord,
-                    workspace_observation=fast_obs,
-                    full_ids=True,
-                )
-                # Maintainer ruling: hash matches all live citations -> no budget-exhausted note.
-                assert fast_res.items == []
+        with _http_client(instance) as (client, _http):
+            _fast_obs, fast_res, _full_obs, full_res = _run_fast_and_full_next(
+                client,
+                instance.descriptor.instance_id,
+                workspace,
+                now_iso=now_iso,
+                profile=profile,
+            )
+            assert [i.reason for i in full_res.items] == ["citation_source_unobserved"]
+            # Maintainer ruling: hash matches all live citations -> no budget-exhausted note.
+            assert fast_res.items == []
     finally:
         _projection_processing_policy.reset(token)
 
@@ -1038,56 +984,25 @@ def test_mixed_scan_skipping_unchanged_never_reduces_changed_file_checking(
         permitted_access_classes=("instance", "public", "restricted"),
     ).model_dump(mode="json")
 
-    with (
-        patch.object(playbill_api, "get_playbill_manager", return_value=_fake_manager(instance)),
-        patch.object(playbill_routes, "resolve_server_instance_id", side_effect=lambda x: x),
-    ):
-        app = create_app()
-        with TestClient(app) as http:
-            client = CruxibleClient(base_url="http://testserver")
-            client._client = http  # type: ignore[assignment]
-
-            fast_obs, fast_coord = observe_next_workspace_with_coverage(
-                client,
-                instance.descriptor.instance_id,
-                workspace,
-                access_profile=restricted_profile,
-                allow_unchanged_shortcut=True,
-            )
-            fast_res = client.next(
-                instance.descriptor.instance_id,
-                evaluation_time=now_iso,
-                access_profile=restricted_profile,
-                at=fast_coord,
-                workspace_observation=fast_obs,
-                full_ids=True,
-            )
-            full_obs, full_coord = observe_next_workspace_with_coverage(
-                client,
-                instance.descriptor.instance_id,
-                workspace,
-                access_profile=restricted_profile,
-                allow_unchanged_shortcut=False,
-            )
-            full_res = client.next(
-                instance.descriptor.instance_id,
-                evaluation_time=now_iso,
-                access_profile=restricted_profile,
-                at=full_coord,
-                workspace_observation=full_obs,
-                full_ids=True,
-            )
-            assert fast_res.items == full_res.items
-            assert fast_res.result_digest == full_res.result_digest
-            drifted = {
-                i.detail["logical_source"]["identity"]: i.detail["drift_state"]
-                for i in fast_res.items
-                if i.reason == "citation_drifted" and isinstance(i.detail, dict)
-            }
-            assert drifted == {
-                "ws.changed_body": "changed",
-                "ws.changed_ambiguous": "ambiguous",
-            }
+    with _http_client(instance) as (client, _http):
+        _fast_obs, fast_res, _full_obs, full_res = _run_fast_and_full_next(
+            client,
+            instance.descriptor.instance_id,
+            workspace,
+            now_iso=now_iso,
+            profile=restricted_profile,
+        )
+        assert fast_res.items == full_res.items
+        assert fast_res.result_digest == full_res.result_digest
+        drifted = {
+            i.detail["logical_source"]["identity"]: i.detail["drift_state"]
+            for i in fast_res.items
+            if i.reason == "citation_drifted" and isinstance(i.detail, dict)
+        }
+        assert drifted == {
+            "ws.changed_body": "changed",
+            "ws.changed_ambiguous": "ambiguous",
+        }
 
 
 def test_list_sources_rejects_incompatible_selectors(tmp_path: Path) -> None:
@@ -1097,43 +1012,35 @@ def test_list_sources_rejects_incompatible_selectors(tmp_path: Path) -> None:
     instance = world["instance"]
     inst_id = instance.descriptor.instance_id
 
-    with (
-        patch.object(playbill_api, "get_playbill_manager", return_value=_fake_manager(instance)),
-        patch.object(playbill_routes, "resolve_server_instance_id", side_effect=lambda x: x),
-    ):
-        app = create_app()
-        with TestClient(app) as http:
-            client = CruxibleClient(base_url="http://testserver")
-            client._client = http  # type: ignore[assignment]
+    with _http_client(instance) as (client, _http):
+        bad_cases: list[dict[str, Any]] = [
+            {"ref": f"{KIND}/wi-1", "source_id": "ws.unchanged_whole"},
+            {"ref": f"{KIND}/wi-1", "source_ids": ["ws.unchanged_whole"]},
+            {"ref": f"{KIND}/wi-1", "path": "unchanged_whole.md"},
+            {"ref": f"{KIND}/wi-1", "cited_only": True},
+            {"ref": f"{KIND}/wi-1", "root": "default"},
+            {"source_id": "ws.unchanged_whole", "source_ids": ["ws.unchanged_whole"]},
+            {"source_id": "ws.unchanged_whole", "path": "unchanged_whole.md"},
+            {"source_id": "ws.unchanged_whole", "cited_only": True},
+            {"source_ids": ["ws.unchanged_whole"], "root": "default"},
+            {"path": "unchanged_whole.md", "cited_only": True},
+        ]
+        for kwargs in bad_cases:
+            with pytest.raises(ReadRefusalError) as exc_info:
+                client.list_sources(inst_id, **kwargs)
+            assert exc_info.value.error_code == "cruxible.sources.selector_conflict", kwargs
+            assert exc_info.value.repair_line, kwargs
 
-            bad_cases: list[dict[str, Any]] = [
-                {"ref": f"{KIND}/wi-1", "source_id": "ws.unchanged_whole"},
-                {"ref": f"{KIND}/wi-1", "source_ids": ["ws.unchanged_whole"]},
-                {"ref": f"{KIND}/wi-1", "path": "unchanged_whole.md"},
-                {"ref": f"{KIND}/wi-1", "cited_only": True},
-                {"ref": f"{KIND}/wi-1", "root": "default"},
-                {"source_id": "ws.unchanged_whole", "source_ids": ["ws.unchanged_whole"]},
-                {"source_id": "ws.unchanged_whole", "path": "unchanged_whole.md"},
-                {"source_id": "ws.unchanged_whole", "cited_only": True},
-                {"source_ids": ["ws.unchanged_whole"], "root": "default"},
-                {"path": "unchanged_whole.md", "cited_only": True},
-            ]
-            for kwargs in bad_cases:
-                with pytest.raises(ReadRefusalError) as exc_info:
-                    client.list_sources(inst_id, **kwargs)
-                assert exc_info.value.error_code == "cruxible.sources.selector_conflict", kwargs
-                assert exc_info.value.repair_line, kwargs
-
-            # Compatible selector combination: path + root still succeeds.
-            ok = client.list_sources(
-                inst_id,
-                root="default",
-                path="unchanged_whole.md",
-                include_citation_digests=True,
-            )
-            assert [item.source.source_id for item in ok.items] == ["ws.unchanged_whole"]
-            assert ok.citation_source_digests is not None
-            assert set(ok.citation_source_digests.keys()) == {"ws.unchanged_whole"}
+        # Compatible selector combination: path + root still succeeds.
+        ok = client.list_sources(
+            inst_id,
+            root="default",
+            path="unchanged_whole.md",
+            include_citation_digests=True,
+        )
+        assert [item.source.source_id for item in ok.items] == ["ws.unchanged_whole"]
+        assert ok.citation_source_digests is not None
+        assert set(ok.citation_source_digests.keys()) == {"ws.unchanged_whole"}
 
 
 def test_list_sources_citation_digests_paged_205_sources_and_many_citations_of_one_source(
@@ -1207,135 +1114,102 @@ def test_list_sources_citation_digests_paged_205_sources_and_many_citations_of_o
     next_facts.catch_up(instance, now=now)
     now_iso = now.isoformat().replace("+00:00", "Z")
 
-    with (
-        patch.object(playbill_api, "get_playbill_manager", return_value=_fake_manager(instance)),
-        patch.object(playbill_routes, "resolve_server_instance_id", side_effect=lambda x: x),
-    ):
-        app = create_app()
-        with TestClient(app) as http:
-            cov_calls = 0
-            orig_post = http.post
+    cov_requests: list[dict[str, Any]] = []
+    profile = _ACCESS.model_dump(mode="json")
+    with _http_client(instance, cov_requests=cov_requests) as (client, _http):
+        # Page 1 and Page 2 must each return ONLY that page's workspace digests.
+        p1 = client.list_sources(
+            inst_id,
+            source_class="workspace",
+            cited_only=True,
+            include_citation_digests=True,
+            limit=200,
+        )
+        assert len(p1.items) == 200
+        assert p1.next_cursor is not None
+        assert p1.citation_source_digests is not None
+        p1_ids = {item.source.source_id for item in p1.items}
+        assert set(p1.citation_source_digests.keys()) == p1_ids
+        assert "ws.src_000" in p1.citation_source_digests
 
-            def counting_post(url: str, *args: Any, **kwargs: Any) -> Any:
-                nonlocal cov_calls
-                if url.endswith("/coverage/resolve"):
-                    cov_calls += 1
-                return orig_post(url, *args, **kwargs)
+        p2 = client.list_sources(
+            inst_id,
+            source_class="workspace",
+            cited_only=True,
+            include_citation_digests=True,
+            after=p1.next_cursor,
+            limit=200,
+            at=p1.git_oid,
+        )
+        assert len(p2.items) == 5
+        assert p2.next_cursor is None
+        assert p2.citation_source_digests is not None
+        p2_ids = {item.source.source_id for item in p2.items}
+        assert p1_ids.isdisjoint(p2_ids)
+        assert set(p2.citation_source_digests.keys()) == p2_ids
 
-            http.post = counting_post  # type: ignore[method-assign]
-            client = CruxibleClient(base_url="http://testserver")
-            client._client = http  # type: ignore[assignment]
-            profile = _ACCESS.model_dump(mode="json")
+        # Full observe_next_workspace_with_coverage merges both pages -> 0 /coverage/resolve!
+        fast_obs, fast_res = _run_next_scan(
+            client, inst_id, workspace, now_iso=now_iso, profile=profile
+        )
+        assert len(cov_requests) == 0
+        assert len(fast_obs["source_observations"]) == n_sources  # type: ignore[arg-type]
+        assert fast_res.items == []
 
-            # Page 1 and Page 2 must each return ONLY that page's workspace digests.
-            p1 = client.list_sources(
-                inst_id,
-                source_class="workspace",
-                cited_only=True,
-                include_citation_digests=True,
-                limit=200,
-            )
-            assert len(p1.items) == 200
-            assert p1.next_cursor is not None
-            assert p1.citation_source_digests is not None
-            p1_ids = {item.source.source_id for item in p1.items}
-            assert set(p1.citation_source_digests.keys()) == p1_ids
-            assert "ws.src_000" in p1.citation_source_digests
+        # Now mutate ws.src_000 and add 1 live citation at v2 (50 at v1 + 1 at v2 = 51 total).
+        (workspace / "files" / "src_000.md").write_text(
+            "# Source 000\nTOKEN_000_V2\n", encoding="utf-8"
+        )
+        ev0_v2 = observe_evidence(
+            FileEvidence(file="files/src_000.md#TOKEN_000_V2"), workspace=workspace
+        )
+        assert ev0_v2 is not None
+        res_v2 = service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {
+                    "because": "Add 51st citation to ws.src_000 at v2.",
+                    "full_ids": True,
+                    "changes": [
+                        {
+                            "op": "add",
+                            "subject": f"{KIND}/wi-000",
+                            "field": "note",
+                            "value": "v2-note",
+                            "evidence": ev0_v2.model_dump(mode="json"),
+                        }
+                    ],
+                }
+            ),
+            caller=caller(),
+        )
+        assert res_v2.status == "accepted", res_v2
+        now2 = now + timedelta(minutes=1)
+        next_facts.catch_up(instance, now=now2)
+        now2_iso = now2.isoformat().replace("+00:00", "Z")
 
-            p2 = client.list_sources(
-                inst_id,
-                source_class="workspace",
-                cited_only=True,
-                include_citation_digests=True,
-                after=p1.next_cursor,
-                limit=200,
-                at=p1.git_oid,
-            )
-            assert len(p2.items) == 5
-            assert p2.next_cursor is None
-            assert p2.citation_source_digests is not None
-            p2_ids = {item.source.source_id for item in p2.items}
-            assert p1_ids.isdisjoint(p2_ids)
-            assert set(p2.citation_source_digests.keys()) == p2_ids
+        p1_after = client.list_sources(
+            inst_id,
+            source_class="workspace",
+            cited_only=True,
+            include_citation_digests=True,
+            limit=200,
+        )
+        assert p1_after.citation_source_digests is not None
+        assert "ws.src_000" not in p1_after.citation_source_digests
+        assert len(p1_after.citation_source_digests) == 199
 
-            # Full observe_next_workspace_with_coverage merges both pages -> 0 /coverage/resolve!
-            fast_obs, fast_coord = observe_next_workspace_with_coverage(
-                client, inst_id, workspace, access_profile=profile
-            )
-            assert cov_calls == 0
-            assert len(fast_obs["source_observations"]) == n_sources  # type: ignore[arg-type]
-            fast_res = client.next(
-                inst_id,
-                evaluation_time=now_iso,
-                access_profile=profile,
-                at=fast_coord,
-                workspace_observation=fast_obs,
-                full_ids=True,
-            )
-            assert fast_res.items == []
-
-            # Now mutate ws.src_000 and add 1 live citation at v2 (50 at v1 + 1 at v2 = 51 total).
-            (workspace / "files" / "src_000.md").write_text(
-                "# Source 000\nTOKEN_000_V2\n", encoding="utf-8"
-            )
-            ev0_v2 = observe_evidence(
-                FileEvidence(file="files/src_000.md#TOKEN_000_V2"), workspace=workspace
-            )
-            assert ev0_v2 is not None
-            res_v2 = service_playbill_write(
-                instance,
-                request=WriteRequest.model_validate(
-                    {
-                        "because": "Add 51st citation to ws.src_000 at v2.",
-                        "full_ids": True,
-                        "changes": [
-                            {
-                                "op": "add",
-                                "subject": f"{KIND}/wi-000",
-                                "field": "note",
-                                "value": "v2-note",
-                                "evidence": ev0_v2.model_dump(mode="json"),
-                            }
-                        ],
-                    }
-                ),
-                caller=caller(),
-            )
-            assert res_v2.status == "accepted", res_v2
-            now2 = now + timedelta(minutes=1)
-            next_facts.catch_up(instance, now=now2)
-            now2_iso = now2.isoformat().replace("+00:00", "Z")
-
-            p1_after = client.list_sources(
-                inst_id,
-                source_class="workspace",
-                cited_only=True,
-                include_citation_digests=True,
-                limit=200,
-            )
-            assert p1_after.citation_source_digests is not None
-            assert "ws.src_000" not in p1_after.citation_source_digests
-            assert len(p1_after.citation_source_digests) == 199
-
-            cov_calls = 0
-            fast_obs2, fast_coord2 = observe_next_workspace_with_coverage(
-                client, inst_id, workspace, access_profile=profile
-            )
-            assert cov_calls == 1
-            fast_res2 = client.next(
-                inst_id,
-                evaluation_time=now2_iso,
-                access_profile=profile,
-                at=fast_coord2,
-                workspace_observation=fast_obs2,
-                full_ids=True,
-            )
-            drifted_sources = {
-                i.detail["logical_source"]["identity"]
-                for i in fast_res2.items
-                if i.reason == "citation_drifted" and isinstance(i.detail, dict)
-            }
-            assert drifted_sources == {"ws.src_000"}
+        cov_requests.clear()
+        _fast_obs2, fast_res2 = _run_next_scan(
+            client, inst_id, workspace, now_iso=now2_iso, profile=profile
+        )
+        assert len(cov_requests) == 1
+        drifted_sources = {
+            i.detail["logical_source"]["identity"]
+            for i in fast_res2.items
+            if i.reason == "citation_drifted" and isinstance(i.detail, dict)
+        }
+        assert drifted_sources == {"ws.src_000"}
 
 
 def test_list_sources_citation_digests_excludes_non_workspace_and_restricted_sources(
@@ -1495,52 +1369,44 @@ def test_list_sources_citation_digests_excludes_non_workspace_and_restricted_sou
     assert "rem.feed" not in direct
     assert "snap.v1" not in direct
 
-    with (
-        patch.object(playbill_api, "get_playbill_manager", return_value=_fake_manager(instance)),
-        patch.object(playbill_routes, "resolve_server_instance_id", side_effect=lambda x: x),
-    ):
-        app = create_app()
-        with TestClient(app) as http:
-            client = CruxibleClient(base_url="http://testserver")
-            client._client = http  # type: ignore[assignment]
+    with _http_client(instance) as (client, http):
+        # 1. Admin / governed_write caller (holds cruxible_body_read_restricted):
+        #    sees workspace sources only (never remote or snapshot).
+        admin_all = client.list_sources(
+            inst_id,
+            source_class=None,
+            cited_only=True,
+            include_citation_digests=True,
+        )
+        assert admin_all.citation_source_digests is not None
+        assert set(admin_all.citation_source_digests.keys()) == {"ws.open", "ws.restricted"}
+        assert "rem.feed" not in admin_all.citation_source_digests
+        assert "snap.v1" not in admin_all.citation_source_digests
 
-            # 1. Admin / governed_write caller (holds cruxible_body_read_restricted):
-            #    sees workspace sources only (never remote or snapshot).
-            admin_all = client.list_sources(
-                inst_id,
-                source_class=None,
-                cited_only=True,
-                include_citation_digests=True,
-            )
-            assert admin_all.citation_source_digests is not None
-            assert set(admin_all.citation_source_digests.keys()) == {"ws.open", "ws.restricted"}
-            assert "rem.feed" not in admin_all.citation_source_digests
-            assert "snap.v1" not in admin_all.citation_source_digests
+        # Non-workspace class queries return empty digests.
+        rem_page = client.list_sources(
+            inst_id, source_class="remote", include_citation_digests=True
+        )
+        assert rem_page.citation_source_digests == {}
+        snap_page = client.list_sources(
+            inst_id, source_class="snapshot", include_citation_digests=True
+        )
+        assert snap_page.citation_source_digests == {}
 
-            # Non-workspace class queries return empty digests.
-            rem_page = client.list_sources(
-                inst_id, source_class="remote", include_citation_digests=True
-            )
-            assert rem_page.citation_source_digests == {}
-            snap_page = client.list_sources(
-                inst_id, source_class="snapshot", include_citation_digests=True
-            )
-            assert snap_page.citation_source_digests == {}
-
-            # 2. READ_ONLY caller (lacks cruxible_body_read_restricted):
-            #    must NOT receive ws.restricted, rem.feed, or snap.v1!
-            ro_resp = http.get(
-                f"/api/v1/{inst_id}/sources",
-                params={
-                    "cited_only": "true",
-                    "include_citation_digests": "true",
-                },
-                headers={"X-Cruxible-Effective-Permission-Mode": "read_only"},
-            )
-            assert ro_resp.status_code == 200, ro_resp.text
-            ro_digests = ro_resp.json().get("citation_source_digests")
-            assert isinstance(ro_digests, dict)
-            assert set(ro_digests.keys()) == {"ws.open"}
-            assert "ws.restricted" not in ro_digests
-            assert "rem.feed" not in ro_digests
-            assert "snap.v1" not in ro_digests
+        # 2. READ_ONLY caller (lacks cruxible_body_read_restricted):
+        #    must NOT receive ws.restricted, rem.feed, or snap.v1!
+        ro_resp = http.get(
+            f"/api/v1/{inst_id}/sources",
+            params={
+                "cited_only": "true",
+                "include_citation_digests": "true",
+            },
+            headers={"X-Cruxible-Effective-Permission-Mode": "read_only"},
+        )
+        assert ro_resp.status_code == 200, ro_resp.text
+        ro_digests = ro_resp.json().get("citation_source_digests")
+        assert isinstance(ro_digests, dict)
+        assert set(ro_digests.keys()) == {"ws.open"}
+        assert "ws.restricted" not in ro_digests
+        assert "rem.feed" not in ro_digests
+        assert "snap.v1" not in ro_digests

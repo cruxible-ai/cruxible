@@ -1089,11 +1089,15 @@ def test_narrowed_next_includes_subject_level_undeclared_kind_row(
             ref="orphan.thing/u-2", evaluation_time=now, access_profile=_ACCESS, full_ids=True
         ),
     )
-    assert [i.reason for i in first_narrow.items] == ["subject_kind_undeclared"]
-    assert first_narrow.items == tuple(
-        i for i in full.items if i.subject_identity == "Subject:orphan.thing/u-1"
-    )
-    assert second_narrow.items == ()
+    assert [i.reason for i in full.items if i.reason == "subject_kind_undeclared"] == [
+        "subject_kind_undeclared"
+    ]
+    (undeclared_row,) = [i for i in full.items if i.reason == "subject_kind_undeclared"]
+    assert undeclared_row.detail["live_subjects"] == 2  # type: ignore[index]
+    assert "Subject:orphan.thing/u-1" in undeclared_row.related_identities
+    assert "Subject:orphan.thing/u-2" in undeclared_row.related_identities
+    assert first_narrow.items == (undeclared_row,)
+    assert second_narrow.items == (undeclared_row,)
 
 
 def test_narrowed_next_paging_delta_leases_holds_and_digest_coherence(tmp_path: Path) -> None:
@@ -1383,3 +1387,372 @@ def test_narrowed_next_cli_sdk_and_mcp_surfaces(tmp_path: Path, monkeypatch: Any
             with pytest.raises(ReadRefusalError) as bad:
                 pb.next(f"ClaimType:{KIND}.status")
             assert bad.value.error_code == "cruxible.next.ref_unsupported"
+
+
+def test_narrowed_next_defective_scan_collapsed_row_matches_both_subjects_and_claims(
+    tmp_path: Path,
+) -> None:
+    """A collapsed source_scan_incomplete row stays one row in full next while carrying every
+    affected Claim and Subject in related_identities so narrowed next matches all of them."""
+
+    import hashlib
+
+    from cruxible_client.authoring.write_evidence import observe_evidence
+    from cruxible_client.contracts.captures import foreign_source_capture_contract
+    from cruxible_client.contracts.policies import (
+        ClaimEvidenceAdmissionPolicy,
+        ClaimEvidenceAdmissionRule,
+    )
+    from cruxible_client.contracts.sources import WorkspaceSourceSpec
+    from cruxible_client.contracts.write import (
+        FileEvidence,
+        WriteRequest,
+        WriteSourceRegistration,
+    )
+    from cruxible_core.service.discovery.next import NextSourceObservation
+    from cruxible_core.service.discovery.work_leases import service_work_lease
+
+    instance, _owner = initialize_local(tmp_path)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(exist_ok=True)
+    shared_contract = foreign_source_capture_contract("ws.shared_doc")
+    other_contract = foreign_source_capture_contract("ws.other_doc")
+    admitted = tuple(
+        sorted(
+            (SELF_SOURCE.identity.name, shared_contract.identity.name, other_contract.identity.name)
+        )
+    )
+    note_ct = build_claim_type(
+        predicate=f"{KIND}.note",
+        allowed_subject_kinds=(KIND,),
+        value_type={"type": "string"},
+        cardinality="many",
+        permitted_roles=("observation",),
+        evidence_admission_policy=ClaimEvidenceAdmissionPolicy(
+            rules=(
+                ClaimEvidenceAdmissionRule(
+                    rule_id="source",
+                    claim_roles=("observation",),
+                    capture_contracts=admitted,
+                    admission="direct",
+                    subject_binding="exact_claim_subject",
+                ),
+            )
+        ),
+    )
+    seed_write_vocabulary(
+        instance,
+        claim_types=(note_ct,),
+        capture_contracts=(shared_contract, other_contract),
+    )
+    (workspace / ".cruxible").mkdir(parents=True, exist_ok=True)
+    (workspace / ".cruxible" / "files.yaml").write_text(
+        "tag: playbill-source-catalog-v1\n"
+        "catalog_kind: portable\n"
+        "entries:\n"
+        "  - name: ws.shared_doc\n"
+        "    locator: shared.md\n"
+        "  - name: ws.other_doc\n"
+        "    locator: other.md\n",
+        encoding="utf-8",
+    )
+    shared_text = (
+        "# Shared\nCLAUSE_ALPHA: for wi-1.\nCLAUSE_BETA: for wi-2.\nCLAUSE_GAMMA: for wi-4.\n"
+    )
+    other_text = "# Other\nCLAUSE_OTHER: for wi-3.\n"
+    (workspace / "shared.md").write_text(shared_text, encoding="utf-8")
+    (workspace / "other.md").write_text(other_text, encoding="utf-8")
+
+    def _obs(spec: str) -> dict[str, Any]:
+        ev = observe_evidence(FileEvidence(file=spec), workspace=workspace)
+        assert ev is not None
+        return ev.model_dump(mode="json")
+
+    seeded = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Two Subjects cite ws.shared_doc; wi-3 cites ws.other_doc.",
+                "full_ids": True,
+                "sources": [
+                    WriteSourceRegistration(
+                        source_id="ws.shared_doc",
+                        spec=WorkspaceSourceSpec(root="default", path="shared.md"),
+                    ).model_dump(mode="json"),
+                    WriteSourceRegistration(
+                        source_id="ws.other_doc",
+                        spec=WorkspaceSourceSpec(root="default", path="other.md"),
+                    ).model_dump(mode="json"),
+                ],
+                "changes": [
+                    {
+                        "op": "add",
+                        "subject": f"{KIND}/wi-1",
+                        "field": "note",
+                        "value": "alpha",
+                        "evidence": _obs("shared.md#CLAUSE_ALPHA"),
+                    },
+                    {
+                        "op": "add",
+                        "subject": f"{KIND}/wi-2",
+                        "field": "note",
+                        "value": "beta",
+                        "evidence": _obs("shared.md#CLAUSE_BETA"),
+                    },
+                    {
+                        "op": "add",
+                        "subject": f"{KIND}/wi-3",
+                        "field": "note",
+                        "value": "other",
+                        "evidence": _obs("other.md#CLAUSE_OTHER"),
+                    },
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert seeded.status == "accepted", seeded
+    claim_wi1 = seeded.changes[0].claim
+    claim_wi2 = seeded.changes[1].claim
+    assert claim_wi1 is not None and claim_wi2 is not None
+
+    now = datetime.now(UTC) + timedelta(minutes=1)
+    next_facts.catch_up(instance, now=now)
+
+    shared_bytes = shared_text.encode("utf-8")
+    other_bytes = other_text.encode("utf-8")
+    shared_digest = "sha256:" + hashlib.sha256(shared_bytes).hexdigest()
+    other_digest = "sha256:" + hashlib.sha256(other_bytes).hexdigest()
+
+    def _defective_obs(
+        *, observed_source_ids: tuple[str, ...] | None = None
+    ) -> NextWorkspaceObservation:
+        src_obs: list[NextSourceObservation] = []
+        if observed_source_ids is None or "ws.shared_doc" in observed_source_ids:
+            src_obs.append(
+                NextSourceObservation(
+                    source_id="ws.shared_doc",
+                    observed_source_digest=shared_digest,
+                    byte_length=len(shared_bytes),
+                    marker_summaries=(),
+                    occurrences=(),
+                    commitment_scan_proofs=(),
+                    citation_window_observations=(),
+                    scan_notes=("coverage_span_missing",),
+                    marker_notes=(),
+                )
+            )
+        if observed_source_ids is None or "ws.other_doc" in observed_source_ids:
+            src_obs.append(
+                NextSourceObservation(
+                    source_id="ws.other_doc",
+                    observed_source_digest=other_digest,
+                    byte_length=len(other_bytes),
+                    marker_summaries=(),
+                    occurrences=(),
+                    commitment_scan_proofs=(),
+                    citation_window_observations=(),
+                    scan_notes=(),
+                    marker_notes=(),
+                    unchanged=True,
+                )
+            )
+        src_obs.sort(key=lambda item: item.source_id.encode("utf-8"))
+        return NextWorkspaceObservation(
+            observed_roots=("default",),
+            observed_source_ids=observed_source_ids,
+            source_observations=tuple(src_obs),
+        )
+
+    full = service_playbill_next(
+        instance,
+        request=NextRequest(
+            evaluation_time=now,
+            access_profile=_ACCESS,
+            workspace_observation=_defective_obs(),
+            full_ids=True,
+        ),
+    )
+    # Full queue keeps ONE collapsed row for ws.shared_doc.
+    assert len(full.items) == 1
+    (collapsed,) = full.items
+    assert collapsed.reason == "citation_source_unobserved"
+    assert isinstance(collapsed.detail, dict)
+    assert collapsed.detail["source_id"] == "ws.shared_doc"
+    assert collapsed.detail["unobserved_cause"] == "source_scan_incomplete"
+    assert collapsed.detail["source_scan_notes"] == ["coverage_span_missing"]
+    assert collapsed.detail["collapsed_citation_count"] == 2
+
+    # Narrowed reads for BOTH Subjects and BOTH Claims separately match that exact collapsed row,
+    # both with full_ids=True and full_ids=False, under scoped observed_source_ids.
+    for target_ref in (f"{KIND}/wi-1", f"{KIND}/wi-2", claim_wi1, claim_wi2):
+        narrow_full_ids = service_playbill_next(
+            instance,
+            request=NextRequest(
+                ref=target_ref,
+                evaluation_time=now,
+                access_profile=_ACCESS,
+                workspace_observation=_defective_obs(observed_source_ids=("ws.shared_doc",)),
+                full_ids=True,
+            ),
+        )
+        assert narrow_full_ids.status.unobserved_sources_omitted is False
+        assert narrow_full_ids.items == (collapsed,), target_ref
+
+        narrow_short_ids = service_playbill_next(
+            instance,
+            request=NextRequest(
+                ref=target_ref,
+                evaluation_time=now,
+                access_profile=_ACCESS,
+                workspace_observation=_defective_obs(observed_source_ids=("ws.shared_doc",)),
+                full_ids=False,
+            ),
+        )
+        assert len(narrow_short_ids.items) == 1, target_ref
+        assert narrow_short_ids.items[0].item_id == collapsed.item_id, target_ref
+
+    # Every affected Claim and Subject is carried in related_identities in deterministic byte order.
+    expected_identities = {
+        f"Claim:{claim_wi1}",
+        f"Claim:{claim_wi2}",
+        f"Subject:{KIND}/wi-1",
+        f"Subject:{KIND}/wi-2",
+    }
+    assert expected_identities <= set(collapsed.related_identities)
+    assert collapsed.related_identities == tuple(
+        sorted(collapsed.related_identities, key=lambda item: item.encode("utf-8"))
+    )
+
+    # Unrelated Subject wi-3 (citing ws.other_doc) must not match the collapsed ws.shared_doc row.
+    unrelated = service_playbill_next(
+        instance,
+        request=NextRequest(
+            ref=f"{KIND}/wi-3",
+            evaluation_time=now,
+            access_profile=_ACCESS,
+            workspace_observation=_defective_obs(observed_source_ids=("ws.other_doc",)),
+            full_ids=True,
+        ),
+    )
+    assert unrelated.items == ()
+
+    # Determinism, delta, and lease coherence on the collapsed row.
+    first_wi1 = service_playbill_next(
+        instance,
+        request=NextRequest(
+            ref=f"{KIND}/wi-1",
+            evaluation_time=now,
+            access_profile=_ACCESS,
+            workspace_observation=_defective_obs(observed_source_ids=("ws.shared_doc",)),
+            full_ids=True,
+        ),
+    )
+    repeat = service_playbill_next(
+        instance,
+        request=NextRequest(
+            ref=f"{KIND}/wi-1",
+            evaluation_time=now,
+            access_profile=_ACCESS,
+            workspace_observation=_defective_obs(observed_source_ids=("ws.shared_doc",)),
+            since_result_digest=first_wi1.result_digest,
+            full_ids=True,
+        ),
+    )
+    assert repeat.delta_since == first_wi1.result_digest
+    assert repeat.items == () and repeat.removed_item_ids == ()
+
+    service_work_lease(
+        instance,
+        action="claim",
+        item_id=collapsed.item_id,
+        principal_id="owner",
+        ttl_seconds=300,
+    )
+    for target_ref in (f"{KIND}/wi-1", f"{KIND}/wi-2"):
+        hidden = service_playbill_next(
+            instance,
+            request=NextRequest(
+                ref=target_ref,
+                evaluation_time=now,
+                access_profile=_ACCESS,
+                workspace_observation=_defective_obs(observed_source_ids=("ws.shared_doc",)),
+                full_ids=True,
+            ),
+        )
+        assert hidden.items == ()
+        assert hidden.leased_count == 1
+        shown = service_playbill_next(
+            instance,
+            request=NextRequest(
+                ref=target_ref,
+                evaluation_time=now,
+                access_profile=_ACCESS,
+                workspace_observation=_defective_obs(observed_source_ids=("ws.shared_doc",)),
+                include_claimed=True,
+                full_ids=True,
+            ),
+        )
+        assert len(shown.items) == 1
+        assert shown.items[0].item_id == collapsed.item_id
+        assert shown.items[0].lease is not None
+
+    # Adding a 3rd Claim citing ws.shared_doc updates the group and item_id while staying one row.
+    third = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Add 3rd citation to ws.shared_doc.",
+                "full_ids": True,
+                "changes": [
+                    {
+                        "op": "add",
+                        "subject": f"{KIND}/wi-4",
+                        "field": "note",
+                        "value": "gamma",
+                        "evidence": _obs("shared.md#CLAUSE_GAMMA"),
+                    }
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert third.status == "accepted", third
+    claim_wi4 = third.changes[0].claim
+    assert claim_wi4 is not None
+    now2 = now + timedelta(minutes=1)
+    next_facts.catch_up(instance, now=now2)
+
+    full_after = service_playbill_next(
+        instance,
+        request=NextRequest(
+            evaluation_time=now2,
+            access_profile=_ACCESS,
+            workspace_observation=_defective_obs(),
+            include_claimed=True,
+            full_ids=True,
+        ),
+    )
+    assert len(full_after.items) == 1
+    (collapsed_after,) = full_after.items
+    assert collapsed_after.detail["collapsed_citation_count"] == 3  # type: ignore[index]
+    assert collapsed_after.item_id != collapsed.item_id
+    assert {
+        f"Claim:{claim_wi1}",
+        f"Claim:{claim_wi2}",
+        f"Claim:{claim_wi4}",
+        f"Subject:{KIND}/wi-1",
+        f"Subject:{KIND}/wi-2",
+        f"Subject:{KIND}/wi-4",
+    } <= set(collapsed_after.related_identities)
+    narrow_wi4 = service_playbill_next(
+        instance,
+        request=NextRequest(
+            ref=f"{KIND}/wi-4",
+            evaluation_time=now2,
+            access_profile=_ACCESS,
+            workspace_observation=_defective_obs(observed_source_ids=("ws.shared_doc",)),
+            full_ids=True,
+        ),
+    )
+    assert narrow_wi4.items == (collapsed_after,)

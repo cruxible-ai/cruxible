@@ -4713,33 +4713,43 @@ def _citation_unobserved_item(
     *,
     source_scan_notes: tuple[str, ...] = (),
     collapsed_citation_count: int = 0,
+    collapsed_commitments: Sequence[_CitationCommitment] = (),
 ) -> PlaybillNextItemV1:
     source_id = commitment.source_id
     assert source_id is not None
     lineage_detail = (
         {} if commitment.lineage_note is None else {"lineage_note": commitment.lineage_note}
     )
+    count = len(collapsed_commitments) if collapsed_commitments else collapsed_citation_count
     # A source whose own coverage scan came back defective observes none of its
     # citations, so every one of them reads unobserved for that one reason.
     # Report the cause once, naming what the scan reported and how many
     # citations stand behind it, instead of hundreds of look-alike rows an
     # agent cannot tell apart - and name the *cause*, not a co-symptom: a row
     # that says "the window cap was exceeded" sends a reader to raise a cap
-    # that would clear nothing.
+    # that would clear nothing. Carry every affected Claim and Subject in
+    # related_identities in deterministic byte order so narrowed reads match
+    # any member of the collapsed group.
     collapsed_detail: dict[str, object] = (
         {}
-        if not collapsed_citation_count
+        if not count
         else {
             "unobserved_cause": "source_scan_incomplete",
             "source_scan_notes": list(source_scan_notes),
-            "collapsed_citation_count": collapsed_citation_count,
+            "collapsed_citation_count": count,
         }
     )
+    related_set: set[str] = {commitment.citation_id}
+    for member in collapsed_commitments:
+        related_set.add(member.claim_identity)
+        if member.subject_path is not None:
+            related_set.add(subject_identity_of(member.subject_path))
+    related_identities = tuple(sorted(related_set, key=lambda item: item.encode("utf-8")))
     return _item(
         severity="warning",
         reason="citation_source_unobserved",
         subject_identity=commitment.claim_identity,
-        related_identities=(commitment.citation_id,),
+        related_identities=related_identities,
         detail={
             "citation_id": commitment.citation_id,
             "source_id": source_id,
@@ -5454,12 +5464,18 @@ def _workspace_items(
                 continue
             items.append(item)
         for source_id in sorted(defective_commitments, key=lambda item: item.encode("utf-8")):
-            group = defective_commitments[source_id]
+            group = sorted(
+                defective_commitments[source_id],
+                key=lambda item: (
+                    item.citation_id.encode("ascii"),
+                    item.claim_identity.encode("utf-8"),
+                ),
+            )
             items.append(
                 _citation_unobserved_item(
                     group[0],
                     source_scan_notes=defective_scan_notes[source_id],
-                    collapsed_citation_count=len(group),
+                    collapsed_commitments=group,
                 )
             )
         if scope_set is not None and required_cited_source_ids is not None:
@@ -7469,20 +7485,40 @@ def _undeclared_kind_items(
             str(row[0]).removeprefix("SubjectKind:")
             for row in connection.execute("SELECT identity FROM subject_kinds")
         }
+        undeclared_members: dict[str, tuple[str, ...]] = {}
+        for kind, count, _first in live:
+            kind_str = str(kind)
+            if kind_str in declared or int(count) <= 1:
+                continue
+            undeclared_members[kind_str] = tuple(
+                sorted(
+                    {
+                        subject_identity_of(str(row[0]))
+                        for row in connection.execute(
+                            "SELECT path FROM subjects WHERE lifecycle='live' AND subject_kind=?",
+                            (kind_str,),
+                        ).fetchall()
+                    },
+                    key=lambda item: item.encode("utf-8"),
+                )
+            )
     items: list[PlaybillNextItemV1] = []
     for kind, count, first in live:
-        if str(kind) in declared:
+        kind_str = str(kind)
+        if kind_str in declared:
             continue
         # The row is about the kind, which has no artifact yet: it names the
-        # kind's first live Subject, which `get` reads.
-        identity = "Subject:" + str(first).removeprefix("subjects/").removesuffix(".json")
+        # kind's first live Subject, which `get` reads, and carries every live
+        # Subject of that kind in related_identities when collapsed across >1.
+        identity = subject_identity_of(str(first))
         items.append(
             _item(
                 severity="warning",
                 reason="subject_kind_undeclared",
                 subject_identity=identity,
+                related_identities=undeclared_members.get(kind_str, ()),
                 detail={
-                    "kind": str(kind),
+                    "kind": kind_str,
                     "live_subjects": int(count),
                     # The single-key unique shape keeps `kind/<slug>` working:
                     # author the slug ClaimType too if the kind has none.
