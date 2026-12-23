@@ -16,15 +16,24 @@ from cruxible_client.authoring.sdk import Cruxible
 from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
 from cruxible_client.authoring.write_evidence import observe_evidence
 from cruxible_client.contracts import AcceptedCoordinate
-from cruxible_client.contracts.captures import foreign_source_capture_contract
+from cruxible_client.contracts.artifacts import ArtifactIdentity
+from cruxible_client.contracts.captures import CanonicalDuration, foreign_source_capture_contract
 from cruxible_client.contracts.claim_types import ClaimEvidenceFreshness, ClaimFreshnessDuration
+from cruxible_client.contracts.claims import claim_path, claim_statement_digest, parse_claim
+from cruxible_client.contracts.declared_blocks import (
+    ProjectionBlockStamp,
+    ProjectionClaimBacking,
+    frame_projection_block,
+)
 from cruxible_client.contracts.errors import ReadRefusalError
 from cruxible_client.contracts.policies import (
     ClaimEvidenceAdmissionPolicy,
     ClaimEvidenceAdmissionRule,
 )
-from cruxible_client.contracts.write import FileEvidence, WriteRequest
+from cruxible_client.contracts.sources import WorkspaceSourceSpec
+from cruxible_client.contracts.write import FileEvidence, WriteRequest, WriteSourceRegistration
 from cruxible_client.transport.http import CruxibleClient
+from cruxible_core.authoring.registrations import write_projection_block_declaration
 from cruxible_core.cli.main import cli
 from cruxible_core.consumers.next import facts as next_facts
 from cruxible_core.coverage.contracts import CoverageAccessProfile
@@ -50,6 +59,7 @@ _ACCESS = CoverageAccessProfile(
 _WI1_CHANGED_CONTRACT = foreign_source_capture_contract("ws.wi1_changed")
 _WI1_GONE_CONTRACT = foreign_source_capture_contract("ws.wi1_gone")
 _WI2_OTHER_CONTRACT = foreign_source_capture_contract("ws.wi2_other")
+_SHARED_DOC_CONTRACT = foreign_source_capture_contract("ws.shared_doc")
 
 
 def _files_catalog(workspace: Path, entries: tuple[tuple[str, str], ...]) -> None:
@@ -81,10 +91,15 @@ def _build_rich_world(tmp_path: Path) -> dict[str, Any]:
             subject_binding="exact_claim_subject",
         )
 
-    ws_contracts = (
-        _WI1_CHANGED_CONTRACT.identity.name,
-        _WI1_GONE_CONTRACT.identity.name,
-        _WI2_OTHER_CONTRACT.identity.name,
+    ws_contracts = tuple(
+        sorted(
+            (
+                _WI1_CHANGED_CONTRACT.identity.name,
+                _WI1_GONE_CONTRACT.identity.name,
+                _WI2_OTHER_CONTRACT.identity.name,
+                _SHARED_DOC_CONTRACT.identity.name,
+            )
+        )
     )
     claim_types = (
         build_claim_type(
@@ -122,6 +137,14 @@ def _build_rich_world(tmp_path: Path) -> dict[str, Any]:
             evidence_admission_policy=ClaimEvidenceAdmissionPolicy(rules=(_rule(*ws_contracts),)),
         ),
         build_claim_type(
+            predicate=f"{KIND}.shared_field",
+            allowed_subject_kinds=(KIND,),
+            value_type={"type": "string"},
+            cardinality="one",
+            permitted_roles=("observation",),
+            evidence_admission_policy=ClaimEvidenceAdmissionPolicy(rules=(_rule(*ws_contracts),)),
+        ),
+        build_claim_type(
             predicate=f"{KIND}.fresh_field",
             allowed_subject_kinds=(KIND,),
             value_type={"type": "string"},
@@ -135,7 +158,40 @@ def _build_rich_world(tmp_path: Path) -> dict[str, Any]:
             ),
         ),
         build_claim_type(
+            predicate=f"{KIND}.expiring_field",
+            allowed_subject_kinds=(KIND,),
+            value_type={"type": "string"},
+            cardinality="one",
+            permitted_roles=("observation",),
+            evidence_admission_policy=ClaimEvidenceAdmissionPolicy(
+                rules=(_rule(SELF_SOURCE.identity.name),)
+            ),
+            evidence_freshness=ClaimEvidenceFreshness(
+                stale_after=ClaimFreshnessDuration(microseconds=150 * 1_000_000)
+            ),
+        ),
+        build_claim_type(
+            predicate=f"{KIND}.ephemeral_field",
+            allowed_subject_kinds=(KIND,),
+            value_type={"type": "string"},
+            cardinality="one",
+            permitted_roles=("observation",),
+            evidence_admission_policy=ClaimEvidenceAdmissionPolicy(
+                rules=(_rule(SELF_SOURCE.identity.name),)
+            ),
+        ),
+        build_claim_type(
             predicate=f"{KIND}.derived_field",
+            allowed_subject_kinds=(KIND,),
+            value_type={"type": "string"},
+            cardinality="one",
+            permitted_roles=("observation",),
+            evidence_admission_policy=ClaimEvidenceAdmissionPolicy(
+                rules=(_rule(SELF_SOURCE.identity.name),)
+            ),
+        ),
+        build_claim_type(
+            predicate=f"{KIND}.retired_dep_field",
             allowed_subject_kinds=(KIND,),
             value_type={"type": "string"},
             cardinality="one",
@@ -156,7 +212,12 @@ def _build_rich_world(tmp_path: Path) -> dict[str, Any]:
     seed_write_vocabulary(
         instance,
         claim_types=claim_types,
-        capture_contracts=(_WI1_CHANGED_CONTRACT, _WI1_GONE_CONTRACT, _WI2_OTHER_CONTRACT),
+        capture_contracts=(
+            _WI1_CHANGED_CONTRACT,
+            _WI1_GONE_CONTRACT,
+            _WI2_OTHER_CONTRACT,
+            _SHARED_DOC_CONTRACT,
+        ),
     )
     _files_catalog(
         workspace,
@@ -164,19 +225,31 @@ def _build_rich_world(tmp_path: Path) -> dict[str, Any]:
             ("ws.wi1_changed", "wi1_changed.md"),
             ("ws.wi1_gone", "wi1_gone.md"),
             ("ws.wi2_other", "wi2_other.md"),
+            ("ws.shared_doc", "shared_doc.md"),
+            ("ws.board", "board.md"),
         ),
     )
     (workspace / "wi1_changed.md").write_text("# Doc\nalpha-anchor\n", encoding="utf-8")
     (workspace / "wi1_gone.md").write_text("# Gone\ngone-anchor\n", encoding="utf-8")
     (workspace / "wi2_other.md").write_text("# Other\nother-anchor\n", encoding="utf-8")
+    (workspace / "shared_doc.md").write_text("# Shared\nshared-anchor\n", encoding="utf-8")
+    (workspace / "board.md").write_text("# Board\ninitial\n", encoding="utf-8")
 
-    # Seed upstream Claim on wi-2, and multiple Claims on wi-1 + wi-2.
+    # Register ws.board as a governed workspace source (never cited by any Claim) so
+    # projection_dirty and projection_backing_stale on a separate file are exercised.
+    board_reg = WriteSourceRegistration(
+        source_id="ws.board",
+        spec=WorkspaceSourceSpec(root="default", path="board.md"),
+    ).model_dump(mode="json")
+
+    # Seed upstream Claims on wi-2, and multiple Claims on wi-1 + wi-2.
     first_write = service_playbill_write(
         instance,
         request=WriteRequest.model_validate(
             {
                 "because": "Seed upstream and initial claims.",
                 "full_ids": True,
+                "sources": [board_reg],
                 "changes": [
                     {
                         "op": "set",
@@ -187,9 +260,22 @@ def _build_rich_world(tmp_path: Path) -> dict[str, Any]:
                     {
                         "op": "set",
                         "subject": f"{KIND}/wi-2",
+                        "field": "ephemeral_field",
+                        "value": "will-be-retired",
+                    },
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/wi-2",
                         "field": "cited_field",
                         "value": "v2",
                         "evidence": _file_ev(workspace, "wi2_other.md", "other-anchor"),
+                    },
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/wi-2",
+                        "field": "shared_field",
+                        "value": "shared-v2",
+                        "evidence": _file_ev(workspace, "shared_doc.md", "shared-anchor"),
                     },
                     {
                         "op": "set",
@@ -219,6 +305,13 @@ def _build_rich_world(tmp_path: Path) -> dict[str, Any]:
                     {
                         "op": "set",
                         "subject": f"{KIND}/wi-1",
+                        "field": "shared_field",
+                        "value": "shared-v1",
+                        "evidence": _file_ev(workspace, "shared_doc.md", "shared-anchor"),
+                    },
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/wi-1",
                         "field": "gone_field",
                         "value": "g1",
                         "evidence": _file_ev(workspace, "wi1_gone.md", "gone-anchor"),
@@ -228,6 +321,12 @@ def _build_rich_world(tmp_path: Path) -> dict[str, Any]:
                         "subject": f"{KIND}/wi-1",
                         "field": "fresh_field",
                         "value": "expires-soon",
+                    },
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/wi-1",
+                        "field": "expiring_field",
+                        "value": "expiring-within-window",
                     },
                     {
                         "op": "set",
@@ -242,20 +341,60 @@ def _build_rich_world(tmp_path: Path) -> dict[str, Any]:
         caller=caller(),
     )
     assert first_write.status == "accepted", first_write
+    early_coord = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
     claims_map = {
         (change.subject, change.predicate): f"Claim:{change.claim}"
         for change in first_write.changes
         if change.claim
     }
     wi2_status = claims_map[(f"{KIND}/wi-2", f"{KIND}.status")]
+    wi2_ephemeral = claims_map[(f"{KIND}/wi-2", f"{KIND}.ephemeral_field")]
     wi1_status_1 = claims_map[(f"{KIND}/wi-1", f"{KIND}.status")]
 
-    # Add a dependent Claim on wi-1 based_on wi-2#status, and a conflicting Claim on wi-1#status.
+    # Stamp and register a projection block in board.md backed by wi-2#status BEFORE revising it.
+    import hashlib
+
+    wi2_status_raw = instance.blob_at(
+        early_coord.git_oid, claim_path(wi2_status.removeprefix("Claim:"))
+    )
+    assert wi2_status_raw is not None
+    wi2_status_art = parse_claim(wi2_status_raw, path=claim_path(wi2_status.removeprefix("Claim:")))
+    initial_block_body = b"Status summary: ready.\n"
+    block_stamp = ProjectionBlockStamp(
+        source_id="ws.board",
+        block_id="wi2_summary",
+        declared_generation=1,
+        declared_coordinate=early_coord,
+        backing=(
+            ProjectionClaimBacking(
+                identity=ArtifactIdentity(kind="Claim", name=wi2_status.removeprefix("Claim:")),
+                statement_digest=claim_statement_digest(wi2_status_art.statement).tagged,
+            ),
+        ),
+        body_digest="sha256:" + hashlib.sha256(initial_block_body).hexdigest(),
+    )
+    framed_board = frame_projection_block(stamp=block_stamp, body=initial_block_body)
+    # Edit the prose inside the framed block so board.md is BOTH projection_dirty AND
+    # (after wi-2#status is revised below) projection_backing_stale!
+    dirty_board = framed_board.replace(b"Status summary: ready.\n", b"Status summary: edited.\n")
+    (workspace / "board.md").write_bytes(dirty_board)
+    write_projection_block_declaration(
+        instance,
+        source_id="ws.board",
+        block_id="wi2_summary",
+        declared_generation=1,
+        declared_coordinate=early_coord,
+        declared_by="owner",
+        declared_at="2026-10-21T00:00:00Z",
+        stamp_digest="sha256:" + "5" * 64,
+    )
+
+    # Add dependent Claims on wi-1 based_on wi-2#status and wi-2#ephemeral_field, plus conflict.
     second_write = service_playbill_write(
         instance,
         request=WriteRequest.model_validate(
             {
-                "because": "Add based_on claim and contending status.",
+                "because": "Add based_on claims and contending status.",
                 "full_ids": True,
                 "changes": [
                     {
@@ -264,6 +403,13 @@ def _build_rich_world(tmp_path: Path) -> dict[str, Any]:
                         "field": "derived_field",
                         "value": "depends-on-wi2",
                         "based_on": [wi2_status.removeprefix("Claim:")],
+                    },
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/wi-1",
+                        "field": "retired_dep_field",
+                        "value": "depends-on-retired",
+                        "based_on": [wi2_ephemeral.removeprefix("Claim:")],
                     },
                     {
                         "op": "set",
@@ -281,15 +427,17 @@ def _build_rich_world(tmp_path: Path) -> dict[str, Any]:
     for change in second_write.changes:
         if change.claim and change.predicate == f"{KIND}.derived_field":
             claims_map[(f"{KIND}/wi-1", f"{KIND}.derived_field")] = f"Claim:{change.claim}"
+        elif change.claim and change.predicate == f"{KIND}.retired_dep_field":
+            claims_map[(f"{KIND}/wi-1", f"{KIND}.retired_dep_field")] = f"Claim:{change.claim}"
         elif change.claim and change.predicate == f"{KIND}.status":
             wi1_status_2 = f"Claim:{change.claim}"
 
-    # Revise upstream wi-2#status so wi-1#derived_field becomes claim_dependency_stale.
+    # Revise upstream wi-2#status and retire wi-2#ephemeral_field so both dependents go stale.
     third_write = service_playbill_write(
         instance,
         request=WriteRequest.model_validate(
             {
-                "because": "Revise upstream status to make dependent stale.",
+                "because": "Revise upstream status and retire ephemeral claim.",
                 "full_ids": True,
                 "changes": [
                     {
@@ -297,7 +445,12 @@ def _build_rich_world(tmp_path: Path) -> dict[str, Any]:
                         "subject": f"{KIND}/wi-2",
                         "field": "status",
                         "value": "done",
-                    }
+                    },
+                    {
+                        "op": "retire",
+                        "target": wi2_ephemeral.removeprefix("Claim:"),
+                        "reason": "was-rescinded",
+                    },
                 ],
             }
         ),
@@ -336,51 +489,49 @@ def _build_rich_world(tmp_path: Path) -> dict[str, Any]:
         "owner": owner,
         "workspace": workspace,
         "now": now,
+        "early_coord": early_coord,
         "claims": claims_map,
         "wi1_status_1": wi1_status_1,
         "wi1_status_2": wi1_status_2,
+        "wi2_status": wi2_status,
+        "wi2_ephemeral": wi2_ephemeral,
     }
 
 
-def _filter_full_queue_for_subject(
-    items: tuple[PlaybillNextItemV1, ...],
-    *,
-    subject_identity: str,
-    subject_path: str,
-    subject_claims: set[str],
+def _diff_filter(
+    items: tuple[PlaybillNextItemV1, ...], members: set[str]
 ) -> tuple[PlaybillNextItemV1, ...]:
+    """Reference membership rule applied to the full queue for differential testing."""
+
+    def _matches(row: Any) -> bool:
+        return row.subject_identity in members or any(
+            rel in members for rel in row.related_identities
+        )
+
     return tuple(
-        item
-        for item in items
-        if item.subject_identity in {subject_identity, subject_path}
-        or item.subject_identity in subject_claims
-        or any(rel in subject_claims for rel in item.related_identities)
+        item for item in items if _matches(item) or any(_matches(f) for f in item.findings)
     )
 
 
-def _filter_full_queue_for_claim(
-    items: tuple[PlaybillNextItemV1, ...], *, claim_identity: str
-) -> tuple[PlaybillNextItemV1, ...]:
-    return tuple(
-        item
-        for item in items
-        if item.subject_identity == claim_identity or claim_identity in item.related_identities
-    )
+def test_differential_narrowed_next_matches_filtered_full_queue(tmp_path: Path) -> None:
+    """Differential test: full queue filtered by membership == narrowed read across warm, cold,
+    lagging, and historical reads, both ends of dependencies, retired Claims, conflicted slots,
+    separate projection-block files, grouped rows, and unobserved-source safety."""
 
-
-def test_narrowed_next_matches_filtered_full_queue_warm_and_cold(tmp_path: Path) -> None:
-    """Parity over conflict, uncovered, stale evidence, dependency stale, door, and file drift."""
     world = _build_rich_world(tmp_path)
     instance = world["instance"]
     workspace = world["workspace"]
     now = world["now"]
+    early_coord = world["early_coord"]
     claims = world["claims"]
+    wi2_status = world["wi2_status"]
+    wi2_ephemeral = world["wi2_ephemeral"]
+    derived_claim = claims[(f"{KIND}/wi-1", f"{KIND}.derived_field")]
 
     from cruxible_core.runtime import playbill_api
     from cruxible_core.server.app import create_app
     from cruxible_core.server.routes import playbill as playbill_routes
 
-    # Build a full-workspace observation via an in-process HTTP client.
     with (
         patch.object(
             playbill_api,
@@ -393,47 +544,77 @@ def test_narrowed_next_matches_filtered_full_queue_warm_and_cold(tmp_path: Path)
         with TestClient(app) as http:
             client = CruxibleClient(base_url="http://testserver")
             client._client = http  # type: ignore[assignment]
+            profile = _ACCESS.model_dump(mode="json")
+
             full_obs_dict, full_coord = observe_next_workspace_with_coverage(
-                client,
-                instance.descriptor.instance_id,
-                workspace,
-                access_profile=_ACCESS.model_dump(mode="json"),
+                client, instance.descriptor.instance_id, workspace, access_profile=profile
             )
             wi1_obs_dict, wi1_coord = observe_next_workspace_with_coverage(
                 client,
                 instance.descriptor.instance_id,
                 workspace,
-                access_profile=_ACCESS.model_dump(mode="json"),
+                access_profile=profile,
                 ref=f"{KIND}/wi-1",
             )
-            # Only wi-1's cited files were scoped (ws.wi2_other was NOT scanned).
-            assert wi1_obs_dict["observed_source_ids"] == ["ws.wi1_changed", "ws.wi1_gone"]
-            assert [item["source_id"] for item in wi1_obs_dict["source_observations"]] == [
-                "ws.wi1_changed"
-            ]
-
-            derived_claim = claims[(f"{KIND}/wi-1", f"{KIND}.derived_field")]
-            derived_obs_dict, derived_coord = observe_next_workspace_with_coverage(
+            wi2_obs_dict, wi2_coord = observe_next_workspace_with_coverage(
                 client,
                 instance.descriptor.instance_id,
                 workspace,
-                access_profile=_ACCESS.model_dump(mode="json"),
+                access_profile=profile,
+                ref=f"{KIND}/wi-2",
+            )
+            wi2_status_obs_dict, _ = observe_next_workspace_with_coverage(
+                client,
+                instance.descriptor.instance_id,
+                workspace,
+                access_profile=profile,
+                ref=wi2_status,
+            )
+            derived_obs_dict, _ = observe_next_workspace_with_coverage(
+                client,
+                instance.descriptor.instance_id,
+                workspace,
+                access_profile=profile,
                 ref=derived_claim,
             )
-            # derived_field cites no workspace files -> zero files scanned!
-            assert derived_obs_dict["observed_source_ids"] == []
-            assert derived_obs_dict["source_observations"] == []
+
+            # File scan scoping: wi-1 scans its cited files + ws.board, NEVER ws.wi2_other.
+            assert wi1_obs_dict["observed_source_ids"] == [
+                "ws.board",
+                "ws.shared_doc",
+                "ws.wi1_changed",
+                "ws.wi1_gone",
+            ]
+            # wi-2 scans its cited files + ws.board, NEVER ws.wi1_changed or ws.wi1_gone.
+            assert wi2_obs_dict["observed_source_ids"] == [
+                "ws.board",
+                "ws.shared_doc",
+                "ws.wi2_other",
+            ]
+            # wi2_status cites 0 files itself, yet ws.board (projection block) IS scanned!
+            assert wi2_status_obs_dict["observed_source_ids"] == ["ws.board"]
+            assert derived_obs_dict["observed_source_ids"] == ["ws.board"]
 
     full_obs = NextWorkspaceObservation.model_validate(full_obs_dict)
     wi1_obs = NextWorkspaceObservation.model_validate(wi1_obs_dict)
+    wi2_obs = NextWorkspaceObservation.model_validate(wi2_obs_dict)
+    wi2_status_obs = NextWorkspaceObservation.model_validate(wi2_status_obs_dict)
     derived_obs = NextWorkspaceObservation.model_validate(derived_obs_dict)
 
-    wi1_claims = {
+    wi1_members = {
+        f"Subject:{KIND}/wi-1",
         *(v for (subj, _pred), v in claims.items() if subj == f"{KIND}/wi-1"),
         world["wi1_status_1"],
         world["wi1_status_2"],
     }
+    wi2_members = {
+        f"Subject:{KIND}/wi-2",
+        *(v for (subj, _pred), v in claims.items() if subj == f"{KIND}/wi-2"),
+    }
+    expiring = CanonicalDuration(microseconds=86_400 * 1_000_000)
 
+    # 1. Warm AND cold differential checks across Subject refs, upstream/downstream dependency refs,
+    #    retired Claim ref, conflicted contenders, and projection-backed Claim ref.
     for mode in ("warm", "cold"):
         cm = (
             patch.object(next_facts, "served_claim_rows", return_value=None)
@@ -448,12 +629,14 @@ def test_narrowed_next_matches_filtered_full_queue_warm_and_cold(tmp_path: Path)
                     if full_coord
                     else None,
                     evaluation_time=now,
+                    expiring_within=expiring,
                     access_profile=_ACCESS,
                     workspace_observation=full_obs,
                     full_ids=True,
                 ),
             )
-            wi1_narrow = service_playbill_next(
+            # Check Subject wi-1
+            wi1_res = service_playbill_next(
                 instance,
                 request=NextRequest(
                     ref=f"{KIND}/wi-1",
@@ -461,53 +644,395 @@ def test_narrowed_next_matches_filtered_full_queue_warm_and_cold(tmp_path: Path)
                     if wi1_coord
                     else None,
                     evaluation_time=now,
+                    expiring_within=expiring,
                     access_profile=_ACCESS,
                     workspace_observation=wi1_obs,
                     full_ids=True,
                 ),
             )
-            assert wi1_narrow.ref == f"Subject:{KIND}/wi-1"
-            expected_wi1 = _filter_full_queue_for_subject(
-                full.items,
-                subject_identity=f"Subject:{KIND}/wi-1",
-                subject_path=f"subjects/{KIND}/wi-1.json",
-                subject_claims=wi1_claims,
-            )
-            assert wi1_narrow.items == expected_wi1, (mode, wi1_narrow.items, expected_wi1)
-            reasons = {item.reason for item in wi1_narrow.items}
+            assert wi1_res.items == _diff_filter(full.items, wi1_members), mode
+            wi1_reasons = {item.reason for item in wi1_res.items}
             assert {
                 "claim_conflicted",
                 "claim_uncovered",
                 "claim_stale_evidence",
+                "evidence_expiring",
                 "claim_dependency_stale",
+                "claim_contradicting_evidence_available",
                 "citation_drifted",
-            }.issubset(reasons), (mode, reasons)
+            }.issubset(wi1_reasons), (mode, wi1_reasons)
 
-            # Check single-Claim parity for EVERY Claim on wi-1 (including contenders,
-            # stale dependency, drifted file, gone file, uncovered, stale evidence).
-            for claim_id in sorted(wi1_claims):
-                obs_for_claim = derived_obs if claim_id == derived_claim else wi1_obs
-                narrow_claim = service_playbill_next(
+            # Check Subject wi-2 (reproduced miss: MUST include wi-1#derived_field's and
+            # wi-1#retired_dep_field's claim_dependency_stale rows AND ws.board's projection rows!)
+            wi2_res = service_playbill_next(
+                instance,
+                request=NextRequest(
+                    ref=f"{KIND}/wi-2",
+                    at=AcceptedCoordinate.model_validate(wi2_coord.model_dump(mode="json"))
+                    if wi2_coord
+                    else None,
+                    evaluation_time=now,
+                    expiring_within=expiring,
+                    access_profile=_ACCESS,
+                    workspace_observation=wi2_obs,
+                    full_ids=True,
+                ),
+            )
+            assert wi2_res.items == _diff_filter(full.items, wi2_members), mode
+            wi2_reasons = {
+                reason
+                for item in wi2_res.items
+                for reason in (item.reason, *(f.reason for f in item.findings))
+            }
+            assert {
+                "claim_dependency_stale",
+                "projection_dirty",
+                "projection_backing_stale",
+                "citation_drifted",
+                "claim_uncovered",
+            }.issubset(wi2_reasons), (mode, wi2_reasons)
+
+            # Upstream revised Claim wi-2#status MUST return claim_dependency_stale AND projection!
+            up_res = service_playbill_next(
+                instance,
+                request=NextRequest(
+                    ref=f"{KIND}/wi-2#status",
+                    at=AcceptedCoordinate.model_validate(wi2_coord.model_dump(mode="json"))
+                    if wi2_coord
+                    else None,
+                    evaluation_time=now,
+                    expiring_within=expiring,
+                    access_profile=_ACCESS,
+                    workspace_observation=wi2_status_obs,
+                    full_ids=True,
+                ),
+            )
+            assert up_res.ref == wi2_status
+            assert up_res.items == _diff_filter(full.items, {wi2_status}), mode
+            up_reasons = {
+                r
+                for item in up_res.items
+                for r in (item.reason, *(f.reason for f in item.findings))
+            }
+            assert {"claim_dependency_stale", "projection_dirty", "projection_backing_stale"} <= (
+                up_reasons
+            ), (mode, up_reasons)
+
+            # Retired Claim wi-2#ephemeral_field MUST resolve and return claim_dependency_stale!
+            ret_res = service_playbill_next(
+                instance,
+                request=NextRequest(
+                    ref=wi2_ephemeral,
+                    at=AcceptedCoordinate.model_validate(wi2_coord.model_dump(mode="json"))
+                    if wi2_coord
+                    else None,
+                    evaluation_time=now,
+                    expiring_within=expiring,
+                    access_profile=_ACCESS,
+                    workspace_observation=wi2_status_obs,
+                    full_ids=True,
+                ),
+            )
+            assert ret_res.ref == wi2_ephemeral
+            assert ret_res.items == _diff_filter(full.items, {wi2_ephemeral}), mode
+            assert [i.reason for i in ret_res.items] == ["claim_dependency_stale"]
+
+            # Downstream Claim & both conflicted slot contenders match filtered full queue!
+            for claim_id, obs_choice in (
+                (derived_claim, derived_obs),
+                (world["wi1_status_1"], derived_obs),
+                (world["wi1_status_2"], derived_obs),
+            ):
+                narrow_c = service_playbill_next(
                     instance,
                     request=NextRequest(
                         ref=claim_id,
-                        at=AcceptedCoordinate.model_validate(derived_coord.model_dump(mode="json"))
-                        if derived_coord
+                        at=AcceptedCoordinate.model_validate(wi1_coord.model_dump(mode="json"))
+                        if wi1_coord
                         else None,
                         evaluation_time=now,
+                        expiring_within=expiring,
                         access_profile=_ACCESS,
-                        workspace_observation=obs_for_claim,
+                        workspace_observation=obs_choice,
                         full_ids=True,
                     ),
                 )
-                assert narrow_claim.ref == claim_id
-                expected_claim = _filter_full_queue_for_claim(full.items, claim_identity=claim_id)
-                assert narrow_claim.items == expected_claim, (
-                    mode,
-                    claim_id,
-                    narrow_claim.items,
-                    expected_claim,
-                )
+                assert narrow_c.items == _diff_filter(full.items, {claim_id}), (mode, claim_id)
+
+    # 2. Grouped row (unobserved shared_doc cited by BOTH wi-1 and wi-2): asking about wi-1
+    #    keeps the entire grouped row intact (with wi-2's Claim preserved, never misattributed).
+    unobserved_shared_obs = NextWorkspaceObservation(
+        observed_roots=None,
+        observed_source_ids=None,
+        source_observations=(),
+    )
+    full_unobs = service_playbill_next(
+        instance,
+        request=NextRequest(
+            evaluation_time=now,
+            access_profile=_ACCESS,
+            workspace_observation=unobserved_shared_obs,
+            full_ids=True,
+        ),
+    )
+    wi1_unobs = service_playbill_next(
+        instance,
+        request=NextRequest(
+            ref=f"{KIND}/wi-1",
+            evaluation_time=now,
+            access_profile=_ACCESS,
+            workspace_observation=unobserved_shared_obs,
+            full_ids=True,
+        ),
+    )
+    assert wi1_unobs.items == _diff_filter(full_unobs.items, wi1_members)
+    shared_groups = [
+        item
+        for item in wi1_unobs.items
+        if item.reason == "citation_source_unobserved"
+        and isinstance(item.detail, dict)
+        and item.detail.get("source_id") == "ws.shared_doc"
+    ]
+    assert len(shared_groups) == 1
+    assert len(shared_groups[0].findings) >= 1  # sibling wi-2 finding preserved intact!
+
+    # 3. Unobserved relevant sources are NEVER silently clean: omitting wi-1's cited files or
+    #    omitting ws.board sets citation_source_unobserved / unobserved_sources_omitted=True.
+    partial_obs = NextWorkspaceObservation(
+        observed_roots=("default",),
+        observed_source_ids=(),
+        source_observations=(),
+    )
+    partial_wi1 = service_playbill_next(
+        instance,
+        request=NextRequest(
+            ref=f"{KIND}/wi-1",
+            evaluation_time=now,
+            access_profile=_ACCESS,
+            workspace_observation=partial_obs,
+            full_ids=True,
+        ),
+    )
+    assert partial_wi1.status.unobserved_sources_omitted is True
+    assert any(item.reason == "citation_source_unobserved" for item in partial_wi1.items)
+
+    # 4. Historical `at` coordinate (before mutations) matches filtered full queue at `early_coord`.
+    full_hist = service_playbill_next(
+        instance,
+        request=NextRequest(
+            at=early_coord, evaluation_time=now, access_profile=_ACCESS, full_ids=True
+        ),
+    )
+    wi1_hist = service_playbill_next(
+        instance,
+        request=NextRequest(
+            ref=f"{KIND}/wi-1",
+            at=early_coord,
+            evaluation_time=now,
+            access_profile=_ACCESS,
+            full_ids=True,
+        ),
+    )
+    assert wi1_hist.items == _diff_filter(full_hist.items, wi1_members)
+
+    # 5. Lagging worker (new write lands without catch_up): narrowed read still matches full queue.
+    lag_write = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Advance head without catching up next_facts worker.",
+                "full_ids": True,
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/wi-2",
+                        "field": "uncovered_field",
+                        "value": "still-unbacked-lagging",
+                    }
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert lag_write.status == "accepted", lag_write
+    full_lag = service_playbill_next(
+        instance,
+        request=NextRequest(evaluation_time=now, access_profile=_ACCESS, full_ids=True),
+    )
+    wi2_lag = service_playbill_next(
+        instance,
+        request=NextRequest(
+            ref=f"{KIND}/wi-2", evaluation_time=now, access_profile=_ACCESS, full_ids=True
+        ),
+    )
+    assert wi2_lag.items == _diff_filter(full_lag.items, wi2_members)
+
+
+def test_differential_narrowed_next_pair_subject_and_evidence_rows(tmp_path: Path) -> None:
+    """Differential test for pair Subject (SUBJECT_END_UNOBSERVED), evidence_unavailable, and
+    claim_evidence_erased."""
+
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write as _write
+    from tests.core_support._pair_world import (
+        COMPONENT,
+        INVENTORY,
+        OCCURRENCE,
+        VULN,
+        create,
+        pair_world,
+    )
+
+    # A. Pair Subject with retired endpoint Claim -> SUBJECT_END_UNOBSERVED claim_dependency_stale.
+    pair_dir = tmp_path / "pair"
+    pair_dir.mkdir()
+    p_inst = pair_world(pair_dir)
+
+    def _pw(*changes: dict[str, Any]) -> Any:
+        out = _write(
+            p_inst,
+            request=WriteRequest.model_validate(
+                {"because": "pair differential setup", "full_ids": True, "changes": list(changes)}
+            ),
+            caller=caller(),
+        )
+        assert out.status == "accepted", out
+        return out
+
+    built = _pw(
+        create("c", COMPONENT, "pkg:maven/log4j-core@2.14.1"),
+        create("i", INVENTORY, "web"),
+        create("v", VULN, "CVE-2021-44832"),
+        create("o", OCCURRENCE, {"inventory": {"created": "i"}, "component": {"created": "c"}}),
+        {"op": "set", "subject": {"created": "o"}, "field": "scope", "value": "required"},
+    )
+    comp = next(
+        ch.subject
+        for ch in built.changes
+        if ch.op == "create" and ch.subject and ch.subject.startswith(COMPONENT)
+    )
+    vuln = next(
+        ch.subject
+        for ch in built.changes
+        if ch.op == "create" and ch.subject and ch.subject.startswith(VULN)
+    )
+    occ = next(
+        ch.subject
+        for ch in built.changes
+        if ch.op == "create" and ch.subject and ch.subject.startswith(OCCURRENCE)
+    )
+    scope_claim = next(
+        f"Claim:{ch.claim}"
+        for ch in built.changes
+        if ch.op == "set" and ch.field == "scope" and ch.claim
+    )
+    end_res = _pw({"op": "add", "subject": comp, "field": "affected_by", "value": vuln})
+    end_obs_claim = f"Claim:{end_res.changes[0].claim}"
+    _pw({"op": "retire", "target": end_obs_claim.removeprefix("Claim:"), "reason": "was-rescinded"})
+
+    p_now = datetime.now(UTC) + timedelta(minutes=1)
+    next_facts.catch_up(p_inst, now=p_now)
+    p_full = service_playbill_next(
+        p_inst, request=NextRequest(evaluation_time=p_now, access_profile=_ACCESS, full_ids=True)
+    )
+    assert any(item.reason == "claim_dependency_stale" for item in p_full.items)
+
+    # Query from: pair Subject, pair Subject's Claim, retired endpoint Claim, AND endpoint Subject!
+    with p_inst.bind_accepted_projection(p_inst.accepted_coordinate()) as proj:
+        occ_claims = {
+            str(r[0])
+            for r in proj.typed.connection.execute(
+                "SELECT identity FROM claims WHERE subject_path=?",
+                (f"subjects/{occ}.json",),
+            ).fetchall()
+        }
+        comp_claims = {
+            str(r[0])
+            for r in proj.typed.connection.execute(
+                "SELECT identity FROM claims WHERE subject_path=?",
+                (f"subjects/{comp}.json",),
+            ).fetchall()
+        }
+    for ref, members in (
+        (occ, {f"Subject:{occ}", *occ_claims}),
+        (scope_claim, {scope_claim}),
+        (end_obs_claim, {end_obs_claim}),
+        (comp, {f"Subject:{comp}", *comp_claims}),
+    ):
+        res = service_playbill_next(
+            p_inst,
+            request=NextRequest(
+                ref=ref, evaluation_time=p_now, access_profile=_ACCESS, full_ids=True
+            ),
+        )
+        assert res.items == _diff_filter(p_full.items, members), ref
+        assert any(item.reason == "claim_dependency_stale" for item in res.items), ref
+
+    # B. evidence_unavailable (grouped across 2 Claims on same Capture) & claim_evidence_erased.
+    from tests.support.capture_erasure_world import erasure_world
+    from tests.test_consumers.test_evidence_availability import _drain
+    from tests.test_procedures.test_procedure_source_runs import NOW as ERASE_NOW
+    from tests.test_service.test_capture_erasure import _erase
+
+    ev_dir = tmp_path / "ev"
+    ev_dir.mkdir()
+    world = _build_rich_world(ev_dir)
+    e_inst = world["instance"]
+    e_now = world["now"] + timedelta(minutes=1)
+    wi1_shared = world["claims"][(f"{KIND}/wi-1", f"{KIND}.shared_field")]
+    with e_inst.bind_accepted_projection(e_inst.accepted_coordinate()) as proj:
+        shared_cap = str(
+            proj.typed.connection.execute(
+                "SELECT capture_digest FROM citation_uses "
+                "WHERE owner_kind='Claim' AND owner_key=? LIMIT 1",
+                (wi1_shared,),
+            ).fetchone()[0]
+        )
+    # Remove the shared Capture object from CAS so evidence sweep reports evidence_unavailable
+    # naming BOTH wi1_shared and wi2_shared in related_identities!
+    e_inst.body_store().erase(shared_cap)
+    _drain(e_inst, now=e_now)
+    next_facts.catch_up(e_inst, now=e_now)
+
+    e_full = service_playbill_next(
+        e_inst, request=NextRequest(evaluation_time=e_now, access_profile=_ACCESS, full_ids=True)
+    )
+    assert any(item.reason == "evidence_unavailable" for item in e_full.items)
+
+    # Asking about wi1_shared returns evidence_unavailable matching filtered full queue!
+    narrow_shared = service_playbill_next(
+        e_inst,
+        request=NextRequest(
+            ref=wi1_shared, evaluation_time=e_now, access_profile=_ACCESS, full_ids=True
+        ),
+    )
+    assert narrow_shared.items == _diff_filter(e_full.items, {wi1_shared})
+    unavail_rows = [i for i in narrow_shared.items if i.reason == "evidence_unavailable"]
+    assert len(unavail_rows) == 1
+    assert wi1_shared in unavail_rows[0].related_identities
+
+    # C. claim_evidence_erased via governed capture erase.
+    er_dir = tmp_path / "erased"
+    er_dir.mkdir()
+    er_world = erasure_world(er_dir)
+    er_inst = er_world.instance
+    _drain(er_inst, now=ERASE_NOW)
+    _erase(er_world, dry_run=False, at=_erase(er_world).coordinate.digest)
+    _drain(er_inst, now=ERASE_NOW + timedelta(minutes=1))
+    er_time = ERASE_NOW + timedelta(hours=1)
+    next_facts.catch_up(er_inst, now=er_time)
+    er_full = service_playbill_next(
+        er_inst, request=NextRequest(evaluation_time=er_time, access_profile=_ACCESS, full_ids=True)
+    )
+    assert any(item.reason == "claim_evidence_erased" for item in er_full.items)
+    narrow_erased = service_playbill_next(
+        er_inst,
+        request=NextRequest(
+            ref=er_world.claim, evaluation_time=er_time, access_profile=_ACCESS, full_ids=True
+        ),
+    )
+    assert narrow_erased.ref is not None and narrow_erased.ref.startswith("Claim:")
+    assert narrow_erased.items == _diff_filter(er_full.items, {narrow_erased.ref})
+    assert any(i.reason == "claim_evidence_erased" for i in narrow_erased.items)
 
 
 def test_narrowed_next_includes_subject_level_undeclared_kind_row(

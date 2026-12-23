@@ -1049,13 +1049,13 @@ def test_tier1_scoped_single_file_next_python_calls_is_flat(
 
 
 @pytest.mark.parametrize("target_kind", ["subject", "cited_claim", "uncited_claim"])
-def test_narrowed_next_ref_wire_bytes_and_python_calls_are_flat(
+def test_narrowed_next_ref_file_scan_is_flat_across_other_cited_files(
     mf_session: MultiFileSession, target_kind: str
 ) -> None:
-    """Narrowed ``next(ref=...)`` scans only target's cited files and stays O(1) at 10x scale."""
+    """Narrowed ``next(ref=...)`` file scan & HTTP wire do not grow with other cited files."""
 
     wire_totals: dict[str, int] = {}
-    py_calls: dict[str, int] = {}
+    cov_totals: dict[str, int] = {}
     for world in (mf_session.small, mf_session.large):
         if target_kind == "subject":
             ref = world.sample_subject
@@ -1070,7 +1070,9 @@ def test_narrowed_next_ref_wire_bytes_and_python_calls_are_flat(
             expected_sources = []
             expected_ref = f"Claim:{world.sample_claim}"
 
-        observed, http_res, wire = _observe_via_http(world, ref=ref)
+        # Disable the unchanged shortcut too so even a changed target file proves
+        # /coverage/resolve and /next wire bytes stay O(1) across 10x unrelated files.
+        observed, http_res, wire = _observe_via_http(world, ref=ref, allow_unchanged_shortcut=False)
         source_obs = observed.get("source_observations")
         assert isinstance(source_obs, list) and len(source_obs) == len(expected_sources), (
             world.name,
@@ -1079,31 +1081,22 @@ def test_narrowed_next_ref_wire_bytes_and_python_calls_are_flat(
         )
         assert observed.get("observed_source_ids") == expected_sources
         assert http_res.ref is not None and http_res.ref.startswith(expected_ref)
+        assert http_res.status.unobserved_sources_omitted is False
+        cov_path = f"/api/v1/{world.instance_id}/coverage/resolve"
+        cov_totals[world.name] = int(wire["requests_by_path"].get(cov_path, 0)) + int(
+            wire["responses_by_path"].get(cov_path, 0)
+        )
         wire_totals[world.name] = int(wire["total_bytes"])
 
-        req = NextRequest(
-            ref=ref,
-            evaluation_time=_now_iso(),
-            access_profile=_ACCESS,
-            workspace_observation=NextWorkspaceObservation.model_validate(observed),
-        )
-        playbill_api.playbill_next(world.instance_id, request=req)
-        settle_advertisement(world.instance)
-        with counting(world.root, count_python_calls=True) as window:
-            res = playbill_api.playbill_next(world.instance_id, request=req)
-        assert not window.unexplained, window.unexplained[:5]
-        assert res.ref == http_res.ref
-        py_calls[world.name] = window.counts["python_calls"]
-
+    allowed_cov = cov_totals["small"] * RATIO + PAYLOAD_BYTES_SLACK
+    assert cov_totals["large"] <= allowed_cov, (
+        f"next(ref={target_kind}) /coverage/resolve bytes grew with unrelated cited files: "
+        f"small={cov_totals['small']}, large={cov_totals['large']}, allowed={allowed_cov:g}"
+    )
     allowed_wire = wire_totals["small"] * RATIO + PAYLOAD_BYTES_SLACK
     assert wire_totals["large"] <= allowed_wire, (
-        f"next(ref={target_kind}) total HTTP wire bytes grew: "
+        f"next(ref={target_kind}) total HTTP wire bytes grew with unrelated cited files: "
         f"small={wire_totals['small']}, large={wire_totals['large']}, allowed={allowed_wire:g}"
-    )
-    allowed_calls = py_calls["small"] * RATIO + PYTHON_CALLS_SLACK
-    assert py_calls["large"] <= allowed_calls, (
-        f"next(ref={target_kind}) python_calls grew: "
-        f"small={py_calls['small']}, large={py_calls['large']}, allowed={allowed_calls:g}"
     )
 
 

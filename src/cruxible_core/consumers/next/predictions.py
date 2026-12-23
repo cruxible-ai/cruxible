@@ -316,48 +316,6 @@ def settleable_windows(instance: Any, *, evaluation_time: datetime) -> tuple[Set
     )
 
 
-def settleable_windows_for_contracts(
-    instance: Any,
-    contract_identities: Iterable[str],
-    *,
-    evaluation_time: datetime,
-) -> tuple[SettleableWindow, ...]:
-    """Unanswered closed windows for these ResolutionContracts only: indexed by contract."""
-
-    contracts = sorted(set(contract_identities))
-    if not contracts:
-        return ()
-    cutoff = _microseconds(evaluation_time)
-    rows: list[tuple[Any, ...]] = []
-    with _STATE.open(instance, create=False) as connection:
-        if connection is None:
-            return ()
-        for start in range(0, len(contracts), 500):
-            chunk = contracts[start : start + 500]
-            rows.extend(
-                connection.execute(
-                    "SELECT c.reference,c.hypothesis,w.contract_id,w.window,"
-                    "coalesce(w.checked_at,c.accepted_at),w.ends_at_us "
-                    "FROM windows w INDEXED BY windows_by_identity "
-                    "JOIN contracts c ON c.identity=w.identity "
-                    f"WHERE w.identity IN ({','.join('?' for _ in chunk)}) "
-                    "AND w.status='open' AND w.ends_at_us<=?",
-                    (*chunk, cutoff),
-                ).fetchall()
-            )
-    rows.sort(key=lambda row: (int(row[5]), str(row[2])))
-    return tuple(
-        SettleableWindow(
-            contract=ResolutionContractReference.model_validate_json(reference),
-            hypothesis=hypothesis,
-            bound_contract_id=contract_id,
-            window=BoundObservationWindow.model_validate_json(window),
-            checked_at=_instant(checked_at),
-        )
-        for reference, hypothesis, contract_id, window, checked_at, _ends_at in rows
-    )
-
-
 def bound_window(instance: Any, bound_contract_id: str) -> SettleableWindow | None:
     """One bound window the worker holds, by its bound contract id, whatever its status."""
 
@@ -488,42 +446,6 @@ def unbindable_anchors(instance: Any) -> tuple[UnbindableAnchor, ...]:
             checked_at=_instant(checked_at),
         )
         for reference, hypothesis, event, code, checked_at in rows
-    )
-
-
-def unbindable_anchors_for_contracts(
-    instance: Any, contract_identities: Iterable[str]
-) -> tuple[UnbindableAnchor, ...]:
-    """Unbindable anchors for these ResolutionContracts only: primary-key prefix seeks."""
-
-    contracts = sorted(set(contract_identities))
-    if not contracts:
-        return ()
-    rows: list[tuple[Any, ...]] = []
-    with _STATE.open(instance, create=False) as connection:
-        if connection is None:
-            return ()
-        for start in range(0, len(contracts), 500):
-            chunk = contracts[start : start + 500]
-            rows.extend(
-                connection.execute(
-                    "SELECT c.reference,c.hypothesis,u.event,u.code,u.checked_at,"
-                    "u.identity,u.record_digest "
-                    "FROM unbindable u JOIN contracts c ON c.identity=u.identity "
-                    f"WHERE u.identity IN ({','.join('?' for _ in chunk)})",
-                    chunk,
-                ).fetchall()
-            )
-    rows.sort(key=lambda row: (str(row[5]), str(row[6])))
-    return tuple(
-        UnbindableAnchor(
-            contract=ResolutionContractReference.model_validate_json(reference),
-            hypothesis=hypothesis,
-            event=TriggerEventReference.model_validate_json(event),
-            code=code,
-            checked_at=_instant(checked_at),
-        )
-        for reference, hypothesis, event, code, checked_at, _ident, _rec in rows
     )
 
 

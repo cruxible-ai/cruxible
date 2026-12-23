@@ -1154,12 +1154,12 @@ def playbill_list_sources(
     coordinate = resolve_read_coordinate(instance, at=at)
     if ref is not None:
         from cruxible_core.service.discovery.next import (
-            cited_source_ids_for_target,
             resolve_next_ref,
+            target_workspace_source_ids,
         )
 
         target = resolve_next_ref(instance, coordinate, ref)
-        cited_ids = cited_source_ids_for_target(instance, coordinate, target)
+        cited_ids = target_workspace_source_ids(instance, coordinate, target)
         rows, next_cursor = (
             sources_by_ids_with_digests(
                 instance,

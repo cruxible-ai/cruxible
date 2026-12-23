@@ -4057,11 +4057,17 @@ cruxible next [REF] [--evaluation-time TS] [--access-profile FILE|-]
 
 Returns the deterministic repair queue at one accepted coordinate. Pass an
 optional positional `REF` — one Subject (`kind/id`, `Subject:kind/id`, alias,
-or keyed ref) or one Claim (`CLM-...`, `Claim:CLM-...`, or `kind/id#field`) —
-to narrow the queue to that target (for a Subject, its Claims and any rows
-about the Subject itself) and scan only the workspace files its live Claims
-cite. A wrong, ambiguous, or non-Subject/non-Claim ref refuses with a named
-repair. The client
+or keyed ref) or one Claim (`CLM-...`, `Claim:CLM-...`, or `kind/id#field`,
+live or retired) — to narrow the queue to that target and scan only the
+workspace files it needs (the files cited by its live Claims plus any file
+holding a registered projection block). Membership is decided on the full
+grouped queue by one rule: a row belongs if its `subject_identity` or
+`related_identities` (or any grouped finding's `subject_identity` or
+`related_identities`) names the Claim, the Subject, or a live or retired Claim
+of that Subject; grouped rows stay intact when any member matches. Any relevant
+source that was not scanned is reported as unobserved (`citation_source_unobserved`
+or `unobserved_sources_omitted`), never silently clean. A wrong, ambiguous, or
+non-Subject/non-Claim ref refuses with a named repair. The client
 stamps the current UTC evaluation time when `--evaluation-time` is omitted,
 parses `--expiring-within` ISO-8601 durations client-side without changing the
 integer-microsecond daemon wire, and observes its configured floor locally. If `.cruxible/files.yaml` or root-level `files.yaml` exists, the client also

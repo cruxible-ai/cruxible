@@ -6032,20 +6032,10 @@ class SourceCitationRequest:
     source_ids: tuple[str, ...]
 
 
-@dataclass(frozen=True)
-class ClaimCitationRequest:
-    """Commitments for specific Claim identities, optionally limited to ``source_ids``."""
-
-    claim_ids: tuple[str, ...]
-    source_ids: tuple[str, ...] | None = None
-
-
 #: The citation commitments a workspace read asks for: those of these citation ids,
-#: those of an explicit sorted set of workspace source ids, those of specific Claims,
-#: every one naming a workspace source ("sources"), or none.
-CitationRequest = (
-    Literal["sources"] | SourceCitationRequest | ClaimCitationRequest | tuple[str, ...] | None
-)
+#: those of an explicit sorted set of workspace source ids, every one naming a
+#: workspace source ("sources"), or none.
+CitationRequest = Literal["sources"] | SourceCitationRequest | tuple[str, ...] | None
 
 #: Recent read settlements, by (instance, stored heads, read heads).
 _OVERLAYS: OrderedDict[tuple[str, str, str], "_Settlement"] = OrderedDict()
@@ -6287,7 +6277,6 @@ def served_claim_rows(
     evaluation_time: datetime,
     expiring_within: CanonicalDuration,
     claims: Iterable[str] | None = None,
-    holds_only: bool = True,
     citations: CitationRequest = None,
     backed: Iterable[str] = (),
     heads: ReadHeads | None = None,
@@ -6299,11 +6288,7 @@ def served_claim_rows(
     stands now; the rows carry the heads they were served at (``heads``), and
     the caller reads the rest of its answer at them.
     ``claims`` reads only those Claims' keys -- their threshold, door and
-    dependency rows and their slots' -- instead of the whole queue. When
-    ``holds_only`` is True (the default for ``claim_unsure_holds``), the read
-    short-circuits with empty rows if none of the Claims or their slot
-    contenders have an active unsure hold; when False, it returns their Claim
-    rows, holds, and any requested ``citations``.
+    dependency rows and their slots' -- instead of the whole queue.
     ``citations`` also reads the maintained citation commitments a workspace
     observation asks about, and ``backed`` the resolution status and
     visibility of the Claims its projection markers are backed by.
@@ -6325,7 +6310,6 @@ def served_claim_rows(
             evaluation_time=evaluation_time,
             expiring_within=expiring_within,
             claims=selected,
-            holds_only=holds_only,
             citations=citations,
             backed=wanted,
         ),
@@ -6489,14 +6473,13 @@ def _read_served(
     evaluation_time: datetime,
     expiring_within: CanonicalDuration,
     claims: tuple[str, ...] | None,
-    holds_only: bool = True,
     citations: CitationRequest = None,
     backed: tuple[str, ...] = (),
 ) -> ServedRows:
     from cruxible_core.service.discovery.next import DEFAULT_EXPIRING_WITHIN_MICROSECONDS
 
     keys = None if claims is None else _selected_keys(connection, claims)
-    if claims is not None and holds_only:
+    if claims is not None:
         # A hold over a few Claims is decided over their slots' contenders too,
         # and with no hold on any of them nothing is read, as the fold decides.
         population = _with_contenders(connection, claims)
@@ -6538,35 +6521,7 @@ def _read_served(
         )
     items = tuple(item for _order, item in found)
     if claims is not None:
-        if holds_only:
-            return ServedRows(rows=items, holds=holds)
-        selected_set = set(claims)
-        items = tuple(
-            item
-            for item in items
-            if item.subject_identity in selected_set
-            or (
-                item.reason == "claim_conflicted"
-                and any(rel in selected_set for rel in item.related_identities)
-            )
-        )
-        holds = _served_holds(
-            instance,
-            connection,
-            coordinate=coordinate,
-            evaluation_time=evaluation_time,
-            named=_named_in(items),
-        )
-        commitments, citation_error, citations_unavailable = _served_citations(
-            connection, citations
-        )
-        return ServedRows(
-            rows=items,
-            holds=holds,
-            citations=commitments,
-            citations_unavailable=citations_unavailable,
-            citation_error=citation_error,
-        )
+        return ServedRows(rows=items, holds=holds)
     holds = _served_holds(
         instance,
         connection,
@@ -6654,30 +6609,7 @@ def _served_citations(
 
     if citations is None:
         return None, False, ()
-    if isinstance(citations, ClaimCitationRequest):
-        if not citations.claim_ids:
-            return {}, False, ()
-        claim_rowids = tuple(
-            int(row[0])
-            for row in _rows(
-                connection,
-                "SELECT id FROM claim_facts WHERE claim_id IN ({marks})",
-                tuple(sorted(set(citations.claim_ids))),
-            )
-        )
-        if not claim_rowids:
-            return {}, False, ()
-        error = bool(
-            _int_rows(
-                connection,
-                "SELECT 1 FROM claim_facts WHERE id IN ({marks}) "
-                "AND citation_error IS NOT NULL LIMIT 1",
-                claim_rowids,
-            )
-        )
-    else:
-        claim_rowids = ()
-        error = connection.execute(_CITATION_ERROR).fetchone() is not None
+    error = connection.execute(_CITATION_ERROR).fetchone() is not None
     columns = (
         "coalesce(f.claim_id,cast(c.claim_rowid as text)),c.citation_id,c.commitment_digest,"
         "c.byte_length,c.source_id,sd.digest,c.original_start,c.original_end,c.lineage_note,"
@@ -6693,19 +6625,6 @@ def _served_citations(
             "LEFT JOIN intern_digests sd ON sd.id = c.source_digest_id "
             "WHERE c.source_id IS NOT NULL AND c.source_digest_id IS NOT NULL"
         ).fetchall()
-    elif isinstance(citations, ClaimCitationRequest):
-        found = _int_rows(
-            connection,
-            f"SELECT {columns} FROM citation_commitments c "
-            "LEFT JOIN claim_facts f ON f.id = c.claim_rowid "
-            "LEFT JOIN intern_digests sd ON sd.id = c.source_digest_id "
-            "WHERE c.claim_rowid IN ({marks}) "
-            "AND c.source_id IS NOT NULL AND c.source_digest_id IS NOT NULL",
-            claim_rowids,
-        )
-        if citations.source_ids is not None:
-            allowed_sources = frozenset(citations.source_ids)
-            found = [row for row in found if row[4] in allowed_sources]
     elif isinstance(citations, SourceCitationRequest):
         found = (
             _rows(
@@ -6766,16 +6685,7 @@ def _served_citations(
             whole=bool(whole),
         )
     unavailable_found = (
-        _int_rows(
-            connection,
-            "SELECT u.citation_id,u.capture_digest,"
-            "coalesce(f.claim_id,cast(u.claim_rowid as text)) "
-            "FROM citation_unavailable u LEFT JOIN claim_facts f ON f.id=u.claim_rowid "
-            "WHERE u.claim_rowid IN ({marks})",
-            claim_rowids,
-        )
-        if isinstance(citations, ClaimCitationRequest)
-        else connection.execute(
+        connection.execute(
             "SELECT u.citation_id,u.capture_digest,"
             "coalesce(f.claim_id,cast(u.claim_rowid as text)) "
             "FROM citation_unavailable u LEFT JOIN claim_facts f ON f.id=u.claim_rowid"
