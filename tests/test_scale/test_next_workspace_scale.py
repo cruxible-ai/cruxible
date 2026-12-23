@@ -791,7 +791,11 @@ def _observe_via_http(
             access_profile=profile_json,
             only_source_ids=only_source_ids,
             ref=ref,
-            allow_unchanged_shortcut=allow_unchanged_shortcut,
+            allow_unchanged_shortcut=(
+                only_source_ids is None
+                if allow_unchanged_shortcut is None
+                else allow_unchanged_shortcut
+            ),
         )
         result = client.next(
             world.instance_id,

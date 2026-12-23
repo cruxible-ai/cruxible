@@ -5379,6 +5379,7 @@ class Cruxible:
                 # binding. Resolve metadata, not a whole-world orientation page.
                 resolve_coordinate=lambda: self._client.whoami(self._instance_id).coordinate,
                 ref=ref_text,
+                allow_unchanged_shortcut=True,
             )
         evaluation_time = self._evaluation_time()
         paged_mode = limit is not None or cursor is not None

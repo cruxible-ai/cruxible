@@ -1113,6 +1113,7 @@ def handle_playbill_next(
         observe_kwargs: dict[str, Any] = {
             "observation": observation,
             "access_profile": profile,
+            "allow_unchanged_shortcut": True,
         }
         if ref is not None:
             observe_kwargs["ref"] = ref

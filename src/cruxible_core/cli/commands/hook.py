@@ -247,6 +247,7 @@ def read_attention(
             target.instance_id,
             target.workspace,
             access_profile=profile,
+            allow_unchanged_shortcut=True,
         )
         result = client.next(
             target.instance_id,

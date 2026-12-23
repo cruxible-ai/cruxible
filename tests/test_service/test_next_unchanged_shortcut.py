@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import json
@@ -81,6 +82,8 @@ _FILES = (
     ("ws.multi_version", "multi_version.md"),
 )
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
 
 def _write_catalog(workspace: Path) -> None:
     lines = ["tag: playbill-source-catalog-v1", "catalog_kind: portable", "entries:"]
@@ -144,7 +147,7 @@ def _run_next_scan(
     *,
     now_iso: str,
     profile: dict[str, Any],
-    allow_unchanged_shortcut: bool | None = None,
+    allow_unchanged_shortcut: bool = True,
 ) -> tuple[dict[str, object], Any]:
     """Run one workspace observation + ``client.next`` call with optional shortcut toggle."""
 
@@ -424,7 +427,7 @@ def test_fast_full_next_matches_full_scan_across_all_file_and_citation_kinds(
         client,
         _http,
     ):
-        # 1. Fast path (default allow_unchanged_shortcut=True).
+        # 1. Fast path, as every ``next`` surface asks for it.
         _fast_obs, fast_res = _run_next_scan(
             client,
             instance.descriptor.instance_id,
@@ -1589,3 +1592,27 @@ def test_list_sources_citation_digests_excludes_non_workspace_and_restricted_sou
         assert "ws.restricted" not in ro_digests
         assert "rem.feed" not in ro_digests
         assert "snap.v1" not in ro_digests
+
+
+@pytest.mark.parametrize(
+    ("module", "function"),
+    [
+        ("packages/cruxible-client/src/cruxible_client/authoring/sdk.py", "next"),
+        ("src/cruxible_core/cli/commands/read_commands.py", "_next_at_scanned_coordinate"),
+        ("src/cruxible_core/cli/commands/hook.py", "read_attention"),
+        ("src/cruxible_core/mcp/handlers.py", "handle_playbill_next"),
+    ],
+)
+def test_every_next_surface_enables_the_unchanged_shortcut(module: str, function: str) -> None:
+    """The scan is full unless asked, so each ``next`` surface must ask for the shortcut."""
+
+    tree = ast.parse((REPO_ROOT / module).read_text(encoding="utf-8"))
+    bodies = [
+        ast.unparse(node)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == function
+    ]
+    assert any(
+        "allow_unchanged_shortcut=True" in body or "'allow_unchanged_shortcut': True" in body
+        for body in bodies
+    )

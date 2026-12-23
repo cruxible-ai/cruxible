@@ -2580,7 +2580,7 @@ def observe_next_workspace_with_coverage(
     resolve_coordinate: Callable[[], contracts.AcceptedCoordinate] | None = None,
     only_source_ids: Collection[str] | None = None,
     ref: str | None = None,
-    allow_unchanged_shortcut: bool | None = None,
+    allow_unchanged_shortcut: bool = False,
 ) -> tuple[dict[str, object], contracts.AcceptedCoordinate | None]:
     """Enrich next with one existing, coordinate-bound coverage-scanner read.
 
@@ -2591,19 +2591,17 @@ def observe_next_workspace_with_coverage(
     read from disk, and sent for coverage resolution. When ``ref`` is given (one
     Subject or Claim ref), the daemon supplies only that target's live-cited
     workspace source IDs, and only those files are read and resolved. When
-    ``allow_unchanged_shortcut`` is enabled (default whenever ``only_source_ids``
-    is ``None``), local files whose SHA-256 matches the unique recorded
+    ``allow_unchanged_shortcut`` is enabled, local files whose SHA-256 matches the unique recorded
     ``source_digest`` of every live citation to that source are reported as
     explicitly ``unchanged: True`` without uploading their contents to
     ``/coverage/resolve``; older daemons that do not return citation digests
-    fall back automatically to the full scan.
+    fall back automatically to the full scan. Only ``next`` reads enable it: a
+    shortcut observation carries no coverage receipt, so a repin or approval
+    would refuse it as stale.
     """
 
     only_set = None if only_source_ids is None else frozenset(only_source_ids)
     scoped_by_ref = ref is not None and only_set is None
-    use_unchanged_shortcut = (
-        (only_set is None) if allow_unchanged_shortcut is None else allow_unchanged_shortcut
-    )
     if observation is not None:
         base: dict[str, object] = dict(observation)
     elif only_set is not None or scoped_by_ref:
@@ -2682,7 +2680,7 @@ def observe_next_workspace_with_coverage(
                     "at": pinned_at,
                     "limit": 200,
                 }
-                if use_unchanged_shortcut:
+                if allow_unchanged_shortcut:
                     raw_kwargs["include_citation_digests"] = True
                 raw_page = cast(Any, client)._list_sources_raw_json(
                     instance_id,
@@ -2732,7 +2730,7 @@ def observe_next_workspace_with_coverage(
                     supports_at = "at" in ref_sig_params or has_var_kw
                     supports_digests = "include_citation_digests" in ref_sig_params or has_var_kw
                     cursor_after: str | None = None
-                    ref_digests_all_pages = use_unchanged_shortcut and supports_digests
+                    ref_digests_all_pages = allow_unchanged_shortcut and supports_digests
                     while True:
                         ref_call_kwargs: dict[str, Any] = {
                             "source_class": "workspace",
@@ -2741,7 +2739,7 @@ def observe_next_workspace_with_coverage(
                             "ref": ref,
                             "limit": 500,
                         }
-                        if use_unchanged_shortcut and supports_digests:
+                        if allow_unchanged_shortcut and supports_digests:
                             ref_call_kwargs["include_citation_digests"] = True
                         if supports_at and pinned_at is not None:
                             ref_call_kwargs["at"] = pinned_at
@@ -2770,7 +2768,7 @@ def observe_next_workspace_with_coverage(
                                 unregistered_cited_ids.update(
                                     str(item) for item in raw_unreg if isinstance(item, str)
                                 )
-                        if use_unchanged_shortcut and supports_digests:
+                        if allow_unchanged_shortcut and supports_digests:
                             page_digests = getattr(page, "citation_source_digests", None)
                             if isinstance(page_digests, Mapping):
                                 for sid, dig in page_digests.items():
@@ -2913,10 +2911,10 @@ def observe_next_workspace_with_coverage(
                     unregistered_out=unregistered_cited_ids,
                     unregistered_supported_out=unregistered_supported_flag,
                     citation_digests_out=(
-                        expected_citation_digests if use_unchanged_shortcut else None
+                        expected_citation_digests if allow_unchanged_shortcut else None
                     ),
                     citation_digests_supported_out=(
-                        citation_digests_flag if use_unchanged_shortcut else None
+                        citation_digests_flag if allow_unchanged_shortcut else None
                     ),
                     initial_page=parsed_first_page,
                 )
@@ -3304,7 +3302,7 @@ def observe_next_workspace_with_coverage(
     document_ids: dict[str, str | None] = {}
     payloads: list[dict[str, object]] = []
     can_shortcut_unchanged = (
-        use_unchanged_shortcut
+        allow_unchanged_shortcut
         and citation_digests_supported
         and not coordinate_skew
         and pinned_coordinate is not None
