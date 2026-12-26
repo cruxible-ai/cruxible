@@ -794,6 +794,9 @@ def test_request_carrier_outlives_lru_eviction_and_keeps_detached_values_indepen
 
 
 def test_request_carrier_bounds_parse_bytes_and_suspends_cleanly(monkeypatch):
+    import contextvars
+    import threading
+
     from cruxible_client.contracts import content_memo
 
     monkeypatch.setattr(content_memo, "_REQUEST_CARRIER_MAX_PARSE_BYTES", 200)
@@ -805,29 +808,83 @@ def test_request_carrier_bounds_parse_bytes_and_suspends_cleanly(monkeypatch):
         return _Leaf(tags=[body.decode()], meta={})
 
     with artifact_request():
-        # One oversized artifact exceeding the carrier byte cap still stays pinned on its own.
+        # One oversized artifact exceeding the carrier byte cap stays pinned even
+        # across intervening small parses in the same request.
         big_body = b"x" * 100
         big = memo.parse(big_body, "big", "codec", lambda: parsed(big_body))
+        small_body = b"s"
+        small = memo.parse(small_body, "small", "codec", lambda: parsed(small_body))
         assert memo.parse(big_body, "big", "codec", lambda: parsed(big_body)) is big
-        assert len(calls) == 1
+        assert memo.parse(small_body, "small", "codec", lambda: parsed(small_body)) is small
+        assert len(calls) == 2
 
-        # Subsequent parses evict older entries once total parse bytes exceed the cap.
-        second_body = b"y" * 100
-        second = memo.parse(second_body, "second", "codec", lambda: parsed(second_body))
+        # A second oversized artifact replaces the first instead of growing unboundedly.
+        big2_body = b"y" * 100
+        big2 = memo.parse(big2_body, "big2", "codec", lambda: parsed(big2_body))
+        assert memo.parse(big2_body, "big2", "codec", lambda: parsed(big2_body)) is big2
+
+        # Ordinary parses above the byte cap evict older ordinary entries while
+        # keeping the dedicated oversized slot intact.
+        for idx in range(10):
+            body = f"p{idx:02d}".encode()
+            memo.parse(body, f"p{idx}", "codec", lambda b=body: parsed(b))
         carrier = content_memo._REQUEST_CARRIER.get()
         assert carrier is not None
-        assert len(carrier.parses) == 1
-        assert memo.parse(second_body, "second", "codec", lambda: parsed(second_body)) is second
+        assert carrier._parse_bytes <= 200
+        assert carrier._parse_bytes == sum(weight for _, weight in carrier.parses.values())
+        assert memo.parse(big2_body, "big2", "codec", lambda: parsed(big2_body)) is big2
 
         # Suspending the request carrier pauses retention for whole-history passes
         # without losing what the enclosing request already carried.
+        before_count = len(carrier.parses)
         with content_memo.suspend_artifact_request():
             assert content_memo._REQUEST_CARRIER.get() is None
             memo.parse(b"scan", "scan", "codec", lambda: parsed(b"scan"))
         assert content_memo._REQUEST_CARRIER.get() is carrier
-        assert len(carrier.parses) == 1
-        assert memo.parse(second_body, "second", "codec", lambda: parsed(second_body)) is second
-    assert len(calls) == 3
+        assert len(carrier.parses) == before_count
+        assert memo.parse(big2_body, "big2", "codec", lambda: parsed(big2_body)) is big2
+
+    # Copied contexts share the same carrier across worker threads: concurrent
+    # reads, updates and evictions must not raise KeyError or corrupt accounting.
+    monkeypatch.setattr(content_memo, "_REQUEST_CARRIER_MAX_PARSE_BYTES", 256)
+    concurrent_memo = ParseMemo(capacity=1, max_bytes=1)
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(6)
+
+    with artifact_request():
+        shared_carrier = content_memo._REQUEST_CARRIER.get()
+        assert shared_carrier is not None
+
+        def worker(worker_id: int) -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                for step in range(200):
+                    slot = (worker_id + step) % 12
+                    payload = f"w{slot:02d}-{'z' * 8}".encode()
+                    value = concurrent_memo.parse(
+                        payload,
+                        f"k{slot}",
+                        "codec",
+                        lambda p=payload: _Leaf(tags=[p.decode()], meta={}),
+                    )
+                    assert value.tags == [payload.decode()]
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=contextvars.copy_context().run, args=(worker, idx))
+            for idx in range(6)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15.0)
+            assert not thread.is_alive()
+        assert not errors
+        assert shared_carrier._parse_bytes <= 256
+        assert shared_carrier._parse_bytes == sum(
+            weight for _, weight in shared_carrier.parses.values()
+        )
 
 
 def test_request_carrier_keys_include_parser_path_codec_and_exact_bytes():

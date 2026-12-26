@@ -368,32 +368,46 @@ class _RequestCarrier:
     """Strong ownership until the outermost request exits, bounded against scans."""
 
     def __init__(self, *, max_parse_bytes: int | None = None) -> None:
+        self._lock = threading.Lock()
         self.parses: OrderedDict[tuple[object, ...], tuple[_Shared | bytes, int]] = OrderedDict()
         self._parse_bytes = 0
         self._max_parse_bytes = (
             _REQUEST_CARRIER_MAX_PARSE_BYTES if max_parse_bytes is None else max_parse_bytes
         )
+        self._oversized: tuple[tuple[object, ...], _Shared | bytes] | None = None
         self.derived: dict[tuple[object, ...], object] = {}
 
     def get_parse(self, key: tuple[object, ...]) -> _Shared | bytes | None:
-        entry = self.parses.get(key)
-        if entry is None:
-            return None
-        self.parses.move_to_end(key)
-        return entry[0]
+        with self._lock:
+            if self._oversized is not None and self._oversized[0] == key:
+                return self._oversized[1]
+            entry = self.parses.get(key)
+            if entry is None:
+                return None
+            self.parses.move_to_end(key)
+            return entry[0]
 
     def put_parse(self, key: tuple[object, ...], stored: _Shared | bytes, weight: int) -> None:
-        existing = self.parses.get(key)
-        if existing is not None:
-            self._parse_bytes -= existing[1]
-        self.parses[key] = (stored, weight)
-        self._parse_bytes += weight
-        self.parses.move_to_end(key)
-        # Always keep at least the newest parse so one oversized artifact stays
-        # shared across all stages of its own write.
-        while len(self.parses) > 1 and self._parse_bytes > self._max_parse_bytes:
-            _, (_, evicted_weight) = self.parses.popitem(last=False)
-            self._parse_bytes -= evicted_weight
+        with self._lock:
+            if weight > self._max_parse_bytes:
+                existing = self.parses.pop(key, None)
+                if existing is not None:
+                    self._parse_bytes -= existing[1]
+                # Keep one oversized parse in a dedicated slot so intervening
+                # small parses in the same write never evict it.
+                self._oversized = (key, stored)
+                return
+            if self._oversized is not None and self._oversized[0] == key:
+                self._oversized = None
+            existing = self.parses.get(key)
+            if existing is not None:
+                self._parse_bytes -= existing[1]
+            self.parses[key] = (stored, weight)
+            self._parse_bytes += weight
+            self.parses.move_to_end(key)
+            while self.parses and self._parse_bytes > self._max_parse_bytes:
+                _, (_, evicted_weight) = self.parses.popitem(last=False)
+                self._parse_bytes -= evicted_weight
 
 
 _REQUEST_CARRIER: ContextVar[_RequestCarrier | None] = ContextVar(
