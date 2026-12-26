@@ -458,11 +458,11 @@ class PlaybillInstance:
         self.base_kit_install: KitChangeResult | None = None
         # Compiled semantic facts per owner version; see TypedStateReader.facts_for.
         self._owner_facts = self.derived.memo(
-            "owner-facts", max_entries=65536, max_bytes=64 * 1024 * 1024
+            "owner-facts", max_entries=65536, max_bytes=32 * 1024 * 1024
         )
         # Parsed Claim law evidence per (path, accepting sequence).
         self.claim_law_memo: BoundedCache[bytes] = self.derived.memo(
-            "claim-law-evidence", max_entries=65536, max_bytes=64 * 1024 * 1024
+            "claim-law-evidence", max_entries=65536, max_bytes=32 * 1024 * 1024
         )
         # Accepted QueryVocabulary per immutable accepted coordinate.
         self.query_vocabulary_memo: BoundedCache[object] = self.derived.memo(
@@ -477,7 +477,7 @@ class PlaybillInstance:
         )
         # Immutable committed blob bytes by Git blob OID (cleared on refresh).
         self._blob_bytes_memo: BoundedCache[bytes] = self.derived.memo(
-            "accepted-blobs", max_entries=32768, max_bytes=64 * 1024 * 1024
+            "accepted-blobs", max_entries=32768, max_bytes=24 * 1024 * 1024
         )
         self.prepared_evaluations = PreparedEvaluationAdapter(
             self.derived, fact_inputs=self.query_fact_inputs

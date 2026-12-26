@@ -743,10 +743,10 @@ def render_claim(claim: ClaimArtifact) -> bytes:
     return pretty_canonical_bytes(claim.model_dump(mode="json"))
 
 
-# One owner for both exact-byte and accepted-version reads. Reserve 8 MiB
-# of the former 128 + 64 MiB budgets for the instance's weak lookup keys.
+# One owner for both exact-byte and accepted-version reads. Kept tight so a
+# full-corpus cold fallback cannot pin hundreds of megabytes of parsed Claims.
 _CLAIM_PARSES: ParseMemo[ClaimArtifact] = ParseMemo(
-    capacity=16384, max_bytes=184 * 1024 * 1024, scan_resistant=True
+    capacity=16384, max_bytes=64 * 1024 * 1024, scan_resistant=True
 )
 
 

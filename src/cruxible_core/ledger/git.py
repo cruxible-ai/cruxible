@@ -3700,14 +3700,14 @@ _VERIFIED_COMMITS_LOCK = threading.Lock()
 _TREE_LISTING_CAPACITY = 32
 # Listings are also bounded by their total entries, so the memory they hold
 # follows the tree size rather than a fixed count of whole trees.
-_TREE_LISTING_ENTRY_CAPACITY = 400_000
+_TREE_LISTING_ENTRY_CAPACITY = 100_000
 _TREE_LISTINGS: OrderedDict[tuple[tuple[str, int, int], str, bool], _Listing] = OrderedDict()
 _TREE_LISTINGS_LOCK = threading.Lock()
 
 
 # Parsed tree objects and commit roots are immutable per object ID; the budget
 # counts entries across every remembered tree.
-_PARSED_TREE_CAPACITY = 200_000
+_PARSED_TREE_CAPACITY = 64_000
 _PARSED_TREES: OrderedDict[tuple[tuple[str, int, int], str], dict[str, tuple[bytes, str]]] = (
     OrderedDict()
 )
@@ -3726,7 +3726,7 @@ _TREE_CHANGES_LOCK = threading.Lock()
 
 
 _LISTING_INDEX_CAPACITY = 16
-_LISTING_INDEX_ENTRY_CAPACITY = 200_000
+_LISTING_INDEX_ENTRY_CAPACITY = 50_000
 # id(listing) -> (the listing itself, path -> position, paths in sorted order).
 # The listing is held so its id cannot be reused while the index is remembered.
 _LISTING_INDEXES: OrderedDict[int, tuple[_Listing, dict[str, int], tuple[str, ...]]] = OrderedDict()
