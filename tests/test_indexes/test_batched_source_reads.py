@@ -240,11 +240,45 @@ def test_released_verified_and_exact_reads_share_only_one_retained_record(instan
     with pytest.raises(SettlementIntegrityError):
         _ = replace(released, sequence=released.sequence + 1).record
     assert instance.retained_record_reader().read(generation) is record
-    assert instance.verified_change_set_records[generation]() is record
+    assert instance.verified_change_set_records.get(generation).record() is record
+    path = record.members[0].path
+    inherited = instance._projection_history((path,))
+    change = next(c for c in inherited[path] if c.sequence == generation.sequence)
+    assert change.record_path == generation.source_record_path
+    assert change.changeset_digest == record.changeset_digest
+    assert change.candidate_digest == record.candidate_digest
     ref = weakref.ref(record)
     del record
     # Evict the exact parse. Neither locator nor its path index owns another tree.
     settlement.parse_change_set_record(raw, path="other")
     gc.collect()
     assert ref() is None
+    # Activating another change to this member only needs its verified history.
+    # It must not reparse every sibling's proofs after the exact memo evicts it.
+    with monkeypatch.context() as patch:
+
+        def fail(*args, **kwargs):
+            pytest.fail("prior member history reparsed an evicted receipt")
+
+        patch.setattr(settlement, "_parse_change_set_record", fail)
+        assert instance._projection_history((path,)) == inherited
+        with instance.accepted_history_reader() as history:
+            location = next(
+                item
+                for item in history.member_history(path)
+                if item.sequence == generation.sequence
+            )
+            reader = instance.retained_record_reader()
+            for forged in (
+                replace(location, artifact_digest="wrong"),
+                replace(location, member_ordinal=-1),
+                replace(location, artifact_kind="wrong"),
+                replace(location, member_path="wrong"),
+            ):
+                with pytest.raises(ProjectionIntegrityError, match="locator differs"):
+                    reader.verify_member_location(generation, forged, None)
+    with monkeypatch.context() as patch:
+        patch.setattr(instance, "blob_at", lambda oid, path: None)
+        with pytest.raises(ProjectionIntegrityError, match="source record is unavailable"):
+            instance._projection_history((path,))
     assert released.record is instance.retained_record_reader().read(generation)

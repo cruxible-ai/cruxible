@@ -54,6 +54,7 @@ from cruxible_core.proposals.settlement import (
     ChangeSetRecord,
     parse_change_set_record,
 )
+from cruxible_core.query.explanation import PriorChange
 
 _HISTORY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS accepted_generations (
@@ -292,7 +293,21 @@ class AcceptedMemberLocation:
     has_law_evidence: int
 
 
-VERIFIED_RECORD_CAPACITY = 256
+_MemberBinding = tuple[str, str, str | None]
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedRecord:
+    """Source-bound member locators survive eviction of the full receipt."""
+
+    record: weakref.ReferenceType[ChangeSetRecord]
+    bindings: tuple[_MemberBinding, ...]
+
+
+def verified_record_cache() -> BoundedCache[VerifiedRecord]:
+    return BoundedCache(max_entries=256, max_bytes=16 * 1024 * 1024)
+
+
 # Facts are a few short strings per generation, so far more of them stay resident.
 RECORD_FACTS_CAPACITY = 65536
 
@@ -343,12 +358,21 @@ class RecordPathIndex:
     members: Mapping[str, tuple[int, ...]]
     law: Mapping[str, tuple[int, ...]]
     scope: frozenset[str]
+    bindings: tuple[_MemberBinding, ...]
+    binding_bytes: int
 
     @classmethod
     def of(cls, record: ChangeSetRecord) -> RecordPathIndex:
         members: dict[str, list[int]] = {}
+        bindings: list[_MemberBinding] = []
+        # Location key, weakref, and LRU overhead, then one tuple and its
+        # three strings per ordinal. Neither proofs nor law results are held.
+        binding_bytes = 2048
         for ordinal, member in enumerate(record.members):
-            members.setdefault(cast(Any, member).path, []).append(ordinal)
+            members.setdefault(member.path, []).append(ordinal)
+            digest = _member_digest(member)
+            bindings.append((member.path, member.artifact_kind, digest))
+            binding_bytes += 320 + len(member.path) + len(member.artifact_kind) + len(digest or "")
         law: dict[str, list[int]] = {}
         for position, item in enumerate(_law_evidence(record)):
             law.setdefault(item.path, []).append(position)
@@ -356,6 +380,8 @@ class RecordPathIndex:
             MappingProxyType({path: tuple(found) for path, found in members.items()}),
             MappingProxyType({path: tuple(found) for path, found in law.items()}),
             frozenset(record.candidate.scope),
+            tuple(bindings),
+            binding_bytes,
         )
 
 
@@ -367,18 +393,17 @@ def _record_index(record: ChangeSetRecord) -> RecordPathIndex:
 class RetainedRecordReader:
     """Request-owned validated records, shared across selections of their members.
 
-    The instance remembers a verified binding by full location and source
-    adapter only while the sealed record lives. Its path index follows the
-    record. Whole reads still detach a resident result for the caller, while
-    member reads visit only the requested paths in the original.
+    The instance remembers compact member bindings by full location and
+    source adapter. The path index follows the sealed record. Whole reads
+    still detach a resident result for the caller, while member reads visit
+    only the requested paths in the original.
     """
 
     def __init__(
         self,
         load_record: Callable[[str, str], bytes | None],
         *,
-        verified: OrderedDict[AcceptedGenerationLocation, weakref.ReferenceType[ChangeSetRecord]]
-        | None = None,
+        verified: BoundedCache[VerifiedRecord] | None = None,
         facts: OrderedDict[AcceptedGenerationLocation, GenerationRecordFacts] | None = None,
     ) -> None:
         self._load = load_record
@@ -412,19 +437,45 @@ class RetainedRecordReader:
         if self._verified is not None and is_sealed(record):
             # Charge the path index to verification, even when the first
             # read requests only facts. Every subsequent selection stays local.
-            _record_index(record)
-            memo_put(
-                self._verified, generation, weakref.ref(record), capacity=VERIFIED_RECORD_CAPACITY
+            index = _record_index(record)
+            self._verified.put(
+                generation,
+                VerifiedRecord(weakref.ref(record), index.bindings),
+                weight=index.binding_bytes,
             )
         return record
 
     def _resident(self, generation: AcceptedGenerationLocation) -> ChangeSetRecord | None:
         record = self._retained.get(generation)
         if record is None and self._verified is not None:
-            ref = memo_get(self._verified, generation)
-            if ref is not None:
-                record = ref()
+            verified = self._verified.get(generation)
+            if verified is not None:
+                record = verified.record()
         return record
+
+    def verify_member_location(
+        self,
+        generation: AcceptedGenerationLocation,
+        location: AcceptedMemberLocation,
+        canonical_cache: BoundedCache[bool] | None,
+    ) -> None:
+        """Check a predecessor for projection without reloading unrelated proofs."""
+
+        if generation.sequence != location.sequence:
+            raise ProjectionIntegrityError("accepted member source record binding differs")
+        verified = None if self._verified is None else self._verified.get(generation)
+        ordinal = location.member_ordinal
+        if verified is None:
+            record = self._in_place(generation, canonical_cache)
+            if not 0 <= ordinal < len(record.members):
+                raise ProjectionIntegrityError("accepted member source record binding differs")
+            _verify_member(record.members[ordinal], location)
+        elif not 0 <= ordinal < len(verified.bindings) or verified.bindings[ordinal] != (
+            location.member_path,
+            location.artifact_kind,
+            location.artifact_digest,
+        ):
+            raise ProjectionIntegrityError("accepted member locator differs from retained member")
 
     def read(
         self,
@@ -696,6 +747,39 @@ class HistoryReader:
                 (path, self.sequence),
             )
         )
+
+    def projection_history(
+        self, paths: Sequence[str], records: RetainedRecordReader
+    ) -> dict[str, tuple[PriorChange, ...]]:
+        """Verify each prior occurrence and return only the facts a delta inherits."""
+
+        generations: dict[int, tuple[AcceptedGenerationLocation, PriorChange]] = {}
+        found: dict[str, tuple[PriorChange, ...]] = {}
+        for path, locations in self.member_locations(paths).items():
+            changes: list[PriorChange] = []
+            for location in locations:
+                if location.sequence not in generations:
+                    source = self.generation(location.sequence)
+                    if (
+                        source.source_record_path is None
+                        or source.source_record_digest is None
+                        or source.candidate_digest is None
+                    ):
+                        raise ProjectionIntegrityError("accepted member has no source record")
+                    generations[location.sequence] = (
+                        source,
+                        PriorChange(
+                            source.source_record_path,
+                            source.candidate_digest,
+                            source.source_record_digest,
+                            source.sequence,
+                        ),
+                    )
+                generation, change = generations[location.sequence]
+                records.verify_member_location(generation, location, self._canonical_cache)
+                changes.append(change)
+            found[path] = tuple(changes)
+        return found
 
     def member_locations(
         self, paths: Sequence[str]

@@ -221,8 +221,8 @@ class _Visited(tuple):  # type: ignore[type-arg]
 def _count_visits(instance: PlaybillInstance, visits: Counter[str]) -> None:
     """Make every resident verified record count its member and law entry visits."""
 
-    for ref in instance.verified_change_set_records.values():
-        record = ref()
+    for verified in instance.verified_change_set_records.values():
+        record = verified.record()
         assert record is not None
         for field, label in (("members", "member visits"), ("law_evidence", "law visits")):
             entries = _Visited(getattr(record, field, ()))

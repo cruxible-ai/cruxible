@@ -9,7 +9,6 @@ import secrets
 import shutil
 import threading
 import time
-import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
@@ -133,6 +132,7 @@ from cruxible_core.indexes.history.history_index import (
     GenerationRecordFacts,
     HistoryReader,
     RetainedRecordReader,
+    verified_record_cache,
 )
 from cruxible_core.indexes.mvcc import (
     has_mvcc_database,
@@ -245,6 +245,7 @@ if TYPE_CHECKING:
     from cruxible_core.evidence.claim_attestation_store import ClaimAttestationEvidenceStore
     from cruxible_core.proposals.refusal_index import RefusalIndex
     from cruxible_core.query.backends import ClaimQueryFactsV1
+    from cruxible_core.query.explanation import PriorChange
 
 DESCRIPTOR_FILE = "instance.json"
 # Ledgers are SHA-1 unless a workspace or caller says otherwise: common Git
@@ -526,10 +527,8 @@ class PlaybillInstance:
         self._body_store_cache: (
             tuple[tuple[Path, Path, tuple[int, int, int] | None], ContentAddressedBodyStore] | None
         ) = None
-        # Successful source bindings survive head movement while the parse lives.
-        self.verified_change_set_records: OrderedDict[
-            AcceptedGenerationLocation, weakref.ReferenceType[ChangeSetRecord]
-        ] = OrderedDict()
+        # Small verified member bindings survive eviction of the sealed parses.
+        self.verified_change_set_records = verified_record_cache()
         # Their small derived facts (actor binding, instant, approvals), shared
         # without copies so a hit never copies a whole change-set record.
         self.verified_record_facts: OrderedDict[
@@ -3153,6 +3152,10 @@ class PlaybillInstance:
                     )
         return tuple(records[sequence] for sequence in sorted(records))
 
+    def _projection_history(self, paths: Sequence[str]) -> dict[str, tuple[PriorChange, ...]]:
+        with self._history_reader_for_epoch(self._recovered) as history:
+            return history.projection_history(paths, self.retained_record_reader())
+
     def accepted_evaluation_time(self, oid: str) -> datetime:
         """Resolve the immutable acceptance instant for one replayed generation."""
 
@@ -3319,7 +3322,7 @@ class PlaybillInstance:
             # A different source adapter has not verified the old adapter's
             # bytes. Give it a fresh pool; readers already holding the previous
             # adapter keep their own pool and cannot populate the new one.
-            self.verified_change_set_records = OrderedDict()
+            self.verified_change_set_records = verified_record_cache()
             self.verified_record_facts = OrderedDict()
             self._verified_record_source = binding
         return RetainedRecordReader(
@@ -4011,7 +4014,7 @@ class PlaybillInstance:
             checkpoint_directory=self._checkpoint_directory(self.root),
             checkpoint_interval=DEFAULT_CHECKPOINT_INTERVAL,
             genesis=self.descriptor.genesis,
-            member_history=self.member_record_history,
+            member_history=self._projection_history,
             resolve_claim_digest=self._claim_identities_for_digest,
             defer_checkpoint=(
                 None if self._quiet_checkpoints is None else self._quiet_checkpoints.defer
