@@ -9,6 +9,7 @@ import secrets
 import shutil
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
@@ -39,7 +40,12 @@ from cruxible_client.contracts.claims import (
     claim_path,
     parse_claim_law_evidence,
 )
-from cruxible_client.contracts.content_memo import artifact_request
+from cruxible_client.contracts.content_memo import (
+    artifact_request,
+    is_sealed,
+    seal,
+    sealed_derive,
+)
 from cruxible_client.contracts.errors import (
     BootstrapError,
     CasError,
@@ -197,6 +203,10 @@ from cruxible_core.ledger.recovery import (
     recover_instance,
 )
 from cruxible_core.ledger.witness import WitnessSink
+from cruxible_core.proposals.candidate_review_summary import (
+    CandidateReviewSummary,
+    candidate_review_summary_of_parts,
+)
 from cruxible_core.proposals.prepared_evaluation import (
     AdmittedEvaluation,
     PreparedEvaluationAdapter,
@@ -513,8 +523,16 @@ class PlaybillInstance:
         self._eviction_lock = threading.Lock()
         self._evicted_through: int | None = None
         self._held_elsewhere: dict[str, tuple[int, int]] = {}
-        # Retired accepted candidates rebuilt from their records, by digest.
-        self._settled_candidates: dict[str, SettledCandidate] = {}
+        # Weak aliases from retired candidate digests to their sealed accepting
+        # change-set records, plus compact 3-string review summaries. Neither
+        # owns a ChangeSetRecord or CandidateRecord tree; _CHANGE_SET_PARSES
+        # bounds resident parsed trees.
+        self._settled_candidates: BoundedCache[
+            tuple[SettledCandidateLocator, weakref.ReferenceType[ChangeSetRecord]]
+        ] = self.derived.memo("settled-candidates", max_entries=4096, max_bytes=2 * 1024 * 1024)
+        self._settled_candidate_summaries: BoundedCache[CandidateReviewSummary] = self.derived.memo(
+            "settled-candidate-summaries", max_entries=4096, max_bytes=4 * 1024 * 1024
+        )
         self._quiet_checkpoints: QuietCheckpointWriter | None = None
         # Read services keyed by accepted coordinate park their derived
         # history indexes here so activation drops them with one clear().
@@ -2489,6 +2507,7 @@ class PlaybillInstance:
             index=self._accepted_history_index.proposals,
             transport=self._ledger,
             settled=self._settled_candidate,
+            settled_summary=self._settled_candidate_summary,
         )
 
     def proposal_review_projection_path(self) -> Path:
@@ -2510,12 +2529,23 @@ class PlaybillInstance:
             ),
         )
 
-    def _settled_candidate(self, candidate_digest: str) -> SettledCandidate | None:
-        """A retired accepted candidate, rebuilt from the change-set record its locator names."""
+    def _settled_record(self, candidate_digest: str) -> ChangeSetRecord | None:
+        """Resolve a retired accepted candidate's verified accepting change-set record."""
 
-        known = self._settled_candidates.get(candidate_digest)
-        if known is not None:
-            return known
+        cached = self._settled_candidates.get(candidate_digest)
+        if cached is not None:
+            cached_locator, record_ref = cached
+            record = record_ref()
+            if record is not None:
+                with self._state_lock:
+                    history = self._recovered.history
+                generation = (
+                    history[cached_locator.sequence]
+                    if cached_locator.sequence < len(history)
+                    else None
+                )
+                if generation is not None and generation.oid == cached_locator.git_oid:
+                    return record
         paths = self._validated_paths(self.root, self.descriptor.storage)
         locator = ProposalEvidenceStore(paths["exhaust"]).read_settled_locator(candidate_digest)
         if locator is None:
@@ -2534,11 +2564,49 @@ class PlaybillInstance:
             raise ProposalIntegrityError(
                 "a retired candidate's locator names no accepted change-set record of it"
             )
-        settled = SettledCandidate(
-            candidate=candidate_from_change_set_record(record), approvals=record.approvals
+        if is_sealed(record):
+            self._settled_candidates.put(
+                candidate_digest,
+                (locator, weakref.ref(record)),
+                weight=512 + len(candidate_digest),
+            )
+        return record
+
+    def _settled_candidate(self, candidate_digest: str) -> SettledCandidate | None:
+        """A retired accepted candidate, rebuilt from the change-set record its locator names."""
+
+        record = self._settled_record(candidate_digest)
+        if record is None:
+            return None
+
+        def _build() -> SettledCandidate:
+            candidate = candidate_from_change_set_record(record)
+            seal(candidate)
+            return SettledCandidate(candidate=candidate, approvals=record.approvals)
+
+        return sealed_derive(record, ("settled_candidate",), _build)
+
+    def _settled_candidate_summary(self, candidate_digest: str) -> CandidateReviewSummary | None:
+        """Compact review metadata for a retired accepted candidate without pinning its record."""
+
+        known = self._settled_candidate_summaries.get(candidate_digest)
+        if known is not None:
+            return known
+        record = self._settled_record(candidate_digest)
+        if record is None:
+            return None
+        summary = candidate_review_summary_of_parts(
+            record.candidate.parent_semantic_root, record.members
         )
-        self._settled_candidates[candidate_digest] = settled
-        return settled
+        weight = (
+            256
+            + len(candidate_digest)
+            + len(summary.parent_semantic_root.encode("utf-8"))
+            + len(summary.summary.encode("utf-8"))
+            + len(summary.member_roll.encode("utf-8"))
+        )
+        self._settled_candidate_summaries.put(candidate_digest, summary, weight=weight)
+        return summary
 
     def retire_settled_candidates(self, sequences: Iterable[int] | None = None) -> int:
         """Delete settled candidates' files (and approvals held by accepted records).

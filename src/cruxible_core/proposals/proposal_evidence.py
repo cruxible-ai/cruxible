@@ -255,6 +255,7 @@ class ProposalEvidenceStore:
         index: ProposalIndex | None = None,
         transport: GitLedger | None = None,
         settled: Callable[[str], SettledCandidate | None] | None = None,
+        settled_summary: Callable[[str], CandidateReviewSummary | None] | None = None,
     ) -> None:
         if root.is_symlink() or not root.is_dir():
             raise ProposalIntegrityError("proposal evidence root must be an existing directory")
@@ -264,6 +265,7 @@ class ProposalEvidenceStore:
             index.bind_source_root(self.root)
         self.transport = transport
         self.settled = settled
+        self.settled_summary = settled_summary
         self._pending_records: dict[str, dict[str, Path]] | None = None
         self.proposals = self._directory("proposals")
         self.evaluations = self._directory("evaluations")
@@ -978,6 +980,8 @@ class ProposalEvidenceStore:
                 summary=f"{closed.outcome} proposal",
                 member_roll="",
             )
+        if self.settled_summary is not None:
+            return self.settled_summary(candidate_digest_value)
         if self.settled is None:
             return None
         settled = self.settled(candidate_digest_value)

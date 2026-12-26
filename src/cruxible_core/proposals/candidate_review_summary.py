@@ -110,17 +110,26 @@ def parse_candidate_evidence(raw: bytes, *, expected_digest: str) -> CandidateRe
     return value
 
 
-def candidate_review_summary_of(candidate: CandidateRecord) -> CandidateReviewSummary:
-    """The review metadata of one validated candidate."""
+def candidate_review_summary_of_parts(
+    parent_semantic_root: str, members: Sequence[CandidateMember]
+) -> CandidateReviewSummary:
+    """The review metadata derived from a candidate's parent root and members."""
 
-    members: Sequence[CandidateMember] = candidate.members
     return CandidateReviewSummary(
-        parent_semantic_root=candidate.candidate.parent_semantic_root,
+        parent_semantic_root=parent_semantic_root,
         summary=change_set_summary(members),
         member_roll="\n".join(
             member_line(member)
             for member in sorted(members, key=lambda item: item.path.encode("utf-8"))
         ),
+    )
+
+
+def candidate_review_summary_of(candidate: CandidateRecord) -> CandidateReviewSummary:
+    """The review metadata of one validated candidate."""
+
+    return candidate_review_summary_of_parts(
+        candidate.candidate.parent_semantic_root, candidate.members
     )
 
 

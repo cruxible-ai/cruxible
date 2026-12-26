@@ -507,3 +507,48 @@ def test_landed_authoring_proposal_resolves_lowering_origin_after_superseded_ret
         instance, proposal_id=landed_pid, activated_by="owner"
     )
     assert activation.status == "accepted"
+
+
+def test_settled_candidate_reads_do_not_pin_evicted_change_set_records(tmp_path: Path) -> None:
+    """Retired candidate lookups and summaries never strongly retain evicted ChangeSetRecords."""
+
+    import gc
+    import weakref
+
+    from cruxible_core.proposals.settlement import _CHANGE_SET_PARSES
+
+    instance, _owner = seed_write_surface(tmp_path)
+    first = _write(instance, _set(WI1, "status", "ready"))
+    assert first.status == "accepted"
+    # Advance head so the first generation's record is released (only head stays on history[-1]).
+    second = _write(instance, _set(WI2, "title", "Head"))
+    assert second.status == "accepted"
+
+    evidence = instance.proposal_evidence()
+    digest = evidence.read_evaluation(first.proposal.proposal_id).candidate_digest
+    assert digest is not None
+
+    summary = evidence.read_candidate_review_summary_if_present(digest)
+    assert summary is not None
+    candidate = evidence.read_candidate(digest)
+    approvals = evidence.read_approvals(digest)
+
+    cached = instance._settled_candidates.get(digest)
+    assert cached is not None
+    record_ref = cached[1]
+    candidate_ref = weakref.ref(candidate)
+    assert record_ref() is not None
+    del cached, candidate, approvals
+
+    # Evicting the process parse cache must release both the ChangeSetRecord and SettledCandidate.
+    _CHANGE_SET_PARSES.clear()
+    gc.collect()
+    assert record_ref() is None
+    assert candidate_ref() is None
+
+    # Compact summary stays warm without reloading the full record, and full reads still recover.
+    assert evidence.read_candidate_review_summary_if_present(digest) == summary
+    assert instance._settled_candidates.get(digest) is not None
+    assert instance._settled_candidates.get(digest)[1]() is None  # type: ignore[index]
+    recovered = evidence.read_candidate(digest)
+    assert recovered.candidate_digest == digest
