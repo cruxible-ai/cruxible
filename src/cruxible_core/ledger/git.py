@@ -2422,10 +2422,18 @@ class GitLedger:
             raise GitError("ledger blob read requires an exact path")
         # Each path is found by reading only the tree objects above it, which
         # are remembered by object ID, so the cost follows the paths asked for.
+        # Reuse resolved directories and parsed tree objects for this call so a
+        # directory wider than _PARSED_TREE_CAPACITY is materialized once.
         selected: list[GitTreeEntry] = []
+        directories: dict[str, Mapping[str, tuple[bytes, str]] | None] = {}
+        parsed_trees: dict[str, Mapping[str, tuple[bytes, str]]] = {}
         for path in ordered:
             directory, _separator, name = path.rpartition("/")
-            entries = self._directory_entries(oid, directory)
+            if directory not in directories:
+                directories[directory] = self._directory_entries(
+                    oid, directory, parsed_trees=parsed_trees
+                )
+            entries = directories[directory]
             found = None if entries is None else entries.get(name)
             if found is None or found[0] == b"40000":
                 continue  # absent, or a directory: no file by that exact name
@@ -2689,7 +2697,11 @@ class GitLedger:
         return entry[1]
 
     def _directory_entries(
-        self, oid: str, directory: str
+        self,
+        oid: str,
+        directory: str,
+        *,
+        parsed_trees: dict[str, Mapping[str, tuple[bytes, str]]] | None = None,
     ) -> Mapping[str, tuple[bytes, str]] | None:
         """One directory's own tree entries, read down its path; None if it is absent.
 
@@ -2702,12 +2714,23 @@ class GitLedger:
         self._validate_oid(oid)
         repository = _repository_key(self.path)
         root = self._commit_root(repository, oid)
-        entries = self._parsed_tree(repository, root)
+
+        def read_tree_entries(tree_oid: str) -> Mapping[str, tuple[bytes, str]]:
+            if parsed_trees is not None:
+                local = parsed_trees.get(tree_oid)
+                if local is not None:
+                    return local
+            resolved = self._parsed_tree(repository, tree_oid)
+            if parsed_trees is not None:
+                parsed_trees[tree_oid] = resolved
+            return resolved
+
+        entries = read_tree_entries(root)
         for part in directory.split("/") if directory else ():
             entry = entries.get(part)
             if entry is None or entry[0] != b"40000":
                 return None
-            entries = self._parsed_tree(repository, entry[1])
+            entries = read_tree_entries(entry[1])
         return entries
 
     def _parsed_tree(

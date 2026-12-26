@@ -212,3 +212,28 @@ def test_a_forged_subtree_never_hides_a_generations_changes_from_history(
     with pytest.raises(GitError, match="do not hash to their ID"):
         with instance.accepted_history_reader():
             pass
+
+
+def test_blob_entries_at_materializes_oversized_directory_once_per_batch(
+    ledger: GitLedger, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Many lookups in a directory wider than _PARSED_TREE_CAPACITY stay linear."""
+
+    rows = {f"wide/item-{idx:02d}.json": ("100644", f"{idx}\n".encode()) for idx in range(12)}
+    tree = _tree(ledger, rows, tmp_path / "index")
+    _clear_caches()
+    # Cap below the 12-entry directory so the global cache immediately evicts it.
+    monkeypatch.setattr(ledger_git, "_PARSED_TREE_CAPACITY", 4)
+    materialized: list[str] = []
+    original = GitLedger._tree_entries_of
+
+    def counted(self: GitLedger, oid: str) -> dict[str, tuple[bytes, str]]:
+        materialized.append(oid)
+        return original(self, oid)
+
+    monkeypatch.setattr(GitLedger, "_tree_entries_of", counted)
+    paths = tuple(sorted(rows)[:8])
+    resolved = ledger.blob_entries_at(tree, paths)
+    assert tuple(entry.path for entry in resolved) == paths
+    # Once for the root tree and once for the wide directory (2 total, not 1 + 8).
+    assert len(materialized) == 2
