@@ -19,6 +19,7 @@ import ctypes
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -110,6 +111,14 @@ def _align_cloned_reobs_cursor(instance_root: Path, instance_id: str) -> None:
         connection.close()
 
 
+def _disable_cloned_next_facts(instance_root: Path) -> None:
+    """Remove the disposable clone's next-facts store so cold trials always run the oracle."""
+
+    facts_dir = instance_root / "exhaust" / "next" / "facts"
+    if facts_dir.exists():
+        shutil.rmtree(facts_dir)
+
+
 def _measure(
     instance_id: str,
     timestamp: str,
@@ -140,6 +149,7 @@ def _measure(
     import cruxible_core
     from cruxible_client.contracts.get_request import GetRequest
     from cruxible_client.contracts.types import TrustRoot
+    from cruxible_core.consumers.next import facts as next_facts_mod
     from cruxible_core.coverage.contracts import CoverageAccessProfile
     from cruxible_core.runtime.instance import PlaybillInstance
     from cruxible_core.service.discovery.get import service_playbill_get
@@ -156,6 +166,28 @@ def _measure(
     instance_root = root / "instances" / instance_id
     if workload == "warm":
         _align_cloned_reobs_cursor(instance_root, instance_id)
+    else:
+        _disable_cloned_next_facts(instance_root)
+
+    # Observe and verify the actual serving path taken by orient and next.
+    orient_paths: list[str] = []
+    next_paths: list[str] = []
+    orig_tally = next_facts_mod.claim_status_tally
+    orig_served = next_facts_mod.served_claim_rows
+
+    def tracked_tally(*args: Any, **kwargs: Any) -> Any:
+        result = orig_tally(*args, **kwargs)
+        orient_paths.append("sqlite" if result is not None else "oracle")
+        return result
+
+    def tracked_served(*args: Any, **kwargs: Any) -> Any:
+        result = orig_served(*args, **kwargs)
+        next_paths.append("sqlite" if result is not None else "oracle")
+        return result
+
+    setattr(next_facts_mod, "claim_status_tally", tracked_tally)
+    setattr(next_facts_mod, "served_claim_rows", tracked_served)
+
     trust = TrustRoot.model_validate_json((root / "trust" / f"{instance_id}.json").read_bytes())
     start = time.perf_counter()
     instance = PlaybillInstance.open(instance_root, trust_root=trust)
@@ -177,7 +209,13 @@ def _measure(
         measure("warm_next", start)
         coordinate = instance.accepted_coordinate()
         with instance.bind_accepted_projection(coordinate) as projection:
-            refs = [row.identity for row in list(projection.typed.envelopes(kind="subject"))[:200]]
+            refs = [
+                str(row[0])
+                for row in projection.typed.connection.execute(
+                    "SELECT identity FROM subjects WHERE lifecycle='live' "
+                    "ORDER BY identity LIMIT 200"
+                )
+            ]
         access = BodyAccessContext(principal_id="benchmark", can_read_body=True)
         start = time.perf_counter()
         for ref in refs:
@@ -208,9 +246,21 @@ def _measure(
             start = time.perf_counter()
             result = service_playbill_next(instance, request=request)
             measure(f"next_{index}", start)
+    expected_path = "sqlite" if workload == "warm" else "oracle"
+    if not orient_paths or any(path != expected_path for path in orient_paths):
+        raise RuntimeError(
+            f"Workload {workload!r} expected orient serving path {expected_path!r}, "
+            f"observed {orient_paths!r}"
+        )
+    if not next_paths or any(path != expected_path for path in next_paths):
+        raise RuntimeError(
+            f"Workload {workload!r} expected next serving path {expected_path!r}, "
+            f"observed {next_paths!r}"
+        )
     after_stats, peak = _footprint()
     payload: dict[str, Any] = {
         "workload": workload,
+        "served_paths": {"orient": orient_paths[0], "next": next_paths[0]},
         "head": instance.accepted_coordinate().git_oid,
         "generation": orient.generation,
         "items": len(result.items),

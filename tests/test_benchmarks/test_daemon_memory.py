@@ -152,12 +152,39 @@ def test_one_fresh_trial_reports_every_stage_on_the_cloned_head(tmp_path, extra_
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS footprint and APFS clones")
 def test_warm_workload_trial_reports_warm_stages_without_mutating_seed(tmp_path):
+    import subprocess
+    from datetime import UTC, datetime
+
     from tests.core_support._support import initialize_fresh
 
     from cruxible_client.contracts.canonical import canonical_bytes
+    from cruxible_core.consumers.next import facts as next_facts
 
     instance, _owner = initialize_fresh(tmp_path, instance_id=_ID)
     coordinate = instance.accepted_coordinate()
+    now = datetime(2026, 10, 1, 0, 0, tzinfo=UTC)
+
+    # First verify a seed with no next-facts store is rejected under workload="warm".
+    cold_seed = tmp_path / "cold-seed"
+    (cold_seed / "instances").mkdir(parents=True)
+    (cold_seed / "trust").mkdir()
+    (cold_seed / "daemon").mkdir()
+    daemon_memory._clone(tmp_path / "managed-sha256", cold_seed / "instances" / _ID)
+    (cold_seed / "trust" / f"{_ID}.json").write_bytes(
+        canonical_bytes(instance.trust_root.model_dump(mode="json"))
+    )
+    with pytest.raises(subprocess.CalledProcessError):
+        daemon_memory._trial(
+            cold_seed,
+            Path(__file__).resolve().parents[2],
+            _ID,
+            now.isoformat(),
+            malloc=False,
+            workload="warm",
+        )
+
+    # Now build next-facts on the instance so SQLite claim_facts can serve warm.
+    next_facts.catch_up(instance, now=now)
     seed = tmp_path / "seed"
     (seed / "instances").mkdir(parents=True)
     (seed / "trust").mkdir()
@@ -166,15 +193,19 @@ def test_warm_workload_trial_reports_warm_stages_without_mutating_seed(tmp_path)
     (seed / "trust" / f"{_ID}.json").write_bytes(
         canonical_bytes(instance.trust_root.model_dump(mode="json"))
     )
+    facts_db = seed / "instances" / _ID / "exhaust" / "next" / "facts" / "state.sqlite3"
+    assert facts_db.is_file()
+
     data = daemon_memory._trial(
         seed,
         Path(__file__).resolve().parents[2],
         _ID,
-        "2026-10-01T00:00:00+00:00",
+        now.isoformat(),
         malloc=False,
         workload="warm",
     )
     assert data["workload"] == "warm"
+    assert data["served_paths"] == {"orient": "sqlite", "next": "sqlite"}
     assert data["head"] == coordinate.git_oid
     assert list(data["stages"]) == [
         "imports",
@@ -189,6 +220,19 @@ def test_warm_workload_trial_reports_warm_stages_without_mutating_seed(tmp_path)
         assert stage["peak"] >= stage["footprint"] > 0
         assert stage["seconds"] > 0
         assert stage["allocator"]["arenas allocated current"] > 0
+
+    # A cold trial on the same warm seed still runs the oracle without mutating the seed.
+    cold_data = daemon_memory._trial(
+        seed,
+        Path(__file__).resolve().parents[2],
+        _ID,
+        now.isoformat(),
+        malloc=False,
+        workload="cold",
+    )
+    assert cold_data["workload"] == "cold"
+    assert cold_data["served_paths"] == {"orient": "oracle", "next": "oracle"}
+    assert facts_db.is_file()
 
 
 def test_skip_malloc_and_workload_flags_rotate_two_arms(tmp_path, monkeypatch, capsys):

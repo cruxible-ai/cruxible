@@ -73,8 +73,9 @@ def test_inspect_review_status_and_the_index_answer_from_the_record(
     assert f"{digest}.settled" in after_files
     # The open proposal's candidate is never touched.
     assert {name for name in files if name.endswith(".json")} - after_files == {f"{digest}.json"}
-    # A fresh process reads the same answers from the record.
-    instance._settled_candidates.clear()
+    # A fresh process reads the same answers from the record (clearing both
+    # weak settled locators and compact review summaries).
+    instance.derived.clear()
     assert _views(instance, proposal_id) == before
     # Retiring again finds nothing left to remove.
     assert instance.retire_settled_candidates() == 0

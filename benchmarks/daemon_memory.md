@@ -87,8 +87,8 @@ daemon does, then reads 200 live Subjects via `get`.
 
 Across the warm serving lifecycle, Batch 2A cut steady footprint by **44.4%**
 at `open` (**-57.9%** peak), **54.8%** after `orient` and `next`
-(853.3 → 386.0 MiB), and **56.6%** after 200 `get` calls (1189.8 → 515.8 MiB,
--674.0 MiB) with equal or lower latency at every stage.
+(853.3 → 386.0 MiB), and **56.7%** after 200 `get` calls (1189.8 → 515.8 MiB,
+-674.1 MiB) with equal or lower latency at every stage.
 
 ### Cold fallback workload (`--workload cold`)
 
