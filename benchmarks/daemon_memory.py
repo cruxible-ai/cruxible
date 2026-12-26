@@ -19,13 +19,16 @@ import ctypes
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+Workload = Literal["cold", "warm"]
 
 
 def _clone(source: Path, target: Path) -> None:
@@ -82,7 +85,37 @@ def _allocator_stats() -> tuple[dict[str, int], float]:
     return stats, elapsed
 
 
-def _measure(instance_id: str, timestamp: str, extra_pairs: int) -> None:
+def _align_cloned_reobs_cursor(instance_root: Path, instance_id: str) -> None:
+    """Re-bind the disposable clone's reobs_journal inode so SQLite claim_facts stays warm."""
+
+    from cruxible_core.evidence.claim_reobservations import reobservation_journal_identity
+
+    identity = reobservation_journal_identity(
+        instance_root, exhaust="exhaust", instance_id=instance_id
+    )
+    if identity is None:
+        return
+    facts_db = instance_root / "exhaust" / "next" / "facts" / "state.sqlite3"
+    if not facts_db.is_file():
+        return
+    connection = sqlite3.connect(facts_db)
+    try:
+        has_table = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cursors'"
+        ).fetchone()
+        if has_table is not None:
+            connection.execute("UPDATE cursors SET reobs_journal = ?", (identity[0],))
+            connection.commit()
+    finally:
+        connection.close()
+
+
+def _measure(
+    instance_id: str,
+    timestamp: str,
+    extra_pairs: int,
+    workload: Workload = "cold",
+) -> None:
     """Child only. No argument selects a state directory or remote endpoint."""
     root = Path.cwd()
     if root.name != "state" or root.parent != Path.home().parent:
@@ -105,11 +138,14 @@ def _measure(instance_id: str, timestamp: str, extra_pairs: int) -> None:
     start = time.perf_counter()
     import cruxible_client
     import cruxible_core
+    from cruxible_client.contracts.get_request import GetRequest
     from cruxible_client.contracts.types import TrustRoot
     from cruxible_core.coverage.contracts import CoverageAccessProfile
     from cruxible_core.runtime.instance import PlaybillInstance
+    from cruxible_core.service.discovery.get import service_playbill_get
     from cruxible_core.service.discovery.next import NextRequest, service_playbill_next
     from cruxible_core.service.discovery.orient import service_playbill_orient
+    from cruxible_core.storage.cas import BodyAccessContext
 
     measure("imports", start)
     sources = os.environ["PYTHONPATH"].split(os.pathsep)
@@ -117,44 +153,75 @@ def _measure(instance_id: str, timestamp: str, extra_pairs: int) -> None:
         path = package.__file__
         if path is None or not Path(path).resolve().is_relative_to(source):
             raise RuntimeError("Unexpected source tree")
+    instance_root = root / "instances" / instance_id
+    if workload == "warm":
+        _align_cloned_reobs_cursor(instance_root, instance_id)
     trust = TrustRoot.model_validate_json((root / "trust" / f"{instance_id}.json").read_bytes())
     start = time.perf_counter()
-    instance = PlaybillInstance.open(root / "instances" / instance_id, trust_root=trust)
+    instance = PlaybillInstance.open(instance_root, trust_root=trust)
     measure("open", start)
-    for stage in ("cold_orient", "warm_orient"):
-        start = time.perf_counter()
-        orient = service_playbill_orient(instance, evaluation_time=now)
-        measure(stage, start)
     request = NextRequest(
         evaluation_time=now,
         access_profile=CoverageAccessProfile(
             profile_id="next", permitted_access_classes=("instance", "public")
         ),
     )
-    start = time.perf_counter()
-    result = service_playbill_next(instance, request=request)
-    measure("next", start)
-    for index in range(1, extra_pairs + 1):
+    get_count = 0
+    if workload == "warm":
+        for stage in ("warm_orient_1", "warm_orient_2"):
+            start = time.perf_counter()
+            orient = service_playbill_orient(instance, evaluation_time=now, consumers_running=True)
+            measure(stage, start)
         start = time.perf_counter()
-        orient = service_playbill_orient(instance, evaluation_time=now)
-        measure(f"orient_{index}", start)
+        result = service_playbill_next(instance, request=request, consumers_running=True)
+        measure("warm_next", start)
+        coordinate = instance.accepted_coordinate()
+        with instance.bind_accepted_projection(coordinate) as projection:
+            refs = [row.identity for row in list(projection.typed.envelopes(kind="subject"))[:200]]
+        access = BodyAccessContext(principal_id="benchmark", can_read_body=True)
+        start = time.perf_counter()
+        for ref in refs:
+            service_playbill_get(
+                instance, request=GetRequest(ref=ref, evaluation_time=now), access=access
+            )
+        get_count = len(refs)
+        measure("get_200", start)
+        for index in range(1, extra_pairs + 1):
+            start = time.perf_counter()
+            orient = service_playbill_orient(instance, evaluation_time=now, consumers_running=True)
+            measure(f"orient_{index}", start)
+            start = time.perf_counter()
+            result = service_playbill_next(instance, request=request, consumers_running=True)
+            measure(f"next_{index}", start)
+    else:
+        for stage in ("cold_orient", "warm_orient"):
+            start = time.perf_counter()
+            orient = service_playbill_orient(instance, evaluation_time=now)
+            measure(stage, start)
         start = time.perf_counter()
         result = service_playbill_next(instance, request=request)
-        measure(f"next_{index}", start)
+        measure("next", start)
+        for index in range(1, extra_pairs + 1):
+            start = time.perf_counter()
+            orient = service_playbill_orient(instance, evaluation_time=now)
+            measure(f"orient_{index}", start)
+            start = time.perf_counter()
+            result = service_playbill_next(instance, request=request)
+            measure(f"next_{index}", start)
     after_stats, peak = _footprint()
-    print(
-        json.dumps(
-            {
-                "head": instance.accepted_coordinate().git_oid,
-                "generation": orient.generation,
-                "items": len(result.items),
-                "python": sys.version.split()[0],
-                "evaluation_time": timestamp,
-                "stages": stages,
-                "after_stats": {"footprint": after_stats, "peak": peak},
-            }
-        )
-    )
+    payload: dict[str, Any] = {
+        "workload": workload,
+        "head": instance.accepted_coordinate().git_oid,
+        "generation": orient.generation,
+        "items": len(result.items),
+        "python": sys.version.split()[0],
+        "evaluation_time": timestamp,
+        "stages": stages,
+        "after_stats": {"footprint": after_stats, "peak": peak},
+    }
+    if workload == "warm":
+        payload["get_count"] = get_count
+    print(json.dumps(payload))
 
 
 def _trial(
@@ -165,6 +232,7 @@ def _trial(
     *,
     malloc: bool,
     extra_pairs: int = 0,
+    workload: Workload = "cold",
 ) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(dir=seed.parent) as directory:
         trial = Path(directory)
@@ -192,11 +260,12 @@ def _trial(
                 "-P",
                 "-c",
                 'import runpy,sys; runpy.run_path(sys.argv[1])["_measure"]('
-                "sys.argv[2],sys.argv[3],int(sys.argv[4]))",
+                "sys.argv[2],sys.argv[3],int(sys.argv[4]),sys.argv[5])",
                 str(Path(__file__).resolve()),
                 instance_id,
                 timestamp,
                 str(extra_pairs),
+                workload,
             ],
             cwd=root,
             env=env,
@@ -218,6 +287,17 @@ def main() -> None:
     parser.add_argument(
         "--extra-pairs", type=int, default=0, help="Further orient/next pairs per trial"
     )
+    parser.add_argument(
+        "--workload",
+        choices=("cold", "warm"),
+        default="cold",
+        help="Run cold oracle fallback (default) or warm SQLite-served workload",
+    )
+    parser.add_argument(
+        "--skip-malloc",
+        action="store_true",
+        help="Compare baseline and branch under default pymalloc only",
+    )
     args = parser.parse_args()
     if sys.platform != "darwin" or args.runs < 1:
         parser.error("Requires macOS and at least one run")
@@ -227,8 +307,9 @@ def main() -> None:
     arms = [
         ("baseline", args.baseline.resolve(), False),
         ("branch", current, False),
-        ("malloc", current, True),
     ]
+    if not args.skip_malloc:
+        arms.append(("malloc", current, True))
     with tempfile.TemporaryDirectory(prefix="cruxible-memory.", dir="/tmp") as directory:
         seed = Path(directory).resolve() / "seed"
         _seed(args.state_root.absolute(), seed, args.instance_id)
@@ -238,13 +319,15 @@ def main() -> None:
             # Rotate the order across runs to distribute cache and thermal effects.
             offset = index % len(arms)
             for label, source, malloc in arms[offset:] + arms[:offset]:
+                kwargs: dict[str, Any] = {"malloc": malloc, "extra_pairs": args.extra_pairs}
+                if args.workload != "cold":
+                    kwargs["workload"] = args.workload
                 data = _trial(
                     seed,
                     source,
                     args.instance_id,
                     timestamp,
-                    malloc=malloc,
-                    extra_pairs=args.extra_pairs,
+                    **kwargs,
                 )
                 observed = (data["head"], data["generation"], data["items"])
                 if expected is not None and observed != expected:

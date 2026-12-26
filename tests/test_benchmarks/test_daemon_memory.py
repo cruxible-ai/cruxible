@@ -148,3 +148,85 @@ def test_one_fresh_trial_reports_every_stage_on_the_cloned_head(tmp_path, extra_
             assert stage["allocator"] == {}
         else:
             assert stage["allocator"]["arenas allocated current"] > 0
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS footprint and APFS clones")
+def test_warm_workload_trial_reports_warm_stages_without_mutating_seed(tmp_path):
+    from tests.core_support._support import initialize_fresh
+
+    from cruxible_client.contracts.canonical import canonical_bytes
+
+    instance, _owner = initialize_fresh(tmp_path, instance_id=_ID)
+    coordinate = instance.accepted_coordinate()
+    seed = tmp_path / "seed"
+    (seed / "instances").mkdir(parents=True)
+    (seed / "trust").mkdir()
+    (seed / "daemon").mkdir()
+    daemon_memory._clone(tmp_path / "managed-sha256", seed / "instances" / _ID)
+    (seed / "trust" / f"{_ID}.json").write_bytes(
+        canonical_bytes(instance.trust_root.model_dump(mode="json"))
+    )
+    data = daemon_memory._trial(
+        seed,
+        Path(__file__).resolve().parents[2],
+        _ID,
+        "2026-10-01T00:00:00+00:00",
+        malloc=False,
+        workload="warm",
+    )
+    assert data["workload"] == "warm"
+    assert data["head"] == coordinate.git_oid
+    assert list(data["stages"]) == [
+        "imports",
+        "open",
+        "warm_orient_1",
+        "warm_orient_2",
+        "warm_next",
+        "get_200",
+    ]
+    assert data["get_count"] >= 0
+    for stage in data["stages"].values():
+        assert stage["peak"] >= stage["footprint"] > 0
+        assert stage["seconds"] > 0
+        assert stage["allocator"]["arenas allocated current"] > 0
+
+
+def test_skip_malloc_and_workload_flags_rotate_two_arms(tmp_path, monkeypatch, capsys):
+    import json
+
+    seen_workloads = []
+
+    def seed(source, target, instance_id):
+        target.mkdir()
+
+    def trial(seed, source, instance_id, timestamp, *, malloc, extra_pairs, workload="cold"):
+        assert malloc is False
+        assert extra_pairs == 0
+        seen_workloads.append(workload)
+        return {"head": "same", "generation": 3, "items": 1}
+
+    monkeypatch.setattr(daemon_memory, "_seed", seed)
+    monkeypatch.setattr(daemon_memory, "_trial", trial)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bench",
+            "--baseline",
+            str(tmp_path),
+            "--state-root",
+            str(tmp_path),
+            "--instance-id",
+            _ID,
+            "--runs",
+            "2",
+            "--workload",
+            "warm",
+            "--skip-malloc",
+        ],
+    )
+    daemon_memory.main()
+    arms = [json.loads(line)["arm"] for line in capsys.readouterr().out.splitlines()]
+    assert arms == ["baseline", "branch", "branch", "baseline"]
+    assert seen_workloads == ["warm", "warm", "warm", "warm"]

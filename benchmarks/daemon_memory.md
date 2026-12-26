@@ -57,6 +57,60 @@ median footprint by 19.1%, the peak by 6.95% and the final call’s latency
 by 14.0%. A service that lives across requests needs a sustained reduction.
 These readings do not establish a production ceiling.
 
+## Batch 2A follow-on: warm SQLite-served and cold fallback
+
+Following the cache-ownership foundation through `11923b05e`, Batch 2A
+(`f93ee90e1..9135bafbb`) streamed verified replay-checkpoint prefix records,
+replaced the unbounded `inst._settled_candidates` strong dictionary with weak
+aliases and compact review summaries, added a 64 MiB LRU parse bound and
+rebuild suspension to `_RequestCarrier`, and tightened the parse, slot, tree
+and per-instance cache budgets.
+
+Both tables below compare `main` (`372d5f671`) against `9135bafbb` under
+default pymalloc on macOS ARM64 with CPython 3.12.10 at generation 843
+(`bb1d00bf3a88`, three rotated trials per arm on isolated APFS clones).
+
+### Warm SQLite-served workload (`--workload warm`)
+
+Re-aligns only the disposable clone's `cursors.reobs_journal` inode so
+`exhaust/next/facts/state.sqlite3` serves `orient` and `next` as an in-place
+daemon does, then reads 200 live Subjects via `get`.
+
+| Stage | Main (`372d5f671`) | Batch 2A (`9135bafbb`) | Arena / alloc MiB delta |
+|---|---:|---:|---|
+| Imports | 175.7 / 175.7 · 1.35 s | 173.9 / 173.9 · 1.19 s | 62 → 62 · 60.8 → 60.9 MiB |
+| Open | 646.1 / 853.3 · 12.31 s | 359.3 / 359.3 · 11.10 s | 503 → 156 · 110.5 → 150.4 MiB |
+| Warm orient 1 | 852.9 / 868.8 · 11.74 s | 385.9 / 385.9 · 11.36 s | 537 → 174 · 521.4 → 163.9 MiB |
+| Warm orient 2 | 853.3 / 868.8 · 59.4 ms | 386.0 / 386.0 · 48.1 ms | 537 → 174 · 521.4 → 163.9 MiB |
+| Warm next | 853.3 / 868.8 · 29.7 ms | 386.0 / 386.0 · 28.5 ms | 537 → 174 · 521.4 → 164.0 MiB |
+| 200 × get | 1189.8 / 1189.8 · 10.52 s | 515.8 / 515.8 · 10.51 s | 763 → 258 · 753.8 → 253.4 MiB |
+
+Across the warm serving lifecycle, Batch 2A cut steady footprint by **44.4%**
+at `open` (**-57.9%** peak), **54.8%** after `orient` and `next`
+(853.3 → 386.0 MiB), and **56.6%** after 200 `get` calls (1189.8 → 515.8 MiB,
+-674.0 MiB) with equal or lower latency at every stage.
+
+### Cold fallback workload (`--workload cold`)
+
+Exercises the full `_oracle_claim_rows` fallback when `claim_facts` is bypassed
+(as on a cold clone or fallback request).
+
+| Stage | Main (`372d5f671`) | Batch 2A (`9135bafbb`) | Arena / alloc MiB delta |
+|---|---:|---:|---|
+| Imports | 174.7 / 174.7 · 1.29 s | 174.6 / 174.6 · 1.24 s | 62 → 62 · 60.8 → 60.9 MiB |
+| Open | 647.1 / 851.6 · 11.88 s | 315.2 / 322.1 · 11.13 s | 505 → 156 · 110.5 → 150.4 MiB |
+| Cold orient | 1832.2 / 1832.2 · 47.24 s | 1535.3 / 1616.3 · 56.54 s | 1278 → 1163 · 934.6 → 341.0 MiB |
+| Second orient | 1875.8 / 1876.0 · 14.07 s | 1432.1 / 1616.3 · 21.28 s | 1278 → 1163 · 1031.4 → 342.0 MiB |
+| Next | 2839.1 / 3309.1 · 118.15 s | 2035.1 / 2368.2 · 118.86 s | 2174 → 1529 · 1081.8 → 382.0 MiB |
+
+On the cold fallback path, Batch 2A cut `open` peak by **62.2%**
+(851.6 → 322.1 MiB), `next` steady footprint by **28.3%** (2839.1 → 2035.1 MiB,
+-804.0 MiB), `next` peak by **28.4%** (3309.1 → 2368.2 MiB, -940.9 MiB), and
+allocated Python blocks after `next` by **64.7%** (1081.8 → 382.0 MiB), while
+keeping `next` elapsed time flat (+0.6%). Cold `orient` re-parses more Claims
+under the 64 MiB Claim parse budget (+7.2 s on second cold `orient`), while
+warm `orient` serves from SQLite in 48 ms.
+
 ## Reproduce
 
 From the fixed checkout on macOS with APFS, set `STATE_ROOT` and
@@ -77,5 +131,6 @@ locks, and opens a new disposable copy for each trial. Output is JSON Lines.
 )
 ```
 
-Use `--extra-pairs 2` to add the repeated reads. The benchmark calls the
-service functions directly. It does not start a daemon or install a unit.
+Use `--workload warm --skip-malloc` for the warm SQLite-served workload, and
+`--extra-pairs 2` to add repeated `orient`/`next` pairs. The benchmark calls
+the service functions directly. It does not start a daemon or install a unit.
