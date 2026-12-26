@@ -7,6 +7,38 @@ that lands it; entries move under a version heading when the release is
 tagged. Work items for these changes live on the active release line in
 the project's own state instance.
 
+## [0.8.5] - 2026-12-26
+
+Substantially lower daemon memory usage across instance open, warm reads and
+cold fallback reads. No stored format, API, CLI, MCP or SDK surface changed,
+and existing instances need no compiler upgrade.
+
+### Changed
+
+- **Lower steady and peak daemon RAM.** On a 10,000-Claim, 843-generation
+  instance (macOS ARM64, CPython 3.12), warm SQLite-served footprint fell by
+  44% at `open` (646 → 359 MiB, peak 853 → 359 MiB), 55% after `orient` and
+  `next` (853 → 386 MiB), and 57% after 200 `get` calls (1,190 → 516 MiB),
+  with equal or faster response times. On the cold fallback path, `next`
+  steady footprint fell by 28% (2,839 → 2,035 MiB) and peak fell by 28%
+  (3,309 → 2,368 MiB), with flat wall time. Cold fallback `orient` re-parses
+  more Claims under the tighter cache budget (+7 s on a repeated cold
+  `orient`), while warm `orient` serves from SQLite in under 50 ms.
+- **Streamed replay-checkpoint verification at open.** Opening an instance
+  streams historical change-set records in bounded batches while verifying a
+  saved replay checkpoint instead of materializing the full prefix in memory,
+  retaining only the checkpoint head.
+- **Compact retention for settled proposals.** Settled proposal candidates
+  keep compact review summaries rather than holding full parsed change-set
+  trees in memory for the life of the daemon, loading full detail from the
+  stored candidate record on demand.
+- **Shared, bounded parse and request caches.** Claim, Capture and change-set
+  readers share bounded exact-byte parse caches with weak secondary lookups
+  and compact verified-member bindings; per-request parse caches are capped
+  at 64 MiB and suspended during projection rebuilds; Git tree, slot and
+  per-instance caches use tighter byte bounds; and immutable contract models
+  store seal state on the model rather than in a global registry.
+
 ## [0.8.4] - 2026-12-22
 
 Ask `next` about one item, get a faster full `next`, and erase evidence safely
