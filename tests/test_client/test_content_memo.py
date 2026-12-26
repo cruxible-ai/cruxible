@@ -1090,3 +1090,66 @@ def test_member_law_digest_keeps_its_frozen_preimage_for_sealed_and_copied_recor
         payload.pop("tag")
         expected = typed_digest(Sha256Value, "playbill-member-law-evaluation-v2", payload).tagged
         assert member_law_evidence_digest(value) == expected
+
+
+def test_parse_memo_window_bytes_decouples_warming_space_from_single_entry_cap():
+    from cruxible_client.contracts import captures, claims
+
+    probe = ParseMemo(capacity=256, max_bytes=1 << 20, scan_resistant=True)
+    probe.parse(b"0000", "path", None, lambda: _Leaf(tags=["0000"], meta={}))
+    unit = probe._bytes
+
+    # 32-unit budget, 2-unit single-entry cap (1/16), 6-unit recent window (3/16).
+    # A 4-unit working set exceeds max_entry_bytes and would thrash in a 2-unit window,
+    # yet warms cleanly inside window_bytes without allowing a 3-unit single entry.
+    memo = ParseMemo(
+        capacity=256,
+        max_bytes=32 * unit,
+        max_entry_bytes=2 * unit,
+        scan_resistant=True,
+        window_bytes=6 * unit,
+    )
+    assert memo._max_entry_bytes == 2 * unit
+    assert memo._window_max_bytes == 6 * unit
+
+    for i in range(32):
+        memo.parse(
+            str(i).zfill(4).encode(), "path", None, lambda i=i: _Leaf(tags=[str(i)], meta={})
+        )
+    assert len(memo._entries) == 32
+
+    recent = [
+        memo.parse(
+            str(i).zfill(4).encode(), "path", None, lambda i=i: _Leaf(tags=[str(i)], meta={})
+        )
+        for i in range(32, 36)
+    ]
+    for i, value in enumerate(recent, 32):
+        assert (
+            memo.parse(
+                str(i).zfill(4).encode(), "path", None, lambda: _Leaf(tags=["miss"], meta={})
+            )
+            is value
+        )
+
+    # Single entry above max_entry_bytes is still not retained in the process memo.
+    oversized_bytes = b"x" * (3 * unit)
+    first_big = memo.parse(oversized_bytes, "big", None, lambda: _Leaf(tags=["big"], meta={}))
+    second_big = memo.parse(oversized_bytes, "big", None, lambda: _Leaf(tags=["big"], meta={}))
+    assert first_big is not second_big
+
+    # window_bytes is capped at max_bytes // 4 to preserve scan resistance.
+    clamped = ParseMemo(
+        capacity=64,
+        max_bytes=64 * unit,
+        scan_resistant=True,
+        window_bytes=32 * unit,
+    )
+    assert clamped._window_max_bytes == 16 * unit
+
+    # Production Claim and Capture envelope parse memos keep 1/8 recent windows.
+    assert claims._CLAIM_PARSES._max_bytes == 64 * 1024 * 1024
+    assert claims._CLAIM_PARSES._max_entry_bytes == 4 * 1024 * 1024
+    assert claims._CLAIM_PARSES._window_max_bytes == 8 * 1024 * 1024
+    assert captures._CAPTURE_ENVELOPE_PARSES._max_bytes == 24 * 1024 * 1024
+    assert captures._CAPTURE_ENVELOPE_PARSES._window_max_bytes == 3 * 1024 * 1024

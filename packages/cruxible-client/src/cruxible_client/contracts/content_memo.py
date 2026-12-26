@@ -484,6 +484,7 @@ class ParseMemo(Generic[_V]):
         max_bytes: int,
         max_entry_bytes: int | None = None,
         scan_resistant: bool = False,
+        window_bytes: int | None = None,
     ) -> None:
         self._entries: OrderedDict[tuple[str, object, bytes], tuple[_Shared | bytes, int]] = (
             OrderedDict()
@@ -501,6 +502,11 @@ class ParseMemo(Generic[_V]):
         # One entry may take at most this much of the budget: a sixteenth unless
         # a memo of few large records (a change-set receipt) says otherwise.
         self._max_entry_bytes = max_bytes // 16 if max_entry_bytes is None else max_entry_bytes
+        # Default recent window tracks one max entry; callers with tighter total
+        # budgets may separate working-set warming space from the single-entry cap.
+        self._window_max_bytes = (
+            self._max_entry_bytes if window_bytes is None else min(window_bytes, max_bytes // 4)
+        )
         self._bytes = 0
         self._lock = threading.Lock()
 
@@ -574,7 +580,7 @@ class ParseMemo(Generic[_V]):
             if window and (
                 len(window) * 4 >= self._capacity
                 or self._window_bytes * 4 >= self._max_bytes
-                or self._window_bytes >= self._max_entry_bytes
+                or self._window_bytes >= self._window_max_bytes
             ):
                 old_key, old_weight = window.popitem(last=False)
                 self._window_bytes -= old_weight
