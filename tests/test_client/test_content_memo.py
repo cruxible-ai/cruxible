@@ -179,8 +179,6 @@ def test_sealing_is_deep_and_all_or_nothing():
 
 
 def test_a_sealed_memo_is_bounded_by_the_lives_of_its_objects():
-    from cruxible_client.contracts import content_memo
-
     @sealed_memo
     def tag_count(value: _Root) -> int:
         return sum(len(leaf.tags) for leaf in value.leaves)
@@ -190,15 +188,9 @@ def test_a_sealed_memo_is_bounded_by_the_lives_of_its_objects():
         seal(root)
     assert [tag_count(root) for root in roots] == list(range(50))
 
-    # Identify exactly the entries our own 50 roots and 50 leaves hold, by id.
-    # Checking against that set -- rather than the ambient size of _SEALED --
-    # keeps this deterministic: some other, unrelated sealed object elsewhere
-    # in the process can be sitting in a reference cycle that only this test's
-    # gc.collect() call happens to resolve, which moves a raw-length "before"
-    # baseline without any object of ours being involved.
     our_keys = {id(root) for root in roots} | {id(root.leaves[0]) for root in roots}
     assert len(our_keys) == 100
-    assert our_keys <= set(content_memo._SEALED)
+    assert all(is_sealed(root) and is_sealed(root.leaves[0]) for root in roots)
 
     # Drive the assertion off weakref callbacks on our own objects, not off
     # refcount timing: a callback fires exactly when CPython actually frees
@@ -214,7 +206,87 @@ def test_a_sealed_memo_is_bounded_by_the_lives_of_its_objects():
     gc.collect()
     assert released == our_keys
     assert watchers  # keep the weakrefs themselves alive until after the asserts
-    assert our_keys.isdisjoint(content_memo._SEALED)
+    assert all(watcher() is None for watcher in watchers)
+
+
+def test_sealing_a_claim_needs_no_registry_or_eager_derivation_dicts():
+    from cruxible_client.contracts import content_memo
+    from cruxible_client.contracts.claims import ClaimArtifact, claim_statement_digest, render_claim
+    from tests.test_claims.test_claims import _claim
+
+    def models(value):
+        if isinstance(value, BaseModel):
+            yield value
+            for item in value.__dict__.values():
+                yield from models(item)
+        elif isinstance(value, (tuple, list)):
+            for item in value:
+                yield from models(item)
+        elif isinstance(value, dict):
+            for item in value.values():
+                yield from models(item)
+
+    # Parse fresh copies of even the fixture's shared defaults.
+    raw = render_claim(
+        _claim(
+            claim_id="CLM-" + "a" * 32,
+            capture_digest="sha256:" + "b" * 64,
+            source_digest="sha256:" + "c" * 64,
+            source_length=12,
+        )
+    )
+    claim = ClaimArtifact.model_validate_json(raw)
+    assert seal(claim)
+    tree = list(models(claim))
+    assert len(tree) > 10
+    assert all(is_sealed(model) and model.__dict__.derived is None for model in tree)
+    assert all(not weakref.getweakrefs(model) for model in tree)
+    assert not hasattr(content_memo, "_SEALED")
+    digest = claim_statement_digest(claim.statement)
+    assert claim_statement_digest(claim.statement) is digest
+    assert [model for model in tree if model.__dict__.derived is not None] == [claim.statement]
+    refs = [weakref.ref(model) for model in tree]
+    del tree, claim
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+
+
+def test_nested_seal_preserves_fields_equality_and_hash_but_never_travels_to_copies():
+    from cruxible_client.contracts.canonical import model_canonical_bytes
+    from cruxible_client.contracts.content_memo import reset_sealed_derivations
+
+    @sealed_memo
+    def marker(value):
+        return object()
+
+    subject = _shell("seal")
+    value = subject.identity
+    expected = value.model_dump()
+    digest = model_canonical_bytes(value)
+    original_hash = hash(value)
+    assert seal(subject)
+    first = marker(value)
+    keyed = sealed_derive(value, ("test.keyed", 1), object)
+    assert marker(value) is first
+    assert sealed_derive(value, ("test.keyed", 1), object) is keyed
+    assert value.model_dump() == expected and model_canonical_bytes(value) == digest
+    assert vars(value) == expected and hash(value) == original_hash
+    assert value == ArtifactIdentity.model_validate(expected)
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        ArtifactIdentity.model_validate({**expected, "derived": {}})
+    for duplicate in (
+        copy.copy(value),
+        copy.deepcopy(value),
+        value.model_copy(),
+        value.model_copy(deep=True),
+        pickle.loads(pickle.dumps(value)),
+    ):
+        assert duplicate == value and not is_sealed(duplicate)
+        assert marker(duplicate) is not first and marker(duplicate) is not marker(duplicate)
+        assert sealed_derive(duplicate, ("test.keyed", 1), object) is not keyed
+    reset_sealed_derivations({"test.keyed"})
+    assert marker(value) is first
+    assert sealed_derive(value, ("test.keyed", 1), object) is not keyed
 
 
 def test_digests_follow_the_current_content_of_shallowly_frozen_models():

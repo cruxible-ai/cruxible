@@ -21,8 +21,8 @@ different laws and indexes. These memos make each of those a lookup:
   cannot prove. A sealed object therefore cannot change, so nothing derived
   from it can go stale.
 - ``sealed_memo`` remembers one pure derivation (a digest, a canonical
-  encoding) per sealed object. The lookup is the object's identity checked
-  against a weak reference: one dict probe, never a re-canonicalization. Every
+  encoding) per sealed object. The object's own field dictionary carries
+  the seal and, only on first use, the derived values. Every
   object that is not sealed -- built in code and never sealed, ``model_copy``'d,
   deep-copied, unpickled -- is derived afresh on every call. Copies are never
   sealed, and a copy's containers are plain mutable ones again. ``sealed_derive``
@@ -32,8 +32,8 @@ different laws and indexes. These memos make each of those a lookup:
   (strings, numbers, tuples of them), never by a model a caller holds.
 
 Every memo is bounded: parses by entries and bytes (least-recently-used), and a
-sealed object's derivations live exactly as long as the object (a weak
-reference drops them). All are safe to share across threads: every access is
+sealed object's derivations live with its fields, without a global registry.
+All are safe to share across threads: every access is
 one short critical section or one atomic dict operation.
 """
 
@@ -45,7 +45,6 @@ import functools
 import pickle
 import threading
 import uuid
-import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -66,23 +65,10 @@ def _refuse(*_args: object, **_kwargs: object) -> NoReturn:
     raise TypeError("a sealed artifact cannot change in place; copy it first")
 
 
-class FrozenDict(dict[Any, Any]):
-    """A dict inside a sealed artifact: reads as a dict, refuses in-place change.
-
-    Every copy (``copy``, ``deepcopy``, ``dict.copy``, pickling) is a plain,
-    mutable ``dict`` again.
-    """
+class _PlainDictCopies(dict[Any, Any]):
+    """Copies and pickles carry only the original mapping, in an ordinary dict."""
 
     __slots__ = ()
-
-    __setitem__ = _refuse
-    __delitem__ = _refuse
-    __ior__ = _refuse
-    clear = _refuse
-    pop = _refuse
-    popitem = _refuse
-    setdefault = _refuse
-    update = _refuse
 
     def __copy__(self) -> dict[Any, Any]:
         return dict(self)
@@ -96,6 +82,21 @@ class FrozenDict(dict[Any, Any]):
 
     def __reduce__(self) -> tuple[type[dict[Any, Any]], tuple[dict[Any, Any]]]:
         return (dict, (dict(self),))
+
+
+class FrozenDict(_PlainDictCopies):
+    """A dict inside a sealed artifact: reads as a dict, refuses in-place change."""
+
+    __slots__ = ()
+
+    __setitem__ = _refuse
+    __delitem__ = _refuse
+    __ior__ = _refuse
+    clear = _refuse
+    pop = _refuse
+    popitem = _refuse
+    setdefault = _refuse
+    update = _refuse
 
 
 class FrozenList(list[Any]):
@@ -195,7 +196,7 @@ class _Sealing:
         return key
 
     def model(self, model: BaseModel) -> None:
-        if id(model) in self.models or _sealed_entry(model) is not None:
+        if id(model) in self.models or is_sealed(model):
             return
         cls = type(model)
         if cls.model_config.get("frozen") is not True:
@@ -217,38 +218,55 @@ class _Sealing:
             # The one sanctioned write: the sealing pass, before the value is handed out.
             model.__dict__[name] = frozen
         for model in self.models.values():
-            _register(model)
+            object.__setattr__(model, "__dict__", _SealedFields(model.__dict__))
 
 
-class _Seal:
-    __slots__ = ("ref", "derived")
+class _SealedFields(_PlainDictCopies):
+    """The seal is the type of the model's own field mapping.
 
-    def __init__(self, ref: weakref.ref[BaseModel]) -> None:
-        self.ref = ref
-        self.derived: dict[object, object] = {}
+    Pydantic copies this mapping for both shallow and deep model copies and
+    includes it in the pickle state. All three paths drop the marker and its
+    slot. No field, extra or private attribute participates in equality,
+    serialization or hashing on behalf of the memo.
+    """
 
+    __slots__ = ("derived",)
 
-_SEALED: dict[int, _Seal] = {}
-
-
-def _forget(key: int, ref: weakref.ref[BaseModel], _sealed: dict[int, _Seal] = _SEALED) -> None:
-    # The registry is bound here, not looked up: a model collected while the
-    # interpreter tears modules down (globals already None) still finds it.
-    entry = _sealed.get(key)
-    if entry is not None and entry.ref is ref:
-        _sealed.pop(key, None)
+    def __init__(self, fields: dict[str, Any]) -> None:
+        super().__init__(fields)
+        self.derived: dict[object, object] | None = None
 
 
-def _register(model: BaseModel) -> None:
-    key = id(model)
-    _SEALED[key] = _Seal(weakref.ref(model, functools.partial(_forget, key)))
+_FIRST_DERIVATION = threading.Lock()
 
 
-def _sealed_entry(value: object) -> _Seal | None:
-    entry = _SEALED.get(id(value))
-    if entry is None or entry.ref() is not value:
+def _derivations(value: object) -> dict[object, object] | None:
+    if not isinstance(value, BaseModel):
         return None
-    return entry
+    fields = value.__dict__
+    if type(fields) is not _SealedFields:
+        return None
+    if fields.derived is None:
+        # Two threads deriving different keys must publish into the same dict.
+        with _FIRST_DERIVATION:
+            if fields.derived is None:
+                fields.derived = {}
+    return fields.derived
+
+
+def reset_sealed_derivations(namespaces: set[str]) -> None:
+    """Test-only cold start for selected derivations, keeping the parses warm.
+
+    Scan GC-tracked field mappings only on an explicit test reset. Maintaining
+    a process index just to find them here would charge every sealed model.
+    """
+    import gc
+
+    for fields in gc.get_objects():
+        if type(fields) is _SealedFields and fields.derived is not None:
+            for key in tuple(fields.derived):
+                if (key[0] if isinstance(key, tuple) else key) in namespaces:
+                    fields.derived.pop(key, None)
 
 
 def seal(value: object) -> bool:
@@ -264,7 +282,7 @@ def seal(value: object) -> bool:
 
     if not isinstance(value, BaseModel):
         return False
-    if _sealed_entry(value) is not None:
+    if is_sealed(value):
         return True
     sealing = _Sealing()
     try:
@@ -278,7 +296,7 @@ def seal(value: object) -> bool:
 def is_sealed(value: object) -> bool:
     """Whether ``value`` is an object ``seal`` sealed (its copies never are)."""
 
-    return _sealed_entry(value) is not None
+    return isinstance(value, BaseModel) and type(value.__dict__) is _SealedFields
 
 
 def sealed_memo(derive: Callable[[_A], _V]) -> Callable[[_A], _V]:
@@ -293,13 +311,13 @@ def sealed_memo(derive: Callable[[_A], _V]) -> Callable[[_A], _V]:
 
     @functools.wraps(derive)
     def memoized(value: _A) -> _V:
-        entry = _sealed_entry(value)
-        if entry is None:
+        derived = _derivations(value)
+        if derived is None:
             return derive(value)
-        found = entry.derived.get(name, _MISSING)
+        found = derived.get(name, _MISSING)
         if found is _MISSING:
             found = derive(value)
-            entry.derived[name] = found
+            derived[name] = found
         return found  # type: ignore[return-value]
 
     return memoized
@@ -316,13 +334,13 @@ def sealed_derive(value: object, key: tuple[object, ...], derive: Callable[[], _
     the one remembered value.
     """
 
-    entry = _sealed_entry(value)
-    if entry is None:
+    derived = _derivations(value)
+    if derived is None:
         return derive()
-    found = entry.derived.get(key, _MISSING)
+    found = derived.get(key, _MISSING)
     if found is _MISSING:
         found = derive()
-        entry.derived[key] = found
+        derived[key] = found
     return found  # type: ignore[return-value]
 
 

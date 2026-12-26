@@ -567,16 +567,14 @@ def _forget_parsed_receipts() -> None:
     # These derivations were also added by the revise-cost slice, attached to
     # the immutable parses retained by pre-existing process caches. Forget the
     # new derived work without discarding the parsed artifacts themselves.
-    for entry in tuple(content_memo._SEALED.values()):
-        for key in tuple(entry.derived):
-            namespace = key[0] if isinstance(key, tuple) else key
-            if namespace in {
-                "core.subject_dependency_state",
-                "core.claim_dependency_state",
-                "query.explanation.record-members",
-                "cruxible_client.contracts.candidates.dependency_proof_order",
-            }:
-                del entry.derived[key]
+    content_memo.reset_sealed_derivations(
+        {
+            "core.subject_dependency_state",
+            "core.claim_dependency_state",
+            "query.explanation.record-members",
+            "cruxible_client.contracts.candidates.dependency_proof_order",
+        }
+    )
     # Prior test worlds can own cycles whose SQLite finalizers checkpoint their
     # old proposal stores. Drain those owners before counting the next world's
     # write, rather than charging unrelated cleanup to a random measured batch.
