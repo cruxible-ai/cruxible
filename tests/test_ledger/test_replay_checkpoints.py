@@ -592,3 +592,81 @@ def test_a_forged_tree_under_a_verified_head_checkpoint_is_never_served(tmp_path
         return
     with pytest.raises(GitError, match="do not hash to their ID"):
         reopened.immutable_tree_at(head)[f"{name}/{victim}"]
+
+
+def test_verify_checkpoint_streams_prefix_records_and_retains_only_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verified and unverified checkpoint loads stream prefix records in bounded batches."""
+
+    from cruxible_core.ledger import checkpoints
+    from cruxible_core.ledger.git import GitLedger
+
+    fixture = build_fixture(tmp_path, STRIDE_PROFILE)
+    written = load_checkpoint_file(_checkpoints(fixture.instance))
+    assert written is not None
+    assert written.body.sequence >= 3
+
+    monkeypatch.setattr(checkpoints, "_CHECKPOINT_RECORD_BATCH", 2)
+    changeset_oids = {
+        entry.oid
+        for entry in fixture.instance._ledger.blob_entries_at(
+            written.body.git_oid,
+            tuple(
+                f"changesets/cs-{index:020d}.json" for index in range(1, written.body.sequence + 1)
+            ),
+        )
+    }
+    record_batches: list[int] = []
+    original_read_blobs = GitLedger.read_blobs
+
+    def counted_read_blobs(self, oids, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if any(oid in changeset_oids for oid in oids):
+            record_batches.append(len(oids))
+        return original_read_blobs(self, oids, *args, **kwargs)
+
+    monkeypatch.setattr(GitLedger, "read_blobs", counted_read_blobs)
+
+    seed = verify_checkpoint(
+        fixture.instance._ledger,
+        written,
+        genesis=fixture.instance._verified_genesis,
+        instance_id=fixture.instance.descriptor.instance_id,
+        object_format=fixture.instance.descriptor.git_object_format,
+        compiler=fixture.instance.descriptor.compiler,
+        genesis_coordinate=fixture.instance.descriptor.genesis,
+        verified=True,
+    )
+    assert len(seed.prefix) == written.body.sequence + 1
+    assert seed.prefix[0].record is None and seed.prefix[0].record_digest is None
+    assert all(item.record is None for item in seed.prefix[1:-1])
+    assert all(item.record_digest is not None for item in seed.prefix[1:])
+    assert seed.prefix[-1].record is not None
+    assert seed.prefix[-1].record_digest == seed.prefix[-1].record.changeset_digest
+    # Prefix record reads were bounded by the batch size rather than reading all at once.
+    assert len(record_batches) >= 2
+    assert sum(record_batches) == written.body.sequence
+    assert max(record_batches) <= 2
+    # The lazy window closure keeps only the head record, never a tuple of all prefix records.
+    closure_values = [cell.cell_contents for cell in (seed._window.__closure__ or ())]
+    assert not any(
+        isinstance(value, (list, tuple)) and len(value) == written.body.sequence
+        for value in closure_values
+    )
+    # The lazy window still verifies and builds cleanly, and released history loads on demand.
+    assert seed.state.claim_subjects == build_claim_subject_index(seed.tree)
+    unverified_seed = verify_checkpoint(
+        fixture.instance._ledger,
+        written,
+        genesis=fixture.instance._verified_genesis,
+        instance_id=fixture.instance.descriptor.instance_id,
+        object_format=fixture.instance.descriptor.git_object_format,
+        compiler=fixture.instance.descriptor.compiler,
+        genesis_coordinate=fixture.instance.descriptor.genesis,
+        verified=False,
+    )
+    assert all(item.record is None for item in unverified_seed.prefix[:-1])
+    assert unverified_seed.prefix[-1].record is not None
+    reopened = _reopen(fixture)
+    assert all(gen.retained_record is None for gen in reopened.history[:-1])
+    assert all(gen.record is not None for gen in reopened.history[1:])

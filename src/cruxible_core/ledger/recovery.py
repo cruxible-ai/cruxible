@@ -1107,6 +1107,7 @@ def recover_instance(
             ),
         )
     else:
+        last = len(seed.prefix) - 1
         history = [
             RecoveredGeneration(
                 sequence=generation.sequence,
@@ -1115,13 +1116,22 @@ def recover_instance(
                 descriptor=generation.descriptor,
                 generation_root=generation.generation_root,
                 principals=generation.principals,
-                retained_record=generation.record,
                 compiler=generation.compiler,
+                record_digest=(
+                    generation.record_digest
+                    if generation.record_digest is not None
+                    else (None if generation.record is None else generation.record.changeset_digest)
+                ),
+                retained_record=generation.record if index == last else None,
+                record_loader=(
+                    ledger.record_at
+                    if index < last
+                    and (generation.record_digest is not None or generation.record is not None)
+                    else None
+                ),
             )
-            for generation in seed.prefix
+            for index, generation in enumerate(seed.prefix)
         ]
-        # Only the head's parsed record stays resident; the ledger holds the rest.
-        history[:-1] = [item.released(ledger.record_at) for item in history[:-1]]
         window = None
         if len(history_oids) > len(history):
             # Only a suffix to replay needs the checkpoint coordinate's tree.
