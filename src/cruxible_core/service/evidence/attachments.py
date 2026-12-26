@@ -71,8 +71,8 @@ def batch_active_claim_evidence_attachments(
     """Read and parse active live ClaimEvidenceAttachments for many Claims in one batch.
 
     Uses ``connection`` when already bound (zero extra projection binds), fetches all
-    cache-miss attachment blobs in one ``blobs_at`` call, and caches sealed parses in
-    ``instance.parsed_claim_memo`` keyed by immutable ``(path, artifact_digest)``.
+    cache-miss attachment blobs in one ``blobs_at`` call, and indexes sealed parses
+    weakly by immutable ``(path, artifact_digest)``.
     """
 
     if not claim_identities:
@@ -87,7 +87,6 @@ def batch_active_claim_evidence_attachments(
             grouped_rows = active_claim_evidence_rows(projection.typed.connection, qualified)
     if not grouped_rows:
         return {}
-    from cruxible_client.contracts.content_memo import is_sealed, seal
 
     memo = getattr(instance, "parsed_claim_memo", None)
     parsed_by_path: dict[str, ClaimEvidenceAttachment] = {}
@@ -111,8 +110,8 @@ def batch_active_claim_evidence_attachments(
             if raw is None:
                 raise ProposalIntegrityError(f"active ClaimEvidenceAttachment is absent: {path}")
             att = parse_claim_evidence(raw, path=path)
-            if memo is not None and (is_sealed(att) or seal(att)):
-                memo.put((path, digest_by_path[path]), att, weight=len(raw) * 5 + len(path))
+            if memo is not None:
+                memo.put((path, digest_by_path[path]), att)
             parsed_by_path[path] = att
     return {
         claim_id: tuple((path, parsed_by_path[path]) for path, _digest in rows)

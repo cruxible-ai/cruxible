@@ -134,3 +134,61 @@ def test_a_parse_is_one_sealed_record_shared_by_every_caller(record_bytes: bytes
     assert render_change_set(parse_change_set_record(record_bytes, path="record")) == record_bytes
     # A different path is its own parse.
     assert parse_change_set_record(record_bytes, path="other") is not first
+
+
+@pytest.mark.parametrize("family", ["claim", "change_set"])
+def test_sealed_parse_weight_covers_retained_memory(
+    record_bytes: bytes, family: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+    import tracemalloc
+
+    from cruxible_client.contracts import claims
+    from cruxible_client.contracts.content_memo import ParseMemo
+    from cruxible_core.proposals import settlement
+    from tests.test_claims.test_claims import _claim
+
+    samples = []
+    template = parse_change_set_record(record_bytes, path="record")
+    for i in range(1, 65):
+        if family == "claim":
+            claim = _claim(
+                claim_id=f"CLM-{i:032x}",
+                capture_digest="sha256:" + "b" * 64,
+                source_digest="sha256:" + "c" * 64,
+                source_length=12,
+            )
+            samples.append((claims.claim_path(claim.identity.name), claims.render_claim(claim)))
+        else:
+            updated = template.model_copy(update={"sequence": i})
+            digest = settlement.change_set_digest(updated).tagged
+            record = updated.model_copy(update={"changeset_digest": digest})
+            samples.append((change_set_path(record), render_change_set(record)))
+
+    memo = ParseMemo(capacity=len(samples), max_bytes=16 << 20)
+    if family == "claim":
+        monkeypatch.setattr(claims, "_CLAIM_PARSES", memo)
+        parse = claims.parse_claim
+    else:
+        monkeypatch.setattr(settlement, "_CHANGE_SET_PARSES", memo)
+        parse = settlement.parse_change_set_record
+
+    # Warm validators and trace fresh copies of the retained keys as well as
+    # the trees. Inputs, fixture setup and temporary parse allocations stay out.
+    parse(samples[0][1], path=samples[0][0])
+    memo.clear()
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        gc.collect()
+        before = tracemalloc.get_traced_memory()[0]
+        for path, raw in samples:
+            assert is_sealed(parse(memoryview(raw).tobytes(), path=path.encode().decode()))
+        gc.collect()
+        retained = tracemalloc.get_traced_memory()[0] - before
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+    assert len(memo._entries) == len(samples)
+    assert 0 < retained <= 1.5 * memo._bytes, (family, retained, memo._bytes)

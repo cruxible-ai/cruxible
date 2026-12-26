@@ -351,9 +351,13 @@ def render_change_set(record: ChangeSetRecord) -> bytes:
 #: Accepted change-set receipts, parsed once per exact (path, bytes) and shared
 #: sealed (``content_memo``): one settle reads its parent's receipt and its own
 #: (handoff, history) more than once, and each parse re-verifies every member's
-#: law evidence. Few and large: a handful are kept, each up to a few MB of JSON.
+#: law evidence. Released generations and verified history now point here.
+#: Share the former 96 + 64 MiB budgets, leaving room for the locator keys.
 _CHANGE_SET_PARSES: ParseMemo[ChangeSetRecord] = ParseMemo(
-    capacity=8, max_bytes=96 * 1024 * 1024, max_entry_bytes=48 * 1024 * 1024
+    capacity=4096,
+    max_bytes=156 * 1024 * 1024,
+    max_entry_bytes=48 * 1024 * 1024,
+    scan_resistant=True,
 )
 
 

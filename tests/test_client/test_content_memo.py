@@ -349,6 +349,28 @@ def test_memos_are_bounded():
     assert values.derive(["unhashable"], lambda: 7) == 7
 
 
+def test_concurrent_misses_and_their_requests_share_the_published_parse():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    memo = ParseMemo(capacity=2, max_bytes=1 << 20)
+    both_parsing = Barrier(2, timeout=10)
+
+    def build():
+        both_parsing.wait()
+        return _Leaf(tags=["shared"], meta={})
+
+    def read():
+        with artifact_request():
+            value = memo.parse(b"body", "path", None, build)
+            assert memo.parse(b"body", "path", None, build) is value
+            return value
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.submit(read), pool.submit(read)
+        assert first.result() is second.result() is memo.parse(b"body", "path", None, build)
+
+
 def test_native_contracts_are_frozen_so_procedures_can_be_sealed():
     from cruxible_client.contracts.shapes import Contract
 

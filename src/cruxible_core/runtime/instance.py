@@ -9,6 +9,7 @@ import secrets
 import shutil
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
@@ -102,6 +103,7 @@ from cruxible_core.derived.derived_state import (
     advance_accepted_tree,
 )
 from cruxible_core.derived.memo import memo_get, memo_put
+from cruxible_core.derived.parse_aliases import ParseAliases
 from cruxible_core.exhaust.events import emit_event
 from cruxible_core.exhaust.producer_receipts import (
     LocalProducerReceiptResolver,
@@ -131,7 +133,6 @@ from cruxible_core.indexes.history.history_index import (
     GenerationRecordFacts,
     HistoryReader,
     RetainedRecordReader,
-    VerifiedRecord,
 )
 from cruxible_core.indexes.mvcc import (
     has_mvcc_database,
@@ -456,9 +457,9 @@ class PlaybillInstance:
         self.query_vocabulary_memo: BoundedCache[object] = self.derived.memo(
             "query-vocabulary", max_entries=16, max_bytes=16 * 1024 * 1024
         )
-        # Sealed parsed Claims and admission definitions per immutable accepted version.
-        self.parsed_claim_memo: BoundedCache[object] = self.derived.memo(
-            "parsed-claims", max_entries=16384, max_bytes=64 * 1024 * 1024
+        # A version can skip Git while its exact Claim or attachment parse lives.
+        self.parsed_claim_memo: ParseAliases[object] = ParseAliases(
+            self.derived.memo("parsed-claims", max_entries=16384, max_bytes=8 * 1024 * 1024)
         )
         self.admission_artifact_memo: BoundedCache[object] = self.derived.memo(
             "admission-artifacts", max_entries=2048, max_bytes=16 * 1024 * 1024
@@ -525,10 +526,9 @@ class PlaybillInstance:
         self._body_store_cache: (
             tuple[tuple[Path, Path, tuple[int, int, int] | None], ContentAddressedBodyStore] | None
         ) = None
-        # Verified retained change-set records, keyed by their full accepted
-        # location. Their bytes are immutable, so they survive head movement.
+        # Successful source bindings survive head movement while the parse lives.
         self.verified_change_set_records: OrderedDict[
-            AcceptedGenerationLocation, VerifiedRecord
+            AcceptedGenerationLocation, weakref.ReferenceType[ChangeSetRecord]
         ] = OrderedDict()
         # Their small derived facts (actor binding, instant, approvals), shared
         # without copies so a hit never copies a whole change-set record.

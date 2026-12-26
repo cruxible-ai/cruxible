@@ -13,10 +13,11 @@ from cruxible_client.contracts.captures import CaptureEnvelopeAny, parse_capture
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
 from cruxible_client.contracts.errors import CasError
 from cruxible_core.derived.derived_runtime import BoundedCache
+from cruxible_core.derived.parse_aliases import ParseAliases
 from cruxible_core.storage.read_positions import body_present, read_body
 
-_ENVELOPES: BoundedCache[CaptureEnvelopeAny] = BoundedCache(
-    max_entries=16384, max_bytes=32 * 1024 * 1024
+_ENVELOPES: ParseAliases[CaptureEnvelopeAny] = ParseAliases(
+    BoundedCache(max_entries=16384, max_bytes=8 * 1024 * 1024)
 )
 
 
@@ -35,5 +36,5 @@ def capture_envelope(store: Any, digest: str, *, access: BodyAccessContext) -> C
     content = read_body(store, digest, access=access)
     envelope = parse_capture_envelope(content)
     if key is not None:
-        _ENVELOPES.put(key, envelope, weight=len(content) * 6 + len(digest))
+        _ENVELOPES.put(key, envelope)
     return envelope

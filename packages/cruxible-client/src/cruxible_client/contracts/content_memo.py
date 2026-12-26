@@ -353,9 +353,9 @@ class _Shared:
         self.value = value
 
 
-#: How many times its content's size a sealed parse is weighed at, for its parsed
-#: model tree (the pickle of one ran from two to four times the JSON it parsed).
-_SEALED_WEIGHT = 4
+#: Traced sealed Claim, Capture envelope and change-set trees retain about
+#: five times their JSON. The exact bytes in the lookup key cost another copy.
+_SEALED_WEIGHT = 5
 
 
 class _RequestCarrier:
@@ -416,13 +416,21 @@ class ParseMemo(Generic[_V]):
     """``(path, variant, exact bytes) -> parsed artifact``, bounded by entries and bytes."""
 
     def __init__(
-        self, *, capacity: int, max_bytes: int, max_entry_bytes: int | None = None
+        self,
+        *,
+        capacity: int,
+        max_bytes: int,
+        max_entry_bytes: int | None = None,
+        scan_resistant: bool = False,
     ) -> None:
         self._entries: OrderedDict[tuple[str, object, bytes], tuple[_Shared | bytes, int]] = (
             OrderedDict()
         )
         self._capacity = capacity
         self._max_bytes = max_bytes
+        self._scan_resistant = scan_resistant
+        self._replacements = 0
+        self._cold_entry: tuple[_Shared | bytes, int] | None = None
         # One entry may take at most this much of the budget: a sixteenth unless
         # a memo of few large records (a change-set receipt) says otherwise.
         self._max_entry_bytes = max_bytes // 16 if max_entry_bytes is None else max_entry_bytes
@@ -446,8 +454,11 @@ class ParseMemo(Generic[_V]):
             return pickle.loads(stored)  # type: ignore[no-any-return]
         with self._lock:
             found = self._entries.get(key)
-            if found is not None:
+            # Multiple consumers often read the same artifact back-to-back.
+            # That is one visit in a scan, not evidence of a hot entry.
+            if found is not None and found is not self._cold_entry:
                 self._entries.move_to_end(key)
+                self._cold_entry = None
         if found is not None:
             stored = found[0]
             if carrier is not None:
@@ -469,25 +480,48 @@ class ParseMemo(Generic[_V]):
                 return value
             weight = len(content) + len(path) + len(pickled)
             stored_value = pickled
+        if weight <= self._max_entry_bytes:
+            with self._lock:
+                existing = self._entries.get(key)
+                if existing is None:
+                    self._insert(key, stored_value, weight)
+                elif isinstance(existing[0], _Shared):
+                    # A concurrent miss already published this exact parse.
+                    # The request and every secondary lookup must use its winner.
+                    stored_value = existing[0]
+                    value = stored_value.value  # type: ignore[assignment]
         if carrier is not None:
             carrier.parses[request_key] = stored_value
-        if weight > self._max_entry_bytes:
-            return value
-        with self._lock:
-            if key not in self._entries:
-                self._entries[key] = (stored_value, weight)
-                self._bytes += weight
-            while self._entries and (
-                len(self._entries) > self._capacity or self._bytes > self._max_bytes
-            ):
-                _old_key, (_old_value, old_weight) = self._entries.popitem(last=False)
-                self._bytes -= old_weight
         return value
+
+    def _insert(self, key: tuple[str, object, bytes], stored: _Shared | bytes, weight: int) -> None:
+        if self._capacity <= 0 or weight > self._max_bytes:
+            return
+        replacing = False
+        while len(self._entries) >= self._capacity or self._bytes + weight > self._max_bytes:
+            _old_key, (_old_value, old_weight) = self._entries.popitem(last=False)
+            self._bytes -= old_weight
+            replacing = True
+        entry = (stored, weight)
+        self._entries[key] = entry
+        self._cold_entry = None
+        self._bytes += weight
+        if replacing and self._scan_resistant:
+            # Bimodal insertion: a sequential scan larger than the budget would
+            # otherwise evict every hit just before its next visit. Admit most
+            # replacements at the cold end until a hit promotes them. One in
+            # sixteen starts hot so a changing working set can displace old data.
+            self._replacements += 1
+            if self._replacements % 16:
+                self._entries.move_to_end(key, last=False)
+                self._cold_entry = entry
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
             self._bytes = 0
+            self._replacements = 0
+            self._cold_entry = None
 
 
 class ValueMemo(Generic[_V]):
