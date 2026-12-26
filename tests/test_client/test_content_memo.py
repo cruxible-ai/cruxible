@@ -371,6 +371,59 @@ def test_concurrent_misses_and_their_requests_share_the_published_parse():
         assert first.result() is second.result() is memo.parse(b"body", "path", None, build)
 
 
+@pytest.mark.parametrize("surplus", ["entries", "bytes"])
+def test_a_recent_working_set_can_warm_after_an_unrelated_scan(surplus):
+    # Hit both limits independently. A single cold slot would discard each of
+    # the new, related parses as soon as its neighbour arrived.
+    memo = ParseMemo(
+        capacity=16 if surplus == "entries" else 64,
+        max_bytes=1 << 20,
+        scan_resistant=True,
+    )
+
+    def read(i):
+        raw = str(i).zfill(4).encode()
+        return memo.parse(raw, "path", None, lambda: _Leaf(tags=[str(i)], meta={}))
+
+    read(0)
+    if surplus == "bytes":
+        memo._max_bytes = 16 * memo._bytes
+    for i in range(1, 16):
+        read(i)
+    recent = [read(i) for i in range(16, 20)]
+    for i, value in enumerate(recent, 16):
+        assert read(i) is value
+    assert len(memo._entries) == 16 and memo._bytes <= memo._max_bytes
+    memo.clear()
+    assert not memo._entries and not memo._window and memo._window_bytes == 0
+
+
+def test_a_byte_limited_scan_reuses_most_of_the_resident_set():
+    # Size the budget from one real entry. The scan is a quarter larger than
+    # the budget and never repeats a key within a pass.
+    memo = ParseMemo(capacity=256, max_bytes=1 << 20, scan_resistant=True)
+    parses = 0
+
+    def build():
+        nonlocal parses
+        parses += 1
+        return _Leaf(tags=[], meta={})
+
+    memo.parse(b"0000", "path", None, build)
+    memo = ParseMemo(capacity=256, max_bytes=64 * memo._bytes, scan_resistant=True)
+    for attempt in range(2):
+        parses = 0
+        for i in range(80):
+            memo.parse(str(i).zfill(4).encode(), "path", None, build)
+        assert len(memo._entries) == 64
+        if attempt == 0:
+            assert parses == 80
+        else:
+            # Sixteen misses are unavoidable. At least seven eighths of
+            # resident entries must survive long enough for a second use.
+            assert 16 <= parses <= 24
+
+
 def test_native_contracts_are_frozen_so_procedures_can_be_sealed():
     from cruxible_client.contracts.shapes import Contract
 

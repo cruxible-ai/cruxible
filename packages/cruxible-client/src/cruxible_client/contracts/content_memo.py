@@ -428,9 +428,14 @@ class ParseMemo(Generic[_V]):
         )
         self._capacity = capacity
         self._max_bytes = max_bytes
-        self._scan_resistant = scan_resistant
+        # On saturation, give a scan a recent LRU window. A single cold slot
+        # would prevent any new multi-item working set from warming up.
+        self._window: OrderedDict[tuple[str, object, bytes], int] | None = (
+            OrderedDict() if scan_resistant else None
+        )
+        self._window_bytes = 0
         self._replacements = 0
-        self._cold_entry: tuple[_Shared | bytes, int] | None = None
+        self._last_insert: tuple[_Shared | bytes, int] | None = None
         # One entry may take at most this much of the budget: a sixteenth unless
         # a memo of few large records (a change-set receipt) says otherwise.
         self._max_entry_bytes = max_bytes // 16 if max_entry_bytes is None else max_entry_bytes
@@ -456,9 +461,11 @@ class ParseMemo(Generic[_V]):
             found = self._entries.get(key)
             # Multiple consumers often read the same artifact back-to-back.
             # That is one visit in a scan, not evidence of a hot entry.
-            if found is not None and found is not self._cold_entry:
+            if found is not None and found is not self._last_insert:
                 self._entries.move_to_end(key)
-                self._cold_entry = None
+                if self._window is not None:
+                    self._window_bytes -= self._window.pop(key, 0)
+                self._last_insert = None
         if found is not None:
             stored = found[0]
             if carrier is not None:
@@ -497,31 +504,47 @@ class ParseMemo(Generic[_V]):
     def _insert(self, key: tuple[str, object, bytes], stored: _Shared | bytes, weight: int) -> None:
         if self._capacity <= 0 or weight > self._max_bytes:
             return
+        window = self._window
         replacing = False
         while len(self._entries) >= self._capacity or self._bytes + weight > self._max_bytes:
-            _old_key, (_old_value, old_weight) = self._entries.popitem(last=False)
+            if window and (
+                len(window) * 4 >= self._capacity
+                or self._window_bytes * 4 >= self._max_bytes
+                or self._window_bytes >= self._max_entry_bytes
+            ):
+                old_key, old_weight = window.popitem(last=False)
+                self._window_bytes -= old_weight
+                del self._entries[old_key]
+            else:
+                old_key, (_, old_weight) = self._entries.popitem(last=False)
+                if window:
+                    self._window_bytes -= window.pop(old_key, 0)
             self._bytes -= old_weight
             replacing = True
         entry = (stored, weight)
         self._entries[key] = entry
-        self._cold_entry = None
+        self._last_insert = None
         self._bytes += weight
-        if replacing and self._scan_resistant:
-            # Bimodal insertion: a sequential scan larger than the budget would
-            # otherwise evict every hit just before its next visit. Admit most
-            # replacements at the cold end until a hit promotes them. One in
-            # sixteen starts hot so a changing working set can displace old data.
+        if replacing and window is not None:
+            # Most replacements compete for one maximum entry's worth of
+            # recent space (up to a quarter by bytes or count) until reused.
+            # Admit one in sixteen directly to age out stale entries.
+            # The window indexes existing keys, never a second parse or body.
             self._replacements += 1
             if self._replacements % 16:
-                self._entries.move_to_end(key, last=False)
-                self._cold_entry = entry
+                window[key] = weight
+                self._window_bytes += weight
+                self._last_insert = entry
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
             self._bytes = 0
+            if self._window is not None:
+                self._window.clear()
+            self._window_bytes = 0
             self._replacements = 0
-            self._cold_entry = None
+            self._last_insert = None
 
 
 class ValueMemo(Generic[_V]):
