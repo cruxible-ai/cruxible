@@ -793,6 +793,43 @@ def test_request_carrier_outlives_lru_eviction_and_keeps_detached_values_indepen
     assert calls == [b"first", b"second", b"first"]
 
 
+def test_request_carrier_bounds_parse_bytes_and_suspends_cleanly(monkeypatch):
+    from cruxible_client.contracts import content_memo
+
+    monkeypatch.setattr(content_memo, "_REQUEST_CARRIER_MAX_PARSE_BYTES", 200)
+    memo = ParseMemo(capacity=1, max_bytes=1)
+    calls = []
+
+    def parsed(body):
+        calls.append(body)
+        return _Leaf(tags=[body.decode()], meta={})
+
+    with artifact_request():
+        # One oversized artifact exceeding the carrier byte cap still stays pinned on its own.
+        big_body = b"x" * 100
+        big = memo.parse(big_body, "big", "codec", lambda: parsed(big_body))
+        assert memo.parse(big_body, "big", "codec", lambda: parsed(big_body)) is big
+        assert len(calls) == 1
+
+        # Subsequent parses evict older entries once total parse bytes exceed the cap.
+        second_body = b"y" * 100
+        second = memo.parse(second_body, "second", "codec", lambda: parsed(second_body))
+        carrier = content_memo._REQUEST_CARRIER.get()
+        assert carrier is not None
+        assert len(carrier.parses) == 1
+        assert memo.parse(second_body, "second", "codec", lambda: parsed(second_body)) is second
+
+        # Suspending the request carrier pauses retention for whole-history passes
+        # without losing what the enclosing request already carried.
+        with content_memo.suspend_artifact_request():
+            assert content_memo._REQUEST_CARRIER.get() is None
+            memo.parse(b"scan", "scan", "codec", lambda: parsed(b"scan"))
+        assert content_memo._REQUEST_CARRIER.get() is carrier
+        assert len(carrier.parses) == 1
+        assert memo.parse(second_body, "second", "codec", lambda: parsed(second_body)) is second
+    assert len(calls) == 3
+
+
 def test_request_carrier_keys_include_parser_path_codec_and_exact_bytes():
     memo = ParseMemo(capacity=1, max_bytes=1)
     other = ParseMemo(capacity=1, max_bytes=1)

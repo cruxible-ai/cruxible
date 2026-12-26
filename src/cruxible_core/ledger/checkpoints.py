@@ -92,6 +92,7 @@ from cruxible_client.contracts.canonical import (
     semantic_projection,
     typed_digest,
 )
+from cruxible_client.contracts.content_memo import suspend_artifact_request
 from cruxible_client.contracts.errors import CruxibleError, ReplayCheckpointError
 from cruxible_client.contracts.merkle import (
     MANIFEST_MERKLE_DOMAINS,
@@ -735,61 +736,63 @@ def _rederive_prefix(
         )
     ]
     principals = genesis_principals.principals
-    for index, record in enumerate(records, start=1):
-        parent = prefix[-1]
-        if record.compiler_digest != parent.compiler.rule_digest:
-            raise ReplayCheckpointError("checkpoint prefix compiler boundary differs")
-        oid = history[index]
-        # Spelled as replay spells it, list and not set: a duplicated approval
-        # digest must raise here exactly as it would there, never fold away.
-        approvals = tuple(
-            sorted(
-                approval_digest(submission.attestation).tagged for submission in record.approvals
+    with suspend_artifact_request():
+        for index, record in enumerate(records, start=1):
+            parent = prefix[-1]
+            if record.compiler_digest != parent.compiler.rule_digest:
+                raise ReplayCheckpointError("checkpoint prefix compiler boundary differs")
+            oid = history[index]
+            # Spelled as replay spells it, list and not set: a duplicated approval
+            # digest must raise here exactly as it would there, never fold away.
+            approvals = tuple(
+                sorted(
+                    approval_digest(submission.attestation).tagged
+                    for submission in record.approvals
+                )
             )
-        )
-        semantic_root = semantic_root_for_record(
-            record,
-            approval_digests=approvals,
-            parent_semantic_root=parent.semantic_root.tagged,
-        )
-        descriptor = GenerationDescriptor(
-            semantic_root=semantic_root.value,
-            git_oid=oid,
-            parent_generation_root=parent.generation_root.value,
-        )
-        if any(path.startswith(_PRINCIPAL_PATH_PREFIX) for path in record.candidate.scope):
-            if "principals/daemon.json" in record.candidate.scope:
-                parent_daemon = parent.principals.require_active("daemon")
-                if not ledger.verify_commit_with_public_key(
-                    oid,
-                    principal_id="daemon",
-                    public_key_hex=parent_daemon.public_key,
-                ):
-                    raise ReplayCheckpointError(
-                        "checkpoint prefix daemon rotation signature does not verify"
-                    )
-            # Registry transitions are rare and each one is read from exactly the
-            # generation that made it, so the timeline never drifts.
-            snapshot = _principals_at(ledger, oid=oid, semantic_root=semantic_root.tagged)
-            principals = snapshot.principals
-        else:
-            snapshot = PrincipalRegistrySnapshot(
-                semantic_root=semantic_root.tagged,
-                principals=principals,
+            semantic_root = semantic_root_for_record(
+                record,
+                approval_digests=approvals,
+                parent_semantic_root=parent.semantic_root.tagged,
             )
-        prefix.append(
-            CheckpointGeneration(
-                sequence=index,
-                oid=oid,
-                semantic_root=semantic_root,
-                descriptor=descriptor,
-                generation_root=generation_root(descriptor),
-                principals=snapshot,
-                record=record if index == sequence else None,
-                compiler=compiler_after_record(record),
-                record_digest=record.changeset_digest,
+            descriptor = GenerationDescriptor(
+                semantic_root=semantic_root.value,
+                git_oid=oid,
+                parent_generation_root=parent.generation_root.value,
             )
-        )
+            if any(path.startswith(_PRINCIPAL_PATH_PREFIX) for path in record.candidate.scope):
+                if "principals/daemon.json" in record.candidate.scope:
+                    parent_daemon = parent.principals.require_active("daemon")
+                    if not ledger.verify_commit_with_public_key(
+                        oid,
+                        principal_id="daemon",
+                        public_key_hex=parent_daemon.public_key,
+                    ):
+                        raise ReplayCheckpointError(
+                            "checkpoint prefix daemon rotation signature does not verify"
+                        )
+                # Registry transitions are rare and each one is read from exactly the
+                # generation that made it, so the timeline never drifts.
+                snapshot = _principals_at(ledger, oid=oid, semantic_root=semantic_root.tagged)
+                principals = snapshot.principals
+            else:
+                snapshot = PrincipalRegistrySnapshot(
+                    semantic_root=semantic_root.tagged,
+                    principals=principals,
+                )
+            prefix.append(
+                CheckpointGeneration(
+                    sequence=index,
+                    oid=oid,
+                    semantic_root=semantic_root,
+                    descriptor=descriptor,
+                    generation_root=generation_root(descriptor),
+                    principals=snapshot,
+                    record=record if index == sequence else None,
+                    compiler=compiler_after_record(record),
+                    record_digest=record.changeset_digest,
+                )
+            )
     if len(prefix) != sequence + 1:
         raise ReplayCheckpointError("checkpoint coordinate is missing accepted change-set records")
     head = prefix[-1]

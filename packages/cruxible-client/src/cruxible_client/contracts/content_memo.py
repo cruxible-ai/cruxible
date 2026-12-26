@@ -358,12 +358,42 @@ class _Shared:
 _SEALED_WEIGHT = 5
 
 
-class _RequestCarrier:
-    """Strong ownership until the outermost request exits, independent of LRU budgets."""
+#: Soft cap on request-scoped parse retention. Normal writes and queries stay
+#: far below this, while a single oversized artifact always fits; full-corpus
+#: reads cannot bypass process ParseMemo budgets for the whole request.
+_REQUEST_CARRIER_MAX_PARSE_BYTES = 64 * 1024 * 1024
 
-    def __init__(self) -> None:
-        self.parses: dict[tuple[object, ...], _Shared | bytes] = {}
+
+class _RequestCarrier:
+    """Strong ownership until the outermost request exits, bounded against scans."""
+
+    def __init__(self, *, max_parse_bytes: int | None = None) -> None:
+        self.parses: OrderedDict[tuple[object, ...], tuple[_Shared | bytes, int]] = OrderedDict()
+        self._parse_bytes = 0
+        self._max_parse_bytes = (
+            _REQUEST_CARRIER_MAX_PARSE_BYTES if max_parse_bytes is None else max_parse_bytes
+        )
         self.derived: dict[tuple[object, ...], object] = {}
+
+    def get_parse(self, key: tuple[object, ...]) -> _Shared | bytes | None:
+        entry = self.parses.get(key)
+        if entry is None:
+            return None
+        self.parses.move_to_end(key)
+        return entry[0]
+
+    def put_parse(self, key: tuple[object, ...], stored: _Shared | bytes, weight: int) -> None:
+        existing = self.parses.get(key)
+        if existing is not None:
+            self._parse_bytes -= existing[1]
+        self.parses[key] = (stored, weight)
+        self._parse_bytes += weight
+        self.parses.move_to_end(key)
+        # Always keep at least the newest parse so one oversized artifact stays
+        # shared across all stages of its own write.
+        while len(self.parses) > 1 and self._parse_bytes > self._max_parse_bytes:
+            _, (_, evicted_weight) = self.parses.popitem(last=False)
+            self._parse_bytes -= evicted_weight
 
 
 _REQUEST_CARRIER: ContextVar[_RequestCarrier | None] = ContextVar(
@@ -383,6 +413,24 @@ def artifact_request() -> Iterator[None]:
         yield
         return
     token = _REQUEST_CARRIER.set(_RequestCarrier())
+    try:
+        yield
+    finally:
+        _REQUEST_CARRIER.reset(token)
+
+
+@contextmanager
+def suspend_artifact_request() -> Iterator[None]:
+    """Pause request-wide parse retention during a whole-history rebuild pass.
+
+    A cold rebuild walks every historical artifact once; keeping every parsed
+    record in the enclosing request carrier bypasses the bounded process caches
+    for the entire request. Process memos still serve and bound each parse.
+    """
+    if _REQUEST_CARRIER.get() is None:
+        yield
+        return
+    token = _REQUEST_CARRIER.set(None)
     try:
         yield
     finally:
@@ -452,7 +500,7 @@ class ParseMemo(Generic[_V]):
             return parse()
         carrier = _REQUEST_CARRIER.get()
         request_key = (self, *key)
-        stored = None if carrier is None else carrier.parses.get(request_key)
+        stored = None if carrier is None else carrier.get_parse(request_key)
         if stored is not None:
             if isinstance(stored, _Shared):
                 return stored.value  # type: ignore[return-value]
@@ -467,9 +515,9 @@ class ParseMemo(Generic[_V]):
                     self._window_bytes -= self._window.pop(key, 0)
                 self._last_insert = None
         if found is not None:
-            stored = found[0]
+            stored, weight = found
             if carrier is not None:
-                carrier.parses[request_key] = stored
+                carrier.put_parse(request_key, stored, weight)
             if isinstance(stored, _Shared):
                 return stored.value  # type: ignore[return-value]
             return pickle.loads(stored)  # type: ignore[no-any-return]
@@ -495,10 +543,12 @@ class ParseMemo(Generic[_V]):
                 elif isinstance(existing[0], _Shared):
                     # A concurrent miss already published this exact parse.
                     # The request and every secondary lookup must use its winner.
-                    stored_value = existing[0]
-                    value = stored_value.value  # type: ignore[assignment]
+                    winner = existing[0]
+                    stored_value = winner
+                    weight = existing[1]
+                    value = winner.value  # type: ignore[assignment]
         if carrier is not None:
-            carrier.parses[request_key] = stored_value
+            carrier.put_parse(request_key, stored_value, weight)
         return value
 
     def _insert(self, key: tuple[str, object, bytes], stored: _Shared | bytes, weight: int) -> None:
@@ -582,6 +632,7 @@ __all__ = [
     "FrozenDict",
     "FrozenList",
     "artifact_request",
+    "suspend_artifact_request",
     "request_derive",
     "ParseMemo",
     "ValueMemo",

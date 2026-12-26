@@ -23,6 +23,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from cruxible_client.contracts.content_memo import suspend_artifact_request
 from cruxible_client.contracts.errors import ProposalIntegrityError
 from cruxible_client.contracts.primitives import canonical_json, new_id
 from cruxible_client.contracts.proposal_models import (
@@ -756,19 +757,20 @@ class ProposalIndex:
         connection.execute("DELETE FROM proposal_subjects")
         connection.execute("DELETE FROM proposal_provider_refs")
         connection.execute("DELETE FROM proposal_readmissions")
-        for pid in sorted(set(admissions) | set(evaluations) | set(withdrawals)):
-            self._put(
-                connection,
-                self._row(
+        with suspend_artifact_request():
+            for pid in sorted(set(admissions) | set(evaluations) | set(withdrawals)):
+                self._put(
+                    connection,
+                    self._row(
+                        evidence,
+                        admissions.get(pid),
+                        evaluations.get(pid),
+                        withdrawals.get(pid),
+                        marker["epoch"],
+                        0,
+                    ),
                     evidence,
-                    admissions.get(pid),
-                    evaluations.get(pid),
-                    withdrawals.get(pid),
-                    marker["epoch"],
-                    0,
-                ),
-                evidence,
-            )
+                )
         if self._inventory(evidence) != inventory:
             raise ProposalIntegrityError("proposal source changed during reconstruction")
         self._progress(connection, evidence, marker)
