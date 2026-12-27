@@ -159,3 +159,126 @@ def test_record_reuse_keeps_fresh_source_checks_and_detached_models(instance, mo
             history.read_member_record(location, lambda oid, path: None)
         with pytest.raises(SettlementIntegrityError, match="not canonical"):
             history.read_member_record(location, lambda oid, path: load(oid, path) + b" ")
+
+
+def test_oversized_claim_scans_share_one_bounded_set_of_parses(instance, monkeypatch):
+    import gc
+    import weakref
+
+    from cruxible_client.contracts import claims
+    from cruxible_core.service.discovery.next import _historical_claim_artifact
+
+    coordinate = instance.accepted_coordinate()
+    with instance.bind_accepted_projection(coordinate) as projection:
+        rows = tuple(projection.typed.envelopes(kind="claim"))
+    bodies = instance.blobs_at(coordinate.git_oid, tuple(row.path for row in rows))
+    capacity = 4
+    assert len(rows) > capacity
+    parses = claims._CLAIM_PARSES
+    parses.clear()
+    monkeypatch.setattr(parses, "_capacity", capacity)
+    instance.derived.clear()
+    seen = []
+    parse = claims._parse_claim
+
+    def counted(raw, *, path):
+        value = parse(raw, path=path)
+        seen.append(weakref.ref(value))
+        return value
+
+    monkeypatch.setattr(claims, "_parse_claim", counted)
+
+    def scan(history):
+        # Alternate exact-byte reads with the accepted-location shortcut.
+        # The scan itself must never be a strong owner between passes.
+        for row in rows:
+            direct = claims.parse_claim(bodies[row.path], path=row.path)
+            located = _historical_claim_artifact(
+                instance,
+                coordinate=coordinate,
+                identity=row.identity,
+                digest=row.artifact_digest,
+                history_reader=history,
+            )
+            assert located is direct
+            assert instance.parsed_claim_memo.get((row.path, row.artifact_digest)) is direct
+
+    with instance.accepted_history_reader() as history:
+        scan(history)
+        assert len(seen) == len(rows)
+        scan(history)
+    gc.collect()
+    assert len(seen) < 2 * len(rows)  # cyclic LRU thrashing would miss every time
+    assert sum(ref() is not None for ref in seen) == capacity
+    held = next(ref() for ref in seen if ref() is not None)
+    key = (claims.claim_path(held.identity.name), claims.claim_artifact_digest(held).tagged)
+    assert instance.parsed_claim_memo.get(key) is held
+    instance.derived.clear()
+    assert instance.parsed_claim_memo.get(key) is None
+    assert claims.parse_claim(bodies[key[0]], path=key[0]) is held
+    parses.clear()
+
+
+def test_released_verified_and_exact_reads_share_only_one_retained_record(instance, monkeypatch):
+    import gc
+    import weakref
+
+    from cruxible_client.contracts.content_memo import ParseMemo
+    from cruxible_core.ledger import recovery
+
+    memo = ParseMemo(capacity=1, max_bytes=16 << 20)
+    monkeypatch.setattr(settlement, "_CHANGE_SET_PARSES", memo)
+    recovery.reset_released_records()
+    instance.verified_change_set_records.clear()
+    with instance.accepted_history_reader() as history:
+        generation = history.generation(history.sequence - 1)
+    released = instance.accepted_history()[generation.sequence]
+    assert released.retained_record is None
+    raw = instance.blob_at(generation.git_oid, generation.source_record_path)
+    record = settlement.parse_change_set_record(raw, path=generation.source_record_path)
+    assert released.record is record
+    with pytest.raises(SettlementIntegrityError):
+        _ = replace(released, sequence=released.sequence + 1).record
+    assert instance.retained_record_reader().read(generation) is record
+    assert instance.verified_change_set_records.get(generation).record() is record
+    path = record.members[0].path
+    inherited = instance._projection_history((path,))
+    change = next(c for c in inherited[path] if c.sequence == generation.sequence)
+    assert change.record_path == generation.source_record_path
+    assert change.changeset_digest == record.changeset_digest
+    assert change.candidate_digest == record.candidate_digest
+    ref = weakref.ref(record)
+    del record
+    # Evict the exact parse. Neither locator nor its path index owns another tree.
+    settlement.parse_change_set_record(raw, path="other")
+    gc.collect()
+    assert ref() is None
+    # Activating another change to this member only needs its verified history.
+    # It must not reparse every sibling's proofs after the exact memo evicts it.
+    with monkeypatch.context() as patch:
+
+        def fail(*args, **kwargs):
+            pytest.fail("prior member history reparsed an evicted receipt")
+
+        patch.setattr(settlement, "_parse_change_set_record", fail)
+        assert instance._projection_history((path,)) == inherited
+        with instance.accepted_history_reader() as history:
+            location = next(
+                item
+                for item in history.member_history(path)
+                if item.sequence == generation.sequence
+            )
+            reader = instance.retained_record_reader()
+            for forged in (
+                replace(location, artifact_digest="wrong"),
+                replace(location, member_ordinal=-1),
+                replace(location, artifact_kind="wrong"),
+                replace(location, member_path="wrong"),
+            ):
+                with pytest.raises(ProjectionIntegrityError, match="locator differs"):
+                    reader.verify_member_location(generation, forged, None)
+    with monkeypatch.context() as patch:
+        patch.setattr(instance, "blob_at", lambda oid, path: None)
+        with pytest.raises(ProjectionIntegrityError, match="source record is unavailable"):
+            instance._projection_history((path,))
+    assert released.record is instance.retained_record_reader().read(generation)

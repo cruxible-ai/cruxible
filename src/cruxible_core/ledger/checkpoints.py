@@ -72,7 +72,7 @@ import re
 import secrets
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextvars import Context
 from dataclasses import dataclass
 from pathlib import Path
@@ -92,6 +92,7 @@ from cruxible_client.contracts.canonical import (
     semantic_projection,
     typed_digest,
 )
+from cruxible_client.contracts.content_memo import suspend_artifact_request
 from cruxible_client.contracts.errors import CruxibleError, ReplayCheckpointError
 from cruxible_client.contracts.merkle import (
     MANIFEST_MERKLE_DOMAINS,
@@ -242,6 +243,7 @@ class CheckpointGeneration:
     principals: PrincipalRegistrySnapshot
     record: ChangeSetRecord | None
     compiler: CompilerCoordinate
+    record_digest: str | None = None
 
 
 class CheckpointSeed:
@@ -615,12 +617,15 @@ def load_checkpoint_file(directory: Path) -> ReplayCheckpointFileV3 | None:
     return record
 
 
-def _prefix_records(
+_CHECKPOINT_RECORD_BATCH: Final = 16
+
+
+def _iter_prefix_records(
     tree: Mapping[str, bytes],
     *,
     sequence: int,
-) -> tuple[ChangeSetRecord, ...]:
-    """Read every accepted change-set record of the prefix from one signed tree.
+) -> Iterator[ChangeSetRecord]:
+    """Stream every accepted change-set record of the prefix from one signed tree.
 
     `changesets/` is append-only in accepted history -- replay refuses any
     generation that rewrites a predecessor's record -- so the tree at the
@@ -628,30 +633,29 @@ def _prefix_records(
     settled, under the same daemon signature.
     """
 
-    records: list[ChangeSetRecord] = []
     for index in range(1, sequence + 1):
         path = f"changesets/cs-{index:020d}.json"
-        content = tree.get(path)
-        if content is None:
+        if path not in tree:
             raise ReplayCheckpointError(
                 f"checkpoint coordinate is missing an accepted change-set record: {path}"
             )
-        record = parse_change_set_record(content, path=path)
-        if record.sequence != index:
-            raise ReplayCheckpointError("accepted change-set record sequence differs from its path")
-        records.append(record)
-    present = {path for path in tree if path.startswith("changesets/")}
-    if len(present) != sequence:
+    present_count = sum(1 for path in tree if path.startswith("changesets/"))
+    if present_count != sequence:
         raise ReplayCheckpointError(
             "checkpoint coordinate carries change-set records outside its own history"
         )
-    return tuple(records)
+    for index in range(1, sequence + 1):
+        path = f"changesets/cs-{index:020d}.json"
+        record = parse_change_set_record(tree[path], path=path)
+        if record.sequence != index:
+            raise ReplayCheckpointError("accepted change-set record sequence differs from its path")
+        yield record
 
 
-def _prefix_records_at(
+def _iter_prefix_records_at(
     ledger: GitLedger, *, oid: str, sequence: int
-) -> tuple[ChangeSetRecord, ...]:
-    """`_prefix_records` reading only the coordinate's change-set records."""
+) -> Iterator[ChangeSetRecord]:
+    """Stream the coordinate's change-set records in small blob batches."""
 
     names = ledger.tree_child_names(oid, "changesets") if sequence else ()
     paths = tuple(f"changesets/cs-{index:020d}.json" for index in range(1, sequence + 1))
@@ -659,8 +663,24 @@ def _prefix_records_at(
         raise ReplayCheckpointError(
             "checkpoint coordinate carries change-set records outside its own history"
         )
-    blobs = ledger.blobs_at(oid, paths)
-    return _prefix_records(blobs, sequence=sequence)
+    selected = ledger.blob_entries_at(oid, paths)
+    entries_by_path = {entry.path: entry.oid for entry in selected}
+    for path in paths:
+        if path not in entries_by_path:
+            raise ReplayCheckpointError(
+                f"checkpoint coordinate is missing an accepted change-set record: {path}"
+            )
+    for start in range(0, sequence, _CHECKPOINT_RECORD_BATCH):
+        chunk = paths[start : start + _CHECKPOINT_RECORD_BATCH]
+        blobs = ledger.read_blobs(tuple(entries_by_path[path] for path in chunk))
+        for offset, path in enumerate(chunk):
+            index = start + offset + 1
+            record = parse_change_set_record(blobs[entries_by_path[path]], path=path)
+            if record.sequence != index:
+                raise ReplayCheckpointError(
+                    "accepted change-set record sequence differs from its path"
+                )
+            yield record
 
 
 def _principals_at(
@@ -686,11 +706,17 @@ def _rederive_prefix(
     *,
     genesis: VerifiedGenesis,
     history: tuple[str, ...],
-    records: tuple[ChangeSetRecord, ...],
+    records: Iterator[ChangeSetRecord],
+    sequence: int,
     head_principals: Callable[[str], PrincipalRegistrySnapshot],
     compiler: CompilerCoordinate,
 ) -> tuple[CheckpointGeneration, ...]:
-    """Rebuild the whole prefix coordinate chain from the verified genesis forward."""
+    """Rebuild the whole prefix coordinate chain from the verified genesis forward.
+
+    Only the head generation retains its parsed ChangeSetRecord; every earlier
+    generation keeps only its verified changeset digest so startup memory stays
+    bounded regardless of history length.
+    """
 
     genesis_principals = principal_registry_from_tree(
         genesis.tree,
@@ -706,63 +732,69 @@ def _rederive_prefix(
             principals=genesis_principals,
             record=None,
             compiler=compiler,
+            record_digest=None,
         )
     ]
     principals = genesis_principals.principals
-    for index, record in enumerate(records, start=1):
-        parent = prefix[-1]
-        if record.compiler_digest != parent.compiler.rule_digest:
-            raise ReplayCheckpointError("checkpoint prefix compiler boundary differs")
-        oid = history[index]
-        # Spelled as replay spells it, list and not set: a duplicated approval
-        # digest must raise here exactly as it would there, never fold away.
-        approvals = tuple(
-            sorted(
-                approval_digest(submission.attestation).tagged for submission in record.approvals
+    with suspend_artifact_request():
+        for index, record in enumerate(records, start=1):
+            parent = prefix[-1]
+            if record.compiler_digest != parent.compiler.rule_digest:
+                raise ReplayCheckpointError("checkpoint prefix compiler boundary differs")
+            oid = history[index]
+            # Spelled as replay spells it, list and not set: a duplicated approval
+            # digest must raise here exactly as it would there, never fold away.
+            approvals = tuple(
+                sorted(
+                    approval_digest(submission.attestation).tagged
+                    for submission in record.approvals
+                )
             )
-        )
-        semantic_root = semantic_root_for_record(
-            record,
-            approval_digests=approvals,
-            parent_semantic_root=parent.semantic_root.tagged,
-        )
-        descriptor = GenerationDescriptor(
-            semantic_root=semantic_root.value,
-            git_oid=oid,
-            parent_generation_root=parent.generation_root.value,
-        )
-        if any(path.startswith(_PRINCIPAL_PATH_PREFIX) for path in record.candidate.scope):
-            if "principals/daemon.json" in record.candidate.scope:
-                parent_daemon = parent.principals.require_active("daemon")
-                if not ledger.verify_commit_with_public_key(
-                    oid,
-                    principal_id="daemon",
-                    public_key_hex=parent_daemon.public_key,
-                ):
-                    raise ReplayCheckpointError(
-                        "checkpoint prefix daemon rotation signature does not verify"
-                    )
-            # Registry transitions are rare and each one is read from exactly the
-            # generation that made it, so the timeline never drifts.
-            snapshot = _principals_at(ledger, oid=oid, semantic_root=semantic_root.tagged)
-            principals = snapshot.principals
-        else:
-            snapshot = PrincipalRegistrySnapshot(
-                semantic_root=semantic_root.tagged,
-                principals=principals,
+            semantic_root = semantic_root_for_record(
+                record,
+                approval_digests=approvals,
+                parent_semantic_root=parent.semantic_root.tagged,
             )
-        prefix.append(
-            CheckpointGeneration(
-                sequence=index,
-                oid=oid,
-                semantic_root=semantic_root,
-                descriptor=descriptor,
-                generation_root=generation_root(descriptor),
-                principals=snapshot,
-                record=record,
-                compiler=compiler_after_record(record),
+            descriptor = GenerationDescriptor(
+                semantic_root=semantic_root.value,
+                git_oid=oid,
+                parent_generation_root=parent.generation_root.value,
             )
-        )
+            if any(path.startswith(_PRINCIPAL_PATH_PREFIX) for path in record.candidate.scope):
+                if "principals/daemon.json" in record.candidate.scope:
+                    parent_daemon = parent.principals.require_active("daemon")
+                    if not ledger.verify_commit_with_public_key(
+                        oid,
+                        principal_id="daemon",
+                        public_key_hex=parent_daemon.public_key,
+                    ):
+                        raise ReplayCheckpointError(
+                            "checkpoint prefix daemon rotation signature does not verify"
+                        )
+                # Registry transitions are rare and each one is read from exactly the
+                # generation that made it, so the timeline never drifts.
+                snapshot = _principals_at(ledger, oid=oid, semantic_root=semantic_root.tagged)
+                principals = snapshot.principals
+            else:
+                snapshot = PrincipalRegistrySnapshot(
+                    semantic_root=semantic_root.tagged,
+                    principals=principals,
+                )
+            prefix.append(
+                CheckpointGeneration(
+                    sequence=index,
+                    oid=oid,
+                    semantic_root=semantic_root,
+                    descriptor=descriptor,
+                    generation_root=generation_root(descriptor),
+                    principals=snapshot,
+                    record=record if index == sequence else None,
+                    compiler=compiler_after_record(record),
+                    record_digest=record.changeset_digest,
+                )
+            )
+    if len(prefix) != sequence + 1:
+        raise ReplayCheckpointError("checkpoint coordinate is missing accepted change-set records")
     head = prefix[-1]
     head_registry = head_principals(head.semantic_root.tagged)
     if head_registry != head.principals:
@@ -810,18 +842,23 @@ def verify_checkpoint(
         )
 
     if verified:
-        records = _prefix_records_at(ledger, oid=body.git_oid, sequence=body.sequence)
         prefix = _rederive_prefix(
             ledger,
             genesis=genesis,
             history=history,
-            records=records,
+            records=_iter_prefix_records_at(ledger, oid=body.git_oid, sequence=body.sequence),
+            sequence=body.sequence,
             head_principals=lambda root: _principals_at(
                 ledger, oid=body.git_oid, semantic_root=root
             ),
             compiler=compiler,
         )
         _require_prefix_matches(ledger, body, prefix)
+        resolved_head = prefix[-1].record
+        if resolved_head is None:
+            raise ReplayCheckpointError("checkpoint coordinate head record is missing")
+        head_compiler_digest = resolved_head.compiler_digest
+        head_manifest_root = resolved_head.candidate.candidate_manifest_root
 
         def window() -> tuple[dict[str, bytes], EvaluatedTreeState]:
             tree = ledger.read_tree(body.git_oid)
@@ -832,13 +869,13 @@ def verify_checkpoint(
                     "checkpoint member manifest differs from its coordinate tree"
                 )
             record_domains = merkle_domains_for_generation(
-                CompilerCoordinate(rule_digest=records[-1].compiler_digest),
+                CompilerCoordinate(rule_digest=head_compiler_digest),
                 sequence=body.sequence,
             )
             merkle = verify_merkle_tree(
                 members, claimed_root=body.merkle_root, domains=record_domains
             )
-            if merkle.root.tagged != records[-1].candidate.candidate_manifest_root:
+            if merkle.root.tagged != head_manifest_root:
                 raise ReplayCheckpointError(
                     "checkpoint coordinate tree differs from the manifest root its change set "
                     "accepted"
@@ -855,12 +892,22 @@ def verify_checkpoint(
     tree = ledger.read_tree(body.git_oid)
     projected = semantic_projection(tree)
     members = manifest_for_tree(projected)
-    records = _prefix_records(tree, sequence=body.sequence)
+    prefix = _rederive_prefix(
+        ledger,
+        genesis=genesis,
+        history=history,
+        records=_iter_prefix_records(tree, sequence=body.sequence),
+        sequence=body.sequence,
+        head_principals=lambda root: principal_registry_from_tree(tree, semantic_root=root),
+        compiler=compiler,
+    )
+    head_record = prefix[-1].record
+    assert head_record is not None
     # The trie is rebuilt from the re-derived members and its root is required to
     # reproduce, so the warm cache the suffix updates in place is proven at the
     # cold start rather than trusted from the file.
     record_domains = merkle_domains_for_generation(
-        CompilerCoordinate(rule_digest=records[-1].compiler_digest),
+        CompilerCoordinate(rule_digest=head_record.compiler_digest),
         sequence=body.sequence,
     )
     try:
@@ -873,21 +920,12 @@ def verify_checkpoint(
         raise ReplayCheckpointError(
             "checkpoint merkle manifest root does not reproduce from its coordinate tree"
         ) from exc
-    if merkle.root.tagged != records[-1].candidate.candidate_manifest_root:
+    if merkle.root.tagged != head_record.candidate.candidate_manifest_root:
         raise ReplayCheckpointError(
             "checkpoint coordinate tree differs from the manifest root its change set accepted"
         )
     if members != body.members:
         raise ReplayCheckpointError("checkpoint member manifest differs from its coordinate tree")
-
-    prefix = _rederive_prefix(
-        ledger,
-        genesis=genesis,
-        history=history,
-        records=records,
-        head_principals=lambda root: principal_registry_from_tree(tree, semantic_root=root),
-        compiler=compiler,
-    )
     _require_prefix_matches(ledger, body, prefix)
 
     def verified_window() -> tuple[dict[str, bytes], EvaluatedTreeState]:

@@ -332,19 +332,19 @@ class ClaimVerdictReadContext:
     def __post_init__(self) -> None:
         from cruxible_core.indexes.evaluated_state import SelectedRows
 
-        object.__setattr__(
-            self,
-            "_tree",
-            SelectedRows(self._source, lambda: self.instance.paths_at(self.coordinate.git_oid)),
-        )
+        # Capturing self would make the tree keep the whole request (including
+        # every Claim and history record it read) alive until cyclic GC.
+        instance, oid, source_bytes = self.instance, self.coordinate.git_oid, self._source_bytes
 
-    def _source(self, path: str) -> bytes:
-        if path not in self._source_bytes:
-            content = self.instance.blob_at(self.coordinate.git_oid, path)
-            if content is None:
-                raise KeyError(path)
-            self._source_bytes[path] = content
-        return self._source_bytes[path]
+        def source(path: str) -> bytes:
+            if path not in source_bytes:
+                content = instance.blob_at(oid, path)
+                if content is None:
+                    raise KeyError(path)
+                source_bytes[path] = content
+            return source_bytes[path]
+
+        object.__setattr__(self, "_tree", SelectedRows(source, lambda: instance.paths_at(oid)))
 
     def prefetch(self, paths: tuple[str, ...]) -> None:
         wanted = tuple(dict.fromkeys(path for path in paths if path not in self._source_bytes))

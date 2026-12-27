@@ -163,6 +163,7 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     ("ArtifactVersionLocation", "occurrence_sequence"): "SETTLEMENT ORDER",
     ("AcceptedMemberLocation", "sequence"): "SETTLEMENT ORDER",
     ("GenerationRecordFacts", "sequence"): "SETTLEMENT ORDER",
+    ("PriorChange", "sequence"): "SETTLEMENT ORDER",
     # Canonical candidate timestamps are the author's assertion of when the
     # candidate was made; nothing checks them against a daemon clock.
     ("AuthoringIntent", "canonical_timestamp"): "ASSERTION TIME",

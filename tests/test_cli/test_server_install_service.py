@@ -40,7 +40,12 @@ def _config(tmp_path: Path, platform: str) -> ServiceInstallConfigV1:
     )
 
 
-def test_launchd_and_systemd_render_exact_start_flags_without_secrets(tmp_path: Path) -> None:
+def test_launchd_and_systemd_render_exact_start_flags_without_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An installer experiment must not pin the daemon allocator. See the
+    # repeated-read measurements in benchmarks/daemon_memory.md.
+    monkeypatch.setenv("PYTHONMALLOC", "malloc")
     darwin = _config(tmp_path, "darwin")
     plist = plistlib.loads(render_launchd_service(darwin))
     arguments = plist["ProgramArguments"]
@@ -49,6 +54,7 @@ def test_launchd_and_systemd_render_exact_start_flags_without_secrets(tmp_path: 
     assert arguments[arguments.index("--socket") + 1] == darwin.socket_path
     assert plist["RunAtLoad"] is True
     assert plist["KeepAlive"] == {"SuccessfulExit": False}
+    assert "PYTHONMALLOC" not in plist["EnvironmentVariables"]
     # Normal priority on both platforms, never launchd's default throttling.
     assert plist["ProcessType"] == "Interactive"
 
@@ -57,6 +63,9 @@ def test_launchd_and_systemd_render_exact_start_flags_without_secrets(tmp_path: 
     assert f'ExecStart="{linux.executable}" "server" "start"' in unit
     assert '"--capability-ceiling" "governed_write"' in unit
     assert "Restart=on-failure" in unit
+    assert all(
+        "PYTHONMALLOC" not in line for line in unit.splitlines() if line.startswith("Environment=")
+    )
     assert "Nice=0" in unit.splitlines()
     for forbidden in ("bearer", "bootstrap", "password", "secret", "token"):
         assert forbidden.encode() not in (render_launchd_service(darwin) + unit.encode()).lower()

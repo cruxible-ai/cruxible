@@ -52,6 +52,7 @@ from cruxible_core.proposals.settlement import (
     VerifiedGenerationBundle,
     render_generation_descriptor,
 )
+from cruxible_core.query.explanation import PriorChange
 from cruxible_core.runtime.phase_timing import timed_phase
 from cruxible_core.storage.acceptance import flush_acceptance
 from cruxible_core.storage.cas import BodyProjectionProtocol, ContentAddressedBodyStore
@@ -106,8 +107,8 @@ _LOCAL_KINDS = frozenset(
     }
 )
 
-# The verified change-set records that touched each of these paths, at the base.
-MemberHistory = Callable[[Sequence[str]], tuple[tuple[str, ChangeSetRecord], ...]]
+# The verified history inherited by each changed path at the base.
+MemberHistory = Callable[[Sequence[str]], Mapping[str, tuple[PriorChange, ...]]]
 
 
 class ActivationCrashHook(Protocol):
@@ -256,18 +257,24 @@ class ActivationPublisher:
                         raise ProjectionIntegrityError("verified successor changeset is absent")
                     timings["git_traversal"] += time.perf_counter_ns() - t0
                 prior = self.member_history(tuple(sorted(members)))
-                if any(record.sequence >= bundle.record.sequence for _path, record in prior):
+                if any(
+                    change.sequence >= bundle.record.sequence
+                    for changes in prior.values()
+                    for change in changes
+                ):
                     raise ProjectionIntegrityError(
                         "derived-index member history is not before the delta"
                     )
-                records = (*prior, (bundle.record_path, bundle.record))
+                # Every compiled member is checked against this successor below.
+                # Only its revision count and history need predecessor facts.
                 t1 = time.perf_counter_ns()
                 parsed = parse_projection_tree(
                     {p: body for p, body in inputs.items() if p in members},
                     bodies=self.bodies,
                     coordinate=request,
                     accepted_coordinates_by_sequence=accepted_coordinates,
-                    selected_member_history=records,
+                    selected_member_history=((bundle.record_path, bundle.record),),
+                    prior_history=prior,
                     carry_members=True,
                 )
                 timings["parse_normalize"] += time.perf_counter_ns() - t1

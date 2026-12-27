@@ -11,6 +11,7 @@ memoized derivation over the slots they touch.
 
 from __future__ import annotations
 
+import threading
 from collections import OrderedDict, defaultdict
 from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
@@ -68,7 +69,11 @@ _RESOLUTION_MEMO: (
 # inside its time-invariance interval. Partitioned by caller access scope so
 # unprivileged and privileged callers never contaminate each other.
 _SLOT_MEMO_CAPACITY = 16384
+_SLOT_MEMO_MAX_BYTES = 24 * 1024 * 1024
 _SLOT_MEMO: "OrderedDict[tuple[str, str, str, bytes], _RememberedSlot]" = OrderedDict()
+_SLOT_MEMO_WEIGHTS: "dict[tuple[str, str, str, bytes], int]" = {}
+_SLOT_MEMO_BYTES = 0
+_SLOT_MEMO_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -81,12 +86,67 @@ class _RememberedSlot:
     verdicts: dict[str, ClaimVerdictResult]
 
 
+def _slot_weight(key: tuple[str, str, str, bytes], slot: _RememberedSlot) -> int:
+    """Estimated retained heap bytes for one remembered slot entry."""
+
+    key_bytes = len(key[0]) + len(key[1]) + len(key[2]) + len(key[3])
+    return (
+        1536
+        + key_bytes
+        + len(slot.members) * 256
+        + len(slot.observed) * 512
+        + len(slot.statuses) * 192
+        + len(slot.verdicts) * 4096
+    )
+
+
+def _slot_memo_get(key: tuple[str, str, str, bytes]) -> _RememberedSlot | None:
+    with _SLOT_MEMO_LOCK:
+        entry = _SLOT_MEMO.get(key)
+        if entry is None:
+            return None
+        _SLOT_MEMO.move_to_end(key)
+        return entry
+
+
+def _slot_memo_put(key: tuple[str, str, str, bytes], slot: _RememberedSlot) -> None:
+    global _SLOT_MEMO_BYTES
+    weight = _slot_weight(key, slot)
+    with _SLOT_MEMO_LOCK:
+        max_entries = _SLOT_MEMO_CAPACITY
+        max_bytes = _SLOT_MEMO_MAX_BYTES
+        if max_entries <= 0 or weight > max_bytes:
+            old_weight = _SLOT_MEMO_WEIGHTS.pop(key, None)
+            if old_weight is not None:
+                _SLOT_MEMO.pop(key, None)
+                _SLOT_MEMO_BYTES -= old_weight
+            return
+        old_weight = _SLOT_MEMO_WEIGHTS.get(key)
+        if old_weight is not None:
+            _SLOT_MEMO_BYTES -= old_weight
+        _SLOT_MEMO[key] = slot
+        _SLOT_MEMO_WEIGHTS[key] = weight
+        _SLOT_MEMO_BYTES += weight
+        _SLOT_MEMO.move_to_end(key)
+        while len(_SLOT_MEMO) > max_entries or _SLOT_MEMO_BYTES > max_bytes:
+            evicted_key, _ = _SLOT_MEMO.popitem(last=False)
+            _SLOT_MEMO_BYTES -= _SLOT_MEMO_WEIGHTS.pop(evicted_key, 0)
+
+
+def _slot_memo_clear() -> None:
+    global _SLOT_MEMO_BYTES
+    with _SLOT_MEMO_LOCK:
+        _SLOT_MEMO.clear()
+        _SLOT_MEMO_WEIGHTS.clear()
+        _SLOT_MEMO_BYTES = 0
+
+
 def reset_claim_resolution_memo(*, slots: bool = True) -> None:
     """Forget remembered derivations; activation keeps the validated slot answers."""
 
     memo_clear(_RESOLUTION_MEMO)
     if slots:
-        memo_clear(_SLOT_MEMO)
+        _slot_memo_clear()
 
 
 def _resolution_key(claim: ClaimArtifact) -> bytes:
@@ -244,7 +304,7 @@ def claim_resolution_statuses(
     if remember:
         candidates: dict[bytes, _RememberedSlot] = {}
         for slot_key, group in live_groups.items():
-            entry = memo_get(_SLOT_MEMO, (root, compiler, access_scope, slot_key))
+            entry = _slot_memo_get((root, compiler, access_scope, slot_key))
             if (
                 entry is not None
                 and entry.members == _slot_members(group)
@@ -370,11 +430,9 @@ def claim_resolution_statuses(
                     if claim.identity.qualified in verdicts
                 },
             )
-            memo_put(
-                _SLOT_MEMO,
+            _slot_memo_put(
                 (root, compiler, access_scope, slot_key),
                 remembered_slot,
-                capacity=_SLOT_MEMO_CAPACITY,
             )
     # The read's fixed landing position names presence, including damage and
     # repair. No body file check is necessary to publish or serve this entry.

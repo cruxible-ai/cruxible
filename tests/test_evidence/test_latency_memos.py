@@ -27,6 +27,61 @@ from cruxible_core.storage.read_positions import ReadPositions, read_positions, 
 from tests.core_support._knowledge_loop_support import seed_claims
 
 
+def test_capture_metadata_borrows_exact_parse_and_checks_presence_on_hits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+    import weakref
+
+    from cruxible_client.contracts import captures
+    from cruxible_client.contracts.cas_contracts import BodyAccessContext
+    from cruxible_client.contracts.content_memo import ParseMemo
+    from cruxible_client.contracts.errors import CasError
+    from cruxible_core.storage.capture_metadata import capture_envelope
+
+    instance, _owner = seed_claims(tmp_path)
+    store = instance.body_store()
+    access = BodyAccessContext(principal_id="test", can_read_body=True)
+    with instance.bind_accepted_projection(instance.accepted_coordinate()) as projection:
+        digest = projection.typed.connection.execute(
+            "SELECT capture_digest FROM captures LIMIT 1"
+        ).fetchone()[0]
+    memo = ParseMemo(capacity=1, max_bytes=1 << 20)
+    monkeypatch.setattr(captures, "_CAPTURE_ENVELOPE_PARSES", memo)
+    raw = store.read(digest, access=access)
+    envelope = captures.parse_capture_envelope(raw)
+    assert capture_envelope(store, digest, access=access) is envelope
+    ref = weakref.ref(envelope)
+    del envelope
+    memo.clear()
+    gc.collect()
+    assert ref() is None
+
+    held = capture_envelope(store, digest, access=access)
+    assert held is captures.parse_capture_envelope(raw)
+    assert store.erase(digest)
+    with pytest.raises(CasError, match="missing"):
+        capture_envelope(store, digest, access=access)
+
+
+def test_selected_tree_does_not_pin_the_request_and_its_parses(tmp_path: Path) -> None:
+    import gc
+    import weakref
+
+    instance, _owner = seed_claims(tmp_path)
+    coord = instance.accepted_coordinate()
+    context = ClaimVerdictReadContext(instance, coord)
+    with instance.bind_accepted_projection(coord) as projection:
+        row = next(iter(projection.typed.envelopes(kind="claim")))
+    context.claim(row.identity)
+    tree = context.tree
+    ref = weakref.ref(context)
+    del context
+    gc.collect()
+    assert ref() is None
+    assert tree[row.path] == instance.blob_at(coord.git_oid, row.path)
+
+
 def test_availability_memo_survives_append_landings_and_invalidates_on_erase(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

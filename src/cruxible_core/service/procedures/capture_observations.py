@@ -12,13 +12,12 @@ Each call's fetch is then recorded as one content observation (ruling 1a).
 from __future__ import annotations
 
 import threading
-from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from datetime import datetime
 from typing import Any
 
-from cruxible_client.contracts.captures import CaptureEnvelope, parse_capture_envelope
+from cruxible_client.contracts.captures import CaptureEnvelope
 from cruxible_client.contracts.errors import CruxibleError
 from cruxible_core.evidence.capture_erasures import CaptureErasureStore, erasure_journal_present
 from cruxible_core.evidence.claim_reobservations import (
@@ -28,13 +27,11 @@ from cruxible_core.evidence.claim_reobservations import (
     RowMap,
 )
 from cruxible_core.runtime.instance import PlaybillInstance
+from cruxible_core.storage.capture_metadata import capture_envelope
 from cruxible_core.storage.cas import BodyAccessContext
 from cruxible_core.storage.read_positions import body_present
 
 _ACCESS = BodyAccessContext(principal_id="capture-reuse", can_read_body=True)
-#: Parsed held envelopes, by digest: an immutable artifact parsed once per process.
-_ENVELOPES: OrderedDict[str, CaptureEnvelope] = OrderedDict()
-_ENVELOPES_CAPACITY = 4096
 _LOCK = threading.Lock()
 
 
@@ -76,14 +73,21 @@ class InstanceCaptureObservations:
             _proof_lost(store, proof) or not _proof_shown(store, proof) for proof in proofs
         ):
             return None
-        if body_present(store, digest) is False or body_present(store, commitment_digest) is False:
+        if body_present(store, commitment_digest) is False:
             return None
         if erasure_journal_present(self.instance) and CaptureErasureStore(self.instance).for_bodies(
             (commitment_digest, digest)
         ):
             return None
-        envelope = _held_envelope(store, digest)
-        if envelope is None or envelope.commitment.digest != commitment_digest:
+        try:
+            # The shared metadata lookup also checks envelope presence on a hit.
+            envelope = capture_envelope(store, digest, access=_ACCESS)
+        except (CruxibleError, ValueError):
+            return None
+        if (
+            not isinstance(envelope, CaptureEnvelope)
+            or envelope.commitment.digest != commitment_digest
+        ):
             return None
         return digest, envelope
 
@@ -186,25 +190,6 @@ def _proof_lost(store: Any, digest: str) -> bool:
     head = landings.head()
     kind = landings.last_completion(digest, identity=head.identity, sequence=head.sequence)
     return kind not in (None, "stored")
-
-
-def _held_envelope(store: Any, digest: str) -> CaptureEnvelope | None:
-    with _LOCK:
-        held = _ENVELOPES.get(digest)
-        if held is not None:
-            _ENVELOPES.move_to_end(digest)
-            return held
-    try:
-        parsed = parse_capture_envelope(store.read(digest, access=_ACCESS))
-    except (CruxibleError, ValueError):
-        return None
-    if not isinstance(parsed, CaptureEnvelope):
-        return None
-    with _LOCK:
-        _ENVELOPES[digest] = parsed
-        while len(_ENVELOPES) > _ENVELOPES_CAPACITY:
-            _ENVELOPES.popitem(last=False)
-    return parsed
 
 
 __all__ = ["InstanceCaptureObservations"]

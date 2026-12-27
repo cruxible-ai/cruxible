@@ -388,7 +388,17 @@ def _record_for_current_artifact(
 _HISTORY_VALUES: ValueMemo[_NormalizedProjectionValue] = ValueMemo(capacity=1024)
 
 
-def _history_value(path: str, record: ChangeSetRecord) -> _NormalizedProjectionValue:
+@dataclass(frozen=True, slots=True)
+class PriorChange:
+    """The verified part of a previous change used by a successor's history."""
+
+    record_path: str
+    candidate_digest: str
+    changeset_digest: str
+    sequence: int
+
+
+def _history_value(path: str, record: ChangeSetRecord | PriorChange) -> _NormalizedProjectionValue:
     # A generation's history entry is identical for every member it touched,
     # and is inherited verbatim by later revisions. Key every projected field.
     key = (path, record.candidate_digest, record.changeset_digest, record.sequence)
@@ -418,6 +428,7 @@ def accepted_artifact_explanation_facts(
     accepted_coordinates: Mapping[int, AcceptedGenerationCoordinate],
     claim_attestations: tuple[VerifiedClaimAttestationV1, ...] | None = None,
     carry_values: bool = False,
+    prior_changes: tuple[PriorChange, ...] = (),
 ) -> tuple[ProjectionFact, ...]:
     """Compile explanation facts only when a stored change set binds exact bytes.
 
@@ -478,11 +489,14 @@ def accepted_artifact_explanation_facts(
         # normalized subtrees. Only the explicit cold/read path walks them.
         return value if carry_values else deepcopy(normalize_projection_value(value))
 
-    history = [
+    # A generation can contain multiple occurrences, but appears once in the
+    # explanation. The current record supplies all law and governance evidence.
+    history = [_history_value(item.record_path, item) for item in dict.fromkeys(prior_changes)]
+    history.extend(
         _history_value(path, item)
         for path, item in records
         if artifact_path in _record_members(item)
-    ]
+    )
     return (
         ProjectionFact(
             schema_id=f"cruxible.{artifact_family}.governance",
@@ -562,6 +576,7 @@ def accepted_document_explanation_facts(
     coordinate: ProjectionCoordinateContext,
     accepted_coordinates: Mapping[int, AcceptedGenerationCoordinate],
     carry_values: bool = False,
+    prior_changes: tuple[PriorChange, ...] = (),
 ) -> tuple[ProjectionFact, ...]:
     """Retain the frozen Family-1 Document projection shape through an adapter."""
 
@@ -576,6 +591,7 @@ def accepted_document_explanation_facts(
         coordinate=coordinate,
         accepted_coordinates=accepted_coordinates,
         carry_values=carry_values,
+        prior_changes=prior_changes,
     )
 
 

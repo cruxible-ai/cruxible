@@ -90,13 +90,13 @@ class _Work:
             return record
 
         monkeypatch.setattr(history_index, "parse_change_set_record", counted_parse)
-        index = history_index.VerifiedRecord.of.__func__  # type: ignore[attr-defined]
+        index = history_index.RecordPathIndex.of.__func__  # type: ignore[attr-defined]
 
         def counted_index(cls: Any, record: Any) -> Any:
             self.counts["records indexed"] += 1
             return index(cls, record)
 
-        monkeypatch.setattr(history_index.VerifiedRecord, "of", classmethod(counted_index))
+        monkeypatch.setattr(history_index.RecordPathIndex, "of", classmethod(counted_index))
         for name, model in (
             ("members copied", CandidateMemberLawEvidence),
             ("law evaluations copied", MemberLawEvaluation),
@@ -222,10 +222,12 @@ def _count_visits(instance: PlaybillInstance, visits: Counter[str]) -> None:
     """Make every resident verified record count its member and law entry visits."""
 
     for verified in instance.verified_change_set_records.values():
+        record = verified.record()
+        assert record is not None
         for field, label in (("members", "member visits"), ("law_evidence", "law visits")):
-            entries = _Visited(getattr(verified.record, field, ()))
+            entries = _Visited(getattr(record, field, ()))
             entries.visits, entries.label = visits, label
-            object.__setattr__(verified.record, field, entries)
+            object.__setattr__(record, field, entries)
 
 
 def test_a_fresh_claim_read_against_a_resident_record_visits_only_its_own_entries(

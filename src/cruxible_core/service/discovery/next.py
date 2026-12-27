@@ -3627,8 +3627,6 @@ def _historical_claim_artifact(
 ) -> ClaimArtifact | None:
     """Read one exact retained ClaimArtifact without resolving its historical coordinate."""
 
-    from cruxible_client.contracts.content_memo import is_sealed, seal
-
     if history_reader is not None:
         location = history_reader.artifact(digest, identity=identity)
         if location is None:
@@ -3653,8 +3651,8 @@ def _historical_claim_artifact(
     claim = parse_claim(raw, path=location.path)
     if claim.identity.qualified != identity or claim_artifact_digest(claim).tagged != digest:
         raise ProposalIntegrityError("historical Claim differs from its indexed identity or digest")
-    if memo is not None and (is_sealed(claim) or seal(claim)):
-        memo.put((location.path, digest), claim, weight=len(raw) * 5 + len(location.path))
+    if memo is not None:
+        memo.put((location.path, digest), claim)
     return claim
 
 

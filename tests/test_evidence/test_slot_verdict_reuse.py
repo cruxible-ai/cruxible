@@ -476,3 +476,44 @@ def test_require_current_keeps_a_stale_contender_from_resolving(
         update={"verdict": "stale", "currency": "stale"}
     )
     assert resolve().selected_claim_identities == (() if require_current else selected)
+
+
+def test_slot_memo_enforces_byte_budget_and_resets_accounting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Remembered slot verdicts stay within their configured byte budget and clear cleanly."""
+
+    instance, owner = seed_claims(tmp_path)
+    for idx in range(50, 56):
+        _add_claim(instance, owner, f"wi-{idx}", "ready", name=f"slot-budget-{idx}")
+
+    playbill_search.reset_claim_resolution_memo(slots=True)
+    assert playbill_search._SLOT_MEMO_BYTES == 0
+    assert not playbill_search._SLOT_MEMO
+
+    _derive(instance, fresh=True)
+    full_count = len(playbill_search._SLOT_MEMO)
+    full_bytes = playbill_search._SLOT_MEMO_BYTES
+    assert full_count >= 6
+    assert full_bytes > 0
+    assert full_bytes == sum(playbill_search._SLOT_MEMO_WEIGHTS.values())
+
+    # A tighter byte cap evicts older slots while count capacity remains high.
+    tight_budget = full_bytes // 2
+    monkeypatch.setattr(playbill_search, "_SLOT_MEMO_MAX_BYTES", tight_budget)
+    _derive(instance, fresh=True)
+    assert 0 < len(playbill_search._SLOT_MEMO) < full_count
+    assert playbill_search._SLOT_MEMO_BYTES <= tight_budget
+    assert playbill_search._SLOT_MEMO_BYTES == sum(playbill_search._SLOT_MEMO_WEIGHTS.values())
+
+    # A budget smaller than one slot retains nothing and leaves accounting at zero.
+    monkeypatch.setattr(playbill_search, "_SLOT_MEMO_MAX_BYTES", 100)
+    _derive(instance, fresh=True)
+    assert not playbill_search._SLOT_MEMO
+    assert not playbill_search._SLOT_MEMO_WEIGHTS
+    assert playbill_search._SLOT_MEMO_BYTES == 0
+
+    playbill_search.reset_claim_resolution_memo(slots=True)
+    assert playbill_search._SLOT_MEMO_BYTES == 0
+    assert not playbill_search._SLOT_MEMO
+    assert not playbill_search._SLOT_MEMO_WEIGHTS

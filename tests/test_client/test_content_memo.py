@@ -179,8 +179,6 @@ def test_sealing_is_deep_and_all_or_nothing():
 
 
 def test_a_sealed_memo_is_bounded_by_the_lives_of_its_objects():
-    from cruxible_client.contracts import content_memo
-
     @sealed_memo
     def tag_count(value: _Root) -> int:
         return sum(len(leaf.tags) for leaf in value.leaves)
@@ -190,15 +188,9 @@ def test_a_sealed_memo_is_bounded_by_the_lives_of_its_objects():
         seal(root)
     assert [tag_count(root) for root in roots] == list(range(50))
 
-    # Identify exactly the entries our own 50 roots and 50 leaves hold, by id.
-    # Checking against that set -- rather than the ambient size of _SEALED --
-    # keeps this deterministic: some other, unrelated sealed object elsewhere
-    # in the process can be sitting in a reference cycle that only this test's
-    # gc.collect() call happens to resolve, which moves a raw-length "before"
-    # baseline without any object of ours being involved.
     our_keys = {id(root) for root in roots} | {id(root.leaves[0]) for root in roots}
     assert len(our_keys) == 100
-    assert our_keys <= set(content_memo._SEALED)
+    assert all(is_sealed(root) and is_sealed(root.leaves[0]) for root in roots)
 
     # Drive the assertion off weakref callbacks on our own objects, not off
     # refcount timing: a callback fires exactly when CPython actually frees
@@ -214,7 +206,87 @@ def test_a_sealed_memo_is_bounded_by_the_lives_of_its_objects():
     gc.collect()
     assert released == our_keys
     assert watchers  # keep the weakrefs themselves alive until after the asserts
-    assert our_keys.isdisjoint(content_memo._SEALED)
+    assert all(watcher() is None for watcher in watchers)
+
+
+def test_sealing_a_claim_needs_no_registry_or_eager_derivation_dicts():
+    from cruxible_client.contracts import content_memo
+    from cruxible_client.contracts.claims import ClaimArtifact, claim_statement_digest, render_claim
+    from tests.test_claims.test_claims import _claim
+
+    def models(value):
+        if isinstance(value, BaseModel):
+            yield value
+            for item in value.__dict__.values():
+                yield from models(item)
+        elif isinstance(value, (tuple, list)):
+            for item in value:
+                yield from models(item)
+        elif isinstance(value, dict):
+            for item in value.values():
+                yield from models(item)
+
+    # Parse fresh copies of even the fixture's shared defaults.
+    raw = render_claim(
+        _claim(
+            claim_id="CLM-" + "a" * 32,
+            capture_digest="sha256:" + "b" * 64,
+            source_digest="sha256:" + "c" * 64,
+            source_length=12,
+        )
+    )
+    claim = ClaimArtifact.model_validate_json(raw)
+    assert seal(claim)
+    tree = list(models(claim))
+    assert len(tree) > 10
+    assert all(is_sealed(model) and model.__dict__.derived is None for model in tree)
+    assert all(not weakref.getweakrefs(model) for model in tree)
+    assert not hasattr(content_memo, "_SEALED")
+    digest = claim_statement_digest(claim.statement)
+    assert claim_statement_digest(claim.statement) is digest
+    assert [model for model in tree if model.__dict__.derived is not None] == [claim.statement]
+    refs = [weakref.ref(model) for model in tree]
+    del tree, claim
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+
+
+def test_nested_seal_preserves_fields_equality_and_hash_but_never_travels_to_copies():
+    from cruxible_client.contracts.canonical import model_canonical_bytes
+    from cruxible_client.contracts.content_memo import reset_sealed_derivations
+
+    @sealed_memo
+    def marker(value):
+        return object()
+
+    subject = _shell("seal")
+    value = subject.identity
+    expected = value.model_dump()
+    digest = model_canonical_bytes(value)
+    original_hash = hash(value)
+    assert seal(subject)
+    first = marker(value)
+    keyed = sealed_derive(value, ("test.keyed", 1), object)
+    assert marker(value) is first
+    assert sealed_derive(value, ("test.keyed", 1), object) is keyed
+    assert value.model_dump() == expected and model_canonical_bytes(value) == digest
+    assert vars(value) == expected and hash(value) == original_hash
+    assert value == ArtifactIdentity.model_validate(expected)
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        ArtifactIdentity.model_validate({**expected, "derived": {}})
+    for duplicate in (
+        copy.copy(value),
+        copy.deepcopy(value),
+        value.model_copy(),
+        value.model_copy(deep=True),
+        pickle.loads(pickle.dumps(value)),
+    ):
+        assert duplicate == value and not is_sealed(duplicate)
+        assert marker(duplicate) is not first and marker(duplicate) is not marker(duplicate)
+        assert sealed_derive(duplicate, ("test.keyed", 1), object) is not keyed
+    reset_sealed_derivations({"test.keyed"})
+    assert marker(value) is first
+    assert sealed_derive(value, ("test.keyed", 1), object) is not keyed
 
 
 def test_digests_follow_the_current_content_of_shallowly_frozen_models():
@@ -275,6 +347,81 @@ def test_memos_are_bounded():
         values.derive(("k", number), lambda number=number: number)
     assert len(values._entries) == 2
     assert values.derive(["unhashable"], lambda: 7) == 7
+
+
+def test_concurrent_misses_and_their_requests_share_the_published_parse():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    memo = ParseMemo(capacity=2, max_bytes=1 << 20)
+    both_parsing = Barrier(2, timeout=10)
+
+    def build():
+        both_parsing.wait()
+        return _Leaf(tags=["shared"], meta={})
+
+    def read():
+        with artifact_request():
+            value = memo.parse(b"body", "path", None, build)
+            assert memo.parse(b"body", "path", None, build) is value
+            return value
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.submit(read), pool.submit(read)
+        assert first.result() is second.result() is memo.parse(b"body", "path", None, build)
+
+
+@pytest.mark.parametrize("surplus", ["entries", "bytes"])
+def test_a_recent_working_set_can_warm_after_an_unrelated_scan(surplus):
+    # Hit both limits independently. A single cold slot would discard each of
+    # the new, related parses as soon as its neighbour arrived.
+    memo = ParseMemo(
+        capacity=16 if surplus == "entries" else 64,
+        max_bytes=1 << 20,
+        scan_resistant=True,
+    )
+
+    def read(i):
+        raw = str(i).zfill(4).encode()
+        return memo.parse(raw, "path", None, lambda: _Leaf(tags=[str(i)], meta={}))
+
+    read(0)
+    if surplus == "bytes":
+        memo._max_bytes = 16 * memo._bytes
+    for i in range(1, 16):
+        read(i)
+    recent = [read(i) for i in range(16, 20)]
+    for i, value in enumerate(recent, 16):
+        assert read(i) is value
+    assert len(memo._entries) == 16 and memo._bytes <= memo._max_bytes
+    memo.clear()
+    assert not memo._entries and not memo._window and memo._window_bytes == 0
+
+
+def test_a_byte_limited_scan_reuses_most_of_the_resident_set():
+    # Size the budget from one real entry. The scan is a quarter larger than
+    # the budget and never repeats a key within a pass.
+    memo = ParseMemo(capacity=256, max_bytes=1 << 20, scan_resistant=True)
+    parses = 0
+
+    def build():
+        nonlocal parses
+        parses += 1
+        return _Leaf(tags=[], meta={})
+
+    memo.parse(b"0000", "path", None, build)
+    memo = ParseMemo(capacity=256, max_bytes=64 * memo._bytes, scan_resistant=True)
+    for attempt in range(2):
+        parses = 0
+        for i in range(80):
+            memo.parse(str(i).zfill(4).encode(), "path", None, build)
+        assert len(memo._entries) == 64
+        if attempt == 0:
+            assert parses == 80
+        else:
+            # Sixteen misses are unavoidable. At least seven eighths of
+            # resident entries must survive long enough for a second use.
+            assert 16 <= parses <= 24
 
 
 def test_native_contracts_are_frozen_so_procedures_can_be_sealed():
@@ -646,6 +793,100 @@ def test_request_carrier_outlives_lru_eviction_and_keeps_detached_values_indepen
     assert calls == [b"first", b"second", b"first"]
 
 
+def test_request_carrier_bounds_parse_bytes_and_suspends_cleanly(monkeypatch):
+    import contextvars
+    import threading
+
+    from cruxible_client.contracts import content_memo
+
+    monkeypatch.setattr(content_memo, "_REQUEST_CARRIER_MAX_PARSE_BYTES", 200)
+    memo = ParseMemo(capacity=1, max_bytes=1)
+    calls = []
+
+    def parsed(body):
+        calls.append(body)
+        return _Leaf(tags=[body.decode()], meta={})
+
+    with artifact_request():
+        # One oversized artifact exceeding the carrier byte cap stays pinned even
+        # across intervening small parses in the same request.
+        big_body = b"x" * 100
+        big = memo.parse(big_body, "big", "codec", lambda: parsed(big_body))
+        small_body = b"s"
+        small = memo.parse(small_body, "small", "codec", lambda: parsed(small_body))
+        assert memo.parse(big_body, "big", "codec", lambda: parsed(big_body)) is big
+        assert memo.parse(small_body, "small", "codec", lambda: parsed(small_body)) is small
+        assert len(calls) == 2
+
+        # A second oversized artifact replaces the first instead of growing unboundedly.
+        big2_body = b"y" * 100
+        big2 = memo.parse(big2_body, "big2", "codec", lambda: parsed(big2_body))
+        assert memo.parse(big2_body, "big2", "codec", lambda: parsed(big2_body)) is big2
+
+        # Ordinary parses above the byte cap evict older ordinary entries while
+        # keeping the dedicated oversized slot intact.
+        for idx in range(10):
+            body = f"p{idx:02d}".encode()
+            memo.parse(body, f"p{idx}", "codec", lambda b=body: parsed(b))
+        carrier = content_memo._REQUEST_CARRIER.get()
+        assert carrier is not None
+        assert carrier._parse_bytes <= 200
+        assert carrier._parse_bytes == sum(weight for _, weight in carrier.parses.values())
+        assert memo.parse(big2_body, "big2", "codec", lambda: parsed(big2_body)) is big2
+
+        # Suspending the request carrier pauses retention for whole-history passes
+        # without losing what the enclosing request already carried.
+        before_count = len(carrier.parses)
+        with content_memo.suspend_artifact_request():
+            assert content_memo._REQUEST_CARRIER.get() is None
+            memo.parse(b"scan", "scan", "codec", lambda: parsed(b"scan"))
+        assert content_memo._REQUEST_CARRIER.get() is carrier
+        assert len(carrier.parses) == before_count
+        assert memo.parse(big2_body, "big2", "codec", lambda: parsed(big2_body)) is big2
+
+    # Copied contexts share the same carrier across worker threads: concurrent
+    # reads, updates and evictions must not raise KeyError or corrupt accounting.
+    monkeypatch.setattr(content_memo, "_REQUEST_CARRIER_MAX_PARSE_BYTES", 256)
+    concurrent_memo = ParseMemo(capacity=1, max_bytes=1)
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(6)
+
+    with artifact_request():
+        shared_carrier = content_memo._REQUEST_CARRIER.get()
+        assert shared_carrier is not None
+
+        def worker(worker_id: int) -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                for step in range(200):
+                    slot = (worker_id + step) % 12
+                    payload = f"w{slot:02d}-{'z' * 8}".encode()
+                    value = concurrent_memo.parse(
+                        payload,
+                        f"k{slot}",
+                        "codec",
+                        lambda p=payload: _Leaf(tags=[p.decode()], meta={}),
+                    )
+                    assert value.tags == [payload.decode()]
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=contextvars.copy_context().run, args=(worker, idx))
+            for idx in range(6)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15.0)
+            assert not thread.is_alive()
+        assert not errors
+        assert shared_carrier._parse_bytes <= 256
+        assert shared_carrier._parse_bytes == sum(
+            weight for _, weight in shared_carrier.parses.values()
+        )
+
+
 def test_request_carrier_keys_include_parser_path_codec_and_exact_bytes():
     memo = ParseMemo(capacity=1, max_bytes=1)
     other = ParseMemo(capacity=1, max_bytes=1)
@@ -849,3 +1090,66 @@ def test_member_law_digest_keeps_its_frozen_preimage_for_sealed_and_copied_recor
         payload.pop("tag")
         expected = typed_digest(Sha256Value, "playbill-member-law-evaluation-v2", payload).tagged
         assert member_law_evidence_digest(value) == expected
+
+
+def test_parse_memo_window_bytes_decouples_warming_space_from_single_entry_cap():
+    from cruxible_client.contracts import captures, claims
+
+    probe = ParseMemo(capacity=256, max_bytes=1 << 20, scan_resistant=True)
+    probe.parse(b"0000", "path", None, lambda: _Leaf(tags=["0000"], meta={}))
+    unit = probe._bytes
+
+    # 32-unit budget, 2-unit single-entry cap (1/16), 6-unit recent window (3/16).
+    # A 4-unit working set exceeds max_entry_bytes and would thrash in a 2-unit window,
+    # yet warms cleanly inside window_bytes without allowing a 3-unit single entry.
+    memo = ParseMemo(
+        capacity=256,
+        max_bytes=32 * unit,
+        max_entry_bytes=2 * unit,
+        scan_resistant=True,
+        window_bytes=6 * unit,
+    )
+    assert memo._max_entry_bytes == 2 * unit
+    assert memo._window_max_bytes == 6 * unit
+
+    for i in range(32):
+        memo.parse(
+            str(i).zfill(4).encode(), "path", None, lambda i=i: _Leaf(tags=[str(i)], meta={})
+        )
+    assert len(memo._entries) == 32
+
+    recent = [
+        memo.parse(
+            str(i).zfill(4).encode(), "path", None, lambda i=i: _Leaf(tags=[str(i)], meta={})
+        )
+        for i in range(32, 36)
+    ]
+    for i, value in enumerate(recent, 32):
+        assert (
+            memo.parse(
+                str(i).zfill(4).encode(), "path", None, lambda: _Leaf(tags=["miss"], meta={})
+            )
+            is value
+        )
+
+    # Single entry above max_entry_bytes is still not retained in the process memo.
+    oversized_bytes = b"x" * (3 * unit)
+    first_big = memo.parse(oversized_bytes, "big", None, lambda: _Leaf(tags=["big"], meta={}))
+    second_big = memo.parse(oversized_bytes, "big", None, lambda: _Leaf(tags=["big"], meta={}))
+    assert first_big is not second_big
+
+    # window_bytes is capped at max_bytes // 4 to preserve scan resistance.
+    clamped = ParseMemo(
+        capacity=64,
+        max_bytes=64 * unit,
+        scan_resistant=True,
+        window_bytes=32 * unit,
+    )
+    assert clamped._window_max_bytes == 16 * unit
+
+    # Production Claim and Capture envelope parse memos keep 1/8 recent windows.
+    assert claims._CLAIM_PARSES._max_bytes == 64 * 1024 * 1024
+    assert claims._CLAIM_PARSES._max_entry_bytes == 4 * 1024 * 1024
+    assert claims._CLAIM_PARSES._window_max_bytes == 8 * 1024 * 1024
+    assert captures._CAPTURE_ENVELOPE_PARSES._max_bytes == 24 * 1024 * 1024
+    assert captures._CAPTURE_ENVELOPE_PARSES._window_max_bytes == 3 * 1024 * 1024

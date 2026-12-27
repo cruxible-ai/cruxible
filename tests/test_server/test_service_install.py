@@ -35,6 +35,7 @@ def test_editable_warning_keeps_unit_on_stdout(
 
     dist = SimpleNamespace(read_text=lambda name: json.dumps({"dir_info": {"editable": editable}}))
     monkeypatch.setattr(service_install.metadata, "distribution", lambda name: dist)
+    monkeypatch.setenv("PYTHONMALLOC", "malloc")
     monkeypatch.setattr(
         "cruxible_core.cli.commands.server.current_service_platform", lambda: "linux"
     )
@@ -52,5 +53,6 @@ def test_editable_warning_keeps_unit_on_stdout(
     )
     assert result.exit_code == 0, result.output
     assert "ExecStart=" in result.stdout and "Warning" not in result.stdout
+    assert "PYTHONMALLOC" not in result.stdout
     assert ("editable checkout" in result.stderr) is editable
     assert ("worktree" in result.stderr) is editable

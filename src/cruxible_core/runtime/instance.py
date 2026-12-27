@@ -9,6 +9,7 @@ import secrets
 import shutil
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
@@ -39,7 +40,12 @@ from cruxible_client.contracts.claims import (
     claim_path,
     parse_claim_law_evidence,
 )
-from cruxible_client.contracts.content_memo import artifact_request
+from cruxible_client.contracts.content_memo import (
+    artifact_request,
+    is_sealed,
+    seal,
+    sealed_derive,
+)
 from cruxible_client.contracts.errors import (
     BootstrapError,
     CasError,
@@ -102,6 +108,7 @@ from cruxible_core.derived.derived_state import (
     advance_accepted_tree,
 )
 from cruxible_core.derived.memo import memo_get, memo_put
+from cruxible_core.derived.parse_aliases import ParseAliases
 from cruxible_core.exhaust.events import emit_event
 from cruxible_core.exhaust.producer_receipts import (
     LocalProducerReceiptResolver,
@@ -131,7 +138,7 @@ from cruxible_core.indexes.history.history_index import (
     GenerationRecordFacts,
     HistoryReader,
     RetainedRecordReader,
-    VerifiedRecord,
+    verified_record_cache,
 )
 from cruxible_core.indexes.mvcc import (
     has_mvcc_database,
@@ -196,6 +203,10 @@ from cruxible_core.ledger.recovery import (
     recover_instance,
 )
 from cruxible_core.ledger.witness import WitnessSink
+from cruxible_core.proposals.candidate_review_summary import (
+    CandidateReviewSummary,
+    candidate_review_summary_of_parts,
+)
 from cruxible_core.proposals.prepared_evaluation import (
     AdmittedEvaluation,
     PreparedEvaluationAdapter,
@@ -244,6 +255,7 @@ if TYPE_CHECKING:
     from cruxible_core.evidence.claim_attestation_store import ClaimAttestationEvidenceStore
     from cruxible_core.proposals.refusal_index import RefusalIndex
     from cruxible_core.query.backends import ClaimQueryFactsV1
+    from cruxible_core.query.explanation import PriorChange
 
 DESCRIPTOR_FILE = "instance.json"
 # Ledgers are SHA-1 unless a workspace or caller says otherwise: common Git
@@ -446,26 +458,26 @@ class PlaybillInstance:
         self.base_kit_install: KitChangeResult | None = None
         # Compiled semantic facts per owner version; see TypedStateReader.facts_for.
         self._owner_facts = self.derived.memo(
-            "owner-facts", max_entries=65536, max_bytes=64 * 1024 * 1024
+            "owner-facts", max_entries=65536, max_bytes=32 * 1024 * 1024
         )
         # Parsed Claim law evidence per (path, accepting sequence).
         self.claim_law_memo: BoundedCache[bytes] = self.derived.memo(
-            "claim-law-evidence", max_entries=65536, max_bytes=64 * 1024 * 1024
+            "claim-law-evidence", max_entries=65536, max_bytes=32 * 1024 * 1024
         )
         # Accepted QueryVocabulary per immutable accepted coordinate.
         self.query_vocabulary_memo: BoundedCache[object] = self.derived.memo(
             "query-vocabulary", max_entries=16, max_bytes=16 * 1024 * 1024
         )
-        # Sealed parsed Claims and admission definitions per immutable accepted version.
-        self.parsed_claim_memo: BoundedCache[object] = self.derived.memo(
-            "parsed-claims", max_entries=16384, max_bytes=64 * 1024 * 1024
+        # A version can skip Git while its exact Claim or attachment parse lives.
+        self.parsed_claim_memo: ParseAliases[object] = ParseAliases(
+            self.derived.memo("parsed-claims", max_entries=16384, max_bytes=8 * 1024 * 1024)
         )
         self.admission_artifact_memo: BoundedCache[object] = self.derived.memo(
             "admission-artifacts", max_entries=2048, max_bytes=16 * 1024 * 1024
         )
         # Immutable committed blob bytes by Git blob OID (cleared on refresh).
         self._blob_bytes_memo: BoundedCache[bytes] = self.derived.memo(
-            "accepted-blobs", max_entries=32768, max_bytes=64 * 1024 * 1024
+            "accepted-blobs", max_entries=32768, max_bytes=24 * 1024 * 1024
         )
         self.prepared_evaluations = PreparedEvaluationAdapter(
             self.derived, fact_inputs=self.query_fact_inputs
@@ -511,8 +523,16 @@ class PlaybillInstance:
         self._eviction_lock = threading.Lock()
         self._evicted_through: int | None = None
         self._held_elsewhere: dict[str, tuple[int, int]] = {}
-        # Retired accepted candidates rebuilt from their records, by digest.
-        self._settled_candidates: dict[str, SettledCandidate] = {}
+        # Weak aliases from retired candidate digests to their sealed accepting
+        # change-set records, plus compact 3-string review summaries. Neither
+        # owns a ChangeSetRecord or CandidateRecord tree; _CHANGE_SET_PARSES
+        # bounds resident parsed trees.
+        self._settled_candidates: BoundedCache[
+            tuple[SettledCandidateLocator, weakref.ReferenceType[ChangeSetRecord]]
+        ] = self.derived.memo("settled-candidates", max_entries=4096, max_bytes=2 * 1024 * 1024)
+        self._settled_candidate_summaries: BoundedCache[CandidateReviewSummary] = self.derived.memo(
+            "settled-candidate-summaries", max_entries=4096, max_bytes=4 * 1024 * 1024
+        )
         self._quiet_checkpoints: QuietCheckpointWriter | None = None
         # Read services keyed by accepted coordinate park their derived
         # history indexes here so activation drops them with one clear().
@@ -525,11 +545,8 @@ class PlaybillInstance:
         self._body_store_cache: (
             tuple[tuple[Path, Path, tuple[int, int, int] | None], ContentAddressedBodyStore] | None
         ) = None
-        # Verified retained change-set records, keyed by their full accepted
-        # location. Their bytes are immutable, so they survive head movement.
-        self.verified_change_set_records: OrderedDict[
-            AcceptedGenerationLocation, VerifiedRecord
-        ] = OrderedDict()
+        # Small verified member bindings survive eviction of the sealed parses.
+        self.verified_change_set_records = verified_record_cache()
         # Their small derived facts (actor binding, instant, approvals), shared
         # without copies so a hit never copies a whole change-set record.
         self.verified_record_facts: OrderedDict[
@@ -2490,6 +2507,7 @@ class PlaybillInstance:
             index=self._accepted_history_index.proposals,
             transport=self._ledger,
             settled=self._settled_candidate,
+            settled_summary=self._settled_candidate_summary,
         )
 
     def proposal_review_projection_path(self) -> Path:
@@ -2511,12 +2529,23 @@ class PlaybillInstance:
             ),
         )
 
-    def _settled_candidate(self, candidate_digest: str) -> SettledCandidate | None:
-        """A retired accepted candidate, rebuilt from the change-set record its locator names."""
+    def _settled_record(self, candidate_digest: str) -> ChangeSetRecord | None:
+        """Resolve a retired accepted candidate's verified accepting change-set record."""
 
-        known = self._settled_candidates.get(candidate_digest)
-        if known is not None:
-            return known
+        cached = self._settled_candidates.get(candidate_digest)
+        if cached is not None:
+            cached_locator, record_ref = cached
+            record = record_ref()
+            if record is not None:
+                with self._state_lock:
+                    history = self._recovered.history
+                generation = (
+                    history[cached_locator.sequence]
+                    if cached_locator.sequence < len(history)
+                    else None
+                )
+                if generation is not None and generation.oid == cached_locator.git_oid:
+                    return record
         paths = self._validated_paths(self.root, self.descriptor.storage)
         locator = ProposalEvidenceStore(paths["exhaust"]).read_settled_locator(candidate_digest)
         if locator is None:
@@ -2535,11 +2564,49 @@ class PlaybillInstance:
             raise ProposalIntegrityError(
                 "a retired candidate's locator names no accepted change-set record of it"
             )
-        settled = SettledCandidate(
-            candidate=candidate_from_change_set_record(record), approvals=record.approvals
+        if is_sealed(record):
+            self._settled_candidates.put(
+                candidate_digest,
+                (locator, weakref.ref(record)),
+                weight=512 + len(candidate_digest),
+            )
+        return record
+
+    def _settled_candidate(self, candidate_digest: str) -> SettledCandidate | None:
+        """A retired accepted candidate, rebuilt from the change-set record its locator names."""
+
+        record = self._settled_record(candidate_digest)
+        if record is None:
+            return None
+
+        def _build() -> SettledCandidate:
+            candidate = candidate_from_change_set_record(record)
+            seal(candidate)
+            return SettledCandidate(candidate=candidate, approvals=record.approvals)
+
+        return sealed_derive(record, ("settled_candidate",), _build)
+
+    def _settled_candidate_summary(self, candidate_digest: str) -> CandidateReviewSummary | None:
+        """Compact review metadata for a retired accepted candidate without pinning its record."""
+
+        known = self._settled_candidate_summaries.get(candidate_digest)
+        if known is not None:
+            return known
+        record = self._settled_record(candidate_digest)
+        if record is None:
+            return None
+        summary = candidate_review_summary_of_parts(
+            record.candidate.parent_semantic_root, record.members
         )
-        self._settled_candidates[candidate_digest] = settled
-        return settled
+        weight = (
+            256
+            + len(candidate_digest)
+            + len(summary.parent_semantic_root.encode("utf-8"))
+            + len(summary.summary.encode("utf-8"))
+            + len(summary.member_roll.encode("utf-8"))
+        )
+        self._settled_candidate_summaries.put(candidate_digest, summary, weight=weight)
+        return summary
 
     def retire_settled_candidates(self, sequences: Iterable[int] | None = None) -> int:
         """Delete settled candidates' files (and approvals held by accepted records).
@@ -3153,6 +3220,10 @@ class PlaybillInstance:
                     )
         return tuple(records[sequence] for sequence in sorted(records))
 
+    def _projection_history(self, paths: Sequence[str]) -> dict[str, tuple[PriorChange, ...]]:
+        with self._history_reader_for_epoch(self._recovered) as history:
+            return history.projection_history(paths, self.retained_record_reader())
+
     def accepted_evaluation_time(self, oid: str) -> datetime:
         """Resolve the immutable acceptance instant for one replayed generation."""
 
@@ -3319,7 +3390,7 @@ class PlaybillInstance:
             # A different source adapter has not verified the old adapter's
             # bytes. Give it a fresh pool; readers already holding the previous
             # adapter keep their own pool and cannot populate the new one.
-            self.verified_change_set_records = OrderedDict()
+            self.verified_change_set_records = verified_record_cache()
             self.verified_record_facts = OrderedDict()
             self._verified_record_source = binding
         return RetainedRecordReader(
@@ -4011,7 +4082,7 @@ class PlaybillInstance:
             checkpoint_directory=self._checkpoint_directory(self.root),
             checkpoint_interval=DEFAULT_CHECKPOINT_INTERVAL,
             genesis=self.descriptor.genesis,
-            member_history=self.member_record_history,
+            member_history=self._projection_history,
             resolve_claim_digest=self._claim_identities_for_digest,
             defer_checkpoint=(
                 None if self._quiet_checkpoints is None else self._quiet_checkpoints.defer

@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 import secrets
 import shutil
-import threading
-from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -46,7 +44,9 @@ from cruxible_client.contracts.types import (
 from cruxible_core.compiler.assembler import ProjectionAssembler
 from cruxible_core.compiler.compiler import merkle_domains_for_generation
 from cruxible_core.compiler.upgrades import compiler_after_record
+from cruxible_core.derived.derived_runtime import BoundedCache
 from cruxible_core.derived.derived_state import row_values
+from cruxible_core.derived.parse_aliases import ParseAliases
 from cruxible_core.indexes.mvcc import remove_legacy_v1_pieces
 from cruxible_core.indexes.projection import (
     AcceptedCoordinate,
@@ -149,34 +149,24 @@ class RecoveredGeneration:
         return replace(self, retained_record=None, record_loader=loader)
 
 
-# Parsed released records, bounded by their raw size. A member's revision and
-# proofs read every record that touched it, so the cache must hold a hot
-# member's whole history: an entry-count bound smaller than that history
-# evicts in scan order and every write re-parses all of it.
-_RELEASED_RECORD_CAPACITY = 4096
-_RELEASED_RECORD_BYTES = 64 * 1024 * 1024
-_RELEASED_RECORDS: OrderedDict[tuple[str, str], tuple[ChangeSetRecord, int]] = OrderedDict()
-_RELEASED_RECORDS_LOCK = threading.Lock()
-_released_record_bytes = 0
+# Index verified locations only. Settlement owns and weighs the sealed records
+# together with their exact bytes, including those shared with history readers.
+_RELEASED_RECORDS: ParseAliases[ChangeSetRecord] = ParseAliases(
+    BoundedCache(max_entries=4096, max_bytes=4 * 1024 * 1024)
+)
 
 
 def reset_released_records() -> None:
-    """Forget every parsed released record (tests simulating a new process)."""
-    global _released_record_bytes
-    with _RELEASED_RECORDS_LOCK:
-        _RELEASED_RECORDS.clear()
-        _released_record_bytes = 0
+    """Forget the verified locations (tests simulating a fresh ledger reader)."""
+    _RELEASED_RECORDS.clear()
 
 
 def _load_released_record(generation: RecoveredGeneration) -> ChangeSetRecord:
     assert generation.record_digest is not None
     key = (generation.oid, generation.record_digest)
-    global _released_record_bytes
-    with _RELEASED_RECORDS_LOCK:
-        remembered = _RELEASED_RECORDS.get(key)
-        if remembered is not None:
-            _RELEASED_RECORDS.move_to_end(key)
-            return remembered[0]
+    remembered = _RELEASED_RECORDS.get(key)
+    if remembered is not None and remembered.sequence == generation.sequence:
+        return remembered
     if generation.record_loader is None:
         raise SettlementIntegrityError("released change-set record has no ledger reader")
     path = f"changesets/cs-{generation.sequence:020d}.json"
@@ -189,17 +179,7 @@ def _load_released_record(generation: RecoveredGeneration) -> ChangeSetRecord:
         or record.changeset_digest != generation.record_digest
     ):
         raise SettlementIntegrityError("ledger change-set record differs from its verified digest")
-    with _RELEASED_RECORDS_LOCK:
-        if key not in _RELEASED_RECORDS:
-            _RELEASED_RECORDS[key] = (record, len(raw))
-            _released_record_bytes += len(raw)
-        _RELEASED_RECORDS.move_to_end(key)
-        while _RELEASED_RECORDS and (
-            len(_RELEASED_RECORDS) > _RELEASED_RECORD_CAPACITY
-            or _released_record_bytes > _RELEASED_RECORD_BYTES
-        ):
-            _old, (_evicted, size) = _RELEASED_RECORDS.popitem(last=False)
-            _released_record_bytes -= size
+    _RELEASED_RECORDS.put(key, record)
     return record
 
 
@@ -1127,6 +1107,7 @@ def recover_instance(
             ),
         )
     else:
+        last = len(seed.prefix) - 1
         history = [
             RecoveredGeneration(
                 sequence=generation.sequence,
@@ -1135,13 +1116,22 @@ def recover_instance(
                 descriptor=generation.descriptor,
                 generation_root=generation.generation_root,
                 principals=generation.principals,
-                retained_record=generation.record,
                 compiler=generation.compiler,
+                record_digest=(
+                    generation.record_digest
+                    if generation.record_digest is not None
+                    else (None if generation.record is None else generation.record.changeset_digest)
+                ),
+                retained_record=generation.record if index == last else None,
+                record_loader=(
+                    ledger.record_at
+                    if index < last
+                    and (generation.record_digest is not None or generation.record is not None)
+                    else None
+                ),
             )
-            for generation in seed.prefix
+            for index, generation in enumerate(seed.prefix)
         ]
-        # Only the head's parsed record stays resident; the ledger holds the rest.
-        history[:-1] = [item.released(ledger.record_at) for item in history[:-1]]
         window = None
         if len(history_oids) > len(history):
             # Only a suffix to replay needs the checkpoint coordinate's tree.

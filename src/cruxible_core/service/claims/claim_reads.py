@@ -473,12 +473,7 @@ def _execute_read_claim_batch(
                 if cached_claim is None:
                     raw = projection.typed.member_bytes(path)
                     parsed_claim = parse_claim(raw, path=path)
-                    if is_sealed(parsed_claim) or seal(parsed_claim):
-                        instance.parsed_claim_memo.put(
-                            (path, artifact_digest),
-                            parsed_claim,
-                            weight=len(raw) * 5 + len(path),
-                        )
+                    instance.parsed_claim_memo.put((path, artifact_digest), parsed_claim)
                 else:
                     parsed_claim = cached_claim
                 attached = attached_by_claim.get(parsed_claim.identity.qualified, ())

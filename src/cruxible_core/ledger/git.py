@@ -2422,10 +2422,18 @@ class GitLedger:
             raise GitError("ledger blob read requires an exact path")
         # Each path is found by reading only the tree objects above it, which
         # are remembered by object ID, so the cost follows the paths asked for.
+        # Reuse resolved directories and parsed tree objects for this call so a
+        # directory wider than _PARSED_TREE_CAPACITY is materialized once.
         selected: list[GitTreeEntry] = []
+        directories: dict[str, Mapping[str, tuple[bytes, str]] | None] = {}
+        parsed_trees: dict[str, Mapping[str, tuple[bytes, str]]] = {}
         for path in ordered:
             directory, _separator, name = path.rpartition("/")
-            entries = self._directory_entries(oid, directory)
+            if directory not in directories:
+                directories[directory] = self._directory_entries(
+                    oid, directory, parsed_trees=parsed_trees
+                )
+            entries = directories[directory]
             found = None if entries is None else entries.get(name)
             if found is None or found[0] == b"40000":
                 continue  # absent, or a directory: no file by that exact name
@@ -2689,7 +2697,11 @@ class GitLedger:
         return entry[1]
 
     def _directory_entries(
-        self, oid: str, directory: str
+        self,
+        oid: str,
+        directory: str,
+        *,
+        parsed_trees: dict[str, Mapping[str, tuple[bytes, str]]] | None = None,
     ) -> Mapping[str, tuple[bytes, str]] | None:
         """One directory's own tree entries, read down its path; None if it is absent.
 
@@ -2702,12 +2714,23 @@ class GitLedger:
         self._validate_oid(oid)
         repository = _repository_key(self.path)
         root = self._commit_root(repository, oid)
-        entries = self._parsed_tree(repository, root)
+
+        def read_tree_entries(tree_oid: str) -> Mapping[str, tuple[bytes, str]]:
+            if parsed_trees is not None:
+                local = parsed_trees.get(tree_oid)
+                if local is not None:
+                    return local
+            resolved = self._parsed_tree(repository, tree_oid)
+            if parsed_trees is not None:
+                parsed_trees[tree_oid] = resolved
+            return resolved
+
+        entries = read_tree_entries(root)
         for part in directory.split("/") if directory else ():
             entry = entries.get(part)
             if entry is None or entry[0] != b"40000":
                 return None
-            entries = self._parsed_tree(repository, entry[1])
+            entries = read_tree_entries(entry[1])
         return entries
 
     def _parsed_tree(
@@ -3700,14 +3723,14 @@ _VERIFIED_COMMITS_LOCK = threading.Lock()
 _TREE_LISTING_CAPACITY = 32
 # Listings are also bounded by their total entries, so the memory they hold
 # follows the tree size rather than a fixed count of whole trees.
-_TREE_LISTING_ENTRY_CAPACITY = 400_000
+_TREE_LISTING_ENTRY_CAPACITY = 100_000
 _TREE_LISTINGS: OrderedDict[tuple[tuple[str, int, int], str, bool], _Listing] = OrderedDict()
 _TREE_LISTINGS_LOCK = threading.Lock()
 
 
 # Parsed tree objects and commit roots are immutable per object ID; the budget
 # counts entries across every remembered tree.
-_PARSED_TREE_CAPACITY = 200_000
+_PARSED_TREE_CAPACITY = 64_000
 _PARSED_TREES: OrderedDict[tuple[tuple[str, int, int], str], dict[str, tuple[bytes, str]]] = (
     OrderedDict()
 )
@@ -3726,7 +3749,7 @@ _TREE_CHANGES_LOCK = threading.Lock()
 
 
 _LISTING_INDEX_CAPACITY = 16
-_LISTING_INDEX_ENTRY_CAPACITY = 200_000
+_LISTING_INDEX_ENTRY_CAPACITY = 50_000
 # id(listing) -> (the listing itself, path -> position, paths in sorted order).
 # The listing is held so its id cannot be reused while the index is remembered.
 _LISTING_INDEXES: OrderedDict[int, tuple[_Listing, dict[str, int], tuple[str, ...]]] = OrderedDict()

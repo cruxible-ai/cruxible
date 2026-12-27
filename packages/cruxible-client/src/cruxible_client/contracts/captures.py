@@ -2287,9 +2287,13 @@ def render_capture_envelope(envelope: _CaptureEnvelopeV1 | CaptureEnvelope) -> b
 
 
 #: Envelopes parsed once per exact bytes and shared sealed: one Capture cited by a
-#: whole fan-out of Claims is read back once per citing Claim.
+#: whole fan-out of Claims is read back once per citing Claim. Keeps a 3 MiB
+#: recent window (1/8 of the 24 MiB budget) so fan-out batches warm under pressure.
 _CAPTURE_ENVELOPE_PARSES: ParseMemo[_CaptureEnvelopeV1 | CaptureEnvelope] = ParseMemo(
-    capacity=4096, max_bytes=32 * 1024 * 1024
+    capacity=16384,
+    max_bytes=24 * 1024 * 1024,
+    scan_resistant=True,
+    window_bytes=3 * 1024 * 1024,
 )
 
 
