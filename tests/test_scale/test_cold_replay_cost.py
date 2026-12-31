@@ -6,6 +6,7 @@ from dataclasses import replace
 from cruxible_client.contracts import candidates
 from cruxible_client.contracts.claim_types import claim_type_path, render_claim_type
 from cruxible_client.contracts.claims import claim_path, render_claim
+from cruxible_client.contracts.persistent import PersistentMap
 from cruxible_client.contracts.subjects import render_subject, subject_path
 from cruxible_core.claims import closure
 from cruxible_core.derived.derived_rows import CanonicalRowMutation, CanonicalRows, PathBuckets
@@ -179,10 +180,22 @@ def test_external_replay_is_delta_only_and_reproduces_the_full_candidate(tmp_pat
                 counts["normalized"] += len(paths)
                 return normalize_paths(paths)
 
+            def charge_inventory(method):
+                # Snapshot equality and card derivation can consult raw rows
+                # directly, bypassing both the tree and the dependency decoder.
+                def measured(rows):
+                    counts["map entries"] += len(rows)
+                    return method(rows)
+
+                return measured
+
             with monkeypatch.context() as patch:
                 for name in ("__iter__", "values", "items"):
                     patch.setattr(SnapshotTree, name, unexpected)
                     patch.setattr(CanonicalRows, name, unexpected)
+                    patch.setattr(
+                        PersistentMap, name, charge_inventory(getattr(PersistentMap, name))
+                    )
                 patch.setattr(CanonicalRows, "__getitem__", counted)
                 patch.setattr(closure, "normalize_manifest_paths", normalize)
                 patch.setattr(candidates, "normalize_manifest_paths", normalize)
@@ -215,5 +228,6 @@ def test_external_replay_is_delta_only_and_reproduces_the_full_candidate(tmp_pat
             _assert_same_index(carried.state.dependencies, oracle.dependencies)
 
     assert measurements[0]["decoded"] > 0
+    assert measurements[0]["map entries"] > 0
     assert measurements[0]["normalized"] > 0
     assert measurements[0] == measurements[1]

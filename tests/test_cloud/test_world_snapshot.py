@@ -57,7 +57,7 @@ def test_roundtrip(tmp_path: Path) -> None:
         unpack_world_snapshot(packed.archive_bytes, dest)
 
 
-def test_journal_prefix_sha256(tmp_path: Path) -> None:
+def test_journal_prefix_sha256(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from tests.test_storage.test_journal_backends import _draft, _stream
 
     from cruxible_client.contracts.projection import AcceptedCoordinate
@@ -102,6 +102,18 @@ def test_journal_prefix_sha256(tmp_path: Path) -> None:
     files[path] = files[path].replace(b'"record_count":1', b'"record_count":2')
     with pytest.raises(SnapshotError):
         verify_world_snapshot_archive(pack(files))
+
+    # Alter a segment after the source replay has verified it. An export may
+    # publish only the exact exhaust bytes the verifier just consumed.
+    def corrupt_segment(members):
+        members[path] = files[path]
+        return pack(members)
+
+    monkeypatch.setattr("cruxible_core.cloud.snapshot.pack", corrupt_segment)
+    output = tmp_path / "corrupt-exhaust.tar.gz"
+    with pytest.raises(SnapshotError, match="differs from verified members"):
+        pack_local_world_snapshot(tmp_path, ID, at=1, out_path=output)
+    assert not output.exists()
 
 
 def test_tamper_and_no_residue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
