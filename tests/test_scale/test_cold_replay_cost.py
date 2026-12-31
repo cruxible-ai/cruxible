@@ -58,6 +58,26 @@ def test_descriptor_resolves_its_claim_type_without_listing_the_catalog():
     assert _resolved_referent(address, owners.subjects, selected, descriptor=True) == expected
 
 
+def test_owner_probe_for_a_different_family_never_decodes_the_row(monkeypatch):
+    """Each citation can probe a non-Provider executable in the Provider view."""
+    from cruxible_core.proposals.proposals import _resolved_artifacts
+
+    tree = SnapshotTree(_claims(1))
+    state = build_tree_state(tree, by_name=True)
+    owners = _resolved_artifacts(tree, state.dependencies, state.references)
+    key = _claim_type().identity.qualified
+    assert key in state.dependencies.paths_by_identity
+
+    def unexpected(*args):
+        raise AssertionError("a wrong-family probe decoded an unrelated artifact")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CanonicalRows, "__getitem__", unexpected)
+        for _ in range(10):
+            assert owners.providers.get(key) is None
+    assert owners.claim_types[key].claim_type == _claim_type()
+
+
 def test_one_more_pin_never_decodes_or_copies_the_other_sources(monkeypatch):
     """Every Claim shares a Subject and ClaimType, including the new one."""
     measurements = []

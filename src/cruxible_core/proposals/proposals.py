@@ -5477,18 +5477,23 @@ def _resolved_artifacts(
         if isinstance(states, SelectedRows) and states.owner is not None:
             return states.owner.artifact_rows(kind, convert, path_key=path_key)
 
+        # Each of these eight families lives under its plural kind. A citation
+        # can ask whether its executable is a Provider on every use of the same
+        # CaptureContract. Reject the other family before decoding its row.
+        prefix = f"{kind}s/"
+
         @cache
         def get(key: str) -> Any:
             path = key if path_key else dependencies.paths_by_identity[key]
+            if not path.startswith(prefix):
+                raise KeyError(key)
             state = states[path]
             if state.artifact_kind != kind:
                 raise KeyError(key)
             return convert(path, candidate_tree[path], state.artifact_digest)
 
         def keys() -> Iterable[str]:
-            # All eight owner families use their plural kind as the directory.
-            # A law enumerating a family never visits the unrelated Claim rows.
-            for path in paths_with_prefix(candidate_tree, f"{kind}s/"):
+            for path in paths_with_prefix(candidate_tree, prefix):
                 state = states.get(path)
                 if state is not None and state.artifact_kind == kind:
                     yield path if path_key else state.identity.qualified
