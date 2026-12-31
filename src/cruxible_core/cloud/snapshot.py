@@ -142,8 +142,11 @@ class _Bodies(ContentAddressedBodyStore):
         data = self.files[name]
         if key not in self.loaded:
             require(digest(data) == key, "CAS digest mismatch")
+            # Replay needs normal landing and envelope lookups, but this private
+            # scratch store is discarded even on success. The checked archive
+            # bytes above are the source of every read.
+            self.store(data, best_effort=True)
             self.loaded.add(key)
-            self.store(data)
         return data
 
     def read(self, digest: str, *, access: BodyAccessContext) -> bytes:

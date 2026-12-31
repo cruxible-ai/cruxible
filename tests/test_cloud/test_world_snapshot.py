@@ -297,6 +297,7 @@ def test_one_genesis_walk_per_operation_without_serving_state(tmp_path, monkeypa
     monkeypatch.setattr(recovery.ProjectionAssembler, "assemble", unexpected)
     monkeypatch.setattr(recovery, "_collect_unaccepted", unexpected)
     monkeypatch.setattr(recovery, "_repair_serving", unexpected)
+    monkeypatch.setattr(snapshot._Bodies, "flush_cited", unexpected)
     packed = pack_local_world_snapshot(tmp_path, ID)
     walk = ["genesis", first, packed.verified.manifest.target_generation.git_oid]
     assert calls == walk
