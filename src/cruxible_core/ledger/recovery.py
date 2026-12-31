@@ -1049,7 +1049,7 @@ def recover_instance(
     instance_id: str,
     object_format: GitObjectFormat,
     compiler: CompilerCoordinate,
-    publication_directory: Path,
+    publication_directory: Path | None,
     bodies: BodyProjectionProtocol,
     witness: WitnessSink | None = None,
     laws: AcceptanceLawRegistry = ACCEPTANCE_LAWS,
@@ -1064,7 +1064,13 @@ def recover_instance(
     it summarizes is re-derived from the ledger instead of re-verified, and only
     the suffix after it is replayed. An unusable checkpoint is discarded and the
     replay is genesis-rooted, so the answer never depends on the cache.
+
+    Pass ``publication_directory=None`` for offline verification. This always
+    verifies the entire signed prefix from genesis, including any query facts
+    requested by its laws, without performing serving repairs or publication.
     """
+    if publication_directory is None and (checkpoint_directory is not None or witness is not None):
+        raise ValueError("offline verification cannot use a checkpoint or repair a witness")
 
     history_oids = ledger.main_history()
     if not history_oids or history_oids[0] != genesis.oid:
@@ -1228,6 +1234,20 @@ def recover_instance(
     # Release the head tree before projection assembly, the peak-memory phase.
     del window
     recovered_history = tuple(history)
+    coordinate = AcceptedProjectionCoordinate(
+        instance_id=instance_id,
+        repository_path=repository_path,
+        git_object_format=object_format,
+        git_oid=head.oid,
+        semantic_root=head.semantic_root.tagged,
+        generation_root=head.generation_root.tagged,
+        compiler=compiler,
+    )
+    if publication_directory is None:
+        # These repository bindings are also checked by the serving assembler.
+        if ledger.object_format() != object_format or ledger.read_main() != head.oid:
+            raise SettlementIntegrityError("verified history differs from the ledger head")
+        return RecoveredInstanceState(genesis, head, recovered_history, coordinate, projection=None)
     # The whole-object-store scan runs only when a generation was left in flight
     # (or has never run on this ledger); a clean stop leaves nothing to collect.
     # Writers are held off for the scan; while one is in flight it waits.
@@ -1257,15 +1277,6 @@ def recover_instance(
         publication_directory=publication_directory,
     )
     _clean_torn_projection_files(publication_directory)
-    coordinate = AcceptedProjectionCoordinate(
-        instance_id=instance_id,
-        repository_path=repository_path,
-        git_object_format=object_format,
-        git_oid=head.oid,
-        semantic_root=head.semantic_root.tagged,
-        generation_root=head.generation_root.tagged,
-        compiler=compiler,
-    )
     if head.sequence > 0:
         # Only the generations this process actually replayed can have a torn
         # note: a checkpointed prefix was noted when it was accepted, and its

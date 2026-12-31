@@ -133,3 +133,64 @@ def test_a_non_regular_member_is_refused_exactly_as_a_full_read_refuses_it(
             oid=history[-1],
             parent_tree=ledger.read_tree(history[-2]),
         )
+
+
+def test_offline_replay_rejects_signed_changes_to_prior_receipts_and_cards(tmp_path, monkeypatch):
+    from cruxible_core.ledger.recovery import recover_instance
+    from cruxible_core.proposals.candidate_cards import candidate_card_path
+    from tests.core_support._head_mover import move_head
+    from tests.core_support._support import initialize_without_base_kit
+
+    instance, owner = initialize_without_base_kit(tmp_path)
+    parent = move_head(instance, owner, "first")
+    head = move_head(instance, owner, "later")
+    ledger = instance._ledger
+
+    def replay(**options):
+        return recover_instance(
+            ledger,
+            genesis=instance._verified_genesis,
+            instance_id=instance.descriptor.instance_id,
+            object_format=instance.descriptor.git_object_format,
+            compiler=instance.descriptor.compiler,
+            publication_directory=None,
+            bodies=instance.body_store(),
+            **options,
+        )
+
+    offline = replay()
+    assert offline.projection is None
+    assert offline.coordinate == instance.accepted_coordinate()
+    assert offline.history == instance.accepted_history()
+    with pytest.raises(ValueError, match="offline verification"):
+        replay(checkpoint_directory=tmp_path)
+
+    previous = "changesets/cs-00000000000000000001.json"
+    card = candidate_card_path("documents/later.json")
+    original = ledger.read_tree(head)
+    assert card in original
+    for path, content, message in (
+        (previous, b"{}\n", "modified a predecessor"),
+        (previous, None, "modified a predecessor"),
+        ("changesets/extra.json", original[previous], "exactly one change-set"),
+        (card, None, "derivative cards"),
+        (card, b"stale card\n", "derivative cards"),
+        (candidate_card_path("documents/first.json"), b"edited\n", "derivative cards"),
+    ):
+        tree = original.copy()
+        if content is None:
+            del tree[path]
+        else:
+            tree[path] = content
+        # The commit is validly signed. Only the changed bytes can expose it.
+        oid = ledger.create_signed_generation(
+            tree,
+            parent_oid=parent,
+            sequence=2,
+            timestamp=offline.head.record.candidate.timestamp,
+            message="Corrupt physical member",
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(ledger, "read_main", lambda: oid)
+            with pytest.raises(SettlementIntegrityError, match=message):
+                replay()

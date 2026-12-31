@@ -1,7 +1,7 @@
 """Portable v1 Cloud worlds. Explicit offline operations only.
 
 The source is read through pinned directory descriptors. All Git, journal,
-CAS and projection writes by Core recovery are confined to disposable state.
+and CAS writes are confined to disposable state. No serving projection is published.
 """
 
 from __future__ import annotations
@@ -251,19 +251,19 @@ def _replay(
         and {s.path for s in segments} == {p for p in files if p.startswith("exhaust/")},
         "Unexpected CAS body or exhaust segment",
     )
-    # Replay conditional Mandates from the same parent facts as a daemon
-    # reopening this ledger. The source is recovery's offline projection.
+    # Close the local read-through before replay. Every law, including a
+    # conditional Mandate requesting accepted parent facts, must be able to
+    # reproduce using only the exact CAS closure an archive verifier receives.
+    bodies.source = None
     from cruxible_core.runtime.instance import PlaybillInstance
 
-    projections = work / "projections"
-    projections.mkdir()
     state = recover_instance(
         ledger,
         genesis=genesis,
         instance_id=instance_id,
         object_format=desc.git_object_format,
         compiler=desc.compiler,
-        publication_directory=projections,
+        publication_directory=None,
         bodies=bodies,
         query_facts_builder=PlaybillInstance._accepted_query_facts,
         producer_receipt_resolver=journal_producer_receipt_resolver(
@@ -321,17 +321,32 @@ def pack_local_world_snapshot(
             oids = _git.select(ledger, at, desc.genesis)
             files["ledger.bundle"] = _git.bundle(ledger, oids, fmt)
             segments = _journal.export(inst, instance_id, set(oids), files)
-            manifest, _ = _replay(Path(tmp), files, instance_id, segments, inst)
+            manifest, key = _replay(Path(tmp), files, instance_id, segments, inst)
             target = manifest.target_generation
             if isinstance(at, str) and at.startswith("sha256:"):
                 require(at in (target.semantic_root, target.generation_root))
             files["manifest.json"] = render(manifest)
-            data = pack(files)
-    verified = verify_world_snapshot_archive(data)
+            # Keep the verified inventory independent of the writer. The values
+            # are immutable bytes. Strictly re-read the emitted archive before
+            # publishing and require identity of every name and every byte.
+            data = pack(files.copy())
+        emitted = extract(data)
+        require(emitted == files, "Packed snapshot differs from verified members")
+        parsed = _manifest(emitted)
+        require(parsed == manifest, "Packed snapshot manifest does not reproduce")
+        verified = VerifiedLocalSnapshot(
+            parsed, digest(data), digest(emitted["manifest.json"]), key
+        )
     if out_path is not None:
         with out_path.open("xb") as output:
             output.write(data)
     return PackedSnapshot(data, verified)
+
+
+def _manifest(files: dict[str, bytes]) -> Manifest:
+    manifest = parse(Manifest, files["manifest.json"])
+    require(parse_datetime(manifest.exported_at) is not None, "Invalid snapshot exported_at")
+    return manifest
 
 
 def verify_world_snapshot_archive(
@@ -350,8 +365,7 @@ def verify_world_snapshot_archive(
                 files["trust-root.json"] == render(expected_trust_root),
                 "Snapshot trust root does not match the supplied trust root",
             )
-        manifest = parse(Manifest, files["manifest.json"])
-        require(parse_datetime(manifest.exported_at) is not None, "Invalid snapshot exported_at")
+        manifest = _manifest(files)
         reproduced, key = _replay(Path(tmp), files, manifest.instance_id, manifest.exhaust_segments)
         require(
             reproduced.model_copy(update={"exported_at": manifest.exported_at}) == manifest,

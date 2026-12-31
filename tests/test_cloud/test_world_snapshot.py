@@ -222,7 +222,9 @@ def test_legitimate_credentials_path_and_custom_exported_at(tmp_path: Path) -> N
         assert packed_mac.archive_bytes == packed.archive_bytes
 
 
-def test_conditional_mandate_replays_from_snapshot(tmp_path: Path) -> None:
+def test_conditional_mandate_replays_from_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from tests.test_procedures.test_procedure_settlement_delivery import run_settle, settle_world
 
     instance, root, line = settle_world(tmp_path)
@@ -237,6 +239,98 @@ def test_conditional_mandate_replays_from_snapshot(tmp_path: Path) -> None:
     (tmp_path / "instances").mkdir()
     instance.root.rename(tmp_path / "instances" / instance_id)
 
+    from cruxible_core.runtime.instance import PlaybillInstance
+
+    builder = PlaybillInstance._accepted_query_facts
+    requests = []
+
+    def build(source, coordinate, **kwargs):
+        history = source.accepted_history()
+        assert history[-1].oid == coordinate.git_oid
+        assert history[-1].generation_root.tagged == coordinate.generation_root
+        requests.append((coordinate.git_oid, kwargs))
+        return builder(source, coordinate, **kwargs)
+
+    monkeypatch.setattr(PlaybillInstance, "_accepted_query_facts", staticmethod(build))
     packed = pack_local_world_snapshot(tmp_path, instance_id)
+    assert requests
+    packed_requests = list(requests)
+    requests.clear()
+    assert verify_world_snapshot_archive(packed.archive_bytes) == packed.verified
+    assert requests == packed_requests
     assert packed.verified.manifest.target_generation.git_oid == accepted.git_oid
     assert packed.verified.manifest.target_generation.generation_root == accepted.generation_root
+
+
+def test_one_genesis_walk_per_operation_without_serving_state(tmp_path, monkeypatch):
+    from cruxible_core.cloud import snapshot
+    from cruxible_core.derived.derived_state import SnapshotTree
+    from cruxible_core.ledger import recovery
+
+    first = world(tmp_path)
+    genesis = snapshot.verify_genesis
+    successor = recovery._verify_successor
+    calls = []
+
+    def verify_genesis(ledger, oid, **kwargs):
+        calls.append("genesis")
+        return genesis(ledger, oid, **kwargs)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("offline replay attempted a serving repair or a full tree scan")
+
+    def verify_successor(ledger, oid, **kwargs):
+        calls.append(oid)
+        # A sealed parent and the exact Git delta suffice, even when checking
+        # predecessor receipts and derived cards. No history of forks survives.
+        with monkeypatch.context() as patch:
+            for name in ("__iter__", "items", "values"):
+                patch.setattr(SnapshotTree, name, unexpected)
+            previous = kwargs["window"]
+            result = successor(ledger, oid, **kwargs)
+            assert result.tree.edits_from(previous.tree) is None
+            return result
+
+    monkeypatch.setattr(snapshot, "verify_genesis", verify_genesis)
+    monkeypatch.setattr(recovery, "_verify_successor", verify_successor)
+    monkeypatch.setattr(recovery, "_projection_for_head", unexpected)
+    monkeypatch.setattr(recovery.ProjectionAssembler, "assemble", unexpected)
+    monkeypatch.setattr(recovery, "_collect_unaccepted", unexpected)
+    monkeypatch.setattr(recovery, "_repair_serving", unexpected)
+    packed = pack_local_world_snapshot(tmp_path, ID)
+    walk = ["genesis", first, packed.verified.manifest.target_generation.git_oid]
+    assert calls == walk
+    calls.clear()
+    assert verify_world_snapshot_archive(packed.archive_bytes) == packed.verified
+    assert calls == walk
+
+
+@pytest.mark.parametrize("member", ["manifest.json", "ledger.bundle", "body", "extra", "gzip"])
+def test_packer_checks_every_emitted_member_before_publication(tmp_path, monkeypatch, member):
+    from cruxible_core.cloud import snapshot
+    from cruxible_core.cloud._archive import cas_path
+
+    world(tmp_path)
+    output = tmp_path / "export.tar.gz"
+
+    def faulty_writer(files):
+        if member == "gzip":
+            return pack(files)[:-4]
+        if member == "manifest.json":
+            # A valid, canonical timestamp replacement is allowed on import,
+            # but a packer must return exactly the metadata it just verified.
+            manifest = json.loads(files[member])
+            manifest["exported_at"] = "2026-12-18T12:34:56Z"
+            files[member] = canonical_bytes(manifest) + b"\n"
+        elif member == "extra":
+            files[cas_path(digest(b"extra"))] = b"extra"
+        elif member == "body":
+            files[cas_path(digest(b"first\n"))] = b"wrong"
+        else:
+            files[member] += b"wrong"
+        return pack(files)
+
+    monkeypatch.setattr(snapshot, "pack", faulty_writer)
+    with pytest.raises(SnapshotError):
+        pack_local_world_snapshot(tmp_path, ID, out_path=output)
+    assert not output.exists()
