@@ -34,6 +34,29 @@ def _claims(count: int) -> dict[str, bytes]:
     return tree
 
 
+def test_descriptor_resolves_its_claim_type_without_listing_the_catalog():
+    from cruxible_client.contracts.claims import _resolved_referent
+    from cruxible_client.contracts.semantic import SemanticAddress
+    from cruxible_core.proposals.proposals import _resolved_artifacts
+
+    tree = SnapshotTree(_claims(1))
+    state = build_tree_state(tree, by_name=True)
+    owners = _resolved_artifacts(tree, state.dependencies, state.references)
+    target = _claim_type()
+    address = SemanticAddress.whole_artifact(claim_type_path(target.predicate))
+    owner = owners.claim_types[target.identity.qualified]
+    expected = _resolved_referent(address, {}, {owner.path: owner}, descriptor=True)
+    assert expected is not None
+
+    def unexpected():
+        raise AssertionError("descriptor enumerated all ClaimTypes")
+
+    from cruxible_core.indexes.evaluated_state import SelectedRows
+
+    selected = SelectedRows(owners.claim_types.__getitem__, unexpected)
+    assert _resolved_referent(address, owners.subjects, selected, descriptor=True) == expected
+
+
 def test_one_more_pin_never_decodes_or_copies_the_other_sources(monkeypatch):
     """Every Claim shares a Subject and ClaimType, including the new one."""
     measurements = []
