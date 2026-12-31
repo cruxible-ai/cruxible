@@ -76,3 +76,110 @@ def test_one_more_pin_never_decodes_or_copies_the_other_sources(monkeypatch):
         _assert_same_index(state.dependencies, closure.build_dependency_index(parent, by_name=True))
     assert measurements[0]["paths"] > 0
     assert measurements[0] == measurements[1]
+
+
+def test_external_replay_is_delta_only_and_reproduces_the_full_candidate(tmp_path, monkeypatch):
+    """Replay the same signed Claim change with two sizes of unrelated live state."""
+    from cruxible_core.compiler.compiler import INSTALLED_COMPILERS, merkle_domains_for_compiler
+    from cruxible_core.ledger.recovery import candidate_from_change_set_record
+    from cruxible_core.proposals import proposals
+    from cruxible_core.proposals.settlement import parse_change_set_record
+    from tests.core_support import _adoption_fixture as adoption
+
+    fixture = adoption.build_fixture(tmp_path, adoption.MINIATURE)
+    instance = fixture.instance
+    ledger = instance._ledger
+    before, after = ledger.main_history()[-2:]
+    original = ledger.read_tree(before)
+    successor = ledger.read_tree(after)
+    path = f"changesets/cs-{fixture.head_sequence:020d}.json"
+    record = parse_change_set_record(successor[path], path=path)
+    basis = record.law_evidence[0].evaluation_coordinate
+    coordinate = instance.accepted_coordinate().model_copy(
+        update={
+            "git_oid": before,
+            "semantic_root": basis.semantic_root,
+            "generation_root": basis.generation_root,
+        }
+    )
+    delta = {p: b for p, b in successor.items() if original.get(p) != b}
+    assert not (original.keys() - successor.keys())
+
+    def evaluate(parent, child, compiler, *, state=None):
+        return proposals.evaluate_proposal_tree(
+            base_tree=parent,
+            current_tree=parent,
+            proposed_tree=child,
+            current=coordinate.model_copy(update={"compiler": compiler}),
+            bodies=instance.body_store(),
+            timestamp=record.candidate.timestamp,
+            rebased=False,
+            actor_id=record.actor_binding.actor_id,
+            replaying_accepted=True,
+            parent_state=state,
+        )
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("a replay delta enumerated the parent or the dependency table")
+
+    read = CanonicalRows.__getitem__
+    normalize_paths = closure.normalize_manifest_paths
+    measurements = []
+    for size in (0, 10, 100):
+        data = original.copy()
+        if size:
+            data.update(_claims(size))
+            for i in range(100, 100 + size):
+                subject = adoption._subject(i)
+                data[subject_path(subject.subject_kind, subject.subject_id)] = render_subject(
+                    subject
+                )
+        parent = SnapshotTree(data)
+        fork = parent.fork()
+        fork.update(delta)
+        proposed = fork.snapshot()
+        for compiler in INSTALLED_COMPILERS if not size else (coordinate.compiler,):
+            state = build_tree_state(
+                parent, by_name=True, domains=merkle_domains_for_compiler(compiler)
+            )
+            counts = Counter()
+
+            def counted(self, key):
+                counts["decoded"] += 1
+                return read(self, key)
+
+            def normalize(paths):
+                counts["normalized"] += len(paths)
+                return normalize_paths(paths)
+
+            with monkeypatch.context() as patch:
+                for name in ("__iter__", "values", "items"):
+                    patch.setattr(SnapshotTree, name, unexpected)
+                    patch.setattr(CanonicalRows, name, unexpected)
+                patch.setattr(CanonicalRows, "__getitem__", counted)
+                patch.setattr(closure, "normalize_manifest_paths", normalize)
+                patch.setattr(candidates, "normalize_manifest_paths", normalize)
+                patch.setattr(proposals, "accepted_referent_coordinates_from_tree", unexpected)
+                carried = evaluate(parent, proposed, compiler, state=state)
+                assert carried.tree == proposed
+                next_parent = proposed.as_root()
+                assert next_parent.edits_from(parent) is None
+            if size:
+                measurements.append(counts)
+            full = evaluate(data, {**data, **delta}, compiler)
+            assert carried.candidate is not None, carried.diagnostics
+            assert carried.diagnostics == full.diagnostics == ()
+            assert carried.candidate == full.candidate
+            assert carried.tree == full.tree == next_parent
+            if not size and compiler == coordinate.compiler:
+                assert carried.candidate == candidate_from_change_set_record(record)
+            oracle = build_tree_state(
+                next_parent, by_name=True, domains=merkle_domains_for_compiler(compiler)
+            )
+            assert carried.state.merkle == oracle.merkle
+            assert carried.state.claim_subjects == oracle.claim_subjects
+            _assert_same_index(carried.state.dependencies, oracle.dependencies)
+
+    assert measurements[0]["decoded"] > 0
+    assert measurements[0]["normalized"] > 0
+    assert measurements[0] == measurements[1]

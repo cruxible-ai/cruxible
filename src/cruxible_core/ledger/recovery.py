@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import secrets
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
@@ -45,7 +45,7 @@ from cruxible_core.compiler.assembler import ProjectionAssembler
 from cruxible_core.compiler.compiler import merkle_domains_for_generation
 from cruxible_core.compiler.upgrades import compiler_after_record
 from cruxible_core.derived.derived_runtime import BoundedCache
-from cruxible_core.derived.derived_state import row_values
+from cruxible_core.derived.derived_state import SnapshotTree, paths_with_prefix, row_values
 from cruxible_core.derived.parse_aliases import ParseAliases
 from cruxible_core.indexes.mvcc import remove_legacy_v1_pieces
 from cruxible_core.indexes.projection import (
@@ -81,6 +81,7 @@ from cruxible_core.ledger.checkpoints import (
 from cruxible_core.ledger.git import GitLedger
 from cruxible_core.ledger.witness import WitnessRecord, WitnessSink
 from cruxible_core.proposals.proposals import (
+    AcceptedReferentsProvider,
     ClaimQueryFactsProvider,
     EvaluatedTreeState,
     ExhaustPromotionVerifierProtocol,
@@ -239,7 +240,7 @@ class _GenerationWindow:
     """
 
     generation: RecoveredGeneration
-    tree: dict[str, bytes]
+    tree: SnapshotTree
     state: EvaluatedTreeState
 
 
@@ -320,8 +321,8 @@ def _materialize_successor_tree(
     *,
     parent_oid: str,
     oid: str,
-    parent_tree: dict[str, bytes],
-) -> dict[str, bytes]:
+    parent_tree: Mapping[str, bytes],
+) -> SnapshotTree:
     """Build a successor's exact tree as its parent plus only the changed members.
 
     `ledger.read_tree(oid)` reads every member of every generation, which makes
@@ -334,7 +335,7 @@ def _materialize_successor_tree(
     The result is byte-identical to `read_tree(oid)`, including iteration order:
     a recursive Git listing is ordered as if every directory entry carried a
     trailing separator, which for full paths is exactly byte order, so the
-    rebuilt mapping is re-ordered the same way.
+    ordered snapshot provides that order without sorting the parent again.
 
     The tamper posture is unchanged. Every carried member's bytes were read from
     Git in this same process (at the window's cold seed or at an earlier step of
@@ -345,7 +346,8 @@ def _materialize_successor_tree(
 
     changes = ledger.changed_entries(parent_oid, oid)
     blobs = ledger.read_blobs([change.oid for change in changes if change.oid is not None])
-    materialized = dict(parent_tree)
+    root = parent_tree if isinstance(parent_tree, SnapshotTree) else SnapshotTree(parent_tree)
+    materialized = root.fork()
     for change in changes:
         if change.oid is None:
             if change.path not in materialized:
@@ -362,11 +364,11 @@ def _materialize_successor_tree(
             raise SettlementIntegrityError(
                 f"generation change status differs from its predecessor tree: {change.path}"
             )
-        materialized[change.path] = blobs[change.oid]
-    return {
-        path: materialized[path]
-        for path in sorted(materialized, key=lambda item: item.encode("utf-8"))
-    }
+        try:
+            materialized[change.path] = blobs[change.oid]
+        except (CruxibleError, ValueError) as exc:
+            raise GitError(f"invalid ledger member path: {change.path}") from exc
+    return materialized.snapshot()
 
 
 @dataclass(frozen=True)
@@ -527,6 +529,7 @@ def _verify_successor(
     promotion_verifier: ExhaustPromotionVerifierProtocol | None,
     producer_receipt_resolver: ProducerReceiptResolverProtocol | None,
     query_facts_provider: ClaimQueryFactsProvider | None,
+    accepted_referents_provider: AcceptedReferentsProvider | None = None,
 ) -> _GenerationWindow:
     """Verify one successor against its parent window and return the next window."""
 
@@ -548,21 +551,17 @@ def _verify_successor(
         oid=oid,
         parent_tree=parent_tree,
     )
-    parent_change_sets = {
-        path: content for path, content in parent_tree.items() if path.startswith("changesets/")
-    }
-    current_change_sets = {
-        path: content for path, content in tree.items() if path.startswith("changesets/")
-    }
-    if any(
-        current_change_sets.get(path) != content for path, content in parent_change_sets.items()
-    ):
+    # The sealed Git delta includes every physical change, even to a
+    # non-semantic path. No predecessor receipt may be replaced or deleted.
+    edits = tree.edits_from(parent_tree)
+    assert edits is not None
+    added = [path for path in edits if path.startswith("changesets/")]
+    if any(path in parent_tree for path in added):
         raise SettlementIntegrityError("generation modified a predecessor change-set record")
-    added = sorted(set(current_change_sets) - set(parent_change_sets))
     if len(added) != 1:
         raise SettlementIntegrityError("generation must add exactly one change-set record")
     record_path = added[0]
-    record = parse_change_set_record(current_change_sets[record_path], path=record_path)
+    record = parse_change_set_record(tree[record_path], path=record_path)
     if record.sequence != parent.sequence + 1:
         raise SettlementIntegrityError("change-set sequence is not contiguous")
     expected_path = f"changesets/cs-{record.sequence:020d}.json"
@@ -599,6 +598,8 @@ def _verify_successor(
         promotion_verifier=promotion_verifier,
         producer_receipt_resolver=producer_receipt_resolver,
         parent_state=window.state,
+        principal_registry_provider=lambda _: parent.principals,
+        accepted_referents_provider=accepted_referents_provider,
         acceptance_laws=laws,
         # A settled generation replays its delegated authority from the parent state.
         delegated_mandate_digest=record.mandate_digest,
@@ -669,7 +670,13 @@ def _verify_successor(
     note = ledger.read_generation_note(oid)
     if note is not None and _parse_note(note, oid=oid) != descriptor:
         raise SettlementIntegrityError("generation descriptor note differs from replay")
-    principals = principal_registry_from_tree(tree, semantic_root=semantic_root.tagged)
+    if any(path.startswith("principals/") for path in edits):
+        principals = principal_registry_from_tree(
+            {path: tree[path] for path in paths_with_prefix(tree, "principals/")},
+            semantic_root=semantic_root.tagged,
+        )
+    else:
+        principals = parent.principals.model_copy(update={"semantic_root": semantic_root.tagged})
     return _GenerationWindow(
         generation=RecoveredGeneration(
             sequence=record.sequence,
@@ -681,8 +688,17 @@ def _verify_successor(
             retained_record=record,
             compiler=compiler_after_record(record),
         ),
-        tree=tree,
+        tree=tree.as_root(),
         state=state,
+    )
+
+
+def _referent(generation: RecoveredGeneration) -> AcceptedCoordinate:
+    return AcceptedCoordinate(
+        git_oid=generation.oid,
+        semantic_root=generation.semantic_root.tagged,
+        generation_root=generation.generation_root.tagged,
+        compiler_digest=generation.compiler.rule_digest,
     )
 
 
@@ -700,13 +716,7 @@ def _projection_for_head(
         publication_directory=publication_directory,
         bodies=bodies,
         accepted_coordinates_by_sequence={
-            generation.sequence: AcceptedCoordinate(
-                git_oid=generation.oid,
-                semantic_root=generation.semantic_root.tagged,
-                generation_root=generation.generation_root.tagged,
-                compiler_digest=generation.compiler.rule_digest,
-            )
-            for generation in history
+            generation.sequence: _referent(generation) for generation in history
         },
     )
     request = assembler.request(
@@ -843,7 +853,7 @@ def _clean_unaccepted_generations(
             # check and released with the window when the iteration ends. Its
             # manifest is computed cold: this window is built from an arbitrary
             # accepted parent, so no replay-carried manifest applies to it.
-            parent_tree = ledger.read_tree(parent.oid)
+            parent_tree = SnapshotTree(ledger.read_tree(parent.oid))
             query_source = _ReplayQueryFactsSource(
                 ledger=ledger,
                 history=history,
@@ -1099,7 +1109,7 @@ def recover_instance(
         # revisions; gen 1+ under compiler revision 78 transitions once to v2.
         window = _GenerationWindow(
             generation=genesis_generation,
-            tree=genesis.tree,
+            tree=SnapshotTree(genesis.tree),
             state=build_tree_state(
                 genesis.tree,
                 by_name=True,
@@ -1138,7 +1148,7 @@ def recover_instance(
             try:
                 window = _GenerationWindow(
                     generation=history[-1],
-                    tree=seed.tree,
+                    tree=SnapshotTree(seed.tree),
                     state=seed.state,
                 )
             except CruxibleError:
@@ -1162,13 +1172,11 @@ def recover_instance(
                     checkpoint_directory=checkpoint_directory,
                 )
     replayed_from = len(history)
+    # Each verified receipt binds its own parent coordinate. This is exactly
+    # the set of retained evaluation coordinates plus the current head.
+    referents = {_referent(generation) for generation in history} if window is not None else set()
     for oid in history_oids[replayed_from:]:
         assert window is not None
-        query_source = _ReplayQueryFactsSource(
-            ledger=ledger,
-            history=tuple(history),
-            bodies=bodies,
-        )
         window = _verify_successor(
             ledger,
             oid,
@@ -1180,17 +1188,23 @@ def recover_instance(
             laws=laws,
             promotion_verifier=promotion_verifier,
             producer_receipt_resolver=producer_receipt_resolver,
+            accepted_referents_provider=lambda _: referents,
             query_facts_provider=(
                 None
                 if query_facts_builder is None
                 else lambda coordinate, *, predicates=None, subject_kinds=None: query_facts_builder(
-                    query_source, coordinate, predicates=predicates, subject_kinds=subject_kinds
+                    # Freeze the exact verified prefix only when a law requests facts.
+                    _ReplayQueryFactsSource(ledger, tuple(history), bodies),
+                    coordinate,
+                    predicates=predicates,
+                    subject_kinds=subject_kinds,
                 )
             ),
         )
         if history:
             history[-1] = history[-1].released(ledger.record_at)
         history.append(window.generation)
+        referents.add(_referent(window.generation))
     head = history[-1]
     compiler = head.compiler
     checkpoint: ReplayCheckpointBodyV3 | None = None

@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Container, Iterable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -371,7 +371,7 @@ _CLAIM_TYPE_PATH_RE = re.compile(
 
 ClaimLawEvidenceProvider = Callable[[AcceptedCoordinate, str, str], ClaimLawEvidence | None]
 
-AcceptedReferentsProvider = Callable[[AcceptedProjectionCoordinate], frozenset[AcceptedCoordinate]]
+AcceptedReferentsProvider = Callable[[AcceptedProjectionCoordinate], Container[AcceptedCoordinate]]
 AttestationPrincipalProvider = Callable[[AcceptedCoordinate, str], PrincipalRecord]
 
 
@@ -1178,8 +1178,8 @@ def _accepted_query(
         # Full source reconstruction is the cold compiler path.
         sources = [
             (path, tree[path])
-            for path in tree
-            if path.startswith("query-definitions/") and path.endswith(".json")
+            for path in paths_with_prefix(tree, "query-definitions/")
+            if path.endswith(".json")
         ]
     matched = []
     for path, content in sources:
@@ -1870,7 +1870,7 @@ class _MemberContext:
     bodies: BodyVerifierProtocol
     promotion_verifier: ExhaustPromotionVerifierProtocol | None
     producer_receipt_resolver: ProducerReceiptResolverProtocol | None
-    accepted_referent_coordinates: frozenset[AcceptedCoordinate]
+    accepted_referent_coordinates: Callable[[], Container[AcceptedCoordinate]]
     candidate_tree: Mapping[str, bytes]
     current_tree: Mapping[str, bytes]
     retained_tree: Callable[[str], Mapping[str, bytes]] | None
@@ -2665,10 +2665,10 @@ def _procedure_runbook_dependents(context: _MemberContext, procedure: Any) -> tu
         found = _members(owner) if isinstance(owner, EvaluationRows) else owner.call(_members)
         return tuple(sorted(set(found), key=lambda item: item.encode("utf-8")))
     stranded: set[str] = set()
-    for path, content in context.candidate_tree.items():
-        if not (path.startswith("runbooks/") and RUNBOOK_PATH_RE.fullmatch(path)):
+    for path in paths_with_prefix(context.candidate_tree, "runbooks/"):
+        if not RUNBOOK_PATH_RE.fullmatch(path):
             continue
-        runbook = parse_runbook(content, path=path)
+        runbook = parse_runbook(context.candidate_tree[path], path=path)
         if runbook.lifecycle.state == "live" and identity in runbook.procedures:
             stranded.add(runbook.identity.qualified)
     return tuple(sorted(stranded, key=lambda item: item.encode("utf-8")))
@@ -3541,7 +3541,7 @@ def _verified_resolution_contract_member(context: _MemberContext) -> _MemberVerd
     ):
         raise FormatError("resolution contract predecessor does not match the accepted version")
     h = value.hypothesis
-    if h.coordinate not in context.accepted_referent_coordinates:
+    if h.coordinate not in context.accepted_referent_coordinates():
         raise FormatError("resolution hypothesis coordinate is not accepted")
     tree = (
         context.current_tree
@@ -3598,7 +3598,7 @@ def _verified_attestation_member(context: _MemberContext) -> _MemberVerdict:
     s = value.statement
     if context.parent_content is not None and context.parent_content != context.content:
         raise ProposalIntegrityError("accepted attestation bytes are immutable")
-    if s.referent_coordinate not in context.accepted_referent_coordinates:
+    if s.referent_coordinate not in context.accepted_referent_coordinates():
         raise ProposalIntegrityError("attestation referent is not an accepted coordinate")
     if not isinstance(context.bodies, CaptureObjectStoreProtocol):
         raise ProposalIntegrityError("attestation validation requires managed captures")
@@ -3621,7 +3621,7 @@ def _verified_attestation_member(context: _MemberContext) -> _MemberVerdict:
             # Cold replay has no served SQL. Verify the exact retained member;
             # normal proposal and settlement callers use the C history locator.
             for record_path in sorted(
-                (p for p in referent_tree if p.startswith("changesets/")), reverse=True
+                paths_with_prefix(referent_tree, "changesets/"), reverse=True
             ):
                 record = parse_change_set_record(referent_tree[record_path], path=record_path)
                 if not any(
@@ -4111,7 +4111,7 @@ def _claim_member(context: _MemberContext) -> _MemberVerdict:
                 claim.identity.qualified,
             )
             if context.claim_evidence_paths_provider is not None
-            else tuple(p for p in context.current_tree if p.startswith("claim-evidence/"))
+            else tuple(paths_with_prefix(context.current_tree, "claim-evidence/"))
         )
         return tuple(
             sorted(
@@ -4211,7 +4211,6 @@ def _claim_member(context: _MemberContext) -> _MemberVerdict:
         law_digest=installed.coordinate.digest,
         instance_id=context.current.instance_id,
         accepted_coordinate=context.accepted_coordinate(),
-        accepted_referent_coordinates=context.accepted_referent_coordinates,
         evaluation_time=datetime.fromisoformat(context.timestamp.replace("Z", "+00:00")),
         allow_claim_type_retirement_shape_exemption=retiring,
         historical_capture_contract=historical_capture_contract_resolver(
@@ -4427,7 +4426,7 @@ def _claim_evidence_member(context: _MemberContext) -> _MemberVerdict:
                 attachment.claim.qualified,
             )
             if context.claim_evidence_paths_provider is not None
-            else tuple(p for p in context.current_tree if p.startswith("claim-evidence/"))
+            else tuple(paths_with_prefix(context.current_tree, "claim-evidence/"))
         )
         all_att_paths = {
             *base_att_paths,
@@ -5386,23 +5385,36 @@ def _refused_closure(
 
 def _resolved_artifacts(
     candidate_tree: Mapping[str, bytes],
-    states: Mapping[str, ArtifactDependencyStateV1],
+    dependencies: DependencyIndexV1,
 ) -> _ResolvedArtifacts:
-    """Resolve selected owner contracts lazily; cold replay keeps its full oracle."""
+    """Resolve only the owners a law consults, from SQL or the carried dependency index."""
     from cruxible_core.indexes.evaluated_state import SelectedRows
+
+    states = dependencies.states
 
     def rows(
         kind: str, convert: Callable[[str, bytes, str], Any], *, path_key: bool = False
     ) -> Any:
         if isinstance(states, SelectedRows) and states.owner is not None:
             return states.owner.artifact_rows(kind, convert, path_key=path_key)
-        return {
-            state.path if path_key else state.identity.qualified: convert(
-                state.path, candidate_tree[state.path], state.artifact_digest
-            )
-            for state in states.values()
-            if state.artifact_kind == kind
-        }
+
+        @cache
+        def get(key: str) -> Any:
+            path = key if path_key else dependencies.paths_by_identity[key]
+            state = states[path]
+            if state.artifact_kind != kind:
+                raise KeyError(key)
+            return convert(path, candidate_tree[path], state.artifact_digest)
+
+        def keys() -> Iterable[str]:
+            # All eight owner families use their plural kind as the directory.
+            # A law enumerating a family never visits the unrelated Claim rows.
+            for path in paths_with_prefix(candidate_tree, f"{kind}s/"):
+                state = states.get(path)
+                if state is not None and state.artifact_kind == kind:
+                    yield path if path_key else state.identity.qualified
+
+        return SelectedRows(get, keys)
 
     return _ResolvedArtifacts(
         rows(
@@ -5868,7 +5880,10 @@ def _evaluate_scoped_members(
         )
 
     principals = (
-        principal_registry_from_tree(current_tree, semantic_root=current.semantic_root)
+        principal_registry_from_tree(
+            {p: current_tree[p] for p in paths_with_prefix(current_tree, "principals/")},
+            semantic_root=current.semantic_root,
+        )
         if principal_registry_provider is None
         else principal_registry_provider(current)
     )
@@ -5892,7 +5907,7 @@ def _evaluate_scoped_members(
                 rebased,
             )
     candidate_states = candidate_dependencies.states
-    resolved = _resolved_artifacts(candidate_tree, candidate_states)
+    resolved = _resolved_artifacts(candidate_tree, candidate_dependencies)
     staged_capture_contracts = _changed_capture_contracts_by_digest(scope, candidate_tree)
     claim_admission_by_path: dict[str, tuple[dict[str, object], ...]] = {}
     claim_admission_digests_by_path: dict[str, tuple[str, ...]] = {}
@@ -5974,8 +5989,26 @@ def _evaluate_scoped_members(
     used_expansions: set[str] = set()
     verified_absence_witnesses: dict[object, None] = {}
     accepted: list[_AcceptedMember] = []
-    accepted_referents: frozenset[AcceptedCoordinate] | None = None
-    candidate_identities: Mapping[str, tuple[ArtifactIdentity, str]] | None = None
+    from cruxible_core.indexes.evaluated_state import SelectedRows
+
+    @cache
+    def accepted_referents() -> Container[AcceptedCoordinate]:
+        # Only historical referents need a prefix proof. A standalone replay
+        # without an index derives it once on demand, including for rechecks.
+        if accepted_referents_provider is not None:
+            return accepted_referents_provider(current)
+        return accepted_referent_coordinates_from_tree(
+            {p: current_tree[p] for p in paths_with_prefix(current_tree, "changesets/")},
+            current=AcceptedCoordinate.from_internal(current),
+        )
+
+    def identity_and_digest(identity: str) -> tuple[ArtifactIdentity, str]:
+        state = candidate_states[candidate_dependencies.paths_by_identity[identity]]
+        return state.identity, state.artifact_digest
+
+    candidate_identities = SelectedRows(
+        identity_and_digest, lambda: candidate_dependencies.paths_by_identity
+    )
     for path in scope:
         kind = _member_kind(path)
         proposed = candidate_tree.get(path)
@@ -5992,26 +6025,9 @@ def _evaluate_scoped_members(
         if kind is None:
             diagnostics.append(_unregistered(path))
             continue
-        if accepted_referents is None:
-            accepted_referents = (
-                accepted_referent_coordinates_from_tree(
-                    current_tree, current=AcceptedCoordinate.from_internal(current)
-                )
-                if accepted_referents_provider is None
-                else accepted_referents_provider(current)
-            )
-            from cruxible_core.indexes.evaluated_state import SelectedRows
-
-            candidate_identities = SelectedRows(
-                lambda identity: (
-                    candidate_states[candidate_dependencies.paths_by_identity[identity]].identity,
-                    candidate_states[
-                        candidate_dependencies.paths_by_identity[identity]
-                    ].artifact_digest,
-                ),
-                lambda: candidate_dependencies.paths_by_identity,
-            )
-        assert candidate_identities is not None
+        if accepted_referents_provider is not None or not isinstance(current_tree, SnapshotTree):
+            # Keep the supplied provider and full-tree validation boundaries.
+            accepted_referents()
         member_context = _MemberContext(
             path=path,
             content=proposed,
@@ -6064,14 +6080,16 @@ def _evaluate_scoped_members(
     # unchanged referrers retain their references in the candidate; reuse
     # this one incoming bucket read for both rechecks and review evidence.
     referrers_by_target: dict[str, set[str]] = {}
+    changed_paths = set(scope)
     for changed_path in scope:
         incoming = parent.dependencies.edges_by_target.get(changed_path, ())
         paths = set()
         for edge in incoming:
+            if edge.source_path in changed_paths:
+                continue
             state = candidate_states.get(edge.source_path)
             if (
-                edge.source_path not in scope
-                and state is not None
+                state is not None
                 and state.lifecycle.state == "live"
                 and dependency_follows_name(
                     state.artifact_kind,
@@ -6370,8 +6388,9 @@ def _multi_member_evidence(
         generation_root=current.generation_root,
         compiler_digest=current.compiler.rule_digest,
     )
+    proofs_by_path = {item.path: item.proof_refs for item in closure.member_dependency_proofs}
     for item in accepted:
-        proofs = closure.proofs_for(item.path)
+        proofs = proofs_by_path[item.path]
         evidence: MemberLawEvaluationRecord
         if resolved_tag == "playbill-validated-candidate-v3":
             evidence = MemberLawEvaluation(
@@ -6562,6 +6581,14 @@ def evaluate_proposal_tree(
     the carried state is a cache of derivations, never a source of them. Laws,
     bodies, approvals and current-coordinate query facts are never cached here.
 
+    For an incremental verifier, seed a ``SnapshotTree`` and ``build_tree_state``
+    once. Fork the parent, apply the verified physical Git delta (including
+    deletes, cards and the receipt), and pass the sealed fork as ``proposed_tree``.
+    Use the same parent object as both base and current. After verifying the
+    reproduced tree, receipt and signatures, carry ``proposed_tree.as_root()``
+    and the result's ``state`` into the next step. A plain mapping still takes
+    the full comparison path.
+
     `settle_condition` is a settle terminal's own check of its mandate's
     condition, made at this head just before it submitted; it is used only
     when its inputs are exactly this evaluation's and the fact builds it
@@ -6647,7 +6674,15 @@ def evaluate_proposal_tree(
 
     # A keyed Subject retired here takes its live key Claims with it, in this
     # same change (maintainer ruling): derived before scoping, like cards.
-    derived = derive_key_claim_retirements(current_tree=current_tree, candidate_tree=candidate_tree)
+    derived = derive_key_claim_retirements(
+        current_tree=current_tree,
+        candidate_tree=candidate_tree,
+        claims_by_subject=(
+            parent_state.claim_subjects.claims_by_subject
+            if parent_state is not None and not hasattr(parent_state, "selection")
+            else None
+        ),
+    )
     if derived is not candidate_tree:
         candidate_tree = derived if isinstance(derived, SnapshotTree) else SnapshotTree(derived)
 
