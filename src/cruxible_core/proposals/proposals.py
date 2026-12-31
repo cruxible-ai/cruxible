@@ -1354,7 +1354,8 @@ def _claim_admission_evaluations(
         | None
     ) = None
     subject_policy_values: dict[
-        str, tuple[dict[str, tuple[object, ...]], dict[str, tuple[object, ...]]]
+        tuple[str, tuple[str, ...] | None],
+        tuple[dict[str, tuple[object, ...]], dict[str, tuple[object, ...]]],
     ] = {}
     entries_by_path: dict[str, tuple[dict[str, object], ...]] = {}
     digests_by_path: dict[str, tuple[str, ...]] = {}
@@ -1422,6 +1423,21 @@ def _claim_admission_evaluations(
             carries_corroboration: bool,
         ) -> Evaluation:
             nonlocal policy_values
+            # A freeze can cross ClaimTypes. Keep every value in the named
+            # predicates, including unchanged Claims, and filter time afresh.
+            names = (
+                None
+                if candidate_references is None
+                else tuple(
+                    sorted(
+                        {
+                            predicate
+                            for rule in policy.freeze_requirements
+                            for predicate in (rule.while_predicate, *rule.frozen_predicates)
+                        }
+                    )
+                )
+            )
             parent_values: dict[str, dict[str, tuple[object, ...]]] = {}
             candidate_values: dict[str, dict[str, tuple[object, ...]]] = {}
             if (
@@ -1429,12 +1445,13 @@ def _claim_admission_evaluations(
                 and parent_claim_index is not None
                 and candidate_claim_index is not None
             ):
-                if subject_path not in subject_policy_values:
+                selection = (subject_path, names)
+                if selection not in subject_policy_values:
                     parsed_claims: dict[tuple[str, bytes], ClaimArtifact] = {}
                     parent_view = _effective_claim_values(
                         {
                             path: current_tree[path]
-                            for path in parent_claim_index.claims_by_subject.get(subject_path, ())
+                            for path in parent_claim_index.paths_for(subject_path, names)
                         },
                         evaluation_time=timestamp,
                         parsed_claims=parsed_claims,
@@ -1442,19 +1459,17 @@ def _claim_admission_evaluations(
                     candidate_view = _effective_claim_values(
                         {
                             path: candidate_tree[path]
-                            for path in candidate_claim_index.claims_by_subject.get(
-                                subject_path, ()
-                            )
+                            for path in candidate_claim_index.paths_for(subject_path, names)
                         },
                         evaluation_time=timestamp,
                         parsed_claims=parsed_claims,
                     )
-                    subject_policy_values[subject_path] = (
+                    subject_policy_values[selection] = (
                         parent_view.get(subject_path, {}),
                         candidate_view.get(subject_path, {}),
                     )
                     parsed_claims.clear()
-                parent_subject, candidate_subject = subject_policy_values[subject_path]
+                parent_subject, candidate_subject = subject_policy_values[selection]
                 parent_values = {subject_path: parent_subject}
                 candidate_values = {subject_path: candidate_subject}
             elif policy.freeze_requirements:
@@ -1502,14 +1517,10 @@ def _claim_admission_evaluations(
             if declared_predicates is None:
                 # The policy checks declaration only for the predicates named
                 # by its freezes. Each is the canonical key of its ClaimType.
-                names = {
-                    predicate
-                    for rule in policy.freeze_requirements
-                    for predicate in (rule.while_predicate, *rule.frozen_predicates)
-                }
+                assert names is not None
                 declared_predicates = tuple(
                     predicate
-                    for predicate in sorted(names)
+                    for predicate in names
                     if (owner := claim_types.get(f"ClaimType:{predicate}")) is not None
                     and claim_type_accepts_subject(owner.claim_type, subject_kind)
                 )
@@ -6767,8 +6778,8 @@ def evaluate_proposal_tree(
     derived = derive_key_claim_retirements(
         current_tree=current_tree,
         candidate_tree=candidate_tree,
-        claims_by_subject=(
-            parent_state.claim_subjects.claims_by_subject
+        select_claims=(
+            parent_state.claim_subjects.paths_for
             if parent_state is not None and not hasattr(parent_state, "selection")
             else None
         ),

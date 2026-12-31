@@ -208,7 +208,15 @@ def test_indexed_freeze_matches_full_oracle_without_parsing_unrelated_claims(
     governing = _make_claim(1, claim_type=types[0], value=status)
     previous = _make_claim(2, claim_type=types[1])
     unrelated = _at_subject(_make_claim(3, claim_type=types[0], value="done"), OTHER)
-    parent = _tree(governing, previous, unrelated)
+    title = _claim_type().model_copy(
+        update={
+            "identity": ArtifactIdentity(kind="ClaimType", name="project.work_item.title"),
+            "predicate": "project.work_item.title",
+        }
+    )
+    types = (*types, title)
+    same_subject = _make_claim(4, claim_type=title)
+    parent = _tree(governing, previous, unrelated, same_subject)
     revised = previous.model_copy(
         update={
             "statement": previous.statement.model_copy(
@@ -224,6 +232,7 @@ def test_indexed_freeze_matches_full_oracle_without_parsing_unrelated_claims(
 
     def parse(content, *, path):
         assert path != claim_path(unrelated.identity.name), "policy parsed an unrelated Subject"
+        assert path != claim_path(same_subject.identity.name), "policy parsed an unrelated field"
         calls.append(path)
         return original(content, path=path)
 
@@ -298,6 +307,23 @@ def test_warm_subject_update_does_not_iterate_retained_maps(monkeypatch):
         )
     assert result == expected
     assert index == build_claim_subject_index(tree)
+
+
+def test_statement_slot_moves_only_when_the_predicate_or_subject_moves():
+    status, summary = _types()
+    first = _make_claim(1, claim_type=status)
+    changed = _make_claim(1, claim_type=summary)
+    path = claim_path(first.identity.name)
+    subject = first.statement.subject.artifact_path
+    index = build_claim_subject_index(_tree(first))
+    moved = update_claim_subject_index(index, tree=_tree(changed), changed=(path,))
+    assert moved == build_claim_subject_index(_tree(changed))
+    assert moved.claims_by_subject is index.claims_by_subject
+    assert index.paths_for(subject, (status.predicate,)) == {path}
+    assert not moved.paths_for(subject, (status.predicate,))
+    assert moved.paths_for(subject, (summary.predicate,)) == {path}
+    retired = update_claim_subject_index(moved, tree=_tree(_retire(changed)), changed=(path,))
+    assert retired.slots is moved.slots
 
 
 def test_cold_policy_lookups_follow_definition_revisions_and_removals():

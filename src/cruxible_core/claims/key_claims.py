@@ -71,12 +71,12 @@ def _live_claims(
     tree: Mapping[str, bytes],
     subject: str,
     predicate: str,
-    claims_by_subject: Mapping[str, frozenset[str]] | None,
+    select_claims: Callable[[str, tuple[str, ...]], frozenset[str]] | None,
 ) -> Iterator[tuple[str, bytes]]:
     slot = _Slot(SemanticAddress.whole_artifact(subject), predicate)
     items: Iterator[tuple[str, bytes]]
-    if claims_by_subject is not None:
-        paths = sorted(claims_by_subject.get(subject, ()))
+    if select_claims is not None:
+        paths = sorted(select_claims(subject, (predicate,)))
         items = ((path, tree[path]) for path in paths)
     elif isinstance(tree, SnapshotTree):
         yield from tree.claim_items(slot)
@@ -183,7 +183,7 @@ def derive_key_claim_retirements(
     *,
     current_tree: Mapping[str, bytes],
     candidate_tree: Mapping[str, bytes],
-    claims_by_subject: Mapping[str, frozenset[str]] | None = None,
+    select_claims: Callable[[str, tuple[str, ...]], frozenset[str]] | None = None,
 ) -> Mapping[str, bytes]:
     """The candidate with each retired keyed Subject's untouched live key Claims retired.
 
@@ -201,9 +201,7 @@ def derive_key_claim_retirements(
         kind = path.removeprefix(_SUBJECTS).partition("/")[0]
         keys = _key_predicates(current_tree, candidate_tree, kind)
         for predicate in keys:
-            for claim_file, content in _live_claims(
-                current_tree, path, predicate, claims_by_subject
-            ):
+            for claim_file, content in _live_claims(current_tree, path, predicate, select_claims):
                 if candidate_tree.get(claim_file) != content:
                     continue  # the change dispositioned it itself
                 claim = parse_claim(content, path=claim_file)
