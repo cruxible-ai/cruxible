@@ -9,8 +9,9 @@ from cruxible_client.contracts.claims import claim_path, render_claim
 from cruxible_client.contracts.subjects import render_subject, subject_path
 from cruxible_core.claims import closure
 from cruxible_core.derived.derived_rows import CanonicalRowMutation, CanonicalRows, PathBuckets
-from cruxible_core.derived.derived_state import SnapshotTree
 from cruxible_core.proposals.proposals import (
+    EvaluatedTreeState,
+    SnapshotTree,
     advance_tree_members,
     advance_tree_state,
     build_tree_state,
@@ -176,6 +177,7 @@ def test_external_replay_is_delta_only_and_reproduces_the_full_candidate(tmp_pat
             )
             full = evaluate(data, {**data, **delta}, compiler, state=replace(cold, references=None))
             assert carried.candidate is not None, carried.diagnostics
+            assert isinstance(carried.state, EvaluatedTreeState)
             assert carried.diagnostics == full.diagnostics == ()
             assert carried.candidate == full.candidate
             assert carried.tree == full.tree == next_parent

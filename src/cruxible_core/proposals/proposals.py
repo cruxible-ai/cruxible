@@ -6669,9 +6669,11 @@ def evaluate_proposal_tree(
     the carried state is a cache of derivations, never a source of them. Laws,
     bodies, approvals and current-coordinate query facts are never cached here.
 
-    For an incremental verifier, seed a ``SnapshotTree`` and ``build_tree_state``
-    once. Fork the parent, apply the verified physical Git delta (including
-    deletes, cards and the receipt), and pass the sealed fork as ``proposed_tree``.
+    For an incremental verifier, start with ``parent = SnapshotTree(genesis.tree)``
+    and ``parent_state = build_tree_state(parent, by_name=True)`` (genesis uses
+    Merkle v1). Apply the verified physical Git delta (including deletes,
+    cards and the receipt) to ``fork = parent.fork()``. Pass ``fork.snapshot()``
+    as ``proposed_tree`` and supply ``parent_state`` on every call.
     Use the same parent object as both base and current. After verifying the
     reproduced tree, receipt and signatures, carry ``proposed_tree.as_root()``
     and the result's ``state`` into the next step. A plain mapping still takes
@@ -7526,6 +7528,7 @@ class ProposalService:
 __all__ = [
     "AuthenticatedActor",
     "CandidateEvaluation",
+    "EvaluatedTreeState",
     "ProposalAdmissionRecord",
     "ProposalAdmissionRequest",
     "ProposalEvaluationRecord",
@@ -7539,6 +7542,8 @@ __all__ = [
     "ProposalService",
     "ProposalTransportProtocol",
     "ExhaustPromotionVerifierProtocol",
+    "SnapshotTree",
+    "build_tree_state",
     "claim_type_expansions_from_candidate",
     "deterministic_rebase",
     "deterministic_rebase_v2",
