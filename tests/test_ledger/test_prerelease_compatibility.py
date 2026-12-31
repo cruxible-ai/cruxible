@@ -93,6 +93,7 @@ def test_invalid_generation_signature_precedes_prerelease_incompatibility(
 
 def test_removed_brief_after_daemon_key_rotation_is_incompatible_not_corrupt(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     instance, _owner = initialize_local(tmp_path)
     ledger = instance._ledger
@@ -125,6 +126,13 @@ def test_removed_brief_after_daemon_key_rotation_is_incompatible_not_corrupt(
     )
     assert ledger.compare_and_set_main(incompatible, expected_oid=rotation)
 
+    list_tree = type(ledger).list_tree
+
+    def no_intermediate_inventory(self, oid):
+        assert oid != rotation
+        return list_tree(self, oid)
+
+    monkeypatch.setattr(type(ledger), "list_tree", no_intermediate_inventory)
     with pytest.raises(InstanceIncompatiblePrereleaseContent) as refusal:
         PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
 

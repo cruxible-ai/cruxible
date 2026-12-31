@@ -272,6 +272,7 @@ def _refuse_removed_prerelease_content(
     daemon = next(
         principal for principal in genesis.principals if principal.principal_id == "daemon"
     )
+    principal_path = "principals/daemon.json"
     previous_oid = history_oids[0]
     for oid in history_oids[1:]:
         if ledger.parent_of(oid) != previous_oid:
@@ -282,16 +283,12 @@ def _refuse_removed_prerelease_content(
             public_key_hex=daemon.public_key,
         ):
             raise SettlementIntegrityError("generation daemon signature does not verify")
-        principal_entry = next(
-            (entry for entry in ledger.list_tree(oid) if entry.path == "principals/daemon.json"),
-            None,
-        )
-        if principal_entry is None:
+        # A possible match requires authenticating every key rotation, but
+        # never an inventory of unrelated members at each intermediate commit.
+        principal = ledger.blob_at(oid, principal_path)
+        if principal is None:
             raise SettlementIntegrityError("generation has no daemon principal registry entry")
-        daemon = parse_principal_record(
-            ledger.read_blob(principal_entry.oid),
-            path=principal_entry.path,
-        )
+        daemon = parse_principal_record(principal, path=principal_path)
         if daemon.status != "active" or daemon.kind != "daemon":
             raise SettlementIntegrityError("generation daemon principal is not active")
         previous_oid = oid
@@ -299,15 +296,10 @@ def _refuse_removed_prerelease_content(
     if "claim-types/knowledge/brief.json" in paths:
         raise InstanceIncompatiblePrereleaseContent(artifact_class="knowledge.brief")
 
-    candidates = {
-        entry.path: entry.oid
-        for entry in ledger.list_tree(head)
-        if entry.path in paths and entry.path.startswith("claims/")
-    }
-    blobs = ledger.read_blobs(tuple(candidates.values()))
-    for oid in candidates.values():
+    candidates = tuple(path for path in paths if path.startswith("claims/"))
+    for content in ledger.blobs_at(head, candidates).values():
         try:
-            payload = json.loads(blobs[oid])
+            payload = json.loads(content)
         except (UnicodeDecodeError, ValueError):
             continue
         if (
