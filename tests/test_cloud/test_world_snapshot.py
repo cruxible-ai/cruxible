@@ -178,6 +178,57 @@ def test_flattened_tree_bound() -> None:
         _check_tree_sizes({**trees, b"root": (1, [b"parent"])})
 
 
+def test_git_inventory_inspects_individual_objects_including_history(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from unittest.mock import Mock
+
+    from cruxible_core.cloud import _git
+
+    repo = tmp_path / "inventory.git"
+    _git.init(repo, "sha1")
+
+    def commit(content: bytes, message: str, *parents: str) -> str:
+        blob = _git.git(repo, "hash-object", "-w", "--stdin", data=content).strip()
+        entry = b"100644 blob " + blob + b"\tfile\n"
+        tree = _git.git(repo, "mktree", data=entry).decode().strip()
+        oid = _git.git(repo, "commit-tree", tree, *parents, "-m", message).decode().strip()
+        _git.git(repo, "update-ref", _git.MAIN, oid)
+        return oid
+
+    first = commit(b"old" * 4096, "first")
+    second = commit(b"new" * 4096, "second", "-p", first)
+    checked = []
+    check = _git.check_secret
+    output = _git._git_output
+    batches = []
+
+    @contextmanager
+    def measured(repo, *args, **kwargs):
+        with output(repo, *args, **kwargs) as stream:
+            if args == ("cat-file", "--batch"):
+                stream = Mock(wraps=stream)
+                batches.append(stream)
+            yield stream
+
+    def inspect(path, data):
+        checked.append((len(data), digest(data)))
+        check(path, data)
+
+    monkeypatch.setattr(_git, "check_secret", inspect)
+    monkeypatch.setattr(_git, "_git_output", measured)
+    _git._inventory(repo)
+    assert len(batches) == 1
+    assert all(0 <= call.args[0] <= 3 * 4096 for call in batches[0].read.call_args_list)
+    assert len(checked) == 6  # Two commits, two trees and both versions of the blob.
+    assert max(size for size, _ in checked) == 3 * 4096
+    assert {digest(b"old" * 4096), digest(b"new" * 4096)} <= {key for _, key in checked}
+
+    secret = commit(b"-----BEGIN OPENSSH PRIVATE KEY-----", "third", "-p", second)
+    commit(b"clean", "fourth", "-p", secret)
+    with pytest.raises(SnapshotError, match="Private key"):
+        _git._inventory(repo)
+
+
 def test_unsigned_successor(tmp_path: Path) -> None:
     """Matching file digests and an unchanged tree cannot replace a signature."""
     from cruxible_core.cloud import _git

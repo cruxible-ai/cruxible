@@ -6,8 +6,11 @@ import os
 import re
 import subprocess
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
+from typing import IO
 
 from cruxible_client.contracts.attestations import approval_digest
 from cruxible_client.contracts.types import GenerationDescriptor, GenesisCoordinate
@@ -43,6 +46,12 @@ _SETTINGS = (
 
 
 def git(repo: Path, *args: str, data: bytes = b"", limit: int = MAX_MEMBER) -> bytes:
+    with _git_output(repo, *args, data=data, limit=limit) as output:
+        return output.read()
+
+
+@contextmanager
+def _git_output(repo: Path, *args: str, data: bytes, limit: int) -> Iterator[IO[bytes]]:
     env = {
         "PATH": os.environ["PATH"],
         "HOME": "/nonexistent",
@@ -73,7 +82,7 @@ def git(repo: Path, *args: str, data: bytes = b"", limit: int = MAX_MEMBER) -> b
         )
         require(not result.returncode and output.tell() <= limit, f"Snapshot Git {args[0]} failed")
         output.seek(0)
-        return output.read()
+        yield output
 
 
 def init(repo: Path, fmt: str) -> GitLedger:
@@ -250,7 +259,7 @@ def _inventory(repo: Path) -> None:
     inventory = git(repo, "cat-file", "--batch-all-objects", "--batch-check").splitlines()
     require(len(inventory) <= MAX_COUNT * 12)
     total = 0
-    ids = set()
+    headers = {}
     for line in inventory:
         oid, kind, size = line.split()
         total += int(size)
@@ -260,39 +269,56 @@ def _inventory(repo: Path) -> None:
             and total <= MAX_TOTAL,
             "Unsupported or oversized Git object",
         )
-        ids.add(oid)
+        headers[oid] = line
     require(not git(repo, "fsck", "--full", "--strict", "--no-reflogs", "--unreachable").strip())
     require(
-        ids == set(git(repo, "rev-list", "--objects", "--no-object-names", "--all").splitlines())
+        headers.keys()
+        == set(git(repo, "rev-list", "--objects", "--no-object-names", "--all").splitlines())
     )
-    # Check each unique object once, including historical notes and commit messages.
-    batch = git(
-        repo, "cat-file", "--batch", data=b"\n".join(ids) + b"\n", limit=MAX_TOTAL + len(ids) * 128
-    )
-    check_secret("", batch)
+    # Check every unique object, including historical notes and commit messages.
+    # The existing Git spool lets us read one bounded payload at a time without
+    # materializing the whole expanded history or launching Git per object.
     trees: dict[bytes, tuple[int, list[bytes]]] = {}
-    offset = 0
-    while offset < len(batch):
-        end = batch.index(b"\n", offset)
-        oid, kind, size = batch[offset:end].split()
-        offset = end + 1
-        if kind == b"tree":
-            cursor = offset
-            blobs = 0
-            children: list[bytes] = []
-            while cursor < offset + int(size):
-                zero = batch.index(b"\0", cursor)
-                mode, _name = batch[cursor:zero].split(b" ", 1)
-                require(mode in (b"40000", b"100644", b"100755"), "Unsafe snapshot tree mode")
-                cursor = zero + 1 + len(oid) // 2
-                if mode == b"40000":
-                    children.append(batch[zero + 1 : cursor].hex().encode())
-                else:
-                    blobs += 1
-                require(blobs + len(children) <= MAX_COUNT, "Too many Git tree entries")
-            trees[oid] = (blobs, children)
-        offset += int(size) + 1
-    _check_tree_sizes(trees)
+    with _git_output(
+        repo,
+        "cat-file",
+        "--batch",
+        data=b"\n".join(headers) + b"\n",
+        limit=total + len(headers) * 128,
+    ) as batch:
+        for oid, header in headers.items():
+            require(batch.readline(128) == header + b"\n", "Git object inventory mismatch")
+            _, kind, size = header.split()
+            content = batch.read(int(size))
+            require(len(content) == int(size) and batch.read(1) == b"\n", "Truncated Git object")
+            check_secret("", content)
+            if kind == b"tree":
+                trees[oid] = _tree_entries(content, len(oid) // 2)
+            del content
+        require(not batch.read(1), "Unexpected Git object")
+    try:
+        _check_tree_sizes(trees)
+    finally:
+        # The recursive size check closes over its input. Release the private
+        # inventory now instead of retaining it until cyclic collection.
+        trees.clear()
+
+
+def _tree_entries(content: bytes, oid_size: int) -> tuple[int, list[bytes]]:
+    cursor = blobs = 0
+    children = []
+    while cursor < len(content):
+        zero = content.index(b"\0", cursor)
+        mode, _name = content[cursor:zero].split(b" ", 1)
+        require(mode in (b"40000", b"100644", b"100755"), "Unsafe snapshot tree mode")
+        cursor = zero + 1 + oid_size
+        require(cursor <= len(content), "Truncated Git tree entry")
+        if mode == b"40000":
+            children.append(content[zero + 1 : cursor].hex().encode())
+        else:
+            blobs += 1
+        require(blobs + len(children) <= MAX_COUNT, "Too many Git tree entries")
+    return blobs, children
 
 
 def _check_tree_sizes(trees: dict[bytes, tuple[int, list[bytes]]]) -> None:
