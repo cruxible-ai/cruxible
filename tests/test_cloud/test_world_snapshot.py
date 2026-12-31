@@ -334,3 +334,36 @@ def test_packer_checks_every_emitted_member_before_publication(tmp_path, monkeyp
     with pytest.raises(SnapshotError):
         pack_local_world_snapshot(tmp_path, ID, out_path=output)
     assert not output.exists()
+
+
+def test_generation_notes_are_one_exact_batch_per_export(tmp_path, monkeypatch):
+    from cruxible_core.cloud import _git
+    from cruxible_core.ledger.git import GitLedger
+
+    world(tmp_path)
+    source = GitLedger(
+        tmp_path / "instances" / ID / "ledger.git",
+        signing_key_path=tmp_path / "absent",
+        allowed_signers_path=tmp_path / "absent",
+    )
+    history = source.main_history()
+    git = _git.git
+    batches = []
+
+    def counted(repo, *args, **kwargs):
+        if "hash-object" in args:
+            batches.append(kwargs["data"].decode().splitlines())
+        return git(repo, *args, **kwargs)
+
+    monkeypatch.setattr(_git, "git", counted)
+    for sequence in (1, 2):
+        prefix = history[: sequence + 1]
+        packed = pack_local_world_snapshot(tmp_path, ID, at=sequence)
+        expected = {oid: source.read_generation_note(oid) for oid in prefix}
+        assert batches == [sorted(oid for oid, note in expected.items() if note is not None)]
+        batches.clear()
+        files = extract(packed.archive_bytes)
+        restored = _git.unbundle(
+            tmp_path / f"prefix-{sequence}.git", "sha1", files["ledger.bundle"]
+        )
+        assert {oid: restored.read_generation_note(oid) for oid in prefix} == expected

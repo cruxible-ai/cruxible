@@ -211,13 +211,32 @@ def bundle(ledger: GitLedger, oids: list[str], fmt: str) -> bytes:
     git(repo, "unpack-objects", "-q", data=objects)
     git(repo, "update-ref", MAIN, oids[-1])
     refs = [MAIN]
-    entries = []
+    # Preserve the exact loose objects and flat notes tree of the v1 bundle.
+    # One batch hashes all the notes in this prefix. Only validated hex names
+    # from the isolated staging directory enter Git's line-oriented input.
+    targets = []
+    notes = repo / "snapshot-notes"
+    notes.mkdir()
     for oid in sorted(oids):
+        require(re.fullmatch(OID, oid))
         note = ledger.read_generation_note(oid)
         if note is not None:
-            blob = git(repo, "hash-object", "-w", "--stdin", data=note).strip()
-            entries.append(b"100644 blob " + blob + b"\t" + oid.encode() + b"\n")
-    if entries:
+            (notes / oid).write_bytes(note)
+            targets.append(oid.encode())
+    if targets:
+        blobs = git(
+            repo.resolve(),
+            "-C",
+            str(notes),
+            "hash-object",
+            "-w",
+            "--stdin-paths",
+            data=b"\n".join(targets) + b"\n",
+        ).splitlines()
+        entries = (
+            b"100644 blob " + blob + b"\t" + target + b"\n"
+            for target, blob in zip(targets, blobs, strict=True)
+        )
         tree = git(repo, "mktree", data=b"".join(entries)).decode().strip()
         commit = (
             git(repo, "commit-tree", tree, "-m", "Cruxible generation notes 0..G").decode().strip()
