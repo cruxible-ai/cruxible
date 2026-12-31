@@ -9,6 +9,7 @@ from cruxible_client.contracts.claim_types import (
     AcceptedClaimType,
     claim_type_digest,
     claim_type_path,
+    render_claim_type,
 )
 from cruxible_client.contracts.claims import (
     ClaimArtifact,
@@ -164,6 +165,10 @@ def _evaluate(instance, parent, candidate, scope, types, *, indexed):
             }
         ),
     ]
+    references = None
+    if indexed:
+        definitions = {claim_type_path(t.predicate): render_claim_type(t) for t in types}
+        references = proposals.build_tree_state(definitions, by_name=True).references
     return proposals._claim_admission_evaluations(
         current_tree=parent,
         candidate_tree=candidate,
@@ -190,6 +195,7 @@ def _evaluate(instance, parent, candidate, scope, types, *, indexed):
         replay_accounts=None,
         parent_claim_index=build_claim_subject_index(parent) if indexed else None,
         candidate_claim_index=build_claim_subject_index(candidate) if indexed else None,
+        candidate_references=references,
     )
 
 
@@ -292,3 +298,65 @@ def test_warm_subject_update_does_not_iterate_retained_maps(monkeypatch):
         )
     assert result == expected
     assert index == build_claim_subject_index(tree)
+
+
+def test_cold_policy_lookups_follow_definition_revisions_and_removals():
+    from cruxible_client.contracts.query.definitions import (
+        query_definition_digest,
+        query_definition_path,
+        render_query_definition,
+    )
+    from cruxible_core.derived.derived_state import SnapshotTree
+    from tests.test_claims.test_claim_corroboration_integration import _corroborated_type, _query
+
+    status, summary = _types()
+    kind = _subject().subject_kind
+    status_path = claim_type_path(status.predicate)
+    summary_path = claim_type_path(summary.predicate)
+    query = _query()
+    digest = query_definition_digest(query).tagged
+    query_path = query_definition_path(query.identity.name)
+    corroborated = _corroborated_type(digest)
+    parent = SnapshotTree(
+        {
+            status_path: render_claim_type(status),
+            summary_path: render_claim_type(summary),
+        }
+    )
+    state = proposals.build_tree_state(parent, by_name=True)
+    initial = state.references
+    assert initial.select("freeze", kind) == (status.identity.qualified, summary.identity.qualified)
+    for changes in (
+        {status_path: render_claim_type(corroborated), query_path: render_query_definition(query)},
+        {summary_path: None},
+        {status_path: render_claim_type(status), query_path: None},
+    ):
+        draft = parent.fork()
+        for path, content in changes.items():
+            if content is None:
+                del draft[path]
+            else:
+                draft[path] = content
+        candidate = draft.snapshot()
+        advanced = proposals.advance_tree_members(state, previous_tree=parent, tree=candidate)
+        state = proposals.advance_tree_state(state, tree=candidate, advanced=advanced)
+        index = state.references
+        assert index == proposals.build_tree_state(candidate, by_name=True).references
+        assert proposals._accepted_query(candidate, digest, index) == proposals._accepted_query(
+            candidate, digest
+        )
+        assert index.select("corroboration", digest) == (
+            (status.identity.qualified,) if query_path in candidate else ()
+        )
+        assert index.select("freeze", kind) == tuple(
+            sorted(
+                name
+                for path, name in (
+                    (status_path, status.identity.qualified),
+                    (summary_path, summary.identity.qualified),
+                )
+                if path in candidate and (path != status_path or query_path not in candidate)
+            )
+        )
+        parent = candidate.as_root()
+    assert initial.select("freeze", kind) == (status.identity.qualified, summary.identity.qualified)

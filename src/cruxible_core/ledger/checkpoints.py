@@ -111,10 +111,8 @@ from cruxible_client.contracts.types import (
     GenesisCoordinate,
     GitObjectFormat,
 )
-from cruxible_core.claims.closure import build_dependency_index
 from cruxible_core.compiler.compiler import merkle_domains_for_generation
 from cruxible_core.compiler.upgrades import compiler_after_record
-from cruxible_core.indexes.claims.claim_subject_index import build_claim_subject_index
 from cruxible_core.ledger.bootstrap import VerifiedGenesis, generation_root
 from cruxible_core.ledger.git import GitLedger
 from cruxible_core.proposals.proposals import EvaluatedTreeState
@@ -880,11 +878,8 @@ def verify_checkpoint(
                     "checkpoint coordinate tree differs from the manifest root its change set "
                     "accepted"
                 )
-            return tree, EvaluatedTreeState(
-                members=members,
-                merkle=merkle,
-                dependencies=build_dependency_index(projected, by_name=True),
-                claim_subjects=build_claim_subject_index(projected),
+            return tree, EvaluatedTreeState.from_members(
+                projected, members=members, merkle=merkle, by_name=True
             )
 
         return CheckpointSeed(prefix, window=window)
@@ -929,13 +924,9 @@ def verify_checkpoint(
     _require_prefix_matches(ledger, body, prefix)
 
     def verified_window() -> tuple[dict[str, bytes], EvaluatedTreeState]:
-        return tree, EvaluatedTreeState(
-            members=members,
-            merkle=merkle,
-            # Rebuilt from the coordinate's own member bytes. A checkpoint elides
-            # the prefix's law evaluation, never the state the suffix reads.
-            dependencies=build_dependency_index(projected, by_name=True),
-            claim_subjects=build_claim_subject_index(projected),
+        # Rebuild every lookup from the coordinate's own verified bytes.
+        return tree, EvaluatedTreeState.from_members(
+            projected, members=members, merkle=merkle, by_name=True
         )
 
     return CheckpointSeed(prefix, window=verified_window)

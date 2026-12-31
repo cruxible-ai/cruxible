@@ -577,10 +577,16 @@ def _dependents(
 ) -> tuple[str, ...]:
     from types import SimpleNamespace
 
-    from cruxible_core.proposals.proposals import _capture_contract_dependents
+    from cruxible_core.proposals.proposals import _capture_contract_dependents, _ResolvedArtifacts
 
     context = SimpleNamespace(
-        resolved=SimpleNamespace(
+        resolved=_ResolvedArtifacts(
+            subjects={},
+            capture_contracts={},
+            providers={},
+            procedures={},
+            lines={},
+            triggers={},
             claim_types={
                 item.identity.qualified: SimpleNamespace(claim_type=item) for item in claim_types
             },

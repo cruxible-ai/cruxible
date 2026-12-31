@@ -335,6 +335,7 @@ from cruxible_core.proposals.candidate_cards import (
     derive_candidate_cards,
     is_candidate_card_path,
 )
+from cruxible_core.proposals.law_references import ClaimTypeReference, LawReferences
 from cruxible_core.proposals.prepared_evaluation import (
     PreparedEvaluationAdapter,
     PreparedEvaluationScope,
@@ -1163,6 +1164,7 @@ _CORROBORATION_BINDING_TYPES = {
 def _accepted_query(
     tree: Mapping[str, bytes],
     digest: str,
+    references: LawReferences | None = None,
 ) -> AcceptedQueryDefinition | None:
     reader = getattr(tree, "_accepted_reader", None)
     if reader is not None:
@@ -1174,8 +1176,9 @@ def _accepted_query(
             if len(paths) > 1:
                 raise ProposalIntegrityError("accepted QueryDefinition digest is not unique")
             sources = [(path, projection.typed.member_bytes(path)) for (path,) in paths]
+    elif references is not None:
+        sources = [(path, tree[path]) for path in references.select("query", digest)]
     else:
-        # Full source reconstruction is the cold compiler path.
         sources = [
             (path, tree[path])
             for path in paths_with_prefix(tree, "query-definitions/")
@@ -1321,6 +1324,8 @@ def _claim_admission_evaluations(
     replay_accounts: tuple[ClaimAdmissionEvaluationAccount, ...] | None,
     parent_claim_index: ClaimSubjectIndex | None = None,
     candidate_claim_index: ClaimSubjectIndex | None = None,
+    parent_references: LawReferences | None = None,
+    candidate_references: LawReferences | None = None,
 ) -> tuple[
     dict[str, tuple[dict[str, object], ...]],
     dict[str, tuple[str, ...]],
@@ -1381,16 +1386,25 @@ def _claim_admission_evaluations(
         subject = subjects.get(subject_path)
         if subject is None:
             continue  # Claim law emits the exact unresolved-subject diagnostic.
-        declared_predicates = tuple(
-            sorted(
-                {
-                    item.claim_type.predicate
-                    for item in claim_types.values()
-                    if claim_type_accepts_subject(item.claim_type, subject.shell.subject_kind)
-                },
-                key=lambda item: item.encode("utf-8"),
+        subject_kind = subject.shell.subject_kind
+        declared: tuple[str, ...] | None = None
+        freeze_types: Iterable[AcceptedClaimType]
+        if candidate_references is None:
+            # Preserve the full definition oracle and the SQL selection path.
+            freeze_types = claim_types.values()
+            declared = tuple(
+                sorted(
+                    {
+                        item.claim_type.predicate
+                        for item in freeze_types
+                        if claim_type_accepts_subject(item.claim_type, subject_kind)
+                    }
+                )
             )
-        )
+        else:
+            freeze_types = (
+                claim_types[name] for name in candidate_references.select("freeze", subject_kind)
+            )
 
         Evaluation = tuple[
             AcceptedClaimType,
@@ -1476,11 +1490,28 @@ def _claim_admission_evaluations(
                     policy=policy,
                     accepted_type=accepted_type,
                     subject=subject,
-                    definition_for_digest=lambda digest: _accepted_query(current_tree, digest),
+                    definition_for_digest=lambda digest: _accepted_query(
+                        current_tree, digest, parent_references
+                    ),
                     facts_for=facts_for,
                     current=current,
                     timestamp=timestamp,
                     resolve_reference=resolve_reference,
+                )
+            declared_predicates = declared
+            if declared_predicates is None:
+                # The policy checks declaration only for the predicates named
+                # by its freezes. Each is the canonical key of its ClaimType.
+                names = {
+                    predicate
+                    for rule in policy.freeze_requirements
+                    for predicate in (rule.while_predicate, *rule.frozen_predicates)
+                }
+                declared_predicates = tuple(
+                    predicate
+                    for predicate in sorted(names)
+                    if (owner := claim_types.get(f"ClaimType:{predicate}")) is not None
+                    and claim_type_accepts_subject(owner.claim_type, subject_kind)
                 )
             context = ClaimAdmissionCandidateContext(
                 evaluation_time=timestamp,
@@ -1504,7 +1535,7 @@ def _claim_admission_evaluations(
         # type below.
         freeze_evaluations: dict[str, Evaluation] = {}
         for freeze_type in sorted(
-            claim_types.values(),
+            freeze_types,
             key=lambda item: item.claim_type.identity.qualified.encode("utf-8"),
         ):
             policy = freeze_type.claim_type.admission_policy
@@ -1650,6 +1681,26 @@ class EvaluatedTreeState:
     merkle: MerkleManifest
     dependencies: DependencyIndexV1
     claim_subjects: ClaimSubjectIndex
+    references: LawReferences | None = dataclasses.field(default=None, kw_only=True)
+
+    @classmethod
+    def from_members(
+        cls,
+        projected: Mapping[str, bytes],
+        *,
+        members: Mapping[str, str],
+        merkle: MerkleManifest,
+        by_name: bool,
+    ) -> EvaluatedTreeState:
+        """Seed all in-memory indexes from one cold tree, including a verified checkpoint."""
+        dependencies = build_dependency_index(projected, by_name=by_name)
+        return cls(
+            members=PersistentMap(members),
+            merkle=merkle,
+            dependencies=dependencies,
+            claim_subjects=build_claim_subject_index(projected),
+            references=LawReferences().advance(projected, dependencies.states, projected),
+        )
 
 
 TreeStateProvider = Callable[[Mapping[str, bytes]], EvaluatedTreeState]
@@ -1665,11 +1716,11 @@ def build_tree_state(
 
     projected = semantic_projection(tree)
     members = PersistentMap(manifest_for_tree(projected))
-    return EvaluatedTreeState(
+    return EvaluatedTreeState.from_members(
+        projected,
         members=members,
         merkle=build_merkle_manifest(members, domains=domains),
-        dependencies=build_dependency_index(projected, by_name=by_name),
-        claim_subjects=build_claim_subject_index(projected),
+        by_name=by_name,
     )
 
 
@@ -1789,16 +1840,18 @@ def advance_tree_state(
     if advance is not None:
         return cast(EvaluatedTreeState, advance(tree, advanced))
 
+    dependencies = update_dependency_index(state.dependencies, tree=tree, changed=advanced.scope)
     return EvaluatedTreeState(
         members=advanced.members,
         merkle=advanced.merkle,
-        dependencies=update_dependency_index(
-            state.dependencies,
-            tree=tree,
-            changed=advanced.scope,
-        ),
+        dependencies=dependencies,
         claim_subjects=update_claim_subject_index(
             state.claim_subjects, tree=tree, changed=advanced.scope
+        ),
+        references=(
+            state.references.advance(tree, dependencies.states, advanced.scope)
+            if state.references is not None
+            else None
         ),
     )
 
@@ -1853,6 +1906,14 @@ class _ResolvedArtifacts:
     resolution_contracts: Mapping[str, ResolutionContract]
     lines: Mapping[str, AcceptedLineSpec]
     triggers: Mapping[str, AcceptedTrigger]
+    references: LawReferences | None = None
+
+    def referencing_types(
+        self, relation: ClaimTypeReference, key: str
+    ) -> Iterable[AcceptedClaimType]:
+        if self.references is None:
+            return self.claim_types.values()
+        return (self.claim_types[name] for name in self.references.select(relation, key))
 
 
 @dataclass(frozen=True)
@@ -1903,6 +1964,20 @@ class _MemberContext:
 
     def accepted_coordinate(self) -> AcceptedCoordinate:
         return AcceptedCoordinate.from_internal(self.current)
+
+    def attachment_paths(self, claim_identity: str) -> tuple[str, ...]:
+        """Paths this Claim owns in either tree, including changed dispositions."""
+        base = (
+            self.claim_evidence_paths_provider(self.accepted_coordinate(), claim_identity)
+            if self.claim_evidence_paths_provider is not None
+            else paths_with_prefix(self.current_tree, "claim-evidence/")
+        )
+        candidate = (
+            self.resolved.references.select("attachment", claim_identity)
+            if self.resolved.references is not None
+            else (path for path in self.scope if path.startswith("claim-evidence/"))
+        )
+        return tuple(sorted({*base, *candidate}))
 
 
 @dataclass(frozen=True)
@@ -2636,8 +2711,8 @@ def _procedure_runbook_dependents(context: _MemberContext, procedure: Any) -> tu
     On the Procedure-retirement path only. With an indexed candidate it is one
     ``runbook_lines_by_line`` seek of the accepted rows (minus the sources this
     change touches) and one of the change's own: the work is that Procedure's
-    Runbook memberships, never the Runbooks. An unindexed candidate (an
-    in-memory tree) walks its Runbook paths.
+    Runbook memberships, never the Runbooks. Cold replay maintains the same
+    memberships from the changed Runbook paths.
     """
 
     from cruxible_client.contracts.runbooks import RUNBOOK_PATH_RE, parse_runbook
@@ -2665,7 +2740,13 @@ def _procedure_runbook_dependents(context: _MemberContext, procedure: Any) -> tu
         found = _members(owner) if isinstance(owner, EvaluationRows) else owner.call(_members)
         return tuple(sorted(set(found), key=lambda item: item.encode("utf-8")))
     stranded: set[str] = set()
-    for path in paths_with_prefix(context.candidate_tree, "runbooks/"):
+    references = context.resolved.references
+    paths = (
+        paths_with_prefix(context.candidate_tree, "runbooks/")
+        if references is None
+        else references.select("runbook", identity.qualified)
+    )
+    for path in paths:
         if not RUNBOOK_PATH_RE.fullmatch(path):
             continue
         runbook = parse_runbook(context.candidate_tree[path], path=path)
@@ -3266,7 +3347,9 @@ def _query_definition_member(context: _MemberContext) -> _MemberVerdict:
         stranded = sorted(
             (
                 accepted.claim_type.identity.qualified
-                for accepted in context.resolved.claim_types.values()
+                for accepted in context.resolved.referencing_types(
+                    "corroboration", predecessor.artifact_digest
+                )
                 if accepted.claim_type.lifecycle.state == "live"
                 and predecessor.artifact_digest in _corroboration_digests(accepted.claim_type)
             ),
@@ -3726,7 +3809,7 @@ def _capture_contract_dependents(
     """
 
     stranded: set[str] = set()
-    for accepted in context.resolved.claim_types.values():
+    for accepted in context.resolved.referencing_types("capture", identity):
         claim_type = accepted.claim_type
         if claim_type.lifecycle.state != "live":
             continue
@@ -3775,7 +3858,16 @@ def _capture_contract_dependents(
                         covering.append(other)
                     if len(covering) != 1 or not _same_admission(rule, covering[0]):
                         stranded.add(claim_type.identity.qualified)
-    for resolution in context.resolved.resolution_contracts.values():
+    references = context.resolved.references
+    resolutions = (
+        context.resolved.resolution_contracts.values()
+        if references is None
+        else (
+            context.resolved.resolution_contracts[path]
+            for path in references.select("window", identity)
+        )
+    )
+    for resolution in resolutions:
         window = resolution.window
         if (
             resolution.lifecycle.state == "live"
@@ -4104,23 +4196,9 @@ def _claim_member(context: _MemberContext) -> _MemberVerdict:
     from cruxible_core.compiler.compiler import admits_revision_76
     from cruxible_core.indexes.subject_identity import tree_key_rules
 
+    @cache
     def _claim_attachment_paths() -> tuple[str, ...]:
-        base_att_paths = (
-            context.claim_evidence_paths_provider(
-                context.accepted_coordinate(),
-                claim.identity.qualified,
-            )
-            if context.claim_evidence_paths_provider is not None
-            else tuple(paths_with_prefix(context.current_tree, "claim-evidence/"))
-        )
-        return tuple(
-            sorted(
-                {
-                    *base_att_paths,
-                    *(p for p in context.scope if p.startswith("claim-evidence/")),
-                }
-            )
-        )
+        return context.attachment_paths(claim.identity.qualified)
 
     prior_att_citations: set[str] | None = None
 
@@ -4420,19 +4498,7 @@ def _claim_evidence_member(context: _MemberContext) -> _MemberVerdict:
         prior_by_id: dict[str, ClaimCitation] = {
             cit.citation_id: cit for cit in prior_source.backing.citations
         }
-        base_att_paths = (
-            context.claim_evidence_paths_provider(
-                context.accepted_coordinate(),
-                attachment.claim.qualified,
-            )
-            if context.claim_evidence_paths_provider is not None
-            else tuple(paths_with_prefix(context.current_tree, "claim-evidence/"))
-        )
-        all_att_paths = {
-            *base_att_paths,
-            *(p for p in context.scope if p.startswith("claim-evidence/")),
-        }
-        for att_path in sorted(all_att_paths):
+        for att_path in context.attachment_paths(attachment.claim.qualified):
             cand_raw = context.candidate_tree.get(att_path)
             if cand_raw is not None:
                 cand_att = parse_claim_evidence(cand_raw, path=att_path)
@@ -4524,9 +4590,8 @@ def _inverse_key_dependents(
 ) -> tuple[str, ...]:
     """Live inverse ClaimTypes keyed by one of ``dropped`` keys of ``kind``, in the candidate.
 
-    Found through the ClaimType-name index (kind -> the live ClaimTypes naming
-    it), so only ClaimTypes that name the kind are read; a cold replay without
-    the index reads the materialized definitions, as the source-binding read does.
+    The SQL and cold reference lookups both select only ClaimTypes that
+    name the kind. The law still checks lifecycle and the exact key.
     """
 
     if not dropped:
@@ -4548,7 +4613,9 @@ def _inverse_key_dependents(
             if content is not None:
                 claim_types.append(parse_claim_type(content, path=path))
     else:
-        claim_types = [accepted.claim_type for accepted in context.resolved.claim_types.values()]
+        claim_types = [
+            accepted.claim_type for accepted in context.resolved.referencing_types("inverse", kind)
+        ]
     stranded = {
         claim_type.identity.qualified
         for claim_type in claim_types
@@ -5386,6 +5453,7 @@ def _refused_closure(
 def _resolved_artifacts(
     candidate_tree: Mapping[str, bytes],
     dependencies: DependencyIndexV1,
+    references: LawReferences | None,
 ) -> _ResolvedArtifacts:
     """Resolve only the owners a law consults, from SQL or the carried dependency index."""
     from cruxible_core.indexes.evaluated_state import SelectedRows
@@ -5467,6 +5535,7 @@ def _resolved_artifacts(
                 path=path, trigger=parse_trigger(content, path=path), artifact_digest=digest
             ),
         ),
+        references,
     )
 
 
@@ -5907,7 +5976,9 @@ def _evaluate_scoped_members(
                 rebased,
             )
     candidate_states = candidate_dependencies.states
-    resolved = _resolved_artifacts(candidate_tree, candidate_dependencies)
+    resolved = _resolved_artifacts(
+        candidate_tree, candidate_dependencies, candidate_state.references
+    )
     staged_capture_contracts = _changed_capture_contracts_by_digest(scope, candidate_tree)
     claim_admission_by_path: dict[str, tuple[dict[str, object], ...]] = {}
     claim_admission_digests_by_path: dict[str, tuple[str, ...]] = {}
@@ -5980,9 +6051,18 @@ def _evaluate_scoped_members(
             replay_accounts=replay_claim_admission_accounts,
             parent_claim_index=parent.claim_subjects,
             candidate_claim_index=candidate_state.claim_subjects,
+            parent_references=parent.references,
+            candidate_references=candidate_state.references,
         )
         diagnostics.extend(claim_admission_diagnostics)
 
+    if claim_evidence_paths_provider is None and parent.references is not None:
+        parent_references = parent.references
+
+        def evidence_paths(coordinate: AcceptedCoordinate, claim_identity: str) -> tuple[str, ...]:
+            return parent_references.select("attachment", claim_identity)
+
+        claim_evidence_paths_provider = evidence_paths
     if attestation_principal_provider is not None:
         # Bound to this evaluation only; never carry authorization across writes.
         attestation_principal_provider = cache(attestation_principal_provider)
@@ -6277,6 +6357,13 @@ def _evaluate_scoped_members(
         # parent state, it covers every member and its condition holds for each.
         from cruxible_core.proposals.delegated_authority import delegated_authority_issues
 
+        mandate_name = None
+        if parent.references is not None:
+            # A digest binds one identity. The law still reads and verifies
+            # that exact Mandate from the parent tree, as on live delivery.
+            mandate_paths = parent.references.select("mandate", delegated_mandate_digest)
+            if mandate_paths:
+                mandate_name = parent.dependencies.states[mandate_paths[0]].identity.name
         # The settle terminal checked this same condition at this head just
         # before submitting; on exactly those inputs, while every fact build it
         # consumed still stands, its answer stands.
@@ -6293,6 +6380,7 @@ def _evaluate_scoped_members(
             )
             else delegated_authority_issues(
                 mandate_digest=delegated_mandate_digest,
+                mandate_name=mandate_name,
                 scope=scope,
                 current_tree=current_tree,
                 candidate_tree=candidate_tree,
@@ -6717,20 +6805,12 @@ def evaluate_proposal_tree(
 
             parent = indexed_state(parent.selection, rebuilt_merkle, parent.dependencies.edge_tree)
         else:
-            parent = EvaluatedTreeState(
-                parent.members,
-                rebuilt_merkle,
-                parent.dependencies,
-                parent.claim_subjects,
-            )
+            parent = dataclasses.replace(parent, merkle=rebuilt_merkle)
     if not parent.dependencies.by_name:
         # A compiler adoption changes dependency interpretation once. Rebuild
         # only this derived index at that boundary; ordinary generations carry it.
-        parent = EvaluatedTreeState(
-            parent.members,
-            parent.merkle,
-            build_dependency_index(current_tree, by_name=True),
-            parent.claim_subjects,
+        parent = dataclasses.replace(
+            parent, dependencies=build_dependency_index(current_tree, by_name=True)
         )
     with getattr(parent, "scope", nullcontext)():
         advanced = advance_tree_members(parent, previous_tree=current_tree, tree=candidate_tree)

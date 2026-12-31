@@ -1,6 +1,7 @@
 """Cold replay should pay for changed members and consulted dependencies only."""
 
 from collections import Counter
+from dataclasses import replace
 
 from cruxible_client.contracts import candidates
 from cruxible_client.contracts.claim_types import claim_type_path, render_claim_type
@@ -130,6 +131,8 @@ def test_external_replay_is_delta_only_and_reproduces_the_full_candidate(tmp_pat
         if size:
             data.update(_claims(size))
             for i in range(100, 100 + size):
+                claim_type = adoption._claim_type(i)
+                data[claim_type_path(claim_type.predicate)] = render_claim_type(claim_type)
                 subject = adoption._subject(i)
                 data[subject_path(subject.subject_kind, subject.subject_id)] = render_subject(
                     subject
@@ -166,7 +169,12 @@ def test_external_replay_is_delta_only_and_reproduces_the_full_candidate(tmp_pat
                 assert next_parent.edits_from(parent) is None
             if size:
                 measurements.append(counts)
-            full = evaluate(data, {**data, **delta}, compiler)
+            # Plain mappings and no reference index force the full inventory
+            # and original policy-selection fallbacks.
+            cold = build_tree_state(
+                data, by_name=True, domains=merkle_domains_for_compiler(compiler)
+            )
+            full = evaluate(data, {**data, **delta}, compiler, state=replace(cold, references=None))
             assert carried.candidate is not None, carried.diagnostics
             assert carried.diagnostics == full.diagnostics == ()
             assert carried.candidate == full.candidate
@@ -178,6 +186,7 @@ def test_external_replay_is_delta_only_and_reproduces_the_full_candidate(tmp_pat
             )
             assert carried.state.merkle == oracle.merkle
             assert carried.state.claim_subjects == oracle.claim_subjects
+            assert carried.state.references == oracle.references
             _assert_same_index(carried.state.dependencies, oracle.dependencies)
 
     assert measurements[0]["decoded"] > 0
