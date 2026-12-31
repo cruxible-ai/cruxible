@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import secrets
 import shutil
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
+from functools import cache
 from pathlib import Path
 from typing import Protocol
 
@@ -22,6 +23,7 @@ from cruxible_client.contracts.canonical import (
     canonical_bytes,
 )
 from cruxible_client.contracts.captures import ProducerReceiptResolverProtocol
+from cruxible_client.contracts.claims import ClaimLawEvidence, claim_path, parse_claim_law_evidence
 from cruxible_client.contracts.errors import (
     CruxibleError,
     GitError,
@@ -40,6 +42,7 @@ from cruxible_client.contracts.types import (
     GenerationDescriptor,
     GenesisCoordinate,
     GitObjectFormat,
+    PrincipalRecord,
 )
 from cruxible_core.compiler.assembler import ProjectionAssembler
 from cruxible_core.compiler.compiler import merkle_domains_for_generation
@@ -81,7 +84,6 @@ from cruxible_core.ledger.checkpoints import (
 from cruxible_core.ledger.git import GitLedger
 from cruxible_core.ledger.witness import WitnessRecord, WitnessSink
 from cruxible_core.proposals.proposals import (
-    AcceptedReferentsProvider,
     ClaimQueryFactsProvider,
     EvaluatedTreeState,
     ExhaustPromotionVerifierProtocol,
@@ -478,8 +480,8 @@ def prepared_generation_for_handoff(
 class _LedgerArtifactVersions:
     """Historical artifact versions read straight from the signed ledger.
 
-    Replay has no history index, so a law that needs an exact superseded version
-    walks back from the generation it is bounded by, reading only the paths of
+    Outside the verified replay prefix (for example, at an erasure's own
+    later head), walk back from the specified generation, reading only the paths of
     one family that each generation changed. A walk stops as soon as it finds
     the version and resumes from where it stopped for the next lookup, so each
     prefix is read at most once however many members ask, in any order.
@@ -516,6 +518,115 @@ class _LedgerArtifactVersions:
         return versions.get(artifact_digest)
 
 
+@dataclass(frozen=True)
+class _RetainedTree(Mapping[str, bytes]):
+    """A historical law usually asks for just one Claim and its exact owners."""
+
+    ledger: GitLedger
+    oid: str
+
+    def __getitem__(self, path: str) -> bytes:
+        content = self.ledger.blob_at(self.oid, path)
+        if content is None:
+            raise KeyError(path)
+        return content
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.ledger.paths_at(self.oid))
+
+    def __len__(self) -> int:
+        return len(self.ledger.paths_at(self.oid))
+
+
+class _ReplayHistory:
+    """Locations in the verified prefix, without retaining trees or parsed receipts.
+
+    Only completed generations enter this index. A digest covers the identity
+    and predecessor, so its first accepted occurrence proves membership at
+    every later coordinate. Exact bytes still come from the authenticated Git
+    object and Claim law evidence from its digest-checked receipt.
+    """
+
+    _FAMILIES = (
+        "subjects/",
+        "capture-contracts/",
+        "procedures/",
+        "providers/",
+        "lines/",
+        "claims/",
+    )
+
+    def __init__(self, ledger: GitLedger, history: list[RecoveredGeneration]) -> None:
+        self.ledger = ledger
+        self.history = history
+        self.coordinates = {_referent(g): g.sequence for g in history}
+        self._locations: dict[str, tuple[int, str, int]] = {}
+        self._unindexed = len(history) - 1
+        self._other = _LedgerArtifactVersions(ledger)
+
+    def _index(self, generation: RecoveredGeneration) -> None:
+        record = generation.record
+        assert record is not None
+        for offset, member in enumerate(record.members):
+            digest = member.candidate_artifact_digest
+            if digest is None or not member.path.startswith(self._FAMILIES):
+                continue
+            previous = self._locations.get(digest)
+            if previous is None or generation.sequence < previous[0]:
+                self._locations[digest] = (generation.sequence, member.path, offset)
+
+    def remember(self, generation: RecoveredGeneration) -> None:
+        self._index(generation)
+        self.coordinates[_referent(generation)] = generation.sequence
+
+    def _location(self, at: AcceptedCoordinate, digest: str) -> tuple[int, str, int] | None:
+        limit = self.coordinates[at]
+        location = self._locations.get(digest)
+        # Only a checkpoint can leave an unindexed prefix. Read its released
+        # receipts on first demand, at most once across all historical lookups.
+        while self._unindexed and (location is None or location[0] > limit):
+            self._index(self.history[self._unindexed])
+            self._unindexed -= 1
+            location = self._locations.get(digest)
+        return location if location is not None and location[0] <= limit else None
+
+    def artifact(
+        self, coordinate: AcceptedCoordinate, artifact_digest: str, *, family: str
+    ) -> tuple[str, bytes] | None:
+        if coordinate not in self.coordinates or family not in self._FAMILIES:
+            return self._other(coordinate, artifact_digest, family=family)
+        location = self._location(coordinate, artifact_digest)
+        if location is None:
+            # Genesis has no change-set receipt. Its one immutable inventory
+            # is shared by all misses, regardless of the requested cutoff.
+            return self._other(_referent(self.history[0]), artifact_digest, family=family)
+        sequence, path, _ = location
+        if not path.startswith(family):
+            return None
+        return path, _RetainedTree(self.ledger, self.history[sequence].oid)[path]
+
+    def claim_law(
+        self, at: AcceptedCoordinate, identity: str, artifact_digest: str
+    ) -> ClaimLawEvidence | None:
+        location = self._location(at, artifact_digest)
+        if location is None:
+            return None
+        sequence, path, offset = location
+        if path != claim_path(identity.removeprefix("Claim:")):
+            return None
+        record = self.history[sequence].record
+        assert record is not None
+        # Receipt validation requires exactly one law per member in the same order.
+        raw = record.law_evidence[offset].result.get("claim_evidence")
+        return None if raw is None else parse_claim_law_evidence(raw)
+
+    def principal(self, at: AcceptedCoordinate, name: str) -> PrincipalRecord:
+        return self.history[self.coordinates[at]].principals.require_active(name)
+
+    def tree(self, oid: str) -> Mapping[str, bytes]:
+        return _RetainedTree(self.ledger, oid)
+
+
 def _verify_successor(
     ledger: GitLedger,
     oid: str,
@@ -529,7 +640,7 @@ def _verify_successor(
     promotion_verifier: ExhaustPromotionVerifierProtocol | None,
     producer_receipt_resolver: ProducerReceiptResolverProtocol | None,
     query_facts_provider: ClaimQueryFactsProvider | None,
-    accepted_referents_provider: AcceptedReferentsProvider | None = None,
+    lookups: _ReplayHistory | None = None,
 ) -> _GenerationWindow:
     """Verify one successor against its parent window and return the next window."""
 
@@ -593,13 +704,17 @@ def _verify_successor(
         claim_type_expansions=claim_type_expansions_from_candidate(candidate),
         query_facts_provider=query_facts_provider,
         replay_claim_admission_accounts=claim_admission_accounts_from_candidate(candidate),
-        retained_tree=ledger.read_tree,
-        historical_artifact_provider=_LedgerArtifactVersions(ledger),
+        retained_tree=ledger.read_tree if lookups is None else lookups.tree,
+        historical_artifact_provider=(
+            _LedgerArtifactVersions(ledger) if lookups is None else cache(lookups.artifact)
+        ),
+        claim_law_provider=None if lookups is None else lookups.claim_law,
+        attestation_principal_provider=None if lookups is None else lookups.principal,
         promotion_verifier=promotion_verifier,
         producer_receipt_resolver=producer_receipt_resolver,
         parent_state=window.state,
         principal_registry_provider=lambda _: parent.principals,
-        accepted_referents_provider=accepted_referents_provider,
+        accepted_referents_provider=None if lookups is None else lambda _: lookups.coordinates,
         acceptance_laws=laws,
         # A settled generation replays its delegated authority from the parent state.
         delegated_mandate_digest=record.mandate_digest,
@@ -1178,11 +1293,9 @@ def recover_instance(
                     checkpoint_directory=checkpoint_directory,
                 )
     replayed_from = len(history)
-    # Each verified receipt binds its own parent coordinate. This is exactly
-    # the set of retained evaluation coordinates plus the current head.
-    referents = {_referent(generation) for generation in history} if window is not None else set()
+    lookups = _ReplayHistory(ledger, history) if window is not None else None
     for oid in history_oids[replayed_from:]:
-        assert window is not None
+        assert window is not None and lookups is not None
         window = _verify_successor(
             ledger,
             oid,
@@ -1194,7 +1307,7 @@ def recover_instance(
             laws=laws,
             promotion_verifier=promotion_verifier,
             producer_receipt_resolver=producer_receipt_resolver,
-            accepted_referents_provider=lambda _: referents,
+            lookups=lookups,
             query_facts_provider=(
                 None
                 if query_facts_builder is None
@@ -1210,7 +1323,8 @@ def recover_instance(
         if history:
             history[-1] = history[-1].released(ledger.record_at)
         history.append(window.generation)
-        referents.add(_referent(window.generation))
+        lookups.remember(window.generation)
+    del lookups
     head = history[-1]
     compiler = head.compiler
     checkpoint: ReplayCheckpointBodyV3 | None = None
