@@ -82,7 +82,7 @@ def _mandate(name: str, line: str, caps) -> ProcedureMandateInput:
         grants="propose",
         namespace=("claims",),
         valid_from=datetime(2026, 1, 1, tzinfo=UTC),
-        expires_at=datetime(2027, 1, 1, tzinfo=UTC),
+        expires_at=datetime(2099, 1, 1, tzinfo=UTC),
     )
 
 

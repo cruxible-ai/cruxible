@@ -506,7 +506,7 @@ def test_the_rung2_loop_runs_over_public_surfaces_only(
             "grants": "propose",
             "namespace": ["claims"],
             "valid_from": "2026-01-01T00:00:00Z",
-            "expires_at": "2027-01-01T00:00:00Z",
+            "expires_at": "2099-01-01T00:00:00Z",
         },
     ]
     if terminal_kind == "emit_capture":

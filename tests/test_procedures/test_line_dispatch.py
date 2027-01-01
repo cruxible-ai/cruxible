@@ -261,7 +261,7 @@ def test_lost_dispatch_completion_reuses_admission_after_projection_rebuild(tmp_
 
 def test_dispatch_refusal_leaves_exact_pending_binding(tmp_path):
     instance, line, _, occurrence, now = queued_world(tmp_path)
-    now = now.replace(year=2028)  # the governed execution mandate has expired
+    now = now.replace(year=2100)  # the governed execution mandate has expired
     result = service_dispatch_line(
         instance,
         line.identity.name,
