@@ -251,3 +251,12 @@ def test_external_replay_is_delta_only_and_reproduces_the_full_candidate(tmp_pat
     assert measurements[0]["map entries"] > 0
     assert measurements[0]["normalized"] > 0
     assert measurements[0] == measurements[1]
+
+
+def test_path_buckets_build_omits_empty_iterables() -> None:
+    from cruxible_core.derived.derived_rows import PathBuckets
+
+    built = PathBuckets.build({"empty": (), "populated": ("claims/a.json",)})
+    assert "empty" not in built
+    assert built["populated"] == frozenset({"claims/a.json"})
+    assert built.discard("populated", "claims/a.json") == PathBuckets()

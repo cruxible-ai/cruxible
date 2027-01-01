@@ -30,12 +30,12 @@ class PathBuckets(Mapping[str, frozenset[str]]):
     def build(cls, values: Mapping[str, Iterable[str]]) -> PathBuckets:
         if isinstance(values, cls):
             return values
-        return cls(
-            PersistentMap(
-                (key, PersistentMap((path, path) for path in paths))
-                for key, paths in values.items()
-            )
-        )
+        pairs: list[tuple[str, PersistentMap[str]]] = []
+        for key, paths in values.items():
+            bucket = PersistentMap((path, path) for path in paths)
+            if bucket:
+                pairs.append((key, bucket))
+        return cls(PersistentMap(pairs))
 
     def __getitem__(self, key: str) -> frozenset[str]:
         return frozenset(self.rows[key].values())
