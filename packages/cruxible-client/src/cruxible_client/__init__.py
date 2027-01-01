@@ -299,7 +299,7 @@ __all__ = [
     "ref",
 ]
 
-__version__ = "0.8.5"
+__version__ = "0.8.6"
 
 
 def __dir__() -> list[str]:
