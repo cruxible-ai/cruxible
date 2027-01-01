@@ -7,13 +7,58 @@ caller-owned value. Updating a row never clones unrelated parsed objects.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, MutableMapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping
+from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 
 from cruxible_client.contracts.persistent import MapMutation, PersistentMap
 
 T = TypeVar("T")
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class PathBuckets(Mapping[str, frozenset[str]]):
+    """Reverse memberships with path-copying updates, including within a bucket.
+
+    A single target (often a ClaimType) can have thousands of sources. Only a
+    reader asking for its complete membership pays to materialize that set.
+    """
+
+    rows: PersistentMap[PersistentMap[str]] = field(default_factory=PersistentMap)
+
+    @classmethod
+    def build(cls, values: Mapping[str, Iterable[str]]) -> PathBuckets:
+        if isinstance(values, cls):
+            return values
+        pairs: list[tuple[str, PersistentMap[str]]] = []
+        for key, paths in values.items():
+            bucket = PersistentMap((path, path) for path in paths)
+            if bucket:
+                pairs.append((key, bucket))
+        return cls(PersistentMap(pairs))
+
+    def __getitem__(self, key: str) -> frozenset[str]:
+        return frozenset(self.rows[key].values())
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.rows)
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.rows
+
+    def add(self, key: str, path: str) -> PathBuckets:
+        bucket = self.rows.get(key, PersistentMap()).set(path, path)
+        return PathBuckets(self.rows.set(key, bucket))
+
+    def discard(self, key: str, path: str) -> PathBuckets:
+        bucket = self.rows.get(key)
+        if bucket is None:
+            return self
+        bucket = bucket.delete(path)
+        return PathBuckets(self.rows.set(key, bucket) if bucket else self.rows.delete(key))
 
 
 @dataclass(frozen=True, slots=True, eq=False)

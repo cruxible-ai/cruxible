@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactPin
@@ -159,6 +161,7 @@ def _world(tmp_path, *, only_subject: str | None = None, change_kinds=("create",
             artifact_digest=line_spec_digest(line).tagged,
         ),
         grants="settle",
+        expires_at=datetime(2027, 1, 1, tzinfo=UTC),
         scope=(
             MandateClaimScope(
                 claim_type=ArtifactPin(

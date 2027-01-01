@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import secrets
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
+from functools import cache
 from pathlib import Path
 from typing import Protocol
 
@@ -22,6 +23,7 @@ from cruxible_client.contracts.canonical import (
     canonical_bytes,
 )
 from cruxible_client.contracts.captures import ProducerReceiptResolverProtocol
+from cruxible_client.contracts.claims import ClaimLawEvidence, claim_path, parse_claim_law_evidence
 from cruxible_client.contracts.errors import (
     CruxibleError,
     GitError,
@@ -40,12 +42,13 @@ from cruxible_client.contracts.types import (
     GenerationDescriptor,
     GenesisCoordinate,
     GitObjectFormat,
+    PrincipalRecord,
 )
 from cruxible_core.compiler.assembler import ProjectionAssembler
 from cruxible_core.compiler.compiler import merkle_domains_for_generation
 from cruxible_core.compiler.upgrades import compiler_after_record
 from cruxible_core.derived.derived_runtime import BoundedCache
-from cruxible_core.derived.derived_state import row_values
+from cruxible_core.derived.derived_state import SnapshotTree, paths_with_prefix, row_values
 from cruxible_core.derived.parse_aliases import ParseAliases
 from cruxible_core.indexes.mvcc import remove_legacy_v1_pieces
 from cruxible_core.indexes.projection import (
@@ -239,7 +242,7 @@ class _GenerationWindow:
     """
 
     generation: RecoveredGeneration
-    tree: dict[str, bytes]
+    tree: SnapshotTree
     state: EvaluatedTreeState
 
 
@@ -269,6 +272,7 @@ def _refuse_removed_prerelease_content(
     daemon = next(
         principal for principal in genesis.principals if principal.principal_id == "daemon"
     )
+    principal_path = "principals/daemon.json"
     previous_oid = history_oids[0]
     for oid in history_oids[1:]:
         if ledger.parent_of(oid) != previous_oid:
@@ -279,16 +283,12 @@ def _refuse_removed_prerelease_content(
             public_key_hex=daemon.public_key,
         ):
             raise SettlementIntegrityError("generation daemon signature does not verify")
-        principal_entry = next(
-            (entry for entry in ledger.list_tree(oid) if entry.path == "principals/daemon.json"),
-            None,
-        )
-        if principal_entry is None:
+        # A possible match requires authenticating every key rotation, but
+        # never an inventory of unrelated members at each intermediate commit.
+        principal = ledger.blob_at(oid, principal_path)
+        if principal is None:
             raise SettlementIntegrityError("generation has no daemon principal registry entry")
-        daemon = parse_principal_record(
-            ledger.read_blob(principal_entry.oid),
-            path=principal_entry.path,
-        )
+        daemon = parse_principal_record(principal, path=principal_path)
         if daemon.status != "active" or daemon.kind != "daemon":
             raise SettlementIntegrityError("generation daemon principal is not active")
         previous_oid = oid
@@ -296,15 +296,10 @@ def _refuse_removed_prerelease_content(
     if "claim-types/knowledge/brief.json" in paths:
         raise InstanceIncompatiblePrereleaseContent(artifact_class="knowledge.brief")
 
-    candidates = {
-        entry.path: entry.oid
-        for entry in ledger.list_tree(head)
-        if entry.path in paths and entry.path.startswith("claims/")
-    }
-    blobs = ledger.read_blobs(tuple(candidates.values()))
-    for oid in candidates.values():
+    candidates = tuple(path for path in paths if path.startswith("claims/"))
+    for content in ledger.blobs_at(head, candidates).values():
         try:
-            payload = json.loads(blobs[oid])
+            payload = json.loads(content)
         except (UnicodeDecodeError, ValueError):
             continue
         if (
@@ -320,8 +315,8 @@ def _materialize_successor_tree(
     *,
     parent_oid: str,
     oid: str,
-    parent_tree: dict[str, bytes],
-) -> dict[str, bytes]:
+    parent_tree: Mapping[str, bytes],
+) -> SnapshotTree:
     """Build a successor's exact tree as its parent plus only the changed members.
 
     `ledger.read_tree(oid)` reads every member of every generation, which makes
@@ -334,7 +329,7 @@ def _materialize_successor_tree(
     The result is byte-identical to `read_tree(oid)`, including iteration order:
     a recursive Git listing is ordered as if every directory entry carried a
     trailing separator, which for full paths is exactly byte order, so the
-    rebuilt mapping is re-ordered the same way.
+    ordered snapshot provides that order without sorting the parent again.
 
     The tamper posture is unchanged. Every carried member's bytes were read from
     Git in this same process (at the window's cold seed or at an earlier step of
@@ -345,7 +340,8 @@ def _materialize_successor_tree(
 
     changes = ledger.changed_entries(parent_oid, oid)
     blobs = ledger.read_blobs([change.oid for change in changes if change.oid is not None])
-    materialized = dict(parent_tree)
+    root = parent_tree if isinstance(parent_tree, SnapshotTree) else SnapshotTree(parent_tree)
+    materialized = root.fork()
     for change in changes:
         if change.oid is None:
             if change.path not in materialized:
@@ -362,11 +358,11 @@ def _materialize_successor_tree(
             raise SettlementIntegrityError(
                 f"generation change status differs from its predecessor tree: {change.path}"
             )
-        materialized[change.path] = blobs[change.oid]
-    return {
-        path: materialized[path]
-        for path in sorted(materialized, key=lambda item: item.encode("utf-8"))
-    }
+        try:
+            materialized[change.path] = blobs[change.oid]
+        except (CruxibleError, ValueError) as exc:
+            raise GitError(f"invalid ledger member path: {change.path}") from exc
+    return materialized.snapshot()
 
 
 @dataclass(frozen=True)
@@ -476,8 +472,8 @@ def prepared_generation_for_handoff(
 class _LedgerArtifactVersions:
     """Historical artifact versions read straight from the signed ledger.
 
-    Replay has no history index, so a law that needs an exact superseded version
-    walks back from the generation it is bounded by, reading only the paths of
+    Outside the verified replay prefix (for example, at an erasure's own
+    later head), walk back from the specified generation, reading only the paths of
     one family that each generation changed. A walk stops as soon as it finds
     the version and resumes from where it stopped for the next lookup, so each
     prefix is read at most once however many members ask, in any order.
@@ -514,6 +510,115 @@ class _LedgerArtifactVersions:
         return versions.get(artifact_digest)
 
 
+@dataclass(frozen=True)
+class _RetainedTree(Mapping[str, bytes]):
+    """A historical law usually asks for just one Claim and its exact owners."""
+
+    ledger: GitLedger
+    oid: str
+
+    def __getitem__(self, path: str) -> bytes:
+        content = self.ledger.blob_at(self.oid, path)
+        if content is None:
+            raise KeyError(path)
+        return content
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.ledger.paths_at(self.oid))
+
+    def __len__(self) -> int:
+        return len(self.ledger.paths_at(self.oid))
+
+
+class _ReplayHistory:
+    """Locations in the verified prefix, without retaining trees or parsed receipts.
+
+    Only completed generations enter this index. A digest covers the identity
+    and predecessor, so its first accepted occurrence proves membership at
+    every later coordinate. Exact bytes still come from the authenticated Git
+    object and Claim law evidence from its digest-checked receipt.
+    """
+
+    _FAMILIES = (
+        "subjects/",
+        "capture-contracts/",
+        "procedures/",
+        "providers/",
+        "lines/",
+        "claims/",
+    )
+
+    def __init__(self, ledger: GitLedger, history: list[RecoveredGeneration]) -> None:
+        self.ledger = ledger
+        self.history = history
+        self.coordinates = {_referent(g): g.sequence for g in history}
+        self._locations: dict[str, tuple[int, str, int]] = {}
+        self._unindexed = len(history) - 1
+        self._other = _LedgerArtifactVersions(ledger)
+
+    def _index(self, generation: RecoveredGeneration) -> None:
+        record = generation.record
+        assert record is not None
+        for offset, member in enumerate(record.members):
+            digest = member.candidate_artifact_digest
+            if digest is None or not member.path.startswith(self._FAMILIES):
+                continue
+            previous = self._locations.get(digest)
+            if previous is None or generation.sequence < previous[0]:
+                self._locations[digest] = (generation.sequence, member.path, offset)
+
+    def remember(self, generation: RecoveredGeneration) -> None:
+        self._index(generation)
+        self.coordinates[_referent(generation)] = generation.sequence
+
+    def _location(self, at: AcceptedCoordinate, digest: str) -> tuple[int, str, int] | None:
+        limit = self.coordinates[at]
+        location = self._locations.get(digest)
+        # Only a checkpoint can leave an unindexed prefix. Read its released
+        # receipts on first demand, at most once across all historical lookups.
+        while self._unindexed and (location is None or location[0] > limit):
+            self._index(self.history[self._unindexed])
+            self._unindexed -= 1
+            location = self._locations.get(digest)
+        return location if location is not None and location[0] <= limit else None
+
+    def artifact(
+        self, coordinate: AcceptedCoordinate, artifact_digest: str, *, family: str
+    ) -> tuple[str, bytes] | None:
+        if coordinate not in self.coordinates or family not in self._FAMILIES:
+            return self._other(coordinate, artifact_digest, family=family)
+        location = self._location(coordinate, artifact_digest)
+        if location is None:
+            # Genesis has no change-set receipt. Its one immutable inventory
+            # is shared by all misses, regardless of the requested cutoff.
+            return self._other(_referent(self.history[0]), artifact_digest, family=family)
+        sequence, path, _ = location
+        if not path.startswith(family):
+            return None
+        return path, _RetainedTree(self.ledger, self.history[sequence].oid)[path]
+
+    def claim_law(
+        self, at: AcceptedCoordinate, identity: str, artifact_digest: str
+    ) -> ClaimLawEvidence | None:
+        location = self._location(at, artifact_digest)
+        if location is None:
+            return None
+        sequence, path, offset = location
+        if path != claim_path(identity.removeprefix("Claim:")):
+            return None
+        record = self.history[sequence].record
+        assert record is not None
+        # Receipt validation requires exactly one law per member in the same order.
+        raw = record.law_evidence[offset].result.get("claim_evidence")
+        return None if raw is None else parse_claim_law_evidence(raw)
+
+    def principal(self, at: AcceptedCoordinate, name: str) -> PrincipalRecord:
+        return self.history[self.coordinates[at]].principals.require_active(name)
+
+    def tree(self, oid: str) -> Mapping[str, bytes]:
+        return _RetainedTree(self.ledger, oid)
+
+
 def _verify_successor(
     ledger: GitLedger,
     oid: str,
@@ -527,6 +632,7 @@ def _verify_successor(
     promotion_verifier: ExhaustPromotionVerifierProtocol | None,
     producer_receipt_resolver: ProducerReceiptResolverProtocol | None,
     query_facts_provider: ClaimQueryFactsProvider | None,
+    lookups: _ReplayHistory | None = None,
 ) -> _GenerationWindow:
     """Verify one successor against its parent window and return the next window."""
 
@@ -548,21 +654,17 @@ def _verify_successor(
         oid=oid,
         parent_tree=parent_tree,
     )
-    parent_change_sets = {
-        path: content for path, content in parent_tree.items() if path.startswith("changesets/")
-    }
-    current_change_sets = {
-        path: content for path, content in tree.items() if path.startswith("changesets/")
-    }
-    if any(
-        current_change_sets.get(path) != content for path, content in parent_change_sets.items()
-    ):
+    # The sealed Git delta includes every physical change, even to a
+    # non-semantic path. No predecessor receipt may be replaced or deleted.
+    edits = tree.edits_from(parent_tree)
+    assert edits is not None
+    added = [path for path in edits if path.startswith("changesets/")]
+    if any(path in parent_tree for path in added):
         raise SettlementIntegrityError("generation modified a predecessor change-set record")
-    added = sorted(set(current_change_sets) - set(parent_change_sets))
     if len(added) != 1:
         raise SettlementIntegrityError("generation must add exactly one change-set record")
     record_path = added[0]
-    record = parse_change_set_record(current_change_sets[record_path], path=record_path)
+    record = parse_change_set_record(tree[record_path], path=record_path)
     if record.sequence != parent.sequence + 1:
         raise SettlementIntegrityError("change-set sequence is not contiguous")
     expected_path = f"changesets/cs-{record.sequence:020d}.json"
@@ -594,11 +696,17 @@ def _verify_successor(
         claim_type_expansions=claim_type_expansions_from_candidate(candidate),
         query_facts_provider=query_facts_provider,
         replay_claim_admission_accounts=claim_admission_accounts_from_candidate(candidate),
-        retained_tree=ledger.read_tree,
-        historical_artifact_provider=_LedgerArtifactVersions(ledger),
+        retained_tree=ledger.read_tree if lookups is None else lookups.tree,
+        historical_artifact_provider=(
+            _LedgerArtifactVersions(ledger) if lookups is None else cache(lookups.artifact)
+        ),
+        claim_law_provider=None if lookups is None else lookups.claim_law,
+        attestation_principal_provider=None if lookups is None else lookups.principal,
         promotion_verifier=promotion_verifier,
         producer_receipt_resolver=producer_receipt_resolver,
         parent_state=window.state,
+        principal_registry_provider=lambda _: parent.principals,
+        accepted_referents_provider=None if lookups is None else lambda _: lookups.coordinates,
         acceptance_laws=laws,
         # A settled generation replays its delegated authority from the parent state.
         delegated_mandate_digest=record.mandate_digest,
@@ -669,7 +777,13 @@ def _verify_successor(
     note = ledger.read_generation_note(oid)
     if note is not None and _parse_note(note, oid=oid) != descriptor:
         raise SettlementIntegrityError("generation descriptor note differs from replay")
-    principals = principal_registry_from_tree(tree, semantic_root=semantic_root.tagged)
+    if any(path.startswith("principals/") for path in edits):
+        principals = principal_registry_from_tree(
+            {path: tree[path] for path in paths_with_prefix(tree, "principals/")},
+            semantic_root=semantic_root.tagged,
+        )
+    else:
+        principals = parent.principals.model_copy(update={"semantic_root": semantic_root.tagged})
     return _GenerationWindow(
         generation=RecoveredGeneration(
             sequence=record.sequence,
@@ -681,8 +795,17 @@ def _verify_successor(
             retained_record=record,
             compiler=compiler_after_record(record),
         ),
-        tree=tree,
+        tree=tree.as_root(),
         state=state,
+    )
+
+
+def _referent(generation: RecoveredGeneration) -> AcceptedCoordinate:
+    return AcceptedCoordinate(
+        git_oid=generation.oid,
+        semantic_root=generation.semantic_root.tagged,
+        generation_root=generation.generation_root.tagged,
+        compiler_digest=generation.compiler.rule_digest,
     )
 
 
@@ -700,13 +823,7 @@ def _projection_for_head(
         publication_directory=publication_directory,
         bodies=bodies,
         accepted_coordinates_by_sequence={
-            generation.sequence: AcceptedCoordinate(
-                git_oid=generation.oid,
-                semantic_root=generation.semantic_root.tagged,
-                generation_root=generation.generation_root.tagged,
-                compiler_digest=generation.compiler.rule_digest,
-            )
-            for generation in history
+            generation.sequence: _referent(generation) for generation in history
         },
     )
     request = assembler.request(
@@ -843,7 +960,7 @@ def _clean_unaccepted_generations(
             # check and released with the window when the iteration ends. Its
             # manifest is computed cold: this window is built from an arbitrary
             # accepted parent, so no replay-carried manifest applies to it.
-            parent_tree = ledger.read_tree(parent.oid)
+            parent_tree = SnapshotTree(ledger.read_tree(parent.oid))
             query_source = _ReplayQueryFactsSource(
                 ledger=ledger,
                 history=history,
@@ -1039,7 +1156,7 @@ def recover_instance(
     instance_id: str,
     object_format: GitObjectFormat,
     compiler: CompilerCoordinate,
-    publication_directory: Path,
+    publication_directory: Path | None,
     bodies: BodyProjectionProtocol,
     witness: WitnessSink | None = None,
     laws: AcceptanceLawRegistry = ACCEPTANCE_LAWS,
@@ -1054,7 +1171,13 @@ def recover_instance(
     it summarizes is re-derived from the ledger instead of re-verified, and only
     the suffix after it is replayed. An unusable checkpoint is discarded and the
     replay is genesis-rooted, so the answer never depends on the cache.
+
+    Pass ``publication_directory=None`` for offline verification. This always
+    verifies the entire signed prefix from genesis, including any query facts
+    requested by its laws, without performing serving repairs or publication.
     """
+    if publication_directory is None and (checkpoint_directory is not None or witness is not None):
+        raise ValueError("offline verification cannot use a checkpoint or repair a witness")
 
     history_oids = ledger.main_history()
     if not history_oids or history_oids[0] != genesis.oid:
@@ -1099,7 +1222,7 @@ def recover_instance(
         # revisions; gen 1+ under compiler revision 78 transitions once to v2.
         window = _GenerationWindow(
             generation=genesis_generation,
-            tree=genesis.tree,
+            tree=SnapshotTree(genesis.tree),
             state=build_tree_state(
                 genesis.tree,
                 by_name=True,
@@ -1138,7 +1261,7 @@ def recover_instance(
             try:
                 window = _GenerationWindow(
                     generation=history[-1],
-                    tree=seed.tree,
+                    tree=SnapshotTree(seed.tree),
                     state=seed.state,
                 )
             except CruxibleError:
@@ -1162,13 +1285,9 @@ def recover_instance(
                     checkpoint_directory=checkpoint_directory,
                 )
     replayed_from = len(history)
+    lookups = _ReplayHistory(ledger, history) if window is not None else None
     for oid in history_oids[replayed_from:]:
-        assert window is not None
-        query_source = _ReplayQueryFactsSource(
-            ledger=ledger,
-            history=tuple(history),
-            bodies=bodies,
-        )
+        assert window is not None and lookups is not None
         window = _verify_successor(
             ledger,
             oid,
@@ -1180,17 +1299,24 @@ def recover_instance(
             laws=laws,
             promotion_verifier=promotion_verifier,
             producer_receipt_resolver=producer_receipt_resolver,
+            lookups=lookups,
             query_facts_provider=(
                 None
                 if query_facts_builder is None
                 else lambda coordinate, *, predicates=None, subject_kinds=None: query_facts_builder(
-                    query_source, coordinate, predicates=predicates, subject_kinds=subject_kinds
+                    # Freeze the exact verified prefix only when a law requests facts.
+                    _ReplayQueryFactsSource(ledger, tuple(history), bodies),
+                    coordinate,
+                    predicates=predicates,
+                    subject_kinds=subject_kinds,
                 )
             ),
         )
         if history:
             history[-1] = history[-1].released(ledger.record_at)
         history.append(window.generation)
+        lookups.remember(window.generation)
+    del lookups
     head = history[-1]
     compiler = head.compiler
     checkpoint: ReplayCheckpointBodyV3 | None = None
@@ -1214,6 +1340,20 @@ def recover_instance(
     # Release the head tree before projection assembly, the peak-memory phase.
     del window
     recovered_history = tuple(history)
+    coordinate = AcceptedProjectionCoordinate(
+        instance_id=instance_id,
+        repository_path=repository_path,
+        git_object_format=object_format,
+        git_oid=head.oid,
+        semantic_root=head.semantic_root.tagged,
+        generation_root=head.generation_root.tagged,
+        compiler=compiler,
+    )
+    if publication_directory is None:
+        # These repository bindings are also checked by the serving assembler.
+        if ledger.object_format() != object_format or ledger.read_main() != head.oid:
+            raise SettlementIntegrityError("verified history differs from the ledger head")
+        return RecoveredInstanceState(genesis, head, recovered_history, coordinate, projection=None)
     # The whole-object-store scan runs only when a generation was left in flight
     # (or has never run on this ledger); a clean stop leaves nothing to collect.
     # Writers are held off for the scan; while one is in flight it waits.
@@ -1243,15 +1383,6 @@ def recover_instance(
         publication_directory=publication_directory,
     )
     _clean_torn_projection_files(publication_directory)
-    coordinate = AcceptedProjectionCoordinate(
-        instance_id=instance_id,
-        repository_path=repository_path,
-        git_object_format=object_format,
-        git_oid=head.oid,
-        semantic_root=head.semantic_root.tagged,
-        generation_root=head.generation_root.tagged,
-        compiler=compiler,
-    )
     if head.sequence > 0:
         # Only the generations this process actually replayed can have a torn
         # note: a checkpointed prefix was noted when it was accepted, and its

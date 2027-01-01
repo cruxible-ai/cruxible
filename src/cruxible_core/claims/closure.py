@@ -14,7 +14,7 @@ maintenance is tested against, and stays the only path a cold start can take.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Literal, cast
 
@@ -104,7 +104,7 @@ from cruxible_client.contracts.subjects import (
     parse_subject,
     subject_digest,
 )
-from cruxible_core.derived.derived_rows import CanonicalRows
+from cruxible_core.derived.derived_rows import CanonicalRows, PathBuckets
 from cruxible_core.exhaust.promotions import (
     ExhaustPromotionError,
     exhaust_promotion_digest,
@@ -1185,6 +1185,41 @@ def _edge_rows(
     return CanonicalRows.build(values, encode=_encode_edges, decode=_EDGE_ROWS.validate_json)
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class _IncomingEdges(Mapping[str, tuple[DependencyProofReference, ...]]):
+    """Read one target's resolved edges from the same immutable source rows.
+
+    Adding a Claim changes its outgoing edges. Rebuilding the entire incoming
+    row of its ClaimType or CaptureContract would decode every sibling Claim.
+    Reverse pins also include unresolved pins, so filter by exact target path
+    and preserve multiplicity and canonical order just like the cold grouping.
+    """
+
+    states: Mapping[str, ArtifactDependencyStateV1]
+    pin_sources: PathBuckets
+    outgoing: Mapping[str, tuple[DependencyProofReference, ...]]
+
+    def __getitem__(self, path: str) -> tuple[DependencyProofReference, ...]:
+        identity = self.states[path].identity.qualified
+        incoming = _sorted_edges(
+            edge
+            for source in self.pin_sources.get(identity, ())
+            for edge in self.outgoing.get(source, ())
+            if edge.target_path == path
+        )
+        if not incoming:
+            raise KeyError(path)
+        return incoming
+
+    def __iter__(self) -> Iterator[str]:
+        # Only an explicit inventory needs all targets. Pin-only buckets with
+        # no resolved edge must be absent from this mapping.
+        return iter(sorted({edge.target_path for row in self.outgoing.values() for edge in row}))
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+
 def build_dependency_index(
     tree: Mapping[str, bytes], *, by_name: bool = False
 ) -> DependencyIndexV1:
@@ -1200,9 +1235,7 @@ def build_dependency_index(
     return DependencyIndexV1(
         states=_state_rows({item.path: item for item in artifacts}),
         paths_by_identity=PersistentMap({item.identity.qualified: item.path for item in artifacts}),
-        sources_by_pinned_identity=PersistentMap(
-            {identity: frozenset(paths) for identity, paths in _pin_sources(artifacts).items()}
-        ),
+        sources_by_pinned_identity=PathBuckets.build(_pin_sources(artifacts)),
         edges_by_source=_edge_rows(_grouped_edges(edges, key="source_path")),
         edges_by_target=_edge_rows(_grouped_edges(edges, key="target_path")),
         edge_tree=build_dependency_edge_tree(edges),
@@ -1230,14 +1263,7 @@ def update_dependency_index(
     touched = sorted(touched_set)
     states = _state_rows(index.states).mutate()
     paths_by_identity = MapMutation(index.paths_by_identity)
-    pin_sources = MapMutation(index.sources_by_pinned_identity)
-    touched_buckets: dict[str, set[str]] = {}
-
-    def pin_bucket(identity: str) -> set[str]:
-        if identity not in touched_buckets:
-            touched_buckets[identity] = set(pin_sources.get(identity, ()))
-        return touched_buckets[identity]
-
+    pin_sources = PathBuckets.build(index.sources_by_pinned_identity)
     touched_identities: set[str] = set()
 
     for path in touched:
@@ -1247,7 +1273,7 @@ def update_dependency_index(
             if paths_by_identity.get(previous.identity.qualified) == path:
                 del paths_by_identity[previous.identity.qualified]
             for pin in previous.pins:
-                pin_bucket(pin.target.qualified).discard(path)
+                pin_sources = pin_sources.discard(pin.target.qualified, path)
 
     for path in touched:
         content = tree.get(path)
@@ -1263,29 +1289,21 @@ def update_dependency_index(
         paths_by_identity[identity] = path
         touched_identities.add(identity)
         for pin in parsed.pins:
-            pin_bucket(pin.target.qualified).add(path)
-
-    for identity, holders in touched_buckets.items():
-        if holders:
-            pin_sources[identity] = frozenset(holders)
-        else:
-            pin_sources.pop(identity, None)
+            pin_sources = pin_sources.add(pin.target.qualified, path)
 
     # Every touched member is re-resolved, including one that left the tree: its
     # own outgoing edges leave with it, and nothing else in the change set is
     # obliged to mention them.
     affected = set(touched)
     for identity in touched_identities:
-        affected.update(index.sources_by_pinned_identity.get(identity, frozenset()))
-        affected.update(pin_sources.get(identity, set()))
+        # Only touched sources can have left this bucket. They are already
+        # included, so one lookup of the final bucket covers both versions.
+        affected.update(pin_sources.get(identity, ()))
     affected = {path for path in affected if path in states or path in touched_set}
 
     edges_by_source = _edge_rows(index.edges_by_source).mutate()
-    affected_targets: set[str] = set()
     updates: dict[str, tuple[DependencyProofReference, ...]] = {}
     for path in sorted(affected):
-        for edge in edges_by_source.get(path, ()):
-            affected_targets.add(edge.target_path)
         state = states.get(path)
         resolved = (
             ()
@@ -1294,36 +1312,20 @@ def update_dependency_index(
                 state, states=states, paths_by_identity=paths_by_identity, by_name=index.by_name
             )
         )
-        for edge in resolved:
-            affected_targets.add(edge.target_path)
         updates[path] = resolved
         if resolved:
             edges_by_source[path] = resolved
         else:
             edges_by_source.pop(path, None)
 
-    edges_by_target = _edge_rows(index.edges_by_target).mutate()
-    for target in sorted(affected_targets):
-        incoming = _sorted_edges(
-            edge
-            for source in pin_sources.get(
-                states[target].identity.qualified if target in states else "",
-                set(),
-            )
-            for edge in edges_by_source.get(source, ())
-            if edge.target_path == target
-        )
-        if incoming:
-            edges_by_target[target] = incoming
-        else:
-            edges_by_target.pop(target, None)
-
+    state_rows = states.finish()
+    outgoing = edges_by_source.finish()
     return DependencyIndexV1(
-        states=states.finish(),
+        states=state_rows,
         paths_by_identity=paths_by_identity.finish(),
-        sources_by_pinned_identity=pin_sources.finish(),
-        edges_by_source=edges_by_source.finish(),
-        edges_by_target=edges_by_target.finish(),
+        sources_by_pinned_identity=pin_sources,
+        edges_by_source=outgoing,
+        edges_by_target=_IncomingEdges(state_rows, pin_sources, outgoing),
         edge_tree=update_dependency_edge_tree(index.edge_tree, updated=updates),
         by_name=index.by_name,
     )

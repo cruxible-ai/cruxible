@@ -10,7 +10,7 @@ ships. The live half builds real queues and opens every reference they carry.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal, get_args
 
@@ -115,6 +115,7 @@ def _queue(instance, when: datetime):  # type: ignore[no-untyped-def]
 
 
 def test_line_mandate_and_due_line_references_resolve(tmp_path: Path) -> None:
+    from tests.support.mandates import DEFAULT_MANDATE_EXPIRES_AT
     from tests.test_procedures.test_line_arming import _armed_world
     from tests.test_procedures.test_line_dispatch import _active_segment
     from tests.test_procedures.test_line_triggers import capture
@@ -138,8 +139,8 @@ def test_line_mandate_and_due_line_references_resolve(tmp_path: Path) -> None:
         actor=_actor(instance),
         now=later,
     )
-    # A week before the Line mandate lapses, so next reports it expiring.
-    result = _queue(instance, datetime(2026, 12, 28, tzinfo=UTC))
+    # Four days before the Line mandate lapses, so next reports it expiring.
+    result = _queue(instance, DEFAULT_MANDATE_EXPIRES_AT - timedelta(days=4))
 
     reasons = {item.reason for item in result.items}
     assert {"consumer_stalled", "mandate_expiring"} <= reasons

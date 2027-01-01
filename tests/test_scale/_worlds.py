@@ -207,7 +207,7 @@ def write(world: World, changes: list[dict[str, Any]], **options: Any) -> WriteO
 # -- bulk ---------------------------------------------------------------------------
 
 
-def _bulk(world: World) -> None:
+def _bulk(world: World, *, file_evidence: bool = True) -> None:
     shape = world.shape
     for generation in range(shape.generations):
         older = list(world.items)
@@ -237,7 +237,7 @@ def _bulk(world: World) -> None:
                 }
                 for n, item in enumerate(picked)
             )
-        if generation % 5 == 2:
+        if file_evidence and generation % 5 == 2:
             changes.append(
                 {
                     "op": "set",
@@ -909,11 +909,8 @@ def _git_workspace(path: Path) -> Path:
     return path
 
 
-def build_world(directory: Path, shape: Shape) -> World:
-    """Initialize, seed and grow one world under ``directory`` (a fresh scratch path)."""
-
-    from cruxible_core.runtime.host_api import attach_workspace
-
+def build_bulk_world(directory: Path, shape: Shape, *, file_evidence: bool = True) -> World:
+    """Grow the signed history before attaching a workspace or starting consumers."""
     instance_id = f"inst_scale_{shape.name}"
     registered = get_registry().create_governed_instance_with_id(instance_id)
     managed = Path(registered.record.location)
@@ -932,7 +929,17 @@ def build_world(directory: Path, shape: Shape) -> World:
     )
     seed_native_vocabulary(world)
     settle_advertisement(world.instance)
-    _bulk(world)
+    _bulk(world, file_evidence=file_evidence)
+    return world
+
+
+def build_world(directory: Path, shape: Shape) -> World:
+    """Initialize, seed and grow one world under ``directory`` (a fresh scratch path)."""
+
+    from cruxible_core.runtime.host_api import attach_workspace
+
+    world = build_bulk_world(directory, shape)
+    instance_id = world.instance_id
     accept_members(
         world,
         {**definitions(world), **_retired_cadences(world)},

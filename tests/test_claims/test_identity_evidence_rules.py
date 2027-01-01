@@ -577,10 +577,16 @@ def _dependents(
 ) -> tuple[str, ...]:
     from types import SimpleNamespace
 
-    from cruxible_core.proposals.proposals import _capture_contract_dependents
+    from cruxible_core.proposals.proposals import _capture_contract_dependents, _ResolvedArtifacts
 
     context = SimpleNamespace(
-        resolved=SimpleNamespace(
+        resolved=_ResolvedArtifacts(
+            subjects={},
+            capture_contracts={},
+            providers={},
+            procedures={},
+            lines={},
+            triggers={},
             claim_types={
                 item.identity.qualified: SimpleNamespace(claim_type=item) for item in claim_types
             },
@@ -770,3 +776,72 @@ def test_a_release_diff_starting_at_the_contract_sees_no_cycle() -> None:
         order = [path for path, _pinned in _dependency_order(states, payloads, within={start})]  # type: ignore[arg-type]
         assert set(order) == set(tree)
         assert order.index(claim_type_path(identity_type.predicate)) < order.index(CONTRACT_PATH)
+
+
+def test_cold_history_uses_verified_locations_at_each_cutoff(world: _World, monkeypatch) -> None:
+    from cruxible_client.contracts.claims import claim_artifact_digest
+    from cruxible_core.indexes.projection import AcceptedCoordinate
+    from cruxible_core.ledger import recovery
+
+    world.seed(_v6_type())
+    instance = world.instance
+    ledger = instance._ledger
+    before_claim = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+    claim_id = world.observe(b"status: ready")
+    claim_file = claim_path(claim_id)
+    initial = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+    raw = world.tree()[claim_file]
+    claim = parse_claim(raw, path=claim_file)
+    digest = claim_artifact_digest(claim).tagged
+    expected_law = instance.accepted_claim_law_evidence(initial, claim.identity.qualified, digest)
+    assert expected_law is not None
+    successor = _successor(ORIGINAL)
+    world.accept(
+        {**world.tree(), CONTRACT_PATH: render_capture_contract(successor)}, name="improve"
+    )
+    world.observe(b"status: done", claim_ref=claim_id)
+    final = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+    history = list(instance.accepted_history())
+
+    def no_walk(*args, **kwargs):
+        raise AssertionError("version lookup walked an earlier generation")
+
+    read_tree = ledger.read_tree
+
+    def genesis_only(oid):
+        assert oid == history[0].oid
+        return read_tree(oid)
+
+    monkeypatch.setattr(ledger, "changed_tree_paths", no_walk)
+    monkeypatch.setattr(ledger, "read_tree", genesis_only)
+    # Exercise both a genesis seed and a verified checkpoint with a suffix.
+    for start in (1, len(history) - 1):
+        prefix = history[:start]
+        lookups = recovery._ReplayHistory(ledger, prefix)
+        for generation in history[start:]:
+            prefix.append(generation)
+            lookups.remember(generation)
+        for at in (final, initial, before_claim, final):
+            assert lookups.artifact(at, _digest(ORIGINAL), family="capture-contracts/") == (
+                CONTRACT_PATH,
+                render_capture_contract(ORIGINAL),
+            )
+            assert lookups.artifact(at, _digest(successor), family="capture-contracts/") == (
+                (CONTRACT_PATH, render_capture_contract(successor)) if at == final else None
+            )
+            assert lookups.artifact(at, _digest(ORIGINAL), family="procedures/") is None
+            assert lookups.claim_law(at, claim.identity.qualified, digest) == (
+                None if at == before_claim else expected_law
+            )
+        assert lookups.tree(initial.git_oid)[claim_file] == raw
+
+    result = recovery.recover_instance(
+        ledger,
+        genesis=instance._verified_genesis,
+        instance_id=instance.descriptor.instance_id,
+        object_format=instance.descriptor.git_object_format,
+        compiler=instance.descriptor.compiler,
+        publication_directory=None,
+        bodies=instance.body_store(),
+    )
+    assert result.history == tuple(history)

@@ -7,6 +7,40 @@ that lands it; entries move under a version heading when the release is
 tagged. Work items for these changes live on the active release line in
 the project's own state instance.
 
+## [0.8.6] - 2027-01-01
+
+Linear cold replay and 17-21x faster portable world snapshot packing and
+verification on large histories, with lower peak memory. No stored format,
+API, CLI, MCP or SDK surface changed, and existing instances need no compiler
+upgrade.
+
+### Changed
+
+- **O(changed) cold replay and proposal evaluation.** Cold replay (recovery
+  without a checkpoint and offline snapshot verification) now carries verified
+  Git deltas on immutable `SnapshotTree` roots, resolves cold acceptance-law
+  inputs and statement slots by exact references instead of scanning all live
+  `CanonicalRows` per generation, and updates reverse dependency and
+  claim-subject memberships via path-copying `PathBuckets` without rebuilding
+  shared target buckets. On a 987-generation, 10,254-Claim history, mean
+  `evaluate_proposal_tree` time fell from 1,542 ms to 31 ms (49x faster).
+- **Single-replay snapshot packing with no throwaway projection builds.**
+  `pack_local_world_snapshot` now verifies emitted archive members and manifest
+  bytes against one genesis-rooted replay without assembling throwaway serving
+  projections, batches generation note object writes, and avoids durability
+  fsync barriers on disposable scratch bodies. On the 987-generation,
+  10,254-Claim history, packing fell from 57m 23s to 2m 41s (21.4x faster,
+  byte-for-byte identical archive, peak RAM from >2.5 GiB to ~1.0 GiB).
+- **Bounded streaming offline Git inventory checks.** Standalone snapshot
+  verification streams unique Git objects one at a time while preserving full
+  mode, size, private-key, and superseded-blob inspection. Standalone
+  verification on the 987-generation history fell from 28m 40s to 1m 36s
+  (17.8x faster, peak RAM from 2,231 MiB to 977 MiB).
+- **Public incremental replay exports.** `proposals` now exports `SnapshotTree`,
+  `EvaluatedTreeState`, and `build_tree_state` alongside `evaluate_proposal_tree`
+  so external offline verifiers can carry verified deltas without a serving
+  projection.
+
 ## [0.8.5] - 2026-12-26
 
 Substantially lower daemon memory usage across instance open, warm reads and

@@ -31,7 +31,7 @@ from typing import Any
 
 #: Every published release an upgrade must keep working from. Add each new
 #: release when it is published; removing one narrows the promise.
-SUPPORTED = ("0.7.3", "0.7.4", "0.8.1", "0.8.2", "0.8.3", "0.8.4")
+SUPPORTED = ("0.7.3", "0.7.4", "0.8.1", "0.8.2", "0.8.3", "0.8.4", "0.8.5")
 
 #: 0.7 and 0.8.0-0.8.2 accepted a mirror port above 65535. Such an instance must open.
 LEGACY_MIRROR = "https://mirror.invalid:70000/ledger.git"

@@ -997,10 +997,14 @@ def _resolved_referent(
     if not descriptor:
         # Only descriptor Claims may address a ClaimType; skip reading them all.
         return None
-    claim_type = next(
-        (item for item in claim_types.values() if item.path == address.artifact_path),
-        None,
-    )
+    # The canonical path splits a predicate at its last dot. Resolve an
+    # accepted descriptor target by identity, then check the exact path.
+    # Keep the path search for callers supplying a differently keyed mapping.
+    path = address.artifact_path
+    predicate = path.removeprefix("claim-types/").removesuffix(".json").replace("/", ".")
+    claim_type = claim_types.get(f"ClaimType:{predicate}")
+    if claim_type is None or claim_type.path != path:
+        claim_type = next((item for item in claim_types.values() if item.path == path), None)
     if claim_type is not None:
         return _ResolvedReferent(
             identity=claim_type.claim_type.identity,

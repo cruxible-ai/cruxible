@@ -1383,7 +1383,7 @@ def _line_mandate(
     *,
     rung: int = 3,
     valid_from: datetime = datetime(2026, 1, 1, tzinfo=UTC),
-    expires_at: datetime = datetime(2027, 1, 1, tzinfo=UTC),
+    expires_at: datetime = datetime(2099, 1, 1, tzinfo=UTC),
     state: str = "live",
 ) -> ProcedureMandate:
     """A propose grant pinning ``line`` exactly (a Mandate pins a Line, ruling C3)."""

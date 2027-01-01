@@ -379,7 +379,9 @@ def test_narrowing_takes_the_fast_path_and_widening_does_not() -> None:
         ),
     }
     widening = {
-        "later expiry": successor(expires_at=datetime(2028, 1, 1, tzinfo=timezone.utc)),
+        "later expiry": successor(
+            expires_at=base.expires_at.replace(year=base.expires_at.year + 1)
+        ),
         "more change kinds": successor(
             scope=(
                 base.scope[0].model_copy(
@@ -705,7 +707,10 @@ def test_only_a_purely_narrowing_candidate_skips_independent_approval(
     assert mixed.candidate.approval_requirements == INDEPENDENT_APPROVAL_REQUIREMENTS
 
     widened = mandate.model_copy(
-        update={"expires_at": datetime(2030, 1, 1, tzinfo=timezone.utc), "lifecycle": lineage}
+        update={
+            "expires_at": mandate.expires_at.replace(year=mandate.expires_at.year + 1),
+            "lifecycle": lineage,
+        }
     )
     governed = _evaluate(
         instance, current, first, {**first, path: render_procedure_mandate(widened)}

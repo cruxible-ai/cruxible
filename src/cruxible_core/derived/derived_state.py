@@ -341,6 +341,21 @@ class SnapshotTree(Mapping[str, bytes]):
     def snapshot(self) -> SnapshotTree:
         return self
 
+    def as_root(self) -> SnapshotTree:
+        """Start a new delta at these exact rows without retaining the previous fork.
+
+        A replay verifier calls this after checking the entire successor, including
+        derivative cards. The immutable rows and their size counters are shared.
+        No accepted-reader binding, proof or authority carries over.
+        """
+        return SnapshotTree(
+            self._rows,
+            input_bytes=self._input_bytes,
+            semantic_bytes=self._semantic_bytes,
+            semantic_members=self._semantic_members,
+            resident_bytes=self._resident_bytes,
+        )
+
     def fork(self) -> CandidateTree:
         return CandidateTree(self)
 

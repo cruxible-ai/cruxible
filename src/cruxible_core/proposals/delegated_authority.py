@@ -175,7 +175,9 @@ def _mandate_by_digest(
         else _mandate_paths_by_digest(tree, digest)
     )
     if paths is None:
-        paths = tuple(path for path in tree if path.startswith(MANDATE_PREFIX))
+        from cruxible_core.derived.derived_state import paths_with_prefix
+
+        paths = tuple(paths_with_prefix(tree, MANDATE_PREFIX))
     for path in paths:
         content = tree.get(path)
         if content is None:
