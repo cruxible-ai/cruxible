@@ -9,6 +9,8 @@ from cruxible_client.contracts.mandate_scope import MandateChanges
 from cruxible_client.contracts.procedure_mandates import ProcedureMandate
 from tests.support.procedures import fixture_digest
 
+DEFAULT_MANDATE_EXPIRES_AT = datetime(2099, 1, 1, tzinfo=UTC)
+
 
 def procedure_mandate(
     name: str = "fixture", *, changes: Mapping[str, Any] | None = None, **overrides: Any
@@ -23,7 +25,7 @@ def procedure_mandate(
             "grants": "propose",
             "namespace": ("claims",),
             "valid_from": datetime(2026, 1, 1, tzinfo=UTC),
-            "expires_at": datetime(2099, 1, 1, tzinfo=UTC),
+            "expires_at": DEFAULT_MANDATE_EXPIRES_AT,
             **overrides,
             **dict(changes or {}),
         }
